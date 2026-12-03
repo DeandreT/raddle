@@ -60,6 +60,47 @@ handler's transaction. Raddle's caller-polled worker takes the row lock and runs
 the synchronous handler in that same transaction; it needs neither a separate
 durable owner assignment nor a listener buffer.
 
+### Recovering an ordinary node's reserved inbox work
+
+Use `initialize_inbox_ownership` to opt into durable node reservations.
+Register each receiver with `register_inbox_node`, then use `InboxNode::admit`
+to commit incoming bytes and reserve that delivery for the registered
+incarnation. An identical admission cannot take over an existing reservation.
+The owning receiver can hand off its reservation with `InboxNode::handoff`;
+normal `InboxWorker` polling handles a row after handoff, in a separate
+transaction. `incoming_state` reports reserved work as pending;
+`incoming_owner` distinguishes it from pending work available to a poll.
+
+When the trusted host confirms an incarnation has departed, call
+`depart_inbox_node` with its ID. This changes membership only. A surviving
+registered node calls `InboxNode::recover_one` for an authorized binding. It
+changes at most one unlocked reservation whose owner is absent from the same
+schema's registry to ordinary pending custody. The reservation is released
+before normal handler dispatch; the envelope and delivery key are unchanged.
+Dropping a client or missing an OCI call deadline is not evidence of node
+departure. The application owns liveness detection and polling cadence.
+
+In Wolverine V6.62.0, an ordinary
+[`DurableReceiver`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/WorkerQueues/DurableReceiver.cs#L1504)
+persists its assigned node number before enqueueing; the
+[durable Oracle queue listener](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/Transport/OracleQueueListener.cs#L422)
+commits the node number at queue-to-inbox handoff. The shared
+[`NodeAgentController`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs)
+ejects stale peers through provider persistence. Oracle's node deletion also
+attempts to clear its inbox and outbox ownership. Separately, Oracle builds
+the shared [`DurabilityAgent`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/DurabilityAgent.cs);
+outside Solo mode, it schedules
+[`ReleaseOrphanedMessagesCommand`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/Durability/ReleaseOrphanedMessagesCommand.cs)
+to find persisted owners absent from the active node list and release their
+rows. Oracle uses the command's unbatched update fallback. A later recovery
+pass claims globally owned incoming work by destination. Single-node
+listeners and global partition queues are excluded from that ordinary dispatch
+pass and are recovered on the listening node.
+
+Raddle models same-schema ordinary inbox membership and the separate orphan
+release step. This API does not implement automatic node ejection, ancillary
+membership caching, exclusive listeners, or orphaned outbox recovery.
+
 ### Terminal handler rejection
 
 After `Store::initialize`, create the separate table with
