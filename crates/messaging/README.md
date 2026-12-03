@@ -27,6 +27,24 @@ session stops observation. The timeout covers the wait itself, and leaves the
 session and handlers running. Remote and durable execution, request/reply
 invocation, and queue drain or app-wide idle detection are outside this scope.
 
+For a test action followed by a wait for all observed local deliveries, use
+`session.execute_and_wait(timeout, async { /* ordinary bus sends */ }).await`.
+This counts work dispatched to `BusBuilder::handle` during the operation, even
+while a delivery is queued or waiting for admission. After a successful action
+return it waits for those deliveries, including downstream sends during the
+wait. Clones of the same bus share that window; unrelated tenants and message
+chains can also extend the wait. It makes no claim about future traffic or
+another bus.
+
+The action and completion wait have separate timeouts of the supplied length.
+An action error returns immediately; a failed, cancelled, or dropped delivery
+fails an otherwise completed wait. Inspect the same session's bounded history
+for dispatch and handler records. If the history truncates, the operation
+reports `HistoryFull`. A timeout keeps history available and does not cancel
+host-owned buffered work. An action timeout drops the action future, including
+any inline work it owns. This operation does not wait for durability,
+transaction commit, remote peers, or work dispatched before it began.
+
 ## Local streaming
 
 The application bus also supports caller-polled typed output streams and

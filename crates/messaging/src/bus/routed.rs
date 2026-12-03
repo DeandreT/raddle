@@ -124,12 +124,11 @@ impl MessageBus {
                     .await?
             }
             Endpoint::Local(queue) => {
-                let handler = Arc::clone(
-                    self.0
-                        .handlers
-                        .get(&(destination.into(), key.clone()))
-                        .ok_or(BusError::Invalid("local route has no handler"))?,
-                );
+                let handler = self
+                    .0
+                    .handlers
+                    .get(&(destination.into(), key.clone()))
+                    .ok_or(BusError::Invalid("local route has no handler"))?;
                 let context = context.with_cancellation(Cancellation::new());
                 let timeout = self
                     .0
@@ -139,8 +138,14 @@ impl MessageBus {
                     .or_else(|| self.0.timeouts.get(&key).copied())
                     .unwrap_or(self.0.timeout);
                 let deadline = tokio::time::Instant::now() + timeout;
+                let pending = if handler.trackable {
+                    self.1.dispatched(context.envelope())
+                } else {
+                    None
+                };
+                let execute = Arc::clone(&handler.execute);
                 queue
-                    .submit(async move { handler(context, deadline).await })
+                    .submit(async move { execute(context, deadline, pending).await })
                     .await?;
             }
             Endpoint::Durable(store) => {
