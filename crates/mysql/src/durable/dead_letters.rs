@@ -15,6 +15,12 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PAGE_SIZE: u32 = 10;
 const REPLAY_SCAN_BATCH_SIZE: u32 = 10;
 
+#[derive(Clone, Copy)]
+enum ReplayAction {
+    Reopen,
+    Request,
+}
+
 /// A payload-free view of one current terminal failure.
 ///
 /// The identity and episode are bound to the authorized inbox when read.
@@ -219,6 +225,111 @@ impl NativeQueue {
         actor: &str,
         reason: &str,
     ) -> Result<u64, Error> {
+        self.apply_replay_by_contract(contract, actor, reason, ReplayAction::Reopen)
+            .await
+    }
+
+    /// Persists replay requests for current terminal episodes of this exact
+    /// wire contract in the configured queue, without making them ready.
+    ///
+    /// Authorize this operation separately. The returned count is the number
+    /// of newly marked episodes committed by this call. Repeating a request
+    /// leaves existing marks and their audit inputs intact. Each call uses a
+    /// fresh snapshot, so a newer failure episode can be marked on a later call.
+    /// As with immediate replay, an error or timeout does not confirm commit.
+    pub async fn request_replay_all_dead_letters_by_contract(
+        &self,
+        contract: &str,
+        actor: &str,
+        reason: &str,
+    ) -> Result<u64, Error> {
+        self.apply_replay_by_contract(contract, actor, reason, ReplayAction::Request)
+            .await
+    }
+
+    /// Returns the committed UTC request time for this currently marked native
+    /// dead letter, or `None` when there is no pending request for the UUID.
+    /// Authorize read access to the configured queue before calling.
+    pub async fn replay_requested_at(&self, id: Uuid) -> Result<Option<DateTime<Utc>>, Error> {
+        if id.is_nil() {
+            return Err(Error::Invalid("invalid dead-letter lookup"));
+        }
+        let marked: Option<NaiveDateTime> = tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            sqlx::query_scalar(
+                "SELECT replay_requested_at FROM raddle_mysql_native_queue_items
+                 WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
+                       AND replay_requested_at IS NOT NULL",
+            )
+            .bind(self.tenant.as_bytes())
+            .bind(self.destination.as_bytes())
+            .bind(id)
+            .fetch_optional(&self.store.pool),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        Ok(marked.map(|time| time.and_utc()))
+    }
+
+    /// Recovers one unlocked requested episode for this configured queue.
+    ///
+    /// A caller authorized to run this queue's recovery polls it separately
+    /// from admission and handler execution. The original row becomes Ready,
+    /// its request is consumed, and its replay audit is written in one commit.
+    /// `None` means no requested row was available to lock. An error or timeout
+    /// does not confirm whether an already submitted commit succeeded.
+    pub async fn recover_replay_once(&self) -> Result<Option<Uuid>, Error> {
+        tokio::time::timeout(OPERATION_TIMEOUT, async {
+            let mut connection = self.store.pool.acquire().await?;
+            connection.close_on_drop();
+            let mut tx = connection.begin().await?;
+            let row = sqlx::query(
+                "SELECT envelope_id, failure_episode, failed_at, failure_code,
+                        replay_requested_by, replay_requested_reason
+                 FROM raddle_mysql_native_queue_items
+                 WHERE tenant=? AND destination=? AND work_state='dead'
+                       AND replay_requested_at IS NOT NULL
+                 ORDER BY replay_requested_at, envelope_id LIMIT 1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(self.tenant.as_bytes())
+            .bind(self.destination.as_bytes())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                tx.rollback().await?;
+                return Ok(None);
+            };
+            let id = row.try_get("envelope_id")?;
+            let actor: Vec<u8> = row.try_get("replay_requested_by")?;
+            let reason: Vec<u8> = row.try_get("replay_requested_reason")?;
+            let failure = self.terminal_episode(id, row)?;
+            if !apply_native_replay(
+                &mut tx,
+                &self.tenant,
+                &self.destination,
+                &failure,
+                &actor,
+                &reason,
+                ReplayAction::Reopen,
+            )
+            .await?
+            {
+                return Err(Error::Conflict);
+            }
+            tx.commit().await?;
+            Ok(Some(id))
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn apply_replay_by_contract(
+        &self,
+        contract: &str,
+        actor: &str,
+        reason: &str,
+        action: ReplayAction,
+    ) -> Result<u64, Error> {
         let contract = SubscriptionName::try_new(contract)
             .map_err(|_| Error::Invalid("invalid native dead-letter contract"))?;
         validate_replay_audit(actor, reason)?;
@@ -234,7 +345,7 @@ impl NativeQueue {
             let mut tx = connection.begin().await?;
             let limits = EnvelopeLimits::default();
             let mut after = Uuid::nil();
-            let mut reopened = 0;
+            let mut affected = 0;
             loop {
                 let rows = sqlx::query(
                     "SELECT envelope_id, failure_episode, failed_at, failure_code,
@@ -264,17 +375,18 @@ impl NativeQueue {
                         continue;
                     }
                     let failure = self.terminal_episode(id, row)?;
-                    if reopen_native(
+                    if apply_native_replay(
                         &mut tx,
                         &self.tenant,
                         &self.destination,
                         &failure,
-                        actor,
-                        reason,
+                        actor.as_bytes(),
+                        reason.as_bytes(),
+                        action,
                     )
                     .await?
                     {
-                        reopened += 1;
+                        affected += 1;
                     }
                 }
                 if last_batch {
@@ -282,7 +394,7 @@ impl NativeQueue {
                 }
             }
             tx.commit().await?;
-            Ok(reopened)
+            Ok(affected)
         })
         .await
         .map_err(|_| Error::Timeout)?
@@ -315,22 +427,57 @@ async fn reopen_native(
     actor: &str,
     reason: &str,
 ) -> Result<bool, Error> {
-    let result = sqlx::query(
-        "UPDATE raddle_mysql_native_queue_items
-         SET work_state='ready', failed_at=NULL, failure_code=NULL
-         WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
-               AND failure_episode=? AND failed_at=? AND failure_code=?",
+    apply_native_replay(
+        tx,
+        tenant,
+        destination,
+        failure,
+        actor.as_bytes(),
+        reason.as_bytes(),
+        ReplayAction::Reopen,
     )
-    .bind(tenant.as_bytes())
-    .bind(destination.as_bytes())
-    .bind(failure.id)
-    .bind(failure.episode)
-    .bind(failure.failed_at.naive_utc())
-    .bind(failure.code.as_bytes())
-    .execute(&mut *tx)
-    .await?;
-    if result.rows_affected() == 0 {
-        return Ok(false);
+    .await
+}
+
+async fn apply_native_replay(
+    tx: &mut MySqlConnection,
+    tenant: &str,
+    destination: &str,
+    failure: &DeadLetter,
+    actor: &[u8],
+    reason: &[u8],
+    action: ReplayAction,
+) -> Result<bool, Error> {
+    let change = match action {
+        ReplayAction::Reopen => sqlx::query(
+            "UPDATE raddle_mysql_native_queue_items
+             SET work_state='ready', failed_at=NULL, failure_code=NULL,
+                 replay_requested_at=NULL, replay_requested_by=NULL, replay_requested_reason=NULL
+             WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
+                   AND failure_episode=? AND failed_at=? AND failure_code=?",
+        ),
+        ReplayAction::Request => sqlx::query(
+            "UPDATE raddle_mysql_native_queue_items
+             SET replay_requested_at=UTC_TIMESTAMP(6), replay_requested_by=?, replay_requested_reason=?
+             WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
+                   AND failure_episode=? AND failed_at=? AND failure_code=?
+                   AND replay_requested_at IS NULL",
+        )
+        .bind(actor)
+        .bind(reason),
+    };
+    let result = change
+        .bind(tenant.as_bytes())
+        .bind(destination.as_bytes())
+        .bind(failure.id)
+        .bind(failure.episode)
+        .bind(failure.failed_at.naive_utc())
+        .bind(failure.code.as_bytes())
+        .execute(&mut *tx)
+        .await?;
+    let changed = result.rows_affected() == 1;
+    if !changed || matches!(action, ReplayAction::Request) {
+        return Ok(changed);
     }
     let audit = sqlx::query(
         "INSERT INTO raddle_mysql_native_replay_audit
@@ -342,8 +489,8 @@ async fn reopen_native(
     .bind(failure.id)
     .bind(failure.failed_at.naive_utc())
     .bind(failure.episode)
-    .bind(actor.as_bytes())
-    .bind(reason.as_bytes())
+    .bind(actor)
+    .bind(reason)
     .execute(tx)
     .await?;
     if audit.rows_affected() != 1 {
