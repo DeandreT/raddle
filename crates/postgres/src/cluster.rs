@@ -212,6 +212,32 @@ pub struct Member {
     pub expires_at: DateTime<Utc>,
 }
 
+/// The membership transition that produced a node event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "snake_case", no_pg_array)]
+#[non_exhaustive]
+pub enum NodeEventKind {
+    /// A process incarnation was registered.
+    Registered,
+    /// A registered incarnation explicitly left the namespace.
+    Departed,
+}
+
+/// A persisted membership transition. It is never an ownership capability.
+#[derive(Debug, sqlx::FromRow)]
+pub struct NodeEvent {
+    /// Namespace in which the transition happened.
+    pub namespace: String,
+    /// Process incarnation, even after its membership row is gone.
+    pub instance: Uuid,
+    /// Display label captured from the membership row.
+    pub label: String,
+    /// Recorded membership transition.
+    pub kind: NodeEventKind,
+    /// Database clock at the transition, not a process start or exit timestamp.
+    pub recorded_at: DateTime<Utc>,
+}
+
 /// Payload-free assignment diagnostics, never accepted as a fencing capability.
 #[derive(Debug)]
 pub struct Assignment {
@@ -259,7 +285,8 @@ impl Cluster {
     }
 
     /// Registers a new UUID incarnation with a 1–128-byte, non-control label and
-    /// at least one allowlisted role. Never restores an old registration.
+    /// at least one allowlisted role. Records the registration in the same
+    /// transaction. Never restores an old registration.
     pub async fn register(&self, label: &str, roles: &[&str]) -> Result<Node, ClusterError> {
         if label.is_empty()
             || label.len() > 128
@@ -282,7 +309,17 @@ impl Cluster {
                 .bind(&self.options.namespace).fetch_one(&mut *tx).await?;
             if count >= i64::from(self.options.max_members) { return Err(ClusterError::Capacity); }
             let node = Node { namespace: self.options.namespace.clone(), instance: Uuid::new_v4() };
-            sqlx::query("WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now) INSERT INTO raddle_cluster_members(namespace,instance,label,roles,registered_at,heartbeat_at,expires_at) SELECT $1,$2,$3,$4,instant.now,instant.now,instant.now+$5::bigint*interval '1 millisecond' FROM instant")
+            sqlx::query(
+                "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now),
+                 member AS (
+                     INSERT INTO raddle_cluster_members
+                         (namespace,instance,label,roles,registered_at,heartbeat_at,expires_at)
+                     SELECT $1,$2,$3,$4,now,now,now+$5::bigint*interval '1 millisecond' FROM instant
+                     RETURNING namespace,instance,label,registered_at
+                 )
+                 INSERT INTO raddle_cluster_node_events(namespace,instance,label,kind,recorded_at)
+                 SELECT namespace,instance,label,'registered',registered_at FROM member",
+            )
                 .bind(&node.namespace).bind(node.instance).bind(label).bind(roles.into_iter().collect::<Vec<_>>())
                 .bind(milliseconds(self.options.member_ttl, 7_200_000)?).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -359,8 +396,9 @@ impl Cluster {
         }).await
     }
 
-    /// Gracefully releases this live node's agents and removes only its membership.
-    /// No other node or task is stopped. All assignment epochs remain retained.
+    /// Gracefully releases this live node's agents, removes its membership and
+    /// records its departure in one transaction. No task is stopped. Assignment
+    /// epochs remain retained.
     pub async fn leave(&self, node: &Node) -> Result<(), ClusterError> {
         self.node_namespace(node)?;
         self.bounded(async {
@@ -370,7 +408,14 @@ impl Cluster {
             self.live_member(&mut tx, node.instance).await?;
             sqlx::query("UPDATE raddle_cluster_agents SET owner=NULL,lease_until=NULL WHERE namespace=$1 AND owner=$2")
                 .bind(&node.namespace).bind(node.instance).execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM raddle_cluster_members WHERE namespace=$1 AND instance=$2")
+            sqlx::query(
+                "WITH member AS (
+                     DELETE FROM raddle_cluster_members WHERE namespace=$1 AND instance=$2
+                     RETURNING namespace,instance,label
+                 )
+                 INSERT INTO raddle_cluster_node_events(namespace,instance,label,kind,recorded_at)
+                 SELECT namespace,instance,label,'departed',clock_timestamp() FROM member",
+            )
                 .bind(&node.namespace).bind(node.instance).execute(&mut *tx).await?;
             tx.commit().await?;
             Ok(())
@@ -405,6 +450,28 @@ impl Cluster {
             tx.commit().await?;
             Ok(members)
         }).await
+    }
+
+    /// Reads the most recent 1–1024 requested events in this namespace, ordered
+    /// by descending insertion sequence, not timestamp. History survives
+    /// membership removal. Heartbeats and expiry do not emit events.
+    pub async fn recent_node_events(&self, limit: u32) -> Result<Vec<NodeEvent>, ClusterError> {
+        page(limit, 1024)?;
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            let events = sqlx::query_as(
+                "SELECT namespace,instance,label,kind,recorded_at FROM raddle_cluster_node_events
+                 WHERE namespace=$1 ORDER BY id DESC LIMIT $2",
+            )
+            .bind(&self.options.namespace)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(events)
+        })
+        .await
     }
 
     /// Reads at most 256 assignments, including persistent released tombstones.

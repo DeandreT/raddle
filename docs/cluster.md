@@ -97,6 +97,21 @@ even to its current owner: retain the lease handle and renew it instead.
 `AgentSpec::leader`. This is database-backed singleton leadership, not a separate
 consensus election or a claim of availability without the database.
 
+## Node event history
+
+`Cluster::register` and `Cluster::leave` commit a `Registered` or `Departed`
+event with the membership change. `recent_node_events(limit)` returns up to
+1,024 events for this coordinator's namespace, newest insertion first.
+Each event carries the incarnation UUID, display label, transition, and
+PostgreSQL timestamp. The records remain after a membership row is removed.
+
+`Departed` means the application called `leave`; it does not attest that
+the process exited. Heartbeats and removal of expired membership do not
+write events. The migration does not infer history for existing members.
+During a rolling upgrade, older cluster clients still manage membership
+but do not write these records. Reads are bounded; this API does not prune
+retained history.
+
 ## Transaction-held fences
 
 `Scope::enforce_agent` and its alias `validate_lease` verify the capability before
