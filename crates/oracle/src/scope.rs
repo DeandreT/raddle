@@ -2,7 +2,7 @@ use oracle::sql_type::ToSql;
 use oracle::{Connection, RowValue, StatementType};
 use raddle::{SubscriptionName, wire::Envelope};
 
-use crate::{DeliveryKey, Error, Lane, encode, insert};
+use crate::{DeliveryKey, Error, Lane, Store, encode, insert, native_queue::NativeQueue};
 
 /// A data-only Oracle bind parameter for a handler transaction.
 ///
@@ -87,14 +87,20 @@ query_tuple!(A, B, C, D);
 pub struct Scope<'connection> {
     connection: &'connection Connection,
     key: &'connection DeliveryKey,
+    store: &'connection Store,
     rollback_only: bool,
 }
 
 impl<'connection> Scope<'connection> {
-    pub(crate) fn new(connection: &'connection Connection, key: &'connection DeliveryKey) -> Self {
+    pub(crate) fn new(
+        connection: &'connection Connection,
+        key: &'connection DeliveryKey,
+        store: &'connection Store,
+    ) -> Self {
         Self {
             connection,
             key,
+            store,
             rollback_only: false,
         }
     }
@@ -183,6 +189,20 @@ impl<'connection> Scope<'connection> {
             insert(connection, &key, Lane::Outgoing, &encode(&key, envelope)?)?;
             Ok(key)
         })
+    }
+
+    /// Stages an envelope for a configured native queue in this transaction.
+    ///
+    /// The queue must be bound to this Store (or a clone) and the same trusted
+    /// tenant. Native staging is separate from remote outgoing custody.
+    pub fn stage_native_outgoing(
+        &mut self,
+        queue: &NativeQueue,
+        envelope: &Envelope,
+    ) -> Result<DeliveryKey, Error> {
+        let store = self.store;
+        let tenant = self.key.tenant();
+        self.perform(|connection| queue.stage(connection, store, tenant, envelope))
     }
 
     /// Refuses commit even when a caller handles an application-level error.
