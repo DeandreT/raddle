@@ -5,6 +5,7 @@ use raddle::wire::{Envelope, WireMessage};
 use raddle_messaging::MessageContext;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
+use super::connection::ConnectionTarget;
 use super::group::{Groups, Membership, Registration};
 use super::{Error, Utf8Bytes, publication};
 
@@ -30,6 +31,13 @@ impl Caller {
             membership: registration.membership(),
         };
         (caller, receiver, registration)
+    }
+
+    pub(super) fn target(&self) -> ConnectionTarget {
+        ConnectionTarget {
+            source: self.source.clone(),
+            frames: self.replies.downgrade(),
+        }
     }
 }
 
