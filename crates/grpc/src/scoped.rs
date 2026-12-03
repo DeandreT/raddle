@@ -5,6 +5,7 @@ use raddle_messaging::scoped::{Failure, ScopedHandler};
 use raddle_messaging::{MessageBus, MessageContext, ScopedRegistration, TrustedOrigin};
 use tonic::{Response, Status};
 
+use crate::logical::LogicalCall;
 use crate::server::deadline_status;
 use crate::typed::{authenticated, bounded_message};
 use crate::{Rejection, TypedGrpc};
@@ -17,6 +18,8 @@ impl TypedGrpc {
     ///
     /// An independently failed post-commit phase leaves the successful reply
     /// intact and adds `raddle-post-commit: incomplete` response metadata.
+    /// An adapter-managed logical key is refused before mapping or dispatch:
+    /// the host can finish commit and flush after the RPC has disappeared.
     pub async fn scoped_unary<P, M, H>(
         &self,
         request: tonic::Request<P>,
@@ -30,6 +33,12 @@ impl TypedGrpc {
         H: ScopedHandler<M>,
         H::Reply: Message,
     {
+        if let Some(call) = request.extensions().get::<LogicalCall>() {
+            call.refused_before_dispatch();
+            return Err(Status::failed_precondition(
+                "logical RPC keys are not supported for scoped execution",
+            ));
+        }
         let (principal, rpc, protobuf) = authenticated(request)?.into_parts();
         let domain = decode(protobuf).map_err(Rejection::into_status)?;
         let origin = TrustedOrigin::authenticated(principal.tenant(), principal.subject(), None)

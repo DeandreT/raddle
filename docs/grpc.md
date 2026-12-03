@@ -171,14 +171,21 @@ one nonempty key in initial metadata; it is scoped to the exact method and
 verified tenant. Missing or ambiguous keys get `InvalidArgument`. A duplicate
 gets `AlreadyExists` and does not invoke a handler or replay a previous reply.
 
-The claim commits before decoding and forwarding the request. Recognized
-terminal input or domain refusals release their own claim before the error is
-sent. A timeout, disconnected client, or uncertain effect/commit outcome leaves
-a bounded claim until expiry rather than silently granting permission to retry
-an operation that may have succeeded. The claim's window covers at least the
-active server budget; `prune_expired` removes a bounded page of expired claims.
-The claim is separate from any business transaction. Pass stable identities
-to external systems that need their own deduplication.
+The claim commits before decoding and forwarding the request. A rejection
+returned by a side-effect-free `typed.validate` before dispatch releases its
+own fenced claim before the error is sent. Once a typed bridge takes over
+dispatch, a handler error, partial response, timeout, or disconnect leaves the
+claim until expiry. An error code does not prove that earlier work rolled back,
+including work for earlier bidi items. Unclassified refusals also retain the
+claim. The window covers at least the adapter's admitted budget; `prune_expired`
+removes a bounded page of expired claims.
+
+Use keys with the ordinary typed runtime bridges whose futures are owned by the
+adapter. A keyed request to `typed.scoped_unary` returns `FailedPrecondition`
+before mapping or submitting work, because the host can still be committing
+or flushing after the RPC ends. Keep enrolled routes unkeyed. A logical claim
+is separate from any business transaction; use stable business identities and
+application deduplication for work outside the adapter's lifetime.
 
 ## Native gRPC peer transport
 

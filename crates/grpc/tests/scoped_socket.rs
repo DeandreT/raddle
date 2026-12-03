@@ -7,12 +7,15 @@
 mod telemetry;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_grpc::peer::{BusPeerConsumer, Delivery, PeerBuilder, PeerClient, PeerEndpoint};
-use raddle_grpc::{AuthenticationError, GrpcBuilder, GrpcCall, Principal, Rejection, TypedGrpc};
+use raddle_grpc::{
+    AuthenticationError, GrpcBuilder, GrpcCall, LogicalRpcStore, Principal, Rejection, TypedGrpc,
+};
 use raddle_host::Host;
 use raddle_messaging::effects::{Effect, HandlerOutput};
 use raddle_messaging::scoped::{LocalOnlyFlush, ScopedHandler};
@@ -152,6 +155,23 @@ struct SagaRpc {
     grpc: TypedGrpc,
     bus: MessageBus,
     registration: ScopedRegistration<Change, SagaHandler>,
+    keyed_mappings: Arc<AtomicUsize>,
+}
+
+fn decode_change(sensor: String) -> Result<Change, Rejection> {
+    let (id, action) = sensor
+        .split_once(':')
+        .filter(|(id, _)| !id.is_empty())
+        .ok_or_else(|| {
+            Rejection::new(
+                Code::InvalidArgument,
+                "saga identity is required in the request body",
+            )
+        })?;
+    Ok(Change {
+        id: id.into(),
+        action: action.into(),
+    })
 }
 
 #[tonic::async_trait]
@@ -162,26 +182,26 @@ impl telemetry_server::Telemetry for SagaRpc {
     async fn lookup(&self, request: Request<LookupRequest>) -> Result<Response<Reading>, Status> {
         self.grpc
             .scoped_unary(request, &self.bus, &self.registration, |body| {
-                let (id, action) = body
-                    .sensor
-                    .split_once(':')
-                    .filter(|(id, _)| !id.is_empty())
-                    .ok_or_else(|| {
-                        Rejection::new(
-                            Code::InvalidArgument,
-                            "saga identity is required in the request body",
-                        )
-                    })?;
-                Ok(Change {
-                    id: id.into(),
-                    action: action.into(),
-                })
+                decode_change(body.sensor)
             })
             .await
     }
 
-    async fn read(&self, _: Request<ReadRequest>) -> Result<Response<Self::ReadStream>, Status> {
-        Err(Status::unimplemented("unused contract"))
+    async fn read(
+        &self,
+        request: Request<ReadRequest>,
+    ) -> Result<Response<Self::ReadStream>, Status> {
+        let reply = self
+            .grpc
+            .scoped_unary(request, &self.bus, &self.registration, |body| {
+                self.keyed_mappings.fetch_add(1, Ordering::Relaxed);
+                decode_change(body.sensor)
+            })
+            .await?
+            .into_inner();
+        Ok(Response::new(Box::pin(futures_util::stream::iter([Ok(
+            reply,
+        )]))))
     }
 
     async fn upload(
@@ -253,6 +273,22 @@ async fn saga_identity_commit_effects_rollback_and_abandoned_rpc_are_scoped() {
         .unwrap();
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
+    let logical = LogicalRpcStore::new(pool.clone());
+    logical.migrate().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION fixture_grpc_hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(382, 63);
+             RETURN NEW;
+         END;
+         $$;
+         CREATE CONSTRAINT TRIGGER fixture_grpc_hold_commit AFTER INSERT ON raddle_sagas
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.correlation = 'held-commit')
+         EXECUTE FUNCTION fixture_grpc_hold_commit();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let parked = Arc::new(Notify::new());
     let (queue, runner) = LocalQueue::new(QueueSettings {
         mode: QueueMode::Buffered,
@@ -297,17 +333,22 @@ async fn saga_identity_commit_effects_rollback_and_abandoned_rpc_are_scoped() {
     let peer = PeerBuilder::new(grpc.clone(), BusPeerConsumer::new(bus.clone()))
         .build("peer.test", "peer.test", "peer.test")
         .unwrap();
-    let service = grpc
+    let keyed_mappings = Arc::new(AtomicUsize::new(0));
+    let mut service = grpc
         .service(
             telemetry_server::TelemetryServer::new(SagaRpc {
                 grpc: grpc.clone(),
                 bus,
                 registration,
+                keyed_mappings: Arc::clone(&keyed_mappings),
             })
             .max_decoding_message_size(raddle_grpc::MAX_MESSAGE_BYTES)
             .max_encoding_message_size(raddle_grpc::MAX_MESSAGE_BYTES),
-            &[("Lookup", "saga.write")],
+            &[("Lookup", "saga.write"), ("Read", "saga.write")],
         )
+        .unwrap();
+    service
+        .require_idempotency("Read", "idempotency-key", Duration::from_millis(1), logical)
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -374,6 +415,68 @@ async fn saga_identity_commit_effects_rollback_and_abandoned_rpc_are_scoped() {
         .fetch_one(&pool).await.unwrap();
     assert_eq!(forged, 0);
 
+    // Hold the ordinary unkeyed host transaction at COMMIT, then drop its RPC.
+    let mut gate = pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(382, 63)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let pending = tokio::spawn(change(client.clone(), "held-commit:add"));
+    tokio::time::timeout(BUDGET, async {
+        loop {
+            let committing: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks AS locks JOIN pg_stat_activity AS activity
+                 USING (pid) WHERE locks.locktype = 'advisory' AND locks.classid = 382
+                 AND locks.objid = 63 AND NOT locks.granted AND activity.query = 'COMMIT')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if committing {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    let call = |mut client: Client| async move {
+        let mut call = GrpcCall::new("local-saga-fixture", BUDGET).unwrap();
+        let mut request = call.request(ReadRequest {
+            sensor: "held-commit:add".into(),
+            limit: 1,
+        });
+        request
+            .metadata_mut()
+            .insert("idempotency-key", "same".parse().unwrap());
+        client.read(request).await.unwrap_err()
+    };
+    let (first, concurrent) = tokio::join!(call(client.clone()), call(client.clone()));
+    // The duplicate may see the first admission's fenced claim before release.
+    let codes = [first.code(), concurrent.code()];
+    assert!(codes.contains(&Code::FailedPrecondition));
+    assert!(
+        codes
+            .iter()
+            .all(|code| matches!(code, Code::FailedPrecondition | Code::AlreadyExists))
+    );
+    assert_eq!(call(client.clone()).await.code(), Code::FailedPrecondition);
+    assert_eq!(keyed_mappings.load(Ordering::Relaxed), 0);
+    let visible: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM raddle_sagas WHERE correlation = 'held-commit')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!visible);
+    sqlx::query("SELECT pg_advisory_unlock(382, 63)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    drop(gate);
+
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
         .unwrap()
         .connect()
@@ -423,5 +526,6 @@ async fn saga_identity_commit_effects_rollback_and_abandoned_rpc_are_scoped() {
         .unwrap()
         .unwrap()
         .unwrap();
+    assert_eq!(state(&pool, "held-commit").await, (1, false));
     pool.close().await;
 }

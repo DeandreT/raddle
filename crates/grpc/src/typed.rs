@@ -17,7 +17,7 @@ use tower_service::Service;
 
 use crate::completion::Completion;
 #[cfg(feature = "messaging")]
-use crate::logical::LogicalPolicy;
+use crate::logical::{LogicalCall, LogicalPolicy};
 use crate::server::{Ingress, ResponseFuture, authenticate, canonical, deadline_status, immediate};
 use crate::{
     Authenticated, Authenticator, ConfigurationError, ErrorPolicy, MAX_MESSAGE_BYTES, Principal,
@@ -94,7 +94,8 @@ impl TypedGrpc {
 
     /// Explicit pre-dispatch validation for a decoded unary or server-streaming
     /// input. Call this from the generated service shim before invoking the
-    /// handler. A validation rejection can include bounded public rich details.
+    /// handler. The validator must be side-effect-free and its rejection must
+    /// end the call. A rejection can include bounded public rich details.
     #[allow(clippy::result_large_err)]
     pub fn validate<M: Message>(
         &self,
@@ -102,7 +103,13 @@ impl TypedGrpc {
         check: impl FnOnce(&M, &Principal, &RpcContext) -> Result<(), Rejection>,
     ) -> Result<(), Status> {
         let (principal, context) = verified(request.extensions())?;
-        check(request.get_ref(), principal, context).map_err(Rejection::into_status)
+        check(request.get_ref(), principal, context).map_err(|rejection| {
+            #[cfg(feature = "messaging")]
+            if let Some(call) = request.extensions().get::<LogicalCall>() {
+                call.refused_before_dispatch();
+            }
+            rejection.into_status()
+        })
     }
 
     /// Invokes the `Authenticated<M>` handler for a unary protobuf request.
@@ -303,6 +310,8 @@ impl<S: NamedService> TypedService<S> {
     /// protobuf method. The header name is case-insensitive; key values are not.
     /// The window is 1 ms–7 days, extended when needed to cover admitted work.
     /// A repeat returns `AlreadyExists` without replaying the original reply.
+    /// Use with the ordinary typed runtime bridges. `scoped_unary` refuses
+    /// keyed calls before submitting to the independently owned host queue.
     pub fn require_idempotency(
         &mut self,
         method: &str,
@@ -378,18 +387,20 @@ where
                     return Err(Status::permission_denied("RPC permission required"));
                 }
                 #[cfg(feature = "messaging")]
-                let claim = match logical {
-                    Some(policy) => Some(
-                        policy
-                            .claim(
-                                &principal,
-                                &call.context,
-                                request.uri().path(),
-                                request.headers(),
-                            )
-                            .await?,
-                    ),
-                    None => None,
+                let claim = if let Some(policy) = logical {
+                    let claim = policy
+                        .claim(
+                            &principal,
+                            &call.context,
+                            request.uri().path(),
+                            request.headers(),
+                        )
+                        .await?;
+                    let evidence = LogicalCall::default();
+                    request.extensions_mut().insert(evidence.clone());
+                    Some((claim, evidence))
+                } else {
+                    None
                 };
                 request.headers_mut().remove("authorization");
                 request.extensions_mut().insert(principal);
@@ -404,8 +415,12 @@ where
                     None => response,
                 };
                 #[cfg(feature = "messaging")]
-                if let Some(claim) = claim {
-                    return Ok(claim.protect(response).await);
+                if let Some((claim, evidence)) = claim
+                    && evidence.can_release()
+                    && Status::from_header_map(response.headers())
+                        .is_some_and(|status| status.code() != Code::Ok)
+                {
+                    claim.release().await?;
                 }
                 Ok(response)
             })
@@ -445,6 +460,12 @@ pub(crate) fn authenticated<T>(request: tonic::Request<T>) -> Result<Authenticat
     let context = extensions
         .remove::<RpcContext>()
         .ok_or_else(|| Status::internal("missing call context"))?;
+    #[cfg(feature = "messaging")]
+    if let Some(call) = extensions.get::<LogicalCall>() {
+        // The bridge now owns dispatch, including deferred stream polling.
+        // A subsequent status says nothing about the effects of this call.
+        call.dispatching();
+    }
     Ok(Authenticated::new(principal, context, message))
 }
 

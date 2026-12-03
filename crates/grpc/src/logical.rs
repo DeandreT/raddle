@@ -1,13 +1,10 @@
-use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
 use http::{HeaderMap, HeaderName};
-use http_body::Frame;
 use sqlx::PgPool;
-use tonic::body::Body;
-use tonic::{Code, Status};
+use tonic::Status;
 use uuid::Uuid;
 
 use crate::{ConfigurationError, Principal, RpcContext};
@@ -160,7 +157,7 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
-    async fn release(self) -> Result<(), Status> {
+    pub(crate) async fn release(self) -> Result<(), Status> {
         sqlx::query(
             "DELETE FROM raddle_grpc_logical_claims
              WHERE tenant = $1 AND method = $2 AND key = $3 AND owner = $4",
@@ -174,87 +171,31 @@ impl Claim {
         .map_err(|_| Status::unavailable("logical RPC release uncertain"))?;
         Ok(())
     }
+}
 
-    pub(crate) async fn protect(self, response: http::Response<Body>) -> http::Response<Body> {
-        if let Some(status) = Status::from_header_map(response.headers()) {
-            if releases(&status)
-                && let Err(failure) = self.release().await
-            {
-                return failure.into_http();
-            }
-            return response;
-        }
-        response.map(|body| {
-            Body::new(Finish {
-                body,
-                claim: Some(self),
-                cleanup: None,
-            })
-        })
+/// Per-call evidence from the adapter, independent of returned status codes.
+#[derive(Clone, Default)]
+pub(crate) struct LogicalCall(Arc<AtomicU8>);
+
+impl LogicalCall {
+    const PENDING: u8 = 0;
+    const REFUSED: u8 = 1;
+    const DISPATCHED: u8 = 2;
+
+    pub(crate) fn refused_before_dispatch(&self) {
+        let _ = self.0.compare_exchange(
+            Self::PENDING,
+            Self::REFUSED,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
-}
 
-// Explicit failures with a known terminal handler result can release their key.
-// Transport abandon, deadline and unknown outcomes retain the claim until its
-// configured expiry: turning them into permission to replay can duplicate writes.
-fn releases(status: &Status) -> bool {
-    matches!(
-        status.code(),
-        Code::InvalidArgument
-            | Code::NotFound
-            | Code::PermissionDenied
-            | Code::Unauthenticated
-            | Code::FailedPrecondition
-            | Code::Aborted
-            | Code::Unimplemented
-    )
-}
+    pub(crate) fn dispatching(&self) {
+        self.0.store(Self::DISPATCHED, Ordering::Relaxed);
+    }
 
-type Cleanup = Pin<Box<dyn Future<Output = Frame<Bytes>> + Send>>;
-
-struct Finish {
-    body: Body,
-    claim: Option<Claim>,
-    cleanup: Option<Cleanup>,
-}
-
-impl http_body::Body for Finish {
-    type Data = Bytes;
-    type Error = Status;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
-        if self.cleanup.is_none() {
-            let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
-            let terminal = frame
-                .as_ref()
-                .and_then(|frame| frame.as_ref().ok())
-                .and_then(Frame::trailers_ref)
-                .and_then(Status::from_header_map);
-            if !terminal.as_ref().is_some_and(releases) {
-                return Poll::Ready(frame);
-            }
-            let (Some(claim), Some(Ok(frame))) = (self.claim.take(), frame) else {
-                return Poll::Ready(None);
-            };
-            self.cleanup = Some(Box::pin(async move {
-                match claim.release().await {
-                    Ok(()) => frame,
-                    Err(status) => {
-                        let mut metadata = HeaderMap::new();
-                        let _ = status.add_header(&mut metadata);
-                        Frame::trailers(metadata)
-                    }
-                }
-            }));
-        }
-        let Some(cleanup) = self.cleanup.as_mut() else {
-            return Poll::Ready(None);
-        };
-        let frame = std::task::ready!(cleanup.as_mut().poll(cx));
-        self.cleanup = None;
-        Poll::Ready(Some(Ok(frame)))
+    pub(crate) fn can_release(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::REFUSED
     }
 }

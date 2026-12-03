@@ -46,7 +46,7 @@ fn name(sensor: &str) -> ReadRequest {
 
 #[tokio::test]
 #[ignore = "requires RADDLE_GRPC_TEST_PG_SOCKET for a disposable local PostgreSQL cluster"]
-async fn logical_keys_are_durable_per_method_recover_known_failures_and_reject_duplicates() {
+async fn logical_keys_release_validation_and_retain_unproven_handler_outcomes() {
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect_with(
@@ -59,6 +59,10 @@ async fn logical_keys_are_durable_per_method_recover_known_failures_and_reject_d
         .unwrap();
     let store = LogicalRpcStore::new(pool.clone());
     store.migrate().await.unwrap();
+    sqlx::query("CREATE TABLE fixture_grpc_effects (sensor text NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut runtime = RuntimeBuilder::default();
     runtime
         .handle(|_: Authenticated<LookupRequest>| async { Ok(Reading::default()) })
@@ -67,13 +71,21 @@ async fn logical_keys_are_durable_per_method_recover_known_failures_and_reject_d
     runtime
         .handle({
             let release = Arc::clone(&release);
+            let pool = pool.clone();
             move |request: Authenticated<ReadRequest>| {
                 let release = Arc::clone(&release);
+                let pool = pool.clone();
                 async move {
+                    sqlx::query("INSERT INTO fixture_grpc_effects VALUES ($1)")
+                        .bind(&request.message().sensor)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
                     let source: Readings = match request.message().sensor.as_str() {
                         "reject" => {
                             Box::pin(stream::iter([Ok(Reading::default()), Err(TelemetryError)]))
                         }
+                        "reject-before-output" => Box::pin(stream::iter([Err(TelemetryError)])),
                         "park" => Box::pin(stream::iter([Ok(Reading::default())]).chain(
                             stream::once(async move {
                                 release.notified().await;
@@ -152,6 +164,18 @@ async fn logical_keys_are_durable_per_method_recover_known_failures_and_reject_d
             .code(),
         Code::InvalidArgument
     );
+    let pre_dispatch = client
+        .lookup(request(
+            LookupRequest {
+                sensor: "invalid\n".into(),
+            },
+            Some("same"),
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(pre_dispatch.code(), Code::InvalidArgument);
+    assert!(!pre_dispatch.details().is_empty());
+    // The explicit validation refusal released before answering.
     client
         .lookup(request(LookupRequest::default(), Some("same")))
         .await
@@ -193,13 +217,14 @@ async fn logical_keys_are_durable_per_method_recover_known_failures_and_reject_d
         rejected.message().await.unwrap_err().code(),
         Code::FailedPrecondition
     );
-    let mut retried = client
-        .read(request(name("ok"), Some("redo")))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(retried.message().await.unwrap().is_some());
-    assert!(retried.message().await.unwrap().is_none());
+    assert_eq!(
+        client
+            .read(request(name("ok"), Some("redo")))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
 
     let reject = stream::iter([Reading {
         sequence: 9,
@@ -213,14 +238,20 @@ async fn logical_keys_are_durable_per_method_recover_known_failures_and_reject_d
             .code(),
         Code::FailedPrecondition
     );
-    let reply = client
-        .upload(request(stream::empty::<Reading>(), Some("same")))
-        .await
-        .unwrap();
-    assert_eq!(reply.into_inner().received, 0);
+    assert_eq!(
+        client
+            .upload(request(stream::empty::<Reading>(), Some("same")))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::AlreadyExists
+    );
 
     let mut failed = client
-        .exchange(request(stream::iter([name("reject")]), Some("same")))
+        .exchange(request(
+            stream::iter([name("bidi-effect"), name("reject-before-output")]),
+            Some("same"),
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -230,16 +261,25 @@ async fn logical_keys_are_durable_per_method_recover_known_failures_and_reject_d
         Code::FailedPrecondition
     );
     let mut call = GrpcCall::new("fixture", BUDGET).unwrap();
-    let mut next = call.request(stream::iter([name("ok")]));
+    let mut next = call.request(stream::iter([name("bidi-effect")]));
     next.metadata_mut()
         .insert("idempotency-key", "same".parse().unwrap());
-    let mut retried = call
-        .stream(client.exchange(next))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(retried.message().await.unwrap().is_some());
-    assert!(retried.message().await.unwrap().is_none());
+    assert_eq!(
+        call.stream(client.exchange(next))
+            .await
+            .err()
+            .unwrap()
+            .status()
+            .code(),
+        Code::AlreadyExists
+    );
+    let committed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM fixture_grpc_effects WHERE sensor = 'bidi-effect'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(committed, 1);
 
     let mut call = GrpcCall::new("fixture", BUDGET).unwrap();
     let mut interrupted = call.request(name("park"));
