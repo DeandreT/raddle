@@ -21,8 +21,12 @@ use crate::{ApiError, Authenticator, ErrorCode, Permission, Principal};
 
 #[cfg(feature = "transport-client")]
 mod client;
+mod invoke;
 #[cfg(feature = "transport-client")]
 pub use client::{BatchEndpoint, BatchMember, BatchReport, TransportClient, TransportClientError};
+#[cfg(feature = "transport-client")]
+pub use invoke::client::{InvokeClient, InvokeEndpoint, InvokeError};
+pub use invoke::{INVOKE_CONTENT_TYPE, INVOKE_PATH, InvokeIngress};
 
 /// Receiver route; the queue segment selects an explicitly configured destination.
 pub const BATCH_PATH: &str = "/_raddle/batch/{queue}";
@@ -187,32 +191,7 @@ async fn receive(
     request: Request,
 ) -> Result<Response, ApiError> {
     let deadline = tokio::time::Instant::now() + state.deadline;
-    let mut authorization = request.headers().get_all(header::AUTHORIZATION).iter();
-    let mut credential = authorization
-        .next()
-        .filter(|value| {
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.strip_prefix("Bearer "))
-                .is_some_and(|token| {
-                    !token.is_empty()
-                        && token.len() <= 4096
-                        && token.bytes().all(|b| b.is_ascii_graphic())
-                })
-        })
-        .cloned()
-        .ok_or_else(ApiError::unauthorized)?;
-    if authorization.next().is_some() {
-        return Err(ApiError::unauthorized());
-    }
-    // Only the verified bearer goes to the verifier. Headers such as tenant,
-    // message identity and queue preferences must not influence identity.
-    let mut auth_headers = HeaderMap::new();
-    credential.set_sensitive(true);
-    auth_headers.insert(header::AUTHORIZATION, credential);
-    let principal = state.auth.authenticate(&auth_headers)?;
-    principal.require(Permission::Invoke)?;
+    let principal = authenticate(state.auth.as_ref(), request.headers())?;
     let queue = state
         .queues
         .get(&queue_name)
@@ -220,30 +199,12 @@ async fn receive(
     if !(queue.authorize)(&principal) {
         return Err(ApiError::forbidden());
     }
-    let mut content_types = request.headers().get_all(header::CONTENT_TYPE).iter();
-    if content_types
-        .next()
-        .is_none_or(|value| value != BATCH_CONTENT_TYPE)
-        || content_types.next().is_some()
-    {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ErrorCode::UnsupportedMediaType,
-            "unsupported batch content type",
-        ));
-    }
-    if request.headers().contains_key(header::CONTENT_ENCODING) {
-        return Err(ApiError::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            ErrorCode::UnsupportedMediaType,
-            "batch content encoding is not supported",
-        ));
-    }
+    require_media(request.headers(), BATCH_CONTENT_TYPE)?;
     let _permit = state
         .slots
         .try_acquire()
         .map_err(|_| ApiError::unavailable())?;
-    let body = tokio::time::timeout_at(deadline, read_body(request.into_body()))
+    let body = tokio::time::timeout_at(deadline, read_body(request.into_body(), MAX_BATCH_BYTES))
         .await
         .map_err(|_| ApiError::unavailable())??;
     // Validate every frame boundary before staging any jobs. A malformed
@@ -283,6 +244,55 @@ async fn receive(
         .into_response())
 }
 
+fn authenticate(auth: &dyn Authenticator, headers: &HeaderMap) -> Result<Principal, ApiError> {
+    let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
+    let mut credential = authorization
+        .next()
+        .filter(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .is_some_and(|token| {
+                    !token.is_empty()
+                        && token.len() <= 4096
+                        && token.bytes().all(|b| b.is_ascii_graphic())
+                })
+        })
+        .cloned()
+        .ok_or_else(ApiError::unauthorized)?;
+    if authorization.next().is_some() {
+        return Err(ApiError::unauthorized());
+    }
+    // Only the verified bearer goes to the verifier. Headers such as tenant,
+    // message identity and queue preferences must not influence identity.
+    let mut auth_headers = HeaderMap::new();
+    credential.set_sensitive(true);
+    auth_headers.insert(header::AUTHORIZATION, credential);
+    let principal = auth.authenticate(&auth_headers)?;
+    principal.require(Permission::Invoke)?;
+    Ok(principal)
+}
+
+fn require_media(headers: &HeaderMap, media: &'static str) -> Result<(), ApiError> {
+    let mut content_types = headers.get_all(header::CONTENT_TYPE).iter();
+    if content_types.next().is_none_or(|value| value != media) || content_types.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ErrorCode::UnsupportedMediaType,
+            "unsupported transport content type",
+        ));
+    }
+    if headers.contains_key(header::CONTENT_ENCODING) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ErrorCode::UnsupportedMediaType,
+            "transport content encoding is not supported",
+        ));
+    }
+    Ok(())
+}
+
 fn receipt_status(receipts: &[BatchReceipt]) -> StatusCode {
     if receipts.iter().all(|item| *item == BatchReceipt::Accepted) {
         StatusCode::OK
@@ -293,22 +303,20 @@ fn receipt_status(receipts: &[BatchReceipt]) -> StatusCode {
     }
 }
 
-async fn read_body(body: Body) -> Result<axum::body::Bytes, ApiError> {
-    axum::body::to_bytes(body, MAX_BATCH_BYTES)
-        .await
-        .map_err(|error| {
-            if std::error::Error::source(&error)
-                .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
-            {
-                ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    ErrorCode::PayloadTooLarge,
-                    "batch size limit exceeded",
-                )
-            } else {
-                ApiError::invalid()
-            }
-        })
+async fn read_body(body: Body, limit: usize) -> Result<axum::body::Bytes, ApiError> {
+    axum::body::to_bytes(body, limit).await.map_err(|error| {
+        if std::error::Error::source(&error)
+            .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+        {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::PayloadTooLarge,
+                "transport body size limit exceeded",
+            )
+        } else {
+            ApiError::invalid()
+        }
+    })
 }
 
 async fn accept(

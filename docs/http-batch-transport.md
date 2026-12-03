@@ -79,5 +79,5 @@ performed by the HTTP client.
 This implements the native durable batch-receive and acknowledgment behavior
 from Wolverine **V6.62.0** (`3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e`).
 Its binary encoding and legacy aggregate receipt are not Raddle's wire format.
-The separate `/invoke`, interoperable encodings, and
+The [inline invoke route](http-inline-invoke.md), interoperable encodings, and
 arbitrary HTTP streaming have independent contracts.

@@ -26,27 +26,38 @@ impl BatchEndpoint {
     /// Builds the native batch route from an HTTP(S) origin and registered queue.
     /// An origin must have no path, credentials, query, or fragment.
     pub fn new(origin: &str, queue: &str, bearer: &str) -> Result<Self, TransportClientError> {
-        let mut url = Url::parse(origin).map_err(|_| TransportClientError::Invalid)?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.has_host()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.path() != "/"
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || !valid_name(queue)
-            || bearer.is_empty()
-            || bearer.len() > 4096
-            || !bearer.bytes().all(|byte| byte.is_ascii_graphic())
-        {
+        if !valid_name(queue) {
             return Err(TransportClientError::Invalid);
         }
-        url.set_path(&format!("/_raddle/batch/{queue}"));
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {bearer}"))
-            .map_err(|_| TransportClientError::Invalid)?;
-        authorization.set_sensitive(true);
+        let (url, authorization) = peer(origin, &format!("/_raddle/batch/{queue}"), bearer)?;
         Ok(Self { url, authorization })
     }
+}
+
+pub(super) fn peer(
+    origin: &str,
+    path: &str,
+    bearer: &str,
+) -> Result<(Url, HeaderValue), TransportClientError> {
+    let mut url = Url::parse(origin).map_err(|_| TransportClientError::Invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || bearer.is_empty()
+        || bearer.len() > 4096
+        || !bearer.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(TransportClientError::Invalid);
+    }
+    url.set_path(path);
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {bearer}"))
+        .map_err(|_| TransportClientError::Invalid)?;
+    authorization.set_sensitive(true);
+    Ok((url, authorization))
 }
 
 /// Local preflight error. Possible remote custody is represented in receipts.
@@ -129,28 +140,10 @@ impl TransportClient {
         endpoints: impl IntoIterator<Item = (String, BatchEndpoint)>,
         timeout: Duration,
     ) -> Result<Self, TransportClientError> {
-        if !(Duration::from_millis(1)..=Duration::from_secs(120)).contains(&timeout) {
-            return Err(TransportClientError::Invalid);
-        }
-        let mut configured = BTreeMap::new();
-        for (alias, endpoint) in endpoints {
-            if configured.len() >= 256 || !valid_name(&alias) || configured.contains_key(&alias) {
-                return Err(TransportClientError::Invalid);
-            }
-            configured.insert(alias, endpoint);
-        }
-        if configured.is_empty() {
-            return Err(TransportClientError::Invalid);
-        }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .build()
-            .map_err(|_| TransportClientError::Unavailable)?;
+        let (client, endpoints) = configure(endpoints, timeout)?;
         Ok(Self {
             client,
-            endpoints: Arc::new(configured),
+            endpoints: Arc::new(endpoints),
             timeout,
         })
     }
@@ -203,7 +196,7 @@ impl TransportClient {
         bytes: Vec<u8>,
         ids: &[Uuid],
     ) -> Option<Vec<BatchReceipt>> {
-        let mut response = self
+        let response = self
             .client
             .post(endpoint.url.clone())
             .header(header::AUTHORIZATION, endpoint.authorization.clone())
@@ -232,13 +225,7 @@ impl TransportClient {
         {
             return None;
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if bytes.len() + chunk.len() > MAX_RECEIPT_BYTES {
-                return None;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = collect_response(response, MAX_RECEIPT_BYTES).await?;
         let report: IdentifiedBatchReceipts = serde_json::from_slice(&bytes).ok()?;
         if report.members.len() != ids.len()
             || report.message_ids.len() != ids.len()
@@ -254,6 +241,52 @@ impl TransportClient {
         }
         Some(report.members)
     }
+}
+
+pub(super) fn configure<T>(
+    endpoints: impl IntoIterator<Item = (String, T)>,
+    timeout: Duration,
+) -> Result<(reqwest::Client, BTreeMap<String, T>), TransportClientError> {
+    if !(Duration::from_millis(1)..=Duration::from_secs(120)).contains(&timeout) {
+        return Err(TransportClientError::Invalid);
+    }
+    let mut configured = BTreeMap::new();
+    for (alias, endpoint) in endpoints {
+        if configured.len() >= 256 || !valid_name(&alias) || configured.contains_key(&alias) {
+            return Err(TransportClientError::Invalid);
+        }
+        configured.insert(alias, endpoint);
+    }
+    if configured.is_empty() {
+        return Err(TransportClientError::Invalid);
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .build()
+        .map_err(|_| TransportClientError::Unavailable)?;
+    Ok((client, configured))
+}
+
+pub(super) async fn collect_response(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > limit {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
 }
 
 impl Transport for TransportClient {
