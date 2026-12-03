@@ -3,8 +3,8 @@
 `raddle-servicebus` uses the AMQP 1.0 client in `azservicebus`. It supports
 authenticated TLS or secure WebSockets, named outgoing endpoint aliases,
 peek-lock queues and subscriptions, explicit message settlement and renewal,
-and named session receivers with session renewal. It does not provision Azure
-entities. Supply existing test or application queues/subscriptions.
+and named or next-available session receivers with session renewal. Supply
+existing queues, topics, and subscriptions.
 
 Create a connection using a connection string supplied through an approved
 secret mechanism, or an Azure token credential such as managed identity. Never
@@ -31,11 +31,35 @@ payloads remain available for normal AMQP acknowledgment or recovery.
 The conservative 240 KiB envelope limit leaves space for Standard-tier AMQP
 framing. Sessions use the validated `session-id` envelope header.
 
+Use `Publisher::schedule_at` or `schedule_after` to hand a future delivery
+to Service Bus on an existing queue or topic route. These methods send an
+AMQP management request immediately and return a handle only when the broker
+confirms a sequence number. No Raddle timer or scheduled database row is
+involved. The scheduled delivery survives publisher shutdown, although
+`cancel_scheduled` requires the publisher that issued the handle. A failed or
+cancelled call can leave work at the broker. Scheduling does not automatically
+resubmit after a lost response; reuse the original message identity if you
+choose to retry. Only a configured broker duplicate-detection window
+can suppress a duplicate.
+
 Receiving does not imply acknowledgment. A `HeldMessage` remains bound to its
 receiver until a successful complete, abandon or dead-letter operation. Decode
 errors retain the lock so poison messages can be deliberately dead-lettered.
 Commit database custody before calling `complete`; if commit or completion is
 uncertain, retain the stable message identity and rely on inbox deduplication.
+`dead_letter_with_diagnostics` records the failure class and description as
+broker properties alongside the standard exception, time and source metadata.
+Read them from `HeldMessage::dead_letter_metadata` even when the envelope does
+not decode. The broker must support property updates on held deliveries; use
+`dead_letter` for reason-only settlement on older brokers. Keep credentials
+and payloads out of diagnostic fields.
+
+Use `Connection::receiver` with a session ID for a fixed session, or
+`Connection::next_session_receiver` to let the broker choose the next available
+session on a queue or subscription. Read `Receiver::session_id` to identify
+the grant. Use one receiver per concurrent session. `with_session_renewal`
+renews a held session while an operation is in flight, within a configured
+time window. Callers still own ordering, settlement and shutdown.
 
 Settlement uses Service Bus management request/reply with the delivery's lock
 token and associated receiver link (and session ID when applicable). Success
@@ -85,6 +109,15 @@ application background task is spawned to finish recovery or cleanup.
 Close receivers and publishers before closing the shared connection. Reconnection
 and bounded protocol retries use the client library; durable retry decisions
 belong to the outbox rather than an unbounded send loop.
+
+## Subscription rules
+
+`Connection::subscription_rules` opens the management link to an existing
+subscription. It can create or remove an explicitly named rule and list a
+bounded page of rules. Filter and action types use Service Bus's native AMQP
+contract; broker support and permissions are required. Removing `$Default`
+is explicit. None of these operations creates, deletes, or reconciles the
+topic or subscription itself.
 
 ## Emulator and conformance
 

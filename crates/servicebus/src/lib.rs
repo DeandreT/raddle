@@ -7,8 +7,11 @@ mod connection;
 mod error;
 mod publisher;
 mod receiver;
+pub mod rules;
 
 pub use connection::{Connection, NetworkTransport};
 pub use error::Error;
-pub use publisher::Publisher;
-pub use receiver::{HeldMessage, Receiver, Source};
+pub use publisher::{Publisher, ScheduledMessage};
+pub use receiver::{
+    DeadLetterDiagnostics, DeadLetterMetadata, HeldMessage, Receiver, SessionRenewal, Source,
+};

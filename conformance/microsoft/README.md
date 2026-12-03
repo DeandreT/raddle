@@ -4,6 +4,9 @@ This is an independent local broker target alongside Switchyard. Both run the
 same queue, topic/subscription, dead-letter, settlement, message/session renewal,
 and wire-identity assertions in `tests/common`. An additional case waits for a
 real five-second message lease to expire and verifies recovery after reconnecting.
+The Microsoft profile also checks broker scheduling and cancellation, native
+dead-letter diagnostic properties, and whether a renewed session keeps an
+in-flight delivery settleable beyond the original five-second lease.
 No Azure subscription or cloud credentials are needed. The fixture is for
 sequential disposable tests only.
 

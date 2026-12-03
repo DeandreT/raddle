@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,11 +8,19 @@ use azservicebus::{
     ServiceBusReceivedMessage, ServiceBusReceiver, ServiceBusReceiverOptions,
     ServiceBusSessionReceiver, ServiceBusSessionReceiverOptions, SubQueue,
 };
+use azure_core::date::{self, OffsetDateTime};
 use raddle::wire::{Envelope, EnvelopeLimits, WireError};
+use tokio::time::{self, Instant};
 use uuid::Uuid;
 
 use crate::connection::{self, SharedClient};
 use crate::{Connection, Error};
+
+const EXCEPTION_TYPE: &str = "exception-type";
+const EXCEPTION_MESSAGE: &str = "exception-message";
+const EXCEPTION_STACK: &str = "exception-stack";
+const FAILED_AT: &str = "failed-at";
+const ORIGINAL_DESTINATION: &str = "original-destination";
 
 /// A configured incoming entity; not obtained from untrusted message metadata.
 #[derive(Clone, Debug)]
@@ -41,11 +51,56 @@ enum Link {
     Session(ServiceBusSessionReceiver),
 }
 
+pub(crate) enum SessionSelection<'a> {
+    Named(&'a str),
+    Next,
+}
+
 /// A live lock bound to one receiver. Decoding does not settle or discard it.
 pub struct HeldMessage {
     owner: Uuid,
     message: ServiceBusReceivedMessage,
     settled: bool,
+}
+
+/// Sanitized diagnostics to preserve when transferring a failed delivery to the broker DLQ.
+pub struct DeadLetterDiagnostics<'a> {
+    /// Exception or failure class; also used as the broker's dead-letter reason.
+    pub exception_type: &'a str,
+    /// Explanation of the failure; also used as the broker's dead-letter description.
+    pub exception_message: &'a str,
+    /// Optional sanitized stack or call trace.
+    pub exception_stack: Option<&'a str>,
+    /// Application-configured source endpoint name.
+    pub original_destination: &'a str,
+}
+
+/// Borrowed broker-native failure metadata. Treat values as untrusted.
+#[non_exhaustive]
+pub struct DeadLetterMetadata<'a> {
+    /// Reason set by either the application or the broker.
+    pub reason: Option<&'a str>,
+    /// Error description set by either the application or the broker.
+    pub description: Option<&'a str>,
+    /// Failure class recorded in application properties, when present.
+    pub exception_type: Option<&'a str>,
+    /// Failure message recorded in application properties, when present.
+    pub exception_message: Option<&'a str>,
+    /// Failure trace recorded in application properties, when present.
+    pub exception_stack: Option<&'a str>,
+    /// RFC 3339 timestamp recorded in application properties, when present.
+    pub failed_at: Option<&'a str>,
+    /// Source endpoint recorded in application properties, when present.
+    pub original_destination: Option<&'a str>,
+}
+
+/// Automatic renewal window for one operation on an exclusively held session.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionRenewal {
+    /// Time between renewal attempts. Choose a value shorter than the broker lease.
+    pub interval: Duration,
+    /// Stop initiating renewal at this elapsed time. The current lease keeps running.
+    pub maximum_duration: Duration,
 }
 
 impl HeldMessage {
@@ -57,6 +112,27 @@ impl HeldMessage {
             .map_err(|_| WireError::Invalid("unsupported AMQP body"))?;
         Envelope::from_slice(bytes, EnvelopeLimits::default())
     }
+
+    /// The native broker delivery attempt, beginning at one when present.
+    pub fn delivery_count(&self) -> Option<u32> {
+        self.message.delivery_count()
+    }
+
+    /// Reads failure metadata independently of envelope decoding.
+    pub fn dead_letter_metadata(&self) -> DeadLetterMetadata<'_> {
+        DeadLetterMetadata {
+            reason: self.message.dead_letter_reason(),
+            description: self.message.dead_letter_error_description(),
+            exception_type: self.message.application_property_string(EXCEPTION_TYPE),
+            exception_message: self.message.application_property_string(EXCEPTION_MESSAGE),
+            exception_stack: self.message.application_property_string(EXCEPTION_STACK),
+            failed_at: self.message.application_property_string(FAILED_AT),
+            original_destination: self
+                .message
+                .application_property_string(ORIGINAL_DESTINATION),
+        }
+    }
+
     /// Whether a broker-confirmed disposition already consumed this lock.
     pub fn is_settled(&self) -> bool {
         self.settled
@@ -74,7 +150,7 @@ impl Receiver {
     pub(crate) async fn open(
         connection: &Connection,
         source: Source,
-        session: Option<&str>,
+        session: Option<SessionSelection<'_>>,
         prefetch: u32,
     ) -> Result<Self, Error> {
         if prefetch > 256 {
@@ -96,7 +172,7 @@ impl Receiver {
         if let Some(subscription) = &subscription {
             connection::validate_entity(subscription)?;
         }
-        if session.is_some_and(|id| id.is_empty() || id.encode_utf16().count() > 128)
+        if matches!(session, Some(SessionSelection::Named(id)) if id.is_empty() || id.encode_utf16().count() > 128)
             || (dead && session.is_some())
         {
             return Err(Error::Invalid("invalid session"));
@@ -108,8 +184,8 @@ impl Receiver {
                 prefetch_count: prefetch,
                 ..Default::default()
             };
-            let receiver = match subscription {
-                Some(subscription) => {
+            let receiver = match (session, subscription) {
+                (SessionSelection::Named(session), Some(subscription)) => {
                     Box::pin(client.accept_session_for_subscription(
                         &entity,
                         subscription,
@@ -118,7 +194,20 @@ impl Receiver {
                     ))
                     .await
                 }
-                None => Box::pin(client.accept_session_for_queue(entity, session, options)).await,
+                (SessionSelection::Named(session), None) => {
+                    Box::pin(client.accept_session_for_queue(entity, session, options)).await
+                }
+                (SessionSelection::Next, Some(subscription)) => {
+                    Box::pin(client.accept_next_session_for_subscription(
+                        &entity,
+                        subscription,
+                        options,
+                    ))
+                    .await
+                }
+                (SessionSelection::Next, None) => {
+                    Box::pin(client.accept_next_session_for_queue(entity, options)).await
+                }
             }
             .map_err(|_| Error::Service)?;
             Link::Session(receiver)
@@ -151,6 +240,14 @@ impl Receiver {
             owner: Uuid::new_v4(),
             _connection: Arc::clone(&connection.client),
         })
+    }
+
+    /// The broker-granted session identifier, if this receiver owns a session.
+    pub fn session_id(&self) -> Option<&str> {
+        match &self.link {
+            Link::Session(receiver) => Some(receiver.session_id()),
+            Link::Ordinary(_) => None,
+        }
     }
 
     /// Waits for at most `max_wait`, including retries, and returns at most `count` messages.
@@ -227,7 +324,6 @@ impl Receiver {
         message: &mut HeldMessage,
         reason: &str,
     ) -> Result<(), Error> {
-        self.check(message)?;
         if reason.is_empty() || reason.len() > 256 {
             return Err(Error::Invalid("invalid dead-letter reason"));
         }
@@ -235,6 +331,60 @@ impl Receiver {
             dead_letter_reason: Some(reason.to_owned()),
             ..Default::default()
         };
+        self.dead_letter_with_options(message, options).await
+    }
+
+    /// Settles a failed delivery to its native DLQ with redacted diagnostics
+    /// in addition to the broker's reason and description.
+    pub async fn dead_letter_with_diagnostics(
+        &mut self,
+        message: &mut HeldMessage,
+        diagnostics: DeadLetterDiagnostics<'_>,
+    ) -> Result<(), Error> {
+        let DeadLetterDiagnostics {
+            exception_type,
+            exception_message,
+            exception_stack,
+            original_destination,
+        } = diagnostics;
+        if exception_type.is_empty()
+            || exception_type.len() > 256
+            || exception_message.len() > 4096
+            || exception_stack.is_some_and(|stack| stack.len() > 8192)
+            || original_destination.is_empty()
+            || original_destination.len() > 260
+        {
+            return Err(Error::Invalid("invalid dead-letter diagnostics"));
+        }
+        let properties = [
+            (EXCEPTION_TYPE, Some(exception_type)),
+            (EXCEPTION_MESSAGE, Some(exception_message)),
+            (EXCEPTION_STACK, exception_stack),
+            (ORIGINAL_DESTINATION, Some(original_destination)),
+        ];
+        let failed_at = date::to_rfc3339(&OffsetDateTime::now_utc());
+        let properties = properties
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.into())))
+            .chain(std::iter::once((FAILED_AT.to_owned(), failed_at.into())))
+            .collect();
+        self.dead_letter_with_options(
+            message,
+            DeadLetterOptions {
+                dead_letter_reason: Some(exception_type.to_owned()),
+                dead_letter_error_description: Some(exception_message.to_owned()),
+                properties_to_modify: Some(properties),
+            },
+        )
+        .await
+    }
+
+    async fn dead_letter_with_options(
+        &mut self,
+        message: &mut HeldMessage,
+        options: DeadLetterOptions,
+    ) -> Result<(), Error> {
+        self.check(message)?;
         match &mut self.link {
             Link::Ordinary(receiver) => {
                 Box::pin(receiver.dead_letter_message(&message.message, options)).await
@@ -270,6 +420,52 @@ impl Receiver {
                 .map_err(|_| Error::Service),
             Link::Ordinary(_) => Err(Error::Invalid("receiver has no session")),
         }
+    }
+
+    /// Runs an operation while periodically renewing the receiver's exclusive session.
+    ///
+    /// Use one receiver per concurrent session and await each operation before
+    /// receiving the next message in that session. The operation is polled
+    /// while the renewal request is in flight. A failed renewal returns an
+    /// error and drops an unfinished operation. At the renewal limit the
+    /// operation can finish, but still needs broker-confirmed settlement.
+    /// This method spawns no task and never settles a delivery. A renewal
+    /// already sent to the broker may still succeed if the future is dropped.
+    pub async fn with_session_renewal<F: Future>(
+        &mut self,
+        renewal: SessionRenewal,
+        operation: F,
+    ) -> Result<F::Output, Error> {
+        if self.session_id().is_none() {
+            return Err(Error::Invalid("receiver has no session"));
+        }
+        if renewal.interval.is_zero() || renewal.interval > renewal.maximum_duration {
+            return Err(Error::Invalid("invalid session renewal window"));
+        }
+        let end = Instant::now()
+            .checked_add(renewal.maximum_duration)
+            .ok_or(Error::Invalid("invalid session renewal window"))?;
+        let mut cutoff = pin!(time::sleep_until(end));
+        let mut operation = pin!(operation);
+
+        while let Some(next) = Instant::now()
+            .checked_add(renewal.interval)
+            .filter(|next| *next < end)
+        {
+            tokio::select! {
+                biased;
+                output = &mut operation => return Ok(output),
+                () = &mut cutoff => break,
+                () = time::sleep_until(next) => {}
+            }
+            tokio::select! {
+                biased;
+                output = &mut operation => return Ok(output),
+                () = &mut cutoff => break,
+                result = self.renew_session() => result?,
+            }
+        }
+        Ok(operation.await)
     }
 
     /// Closes this link; unsettled messages remain recoverable by the broker.

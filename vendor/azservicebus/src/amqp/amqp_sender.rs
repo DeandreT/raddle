@@ -273,20 +273,19 @@ impl TransportSender for AmqpSender {
 
         match encoded_messages {
             Some(messages) => {
-                // Use a wrapper type to avoid mistakes
-                let mut try_timeout = self.retry_policy.calculate_try_timeout(0);
+                let try_timeout = self.retry_policy.calculate_try_timeout(0);
                 let associated_link_name = self.sender.name().to_string();
                 let mut request = ScheduleMessageRequest::new(messages, Some(associated_link_name));
-
-                let result = run_operation! {
-                    {&self.retry_policy},
-                    AmqpRequestResponseError,
+                // Losing confirmation does not roll back the schedule. Do not
+                // submit a second management request after an uncertain attempt.
+                crate::util::time::timeout(
                     try_timeout,
                     self.schedule_message_inner(&mut request, try_timeout),
-                    self.recover()
-                };
-                #[allow(clippy::let_and_return)]
-                result
+                )
+                .await
+                .map_err(AmqpRequestResponseError::from)
+                .and_then(|response| response)
+                .map_err(RetryError::Operation)
             }
             None => Ok(vec![]),
         }

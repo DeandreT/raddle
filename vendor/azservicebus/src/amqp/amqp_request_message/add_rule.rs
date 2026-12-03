@@ -19,14 +19,22 @@ use crate::{
 
 use crate::administration::{CorrelationRuleFilter, SqlRuleFilter};
 
+/// The broker-native filter and optional action for a subscription rule.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum CreateRuleFilter {
+    /// A SQL predicate with an optional SQL action.
     Sql {
+        /// Predicate deciding whether the delivery matches.
         filter: SqlRuleFilter,
+        /// Action applied to a matching delivery, when configured.
         action: Option<SqlRuleAction>,
     },
+    /// A match on the specified system or application properties.
     Correlation(CorrelationRuleFilter),
+    /// An unconditional match.
     True(TrueRuleFilter),
+    /// An unconditional non-match.
     False(FalseRuleFilter),
 }
 

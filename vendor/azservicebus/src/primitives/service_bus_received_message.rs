@@ -283,7 +283,7 @@ impl ServiceBusReceivedMessage {
         self.raw_amqp_message
             .header
             .as_ref()
-            .map(|h| h.delivery_count + 1)
+            .map(|h| h.delivery_count.saturating_add(1))
     }
 
     /// Gets the date and time in UTC until which the message will be locked in the
@@ -444,26 +444,20 @@ impl ServiceBusReceivedMessage {
 
     /// Gets the dead letter reason for the message.
     pub fn dead_letter_reason(&self) -> Option<&str> {
-        self.raw_amqp_message
-            .application_properties
-            .as_ref()?
-            .get(DEAD_LETTER_REASON_HEADER)
-            .map(|value| match value {
-                SimpleValue::String(s) => s.as_str(),
-                _ => unreachable!("Expecting a String"),
-            })
+        self.application_property_string(DEAD_LETTER_REASON_HEADER)
     }
 
     /// Gets the dead letter error description for the message.
     pub fn dead_letter_error_description(&self) -> Option<&str> {
-        self.raw_amqp_message
-            .application_properties
-            .as_ref()?
-            .get(DEAD_LETTER_ERROR_DESCRIPTION_HEADER)
-            .map(|value| match value {
-                SimpleValue::String(s) => s.as_str(),
-                _ => unreachable!("Expecting a String"),
-            })
+        self.application_property_string(DEAD_LETTER_ERROR_DESCRIPTION_HEADER)
+    }
+
+    /// Returns a string-valued application property; other AMQP types are not coerced.
+    pub fn application_property_string(&self, key: &str) -> Option<&str> {
+        match self.application_properties()?.get(key)? {
+            SimpleValue::String(value) => Some(value),
+            _ => None,
+        }
     }
 
     /// Gets the state of the message.

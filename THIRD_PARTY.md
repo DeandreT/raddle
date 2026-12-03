@@ -49,6 +49,12 @@ annotation, preserving the authority of session renewal.
 The management wrapper assigns unique request IDs, discards replies with another
 correlation ID, and decodes status and typed bodies only after matching. This
 also isolates late replies after cancellation without patching another dependency.
+Scheduling sends one management request and never reissues it automatically
+after a lost confirmation.
+The rule manager supports explicitly paged enumeration and treats a correlated
+204 No Content response as an empty page. Received dead-letter text accessors
+ignore non-string application properties, and delivery counts saturate at the
+maximum representable value.
 
 Bounded receives apply a single total deadline around protocol retries and cleanup,
 fill only the remaining batch capacity, and return acquired partial batches on a
