@@ -18,6 +18,9 @@ use uuid::Uuid;
 
 #[path = "broker/custody.rs"]
 mod custody;
+#[cfg(feature = "listener")]
+#[path = "broker/listener.rs"]
+mod listener;
 #[path = "broker/membership.rs"]
 mod membership;
 #[cfg(feature = "replay")]

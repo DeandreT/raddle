@@ -106,6 +106,53 @@ receiver instead. Ordinary application validation failures keep their known
 per-record barriers and do not enter this shared native failure state. Partition-
 scoped recovery for opaque SDK errors is not provided by this profile.
 
+### Listening for plain JSON
+
+Enable `listener` to bind a polled Kafka topic to an application's
+`MessageBus::receiving_endpoint`. `Listener::new` expects native Raddle
+envelopes. Opt in to plain JSON for a specific topic and endpoint binding with
+`with_raw_json::<T>()`. The application chooses `T` and its Serde configuration
+(for example, `#[serde(rename_all = "camelCase")]`), registers
+`BusBuilder::handle::<T, _, _>` on an inline local endpoint, and binds it with
+its configured `TrustedOrigin`. The Kafka record value contains only the JSON
+payload. Kafka headers are optional;
+`message-type` and `content-type` cannot select the type or decoder.
+
+```rust
+// `receiver` subscribes to `topic`. The bus has an inline Order handler at "orders".
+let endpoint = bus.receiving_endpoint("orders", origin)?;
+let listener = raddle_kafka::Listener::new(topic, endpoint).with_raw_json::<Order>()?;
+if let Some(record) = receiver.receive().await? {
+    listener.dispatch(&record).await?;
+    receiver.complete(&record).await?;
+}
+```
+
+The application owns the receive loop and calls `Receiver::receive()`.
+`Listener::dispatch()` waits for the inline handler and does not settle the
+record. After dispatch succeeds, the application calls `Receiver::complete()`
+to advance its normal Kafka offset settlement.
+
+The handler sees the Kafka record timestamp as the envelope creation time when
+available, and nonreserved application headers as strings. The last value for
+a name wins; nulls are omitted and normal envelope limits apply. Reserved headers
+cannot set the identity, type, destination or tenant. The key, topic, partition
+and offset remain available separately on `Received::message()`; they are not
+inserted into application headers.
+
+Raw JSON is limited to inline handlers. Each mapping assigns a fresh message
+ID; redelivery does not give the application a repeatable durable identity.
+A missing raw-JSON binding leaves the native envelope decoder in place.
+Format, typed decode and dispatch errors return without settling the record.
+Leave it unfinished unless custody is established separately, for example by
+durable quarantine. A handler error can occur after some business effects.
+
+This follows the configured-type path in Wolverine V6.62.0
+[`ReceiveRawJson<T>()`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/KafkaListenerConfiguration.cs#L290-L335)
+and its [`JsonOnlyMapper`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/IKafkaEnvelopeMapper.cs#L54-L114).
+Wolverine's [position-derived identity](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/Internals/KafkaListener.cs#L80-L82)
+is specific to durable listeners and is outside this inline binding.
+
 The opt-in `tests/crc_wire.rs` requires the run-owned Kafka 4 wire proxy selected
 by `python3 conformance/kafka/run.py test --mode crc` in the source checkout. It
 checks a single CRC-field bit fault, an unfinished held-record settlement fence,
@@ -128,7 +175,7 @@ an async worker. Unfinished records remain uncommitted. Native shutdown/Drop its
 is not a hard-deadline guarantee. Await shutdown to completion: cancelling during
 its preliminary flush or simply dropping a Receiver is not graceful close and can
 run native destruction on the dropping thread. This native profile does not establish durable
-key scheduling, retry/DLQ topic workflows or schema interoperability.
+key scheduling, retry/DLQ topic workflows or schema registry interoperability.
 
 ## Live broadcast from latest
 
