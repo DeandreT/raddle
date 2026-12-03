@@ -123,6 +123,14 @@ impl Groups {
         }
     }
 
+    pub(super) fn sender_for(&self, id: Uuid) -> Option<mpsc::WeakSender<Utf8Bytes>> {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .map(|member| member.frames.downgrade())
+    }
+
     fn publish(&self, group: &str, frame: &Utf8Bytes) -> GroupPublication {
         let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         let mut result = GroupPublication::default();
@@ -169,6 +177,10 @@ pub(super) struct Membership {
 }
 
 impl Membership {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
     fn change(
         &self,
         change: impl FnOnce(&mut HashSet<String>) -> Result<(), GroupError>,

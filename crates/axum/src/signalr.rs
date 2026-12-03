@@ -36,7 +36,10 @@ pub use caller::{ReplyError, respond_to_caller};
 #[cfg(feature = "transport-messaging")]
 mod connection;
 #[cfg(feature = "transport-messaging")]
-pub use connection::{ConnectionPublishError, ConnectionTarget, calling_connection};
+pub use connection::{
+    ConnectionPublishError, ConnectionSelector, ConnectionTarget, calling_connection,
+    calling_connection_selector,
+};
 #[cfg(feature = "transport-messaging")]
 mod group;
 #[cfg(feature = "transport-messaging")]
