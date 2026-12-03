@@ -74,6 +74,15 @@ Forced cancellation can leave recoverable claims, and a broker acceptance
 followed by lost completion can cause redelivery. Hosting does not strengthen
 the existing at-least-once guarantees or make external side effects atomic.
 
+For general dormant inbox recovery, enroll `postgres_inbox_recovery` as a
+uniquely named `Host::service` for each configured PostgreSQL store, with its
+own `Worker`. One `Host::run` starts those services. The observer receives
+each store's read-only per-destination plan before that service dispatches one
+bounded page per selected destination. Counts and claims stay in that store
+even when another service uses the same destination names. Exclusive rows are
+visible in the counts and remain in listener custody. This is explicit local
+enrollment; the host does not discover databases or assign services to nodes.
+
 ## Explicit RabbitMQ topology
 
 `raddle_rabbitmq::Topology::new(exchanges, queues, bindings)` validates a complete

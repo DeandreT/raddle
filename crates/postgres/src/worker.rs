@@ -12,7 +12,9 @@ use crate::cluster::{Cluster, Lease};
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
 
 mod exclusive_inbox;
+mod inbox_recovery;
 pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
+pub use inbox_recovery::{InboxRecoveryCount, InboxRecoveryPlan};
 
 type Assignment<'a> = Option<(&'a Cluster, &'a Lease)>;
 
@@ -92,8 +94,6 @@ impl Worker {
     /// claims belong to recovery, not this poller; other errors propagate after
     /// the current batch joins and leave remaining leases recoverable.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
-
         let destinations = self
             .handlers
             .keys()
@@ -110,10 +110,19 @@ impl Worker {
                 Utc::now(),
             )
             .await?;
+        self.process_claims(claims).await
+    }
+
+    async fn process_claims(&self, claims: Vec<Claim>) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let count = claims.len();
+        if count == 0 {
+            return Ok(0);
+        }
         let results = futures_util::stream::iter(claims)
             .map(|claim| self.process(claim, None, None))
-            .buffer_unordered(limit as usize)
+            .buffer_unordered(count)
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)

@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use raddle::transport::Transport;
-use raddle_postgres::{CoordinatedExclusiveInbox, OutboxWorker, Worker, cluster::ClusterError};
+use raddle_postgres::{
+    CoordinatedExclusiveInbox, InboxRecoveryPlan, OutboxWorker, Worker, cluster::ClusterError,
+};
 
 use crate::{HostError, ServiceContext, ServiceFailure};
 
@@ -13,7 +15,7 @@ pub struct PollSettings {
 }
 
 impl PollSettings {
-    /// Accepts 1..=256 claims and an idle interval in 1ms..=60s.
+    /// Accepts a page size of 1..=256 and an idle interval in 1ms..=60s.
     pub fn new(limit: u32, interval: Duration) -> Result<Self, HostError> {
         if !(1..=256).contains(&limit)
             || !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&interval)
@@ -69,6 +71,38 @@ pub async fn postgres_exclusive_inbox(
         tokio::select! {
             biased;
             _ = context.cancelled() => return listener.deactivate().await.map_err(classify),
+            _ = tokio::time::sleep(settings.interval) => {}
+        }
+    }
+}
+
+/// Hosts general dormant inbox recovery for the worker's configured store.
+///
+/// Register one service per store. `observe` sees that store's read-only
+/// counts and selected destinations before dispatch. Each pass takes at most
+/// one configured page per destination. Exclusive custody stays with its
+/// listener. Readiness follows the first successful pass; cooperative shutdown
+/// drains the in-flight pass.
+pub async fn postgres_inbox_recovery(
+    worker: &Worker,
+    settings: PollSettings,
+    mut context: ServiceContext,
+    mut observe: impl FnMut(&InboxRecoveryPlan<'_>) + Send,
+) -> Result<(), ServiceFailure> {
+    loop {
+        if *context.shutdown().borrow() {
+            return Ok(());
+        }
+        let plan = worker.plan_inbox_recovery().await.map_err(classify)?;
+        if *context.shutdown().borrow() {
+            return Ok(());
+        }
+        observe(&plan);
+        plan.dispatch(settings.limit).await.map_err(classify)?;
+        context.set_ready(true);
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => return Ok(()),
             _ = tokio::time::sleep(settings.interval) => {}
         }
     }

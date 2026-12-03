@@ -125,6 +125,21 @@ with a new generation or applies the normal expiry and attempt limits.
 This is the explicit, broker-free Solo route, with one store per listener.
 It does not assign listeners to cluster nodes or pin them to a leader.
 
+### General inbox recovery
+
+For a caller-driven dormant inbox pass, use `Worker::plan_inbox_recovery`.
+It reads the full due, unowned counts for one store, by receiving destination
+and custody kind. It does not claim work. The plan generates commands only
+for registered ordinary destinations; exclusive rows stay with their listener.
+This is a trusted store-wide operation, separate from tenant statistics.
+
+Call `plan.dispatch(page_size)` to execute one page per selected destination
+through the normal transactional handlers, capped by both `page_size` and the
+destination's observed count. The page size doesn't cap the reported counts.
+A count is a snapshot, not a reservation: dispatch also checks partition order,
+expiry, and attempt limits, and can skip locked rows. Poll a fresh plan to continue.
+Stale active claims and expiry cleanup are separate operations.
+
 ## Local qualification
 
 The PostgreSQL tests are opt-in and allocate isolated test databases. Point
