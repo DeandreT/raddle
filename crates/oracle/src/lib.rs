@@ -16,8 +16,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 mod scope;
-pub use oracle::{RowValue, sql_type::ToSql};
-pub use scope::Scope;
+pub use scope::{Bind, QueryRow, Scope};
 
 /// An Oracle store operation failure. Driver failures omit SQL and credentials.
 #[derive(Debug, thiserror::Error)]

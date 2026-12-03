@@ -8,7 +8,7 @@ use raddle::{
     SubscriptionName,
     wire::{Envelope, WireMessage},
 };
-use raddle_oracle::{Admission, DeliveryKey, Error, Handling, InboxState, Scope, Store};
+use raddle_oracle::{Admission, Bind, DeliveryKey, Error, Handling, InboxState, Scope, Store};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -30,8 +30,15 @@ fn effect(scope: &mut Scope<'_>) -> Result<(), Error> {
     let id = scope.key().message_id();
     let uuid_bytes = id.as_bytes().as_slice();
     let rows = scope.execute(
-        "INSERT INTO app_effect (tenant, destination, message_id) VALUES (:1, :2, :3)",
-        &[&tenant, &destination, &uuid_bytes],
+        "INSERT INTO app_effect (tenant, destination, message_id, quantity, note)
+         VALUES (:1, :2, :3, :4, :5)",
+        &[
+            Bind::Text(Some(&tenant)),
+            Bind::Text(Some(&destination)),
+            Bind::Raw(Some(uuid_bytes)),
+            Bind::Integer(Some(12)),
+            Bind::Text(None),
+        ],
     )?;
     assert_eq!(rows, 1);
     Ok(())
@@ -110,7 +117,9 @@ async fn committed_custody_and_handling_share_the_exact_delivery_boundary() {
             "CREATE TABLE app_effect (
             tenant VARCHAR2(128 BYTE) NOT NULL,
             destination VARCHAR2(128 BYTE) NOT NULL,
-            message_id RAW(16) NOT NULL,
+                message_id RAW(16) NOT NULL,
+                quantity NUMBER(19) NOT NULL,
+                note VARCHAR2(64 BYTE),
             PRIMARY KEY (tenant,destination,message_id)
          )",
             &[],
@@ -247,11 +256,24 @@ async fn committed_custody_and_handling_share_the_exact_delivery_boundary() {
             assert_eq!(received.to_vec()?, encoded);
             assert_eq!(scope.key().tenant(), "shop");
             effect(scope)?;
-            let count: i64 = scope.query_row_as(
-                "SELECT COUNT(*) FROM app_effect WHERE tenant=:1",
-                &[&"shop"],
+            let data: (i64, Option<String>, Vec<u8>, f64) = scope.query_row_as(
+                "SELECT quantity, note, message_id, CAST(:1 AS BINARY_DOUBLE)
+                 FROM app_effect WHERE tenant=:2 AND message_id=:3 AND quantity=:4",
+                &[
+                    Bind::Float(Some(1.25)),
+                    Bind::Text(Some("shop")),
+                    Bind::Raw(Some(id.as_bytes())),
+                    Bind::Integer(Some(12)),
+                ],
             )?;
-            assert_eq!(count, 1);
+            assert_eq!(data, (12, None, id.as_bytes().to_vec(), 1.25));
+            type NullableBinds = (Option<i64>, Option<Vec<u8>>, Option<f64>);
+            let nulls: NullableBinds = scope.query_row_as(
+                "SELECT CAST(:1 AS NUMBER(19)), CAST(:2 AS RAW(16)),
+                        CAST(:3 AS BINARY_DOUBLE) FROM dual",
+                &[Bind::Integer(None), Bind::Raw(None), Bind::Float(None)],
+            )?;
+            assert_eq!(nulls, (None, None, None));
             let target = SubscriptionName::try_new("receipts").unwrap();
             let first = scope.stage_outgoing(target.clone(), &staged)?;
             assert_eq!(scope.stage_outgoing(target, &staged)?, first);

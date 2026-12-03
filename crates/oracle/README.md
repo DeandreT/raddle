@@ -14,10 +14,11 @@ bundle OCI or use SQLx for Oracle.
    reports pending or handled custody; changed canonical bytes under the same
    key are an error.
 3. Use `Store::handle` for one exact pending key. The synchronous handler runs on
-   a bounded blocking executor. `Scope` offers bound business DML/queries and
-   outgoing staging on that same session. Returning an error rolls back effects
-   and leaves the incoming row pending. Callbacks must avoid external effects
-   and autonomous transactions.
+   a bounded blocking executor. `Scope` offers business DML/queries with
+   data-only `Bind` parameters and outgoing staging on that same session.
+   Queries yield owned scalar or tuple values. Returning an error rolls back
+   effects and leaves the incoming row pending. Callbacks must avoid external
+   effects and autonomous transactions.
 4. `Store::outgoing` reads staged bytes by exact key. Publication and settlement
    of outgoing work are separate from staging.
 
