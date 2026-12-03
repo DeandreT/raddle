@@ -18,4 +18,4 @@ pub use authentication::{Authenticated, Authenticator, Permission, Principal};
 pub use binding::{HeaderParameter, HttpRequest};
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use limits::RequestLimits;
-pub use streaming::{EventStream, StreamOptions};
+pub use streaming::{EventStream, StreamOptions, sse_response, stream_response};
