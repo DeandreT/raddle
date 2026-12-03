@@ -14,9 +14,11 @@ Apply `Store::migrate`, then use `events::EventStream` with a tenant, UUID, stab
 aggregate contract, and epoch. In a registered `Worker::handle` handler, use
 the tenant from `Scope::tenant()` and call `Scope::append_messages` with
 `ExpectedRevision::NoStream` to start a stream or `ExpectedRevision::Exact(n)`
-to append to revision `n`. Use `Scope::append_events` with canonical envelopes
-to preserve caller-supplied event UUIDs and wire versions. Event identities are
-unique within a tenant; reusing an event UUID is a conflict.
+when the stream head must still be `n`. The first event is revision 1, and
+each event advances the revision by one. Use `Scope::append_events` with
+canonical envelopes to preserve caller-supplied event UUIDs and wire versions.
+Envelopes must fit the default wire limits. Event identities are unique within
+a tenant; reusing an event UUID is a conflict.
 
 Successful appends, `Scope::stage` outgoing work, and inbox completion commit
 on the worker's one SQLite connection. The returned revision is provisional

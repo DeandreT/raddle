@@ -168,6 +168,10 @@ async fn append(
             "event stream is outside the worker tenant",
         ));
     }
+    // Callers can construct envelopes with looser limits than this store reads.
+    for event in events {
+        event.validate(Default::default())?;
+    }
     let connection = scope.connection();
     let id = stream.id.to_string();
     let current = stream_revision(connection, stream, &id).await?;

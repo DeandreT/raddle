@@ -4,9 +4,9 @@
 use std::{path::Path, time::Duration};
 
 use chrono::Utc;
-use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle::wire::{Codecs, Envelope, EnvelopeLimits, WireError, WireMessage};
 use raddle_sqlite::{
-    Delivery, DeliveryKind, FailureDisposition, Store, Worker,
+    Delivery, DeliveryKind, Error, FailureDisposition, Store, Worker,
     events::{EventError, EventStream, ExpectedRevision},
 };
 use serde::{Deserialize, Serialize};
@@ -285,5 +285,68 @@ async fn worker_commits_ordered_events_inbox_and_outbox_on_one_connection() {
     assert!(actual.contains(&(TENANT, second.event_id, OrderChanged(20))));
     assert!(actual.contains(&(NEIGHBOR, neighbor.event_id, OrderChanged(99))));
     reopened.close().await;
+    directory.close().unwrap();
+}
+
+#[tokio::test]
+async fn append_refuses_envelopes_that_exceed_the_stores_read_limits() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("orders.sqlite"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let stream = stream(TENANT, Uuid::new_v4());
+    let valid = Envelope::encode(&OrderChanged(10)).unwrap();
+    let mut metadata = Envelope::encode(&OrderChanged(20)).unwrap().metadata();
+    let limits = EnvelopeLimits::default();
+    for index in 0..=limits.max_headers {
+        metadata
+            .headers
+            .insert(format!("header-{index}"), "small".into());
+    }
+    let oversized = Envelope::from_parts(
+        metadata,
+        serde_json::to_value(OrderChanged(20)).unwrap(),
+        EnvelopeLimits {
+            max_headers: limits.max_headers + 1,
+            ..limits
+        },
+    )
+    .unwrap();
+    let mut scope = store.begin().await.unwrap();
+    assert!(matches!(
+        scope
+            .append_events(
+                &stream,
+                ExpectedRevision::NoStream,
+                &[valid.clone(), oversized]
+            )
+            .await,
+        Err(EventError::Wire(WireError::Invalid("too many headers")))
+    ));
+    assert!(matches!(
+        scope.commit(Utc::now()).await,
+        Err(Error::RollbackOnly)
+    ));
+    assert!(store.load_events(&stream, 0, 2).await.unwrap().is_none());
+
+    let mut scope = store.begin().await.unwrap();
+    assert_eq!(
+        scope
+            .append_events(
+                &stream,
+                ExpectedRevision::NoStream,
+                std::slice::from_ref(&valid)
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    scope.commit(Utc::now()).await.unwrap();
+    let page = store.load_events(&stream, 0, 2).await.unwrap().unwrap();
+    assert_eq!(page.revision, 1);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].envelope.id(), valid.id());
+    store.close().await;
     directory.close().unwrap();
 }
