@@ -19,8 +19,10 @@ bundle OCI or use SQLx for Oracle.
    Queries yield owned scalar or tuple values. Returning an error rolls back
    effects and leaves the incoming row pending. Callbacks must avoid external
    effects and autonomous transactions.
-4. `Store::outgoing` reads staged bytes by exact key. Publication and settlement
-   of outgoing work are separate from staging.
+4. Enable each outgoing mode explicitly. For remote publication, apply
+   `Store::initialize_outbox` once and stage with `Scope::stage_outgoing`. For
+   same-schema queue delivery, apply `Store::initialize_native_queue` once and
+   stage with `Scope::stage_native_outgoing` using a configured queue handle.
 
 Keys scope the native UUID to tenant, destination and inbox/outbox lane. Tenant
 and destination are binary UTF-8 keys; the UUID uses the native RFC byte order
@@ -32,6 +34,24 @@ awaiting future is dropped. Configure connection deadlines and handle `Busy`,
 `Locked`, and unknown commit outcomes at the application boundary. Use the same
 incoming key to reconcile uncertain outcomes. The store starts no background
 workers.
+
+## Using both delivery modes
+
+`Store::initialize` creates only the original custody table. In a fresh schema
+using both modes, run `initialize`, `initialize_outbox`, then
+`initialize_native_queue`. Each is one-time DDL, outside handler transactions.
+Remote publication uses the outgoing lane of `raddle_custody`; native staging
+and ready custody use `raddle_native_queue`. They can use the same tenant,
+alias, and UUID independently. Inspect remote custody with `Store::outgoing`
+and native custody with `NativeQueue::state`.
+
+Wolverine selects the native path for a configured durable Oracle queue endpoint
+(`ToOracleQueue` / `ListenToOracleQueue`), not for a general remote sender.
+Raddle makes the same choice in application configuration: bind a `NativeQueue`
+to the store for local delivery, or bind an `OutboxWorker` to the tenant's
+configured transport for remote publication. The chosen staging method keeps
+that mode in its respective storage. Message headers do not select a worker,
+tenant, or destination.
 
 ## Same-schema Oracle queues
 
@@ -77,3 +97,35 @@ message ID and receiving address; the native queue also compares bytes and
 parks conflicts so both records survive. This implementation covers immediate
 staged delivery within one schema; scheduled queues, direct sends without
 staging, buffered endpoints, and cross-database routing are separate paths.
+
+## Remote outgoing publication
+
+Bind each worker to the tenant's configured `raddle::transport::Transport` and
+the exact destination alias staged by the handler. A poll claims one eligible
+row for that pair using an Oracle row lock and a database-clock lease, then
+commits and releases the session before transport I/O. It uses the persisted
+alias and unchanged envelope. The earliest eligible row is preferred within
+the pair (readiness, stored time, then UUID), but retry delays and skipped locks
+mean there is no strict FIFO guarantee.
+
+Only a transport confirmation removes the row. A refusal (including an
+unregistered alias) parks the row for inspection through `Store::outgoing`;
+there is no automatic redrive for a refusal. A timeout or uncertain send keeps
+the row and makes it eligible after the retry delay. Expired claims can be
+reacquired. An old token or expired lease cannot settle a newer claim. If a
+confirmation is lost or local settlement fails after acceptance, a later poll
+may resend the same UUID. Delivery across Oracle and the remote transport is
+not exactly-once.
+
+The reference is Wolverine V6.62.0
+([pinned Oracle store](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleMessageStore.Outgoing.cs),
+[recovery command](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Persistence/Durability/RecoverOutgoingMessagesCommand.cs),
+[durable sending agent](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Persistence/Durability/DurableSendingAgent.cs)).
+Its ordinary recovery reads a destination batch of `AnyNode` rows with no
+explicit sort, reassigns survivors to a node, and removes confirmed sends.
+This worker uses scoped per-attempt leases in place of node assignment. It
+does not implement Wolverine's expiration/discard, dead-letter move, or
+background scheduling. Wolverine's
+[Oracle queue sender](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/Transport/OracleQueueSender.cs)
+can atomically move an outbox row into a queue or scheduled table in the same
+database. That separate mode is outside this remote worker.

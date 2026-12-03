@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 pub mod native_queue;
+pub mod outbox;
 mod scope;
 pub use scope::{Bind, QueryRow, Scope};
 
@@ -38,6 +39,9 @@ pub enum Error {
     /// Another transaction owns the requested inbox row.
     #[error("oracle inbox delivery is locked")]
     Locked,
+    /// An outgoing claim no longer authorizes publication or settlement.
+    #[error("oracle outgoing claim is no longer current")]
+    StaleOutgoingClaim,
     /// The application refused handling; its transaction was rolled back.
     #[error("oracle inbox handler refused the delivery")]
     Rejected,

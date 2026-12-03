@@ -12,8 +12,12 @@ use raddle_oracle::{Admission, Bind, DeliveryKey, Error, Handling, InboxState, S
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[path = "custody/mixed_transport.rs"]
+mod mixed_transport;
 #[path = "custody/native_queue.rs"]
 mod native_queue;
+#[path = "custody/outbox.rs"]
+mod outbox;
 
 #[derive(Serialize, Deserialize)]
 struct Message(String);
