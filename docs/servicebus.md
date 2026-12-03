@@ -96,12 +96,12 @@ their declared topics. Queues and topics can specify a duplicate-detection
 history; subscriptions are non-session and use the broker's default match-all
 rule on creation.
 
-Configure the namespace's management HTTPS origin and its bearer credential
-separately from the AMQP connection. For a local private CA, pass the CA PEM to
-`AtomAdministration::new`. The management credential needs Manage rights on the
-selected paths; a separate data-plane identity can be limited to Send and
-Listen. The client verifies TLS and uses direct HTTPS without redirects or proxy
-discovery.
+The application supplies the management HTTPS origin and a bearer credential
+issued by the management endpoint's trusted identity provider. Supply that
+credential independently of the AMQP connection. It needs Manage rights on the
+selected paths; the data-plane identity can be limited to Send and Listen. For a
+local private CA, pass the CA PEM to `AtomAdministration::new`. The client
+verifies TLS and uses direct HTTPS without redirects or proxy discovery.
 
 ```rust
 use raddle_servicebus::topology::{AtomAdministration, Definition, Topology};
@@ -127,15 +127,25 @@ admin.ensure(&plan, management_bearer).await?;
 
 The client reads each definition and creates it only when missing. Existing
 definitions are checked for kind and the supported session and duplicate
-settings. It does not reconcile unrelated settings or existing subscription
-rules, purge messages, update, or delete. An interrupted or refused run can
-leave some definitions created; rerunning the same configuration checks and
-reuses them.
+settings. A mismatch returns `TopologyError::DefinitionMismatch`; the startup
+example propagates that error before opening any AMQP links. The client does
+not reconcile unrelated settings or existing subscription rules, purge
+messages, update, or delete. An interrupted or refused run can leave some
+definitions created; rerunning the same configuration checks and reuses them.
 
-Local conformance uses Switchyard's documented Atom HTTPS definition endpoint
-and separate AMQP listener. Its offline management JWT is a fixture credential,
-not Azure token or network qualification. This API does not create Azure
-namespaces or provision identities.
+This startup path is qualified locally against [Switchyard `f1a8860`][atom].
+The ignored `servicebus_host_topology` test selects an external fixture through
+`RADDLE_TOPOLOGY_ATOM_URL` (HTTPS on `localhost`), `RADDLE_TOPOLOGY_CA_FILE`,
+`RADDLE_TOPOLOGY_BEARER_FILE`, and `RADDLE_TOPOLOGY_AMQP` (a numeric loopback
+address). Use an empty broker with the documented Atom definition handler and
+a separate AMQP listener configured for the test's Send/Listen SAS identity.
+The qualified fixture used a private TLS CA and a Switchyard offline
+management JWT. It does not establish managed Azure compatibility. Other
+Switchyard conformance tests keep their `c7556195` dependency; that revision
+does not expose the Atom network endpoint. This API does not create namespaces
+or provision identities.
+
+[atom]: https://github.com/DeandreT/switchyard/blob/f1a8860023b24601558a90977af373cd6e7345a4/docs/atom-entity-administration.md
 
 ## Emulator and conformance
 
