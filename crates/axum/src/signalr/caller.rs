@@ -5,20 +5,31 @@ use raddle::wire::{Envelope, WireMessage};
 use raddle_messaging::MessageContext;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
+use super::group::{Groups, Membership, Registration};
 use super::{Error, Utf8Bytes, publication};
 
-const REPLY_CAPACITY: usize = 4;
+const TARGETED_CAPACITY: usize = 4;
 
 #[derive(Clone)]
 pub(super) struct Caller {
     source: Arc<str>,
     replies: mpsc::Sender<Utf8Bytes>,
+    pub(super) membership: Membership,
 }
 
 impl Caller {
-    pub(super) fn channel(source: Arc<str>) -> (Self, mpsc::Receiver<Utf8Bytes>) {
-        let (replies, receiver) = mpsc::channel(REPLY_CAPACITY);
-        (Self { source, replies }, receiver)
+    pub(super) fn channel(
+        source: Arc<str>,
+        groups: &Groups,
+    ) -> (Self, mpsc::Receiver<Utf8Bytes>, Registration) {
+        let (replies, receiver) = mpsc::channel(TARGETED_CAPACITY);
+        let registration = groups.register(replies.clone());
+        let caller = Self {
+            source,
+            replies,
+            membership: registration.membership(),
+        };
+        (caller, receiver, registration)
     }
 }
 
