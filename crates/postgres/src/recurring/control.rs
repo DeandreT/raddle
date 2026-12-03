@@ -68,7 +68,7 @@ impl Scope<'_> {
             let ids: Vec<Uuid> = schedule.try_get("pending_jobs")?;
             cancel_pending(operation.scope, &ids).await?;
             sqlx::query(
-                "UPDATE raddle_recurring SET paused_at=clock_timestamp(),pending_jobs='{}',pending_needs_repair=false \
+                "UPDATE raddle_recurring SET paused_at=clock_timestamp(),pending_jobs='{}',pending_needs_repair=false,pending_work_at=NULL \
                  WHERE tenant=$1 AND source=$2 AND name=$3",
             ).bind(&key.tenant).bind(&key.source).bind(&key.name)
                 .execute(operation.scope.connection()).await?;
@@ -112,9 +112,10 @@ impl Scope<'_> {
             };
             let due = Cadence::from_row(&schedule)?.next_after(schedule.try_get("next_due")?, now)?;
             sqlx::query(
-                "UPDATE raddle_recurring SET paused_at=NULL,next_due=$4,retry_after=NULL,last_error=NULL \
+                "UPDATE raddle_recurring SET paused_at=NULL,next_due=$4,retry_after=NULL,last_error=NULL, \
+                     pending_work_at=CASE WHEN preschedule THEN $5 END \
                  WHERE tenant=$1 AND source=$2 AND name=$3",
-            ).bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due)
+            ).bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).bind(now)
                 .execute(operation.scope.connection()).await?;
             Ok(true)
         }.await;
@@ -166,7 +167,8 @@ impl Scope<'_> {
             let removed = cancel_pending(operation.scope, &ids).await?;
             if removed > 0 {
                 sqlx::query(
-                    "UPDATE raddle_recurring SET pending_needs_repair=true \
+                    "UPDATE raddle_recurring SET pending_needs_repair=true, \
+                         pending_work_at=COALESCE(pending_work_at,clock_timestamp()) \
                      WHERE tenant=$1 AND source=$2 AND name=$3",
                 )
                 .bind(&key.tenant)

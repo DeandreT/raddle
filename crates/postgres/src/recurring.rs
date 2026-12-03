@@ -226,7 +226,7 @@ impl Scope<'_> {
     pub async fn register_recurring(&mut self, schedule: &RecurringSchedule) -> Result<(), Error> {
         let mut operation = RecurringOperation::new(self);
         let result = async {
-            sqlx::query("INSERT INTO raddle_recurring(tenant,source,name,incarnation,definition_hash,next_due,interval_us,catch_up,envelope,deliveries,preschedule,cron_expression,cron_timezone) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO raddle_recurring(tenant,source,name,incarnation,definition_hash,next_due,interval_us,catch_up,envelope,deliveries,preschedule,cron_expression,cron_timezone,pending_work_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,CASE WHEN $11 THEN clock_timestamp() END) ON CONFLICT DO NOTHING")
                 .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
                 .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
                 .bind(schedule.preschedule).bind(schedule.cron.as_ref().map(CronSchedule::expression))
@@ -252,7 +252,7 @@ impl Scope<'_> {
             };
             let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
             control::cancel_pending(operation.scope, &pending).await?;
-            sqlx::query("UPDATE raddle_recurring SET incarnation=$4,definition_hash=$5,next_due=$6,interval_us=$7,catch_up=$8,envelope=$9,deliveries=$10,cancelled=false,retry_after=NULL,last_error=NULL,preschedule=$11,pending_jobs='{}',pending_needs_repair=false,trigger_requested_at=NULL,trigger_id=NULL,cron_expression=$12,cron_timezone=$13 WHERE tenant=$1 AND source=$2 AND name=$3")
+            sqlx::query("UPDATE raddle_recurring SET incarnation=$4,definition_hash=$5,next_due=$6,interval_us=$7,catch_up=$8,envelope=$9,deliveries=$10,cancelled=false,retry_after=NULL,last_error=NULL,preschedule=$11,pending_jobs='{}',pending_needs_repair=false,trigger_requested_at=NULL,trigger_id=NULL,cron_expression=$12,cron_timezone=$13,pending_work_at=CASE WHEN $11 AND paused_at IS NULL THEN clock_timestamp() END WHERE tenant=$1 AND source=$2 AND name=$3")
             .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
             .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
             .bind(schedule.preschedule).bind(schedule.cron.as_ref().map(CronSchedule::expression))
@@ -275,7 +275,7 @@ impl Scope<'_> {
             }
             let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
             control::cancel_pending(operation.scope, &pending).await?;
-            sqlx::query("UPDATE raddle_recurring SET cancelled=true,trigger_requested_at=NULL,trigger_id=NULL,pending_jobs='{}',pending_needs_repair=false WHERE tenant=$1 AND source=$2 AND name=$3")
+            sqlx::query("UPDATE raddle_recurring SET cancelled=true,trigger_requested_at=NULL,trigger_id=NULL,pending_jobs='{}',pending_needs_repair=false,pending_work_at=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
                 .bind(&key.tenant).bind(&key.source).bind(&key.name).execute(operation.scope.connection()).await?;
             Ok(true)
         }.await;
@@ -373,17 +373,27 @@ impl RecurringScheduler {
             }
             let mut scope = self.store.begin().await?;
             let seen = serde_json::to_value(&visited).map_err(raddle::wire::WireError::from)?;
-            let row = sqlx::query("SELECT tenant,source,name,incarnation,next_due,interval_us,catch_up,envelope,deliveries,\
-                trigger_requested_at,trigger_id,preschedule,pending_jobs,pending_needs_repair,cron_expression,cron_timezone FROM raddle_recurring r
+            let row = sqlx::query("SELECT r.*,work.cadence_at,work.manual_at,inventory.missing FROM raddle_recurring r
+                CROSS JOIN LATERAL (
+                    SELECT preschedule AND EXISTS (
+                        SELECT 1 FROM unnest(pending_jobs) AS pending(job_id)
+                         WHERE NOT EXISTS (SELECT 1 FROM raddle_jobs j WHERE j.id=pending.job_id)
+                    ) AS missing
+                ) inventory
+                CROSS JOIN LATERAL (
+                    SELECT CASE
+                        WHEN preschedule AND (cardinality(pending_jobs)=0 OR pending_needs_repair OR inventory.missing)
+                            THEN LEAST(next_due,pending_work_at,$1)
+                        WHEN next_due <= $1 THEN next_due
+                    END AS cadence_at,
+                    CASE WHEN trigger_requested_at <= $1 THEN trigger_requested_at END AS manual_at
+                 ) work
                 WHERE NOT cancelled AND paused_at IS NULL
-                 AND (next_due <= $1 OR trigger_requested_at <= $1 OR (preschedule AND (
-                       cardinality(pending_jobs)=0 OR pending_needs_repair OR EXISTS (
-                       SELECT 1 FROM unnest(pending_jobs) AS pending(job_id)
-                        WHERE NOT EXISTS (SELECT 1 FROM raddle_jobs j WHERE j.id=pending.job_id)))))
+                 AND (work.cadence_at IS NOT NULL OR work.manual_at IS NOT NULL)
                  AND (retry_after IS NULL OR retry_after <= $1)
                  AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2) AS seen(tenant text,source text,name text)
                     WHERE seen.tenant=r.tenant AND seen.source=r.source AND seen.name=r.name)
-                 ORDER BY LEAST(next_due,trigger_requested_at),tenant,source,name LIMIT 1 FOR UPDATE SKIP LOCKED")
+                 ORDER BY LEAST(work.cadence_at,work.manual_at),tenant,source,name LIMIT 1 FOR UPDATE OF r SKIP LOCKED")
                 .bind(now).bind(seen).fetch_optional(scope.connection()).await?;
             let Some(row) = row else {
                 scope.rollback().await?;
@@ -398,6 +408,7 @@ impl RecurringScheduler {
             let due: DateTime<Utc> = row.try_get("next_due")?;
             let trigger: Option<Uuid> = row.try_get("trigger_id")?;
             let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
+            let pending_work_at: Option<DateTime<Utc>> = row.try_get("pending_work_at")?;
             visited.push(key.clone());
             page.schedules += 1;
             let result = dispatch(
@@ -425,8 +436,8 @@ impl RecurringScheduler {
                     // New incarnation and due comparison fence concurrent updates
                     // and successful dispatches between rollback and diagnostics.
                     let mut diagnostic = self.store.begin().await?;
-                    sqlx::query("WITH failed AS (SELECT tenant,source,name FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 AND incarnation=$4 AND next_due=$5 AND NOT cancelled AND paused_at IS NULL AND trigger_id IS NOT DISTINCT FROM $8 AND pending_jobs=$9 FOR UPDATE SKIP LOCKED) UPDATE raddle_recurring r SET retry_after=$6,last_error=$7 FROM failed f WHERE r.tenant=f.tenant AND r.source=f.source AND r.name=f.name")
-                        .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(incarnation).bind(due).bind(retry_at).bind(classification).bind(trigger).bind(pending)
+                    sqlx::query("WITH failed AS (SELECT tenant,source,name FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 AND incarnation=$4 AND next_due=$5 AND NOT cancelled AND paused_at IS NULL AND trigger_id IS NOT DISTINCT FROM $8 AND pending_jobs=$9 AND pending_work_at IS NOT DISTINCT FROM $10 FOR UPDATE SKIP LOCKED) UPDATE raddle_recurring r SET retry_after=$6,last_error=$7 FROM failed f WHERE r.tenant=f.tenant AND r.source=f.source AND r.name=f.name")
+                        .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(incarnation).bind(due).bind(retry_at).bind(classification).bind(trigger).bind(pending).bind(pending_work_at)
                         .execute(diagnostic.connection()).await?;
                     diagnostic.commit(now).await?;
                     page.failures.push(ScheduleFailure {
@@ -475,8 +486,12 @@ async fn dispatch(
     Envelope::from_slice(&bytes, Default::default())?;
     let mut template: OccurrenceEnvelope =
         serde_json::from_slice(&bytes).map_err(raddle::wire::WireError::from)?;
-    let trigger: Option<DateTime<Utc>> = row.try_get("trigger_requested_at")?;
-    if let Some(requested) = trigger.filter(|requested| *requested <= now) {
+    let manual_at: Option<DateTime<Utc>> = row.try_get("manual_at")?;
+    let cadence_at: Option<DateTime<Utc>> = row.try_get("cadence_at")?;
+    // Stable cadence wins exact ties. Do not clear the unchosen manual ID.
+    if let Some(requested) =
+        manual_at.filter(|requested| cadence_at.is_none_or(|cadence| *requested < cadence))
+    {
         let id: Uuid = row.try_get("trigger_id")?;
         dispatch_occurrence(scope, key, &mut template, &routes, requested, id).await?;
         sqlx::query("UPDATE raddle_recurring SET trigger_requested_at=NULL,trigger_id=NULL,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
@@ -485,7 +500,7 @@ async fn dispatch(
     }
     if row.try_get::<bool, _>("preschedule")? {
         let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
-        let repair: bool = row.try_get("pending_needs_repair")?;
+        let repair = row.try_get::<bool, _>("pending_needs_repair")? || row.try_get("missing")?;
         // A due, already materialized occurrence can be picked up by ordinary
         // workers. The next poll tracks its successor, not its terminal tombstone.
         if due <= now && !pending.is_empty() && !repair {
@@ -500,7 +515,7 @@ async fn dispatch(
             occurrence_id(incarnation, due),
         )
         .await?;
-        sqlx::query("UPDATE raddle_recurring SET next_due=$4,pending_jobs=$5,pending_needs_repair=false,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
+        sqlx::query("UPDATE raddle_recurring SET next_due=$4,pending_jobs=$5,pending_needs_repair=false,pending_work_at=NULL,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
             .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).bind(ids)
             .execute(scope.connection()).await?;
         return Ok(1);
@@ -511,7 +526,7 @@ async fn dispatch(
         (catch_up as u32).min(remaining)
     };
     let mut count = 0;
-    while due <= now && count < limit {
+    while due <= now && count < limit && manual_at.is_none_or(|manual| due <= manual) {
         let next = cadence.next_after(due, if catch_up == 0 { now } else { due })?;
         dispatch_occurrence(
             scope,

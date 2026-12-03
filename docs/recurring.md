@@ -41,6 +41,10 @@ uses a different namespace from scheduled occurrences. A pending manual
 request survives restart and pause, and is eligible after resume. Consuming
 the request changes neither the cadence cursor nor the tracked pending jobs.
 Commit the scope to make a control operation visible across processes.
+Each poll picks the oldest eligible work; a cadence event wins an exact tie
+with a manual request. Catch-up stops before crossing a queued manual event,
+and initial pre-scheduling and repair keep their own ready time so new requests
+cannot continually jump ahead of them.
 
 On `SkipMissed` definitions, `RecurringSchedule::prescheduled` keeps one future
 occurrence as ordinary ready-at jobs. Use `Store::recurring_state` to read its
