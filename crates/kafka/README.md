@@ -153,9 +153,10 @@ and its [`JsonOnlyMapper`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8
 
 ### Durable plain JSON
 
-For PostgreSQL inbox custody, configure `BusBuilder::durable` for the receiving
-destination and register `Order` on the matching `DurableEndpoint` worker.
-Bind the topic to that endpoint with the normal `TrustedOrigin`, a connected
+For PostgreSQL inbox custody, register the destination with
+`BusBuilder::durable("orders-inbox", store.clone())`. Register the typed handler
+with `DurableEndpoint::handle::<Order, _>` on the worker for the same destination
+and store. Bind the topic with the configured `TrustedOrigin`, a connected
 receiver with a stable group, and a stable application name for its broker:
 
 ```rust
@@ -174,11 +175,21 @@ admission; it does not report that the handler ran. Decode, validation and
 storage failures leave the Kafka record unfinished.
 
 After decoding the configured type, this mapping assigns a UUIDv5 over the
-configured broker name, bound tenant, receiver's actual group, and native topic,
-partition and offset. No wire header supplies these inputs or the ID. The
-canonical envelope uses the native timestamp, or the Unix epoch if Kafka supplies
-none, so its bytes do not change just because the record was read again. Native
-envelope input still preserves its existing ID and contents.
+broker name, tenant, group, and native topic, partition and offset:
+
+- **Broker:** the logical name passed to `with_durable_raw_json` (for example,
+  `supplier-broker`). Bootstrap addresses and the connected broker's address
+  are not identity inputs.
+- **Tenant:** always the tenant from the bound `ReceivingEndpoint`'s configured
+  `TrustedOrigin`, even on a shared Kafka cluster.
+- **Group:** the group from the `ConsumerSettings` used to connect the bound
+  `Receiver`. That subscription sets the effective Kafka `group.id`, overriding
+  any `group.id` supplied in the native client options.
+
+No wire header supplies these inputs or the ID. The canonical envelope uses the
+native timestamp, or the Unix epoch if Kafka supplies none, so its bytes do not
+change just because the record was read again. Native-envelope input retains its
+existing ID and contents; inline raw JSON still assigns a fresh ID per mapping.
 
 Rebind after reconnecting with the same broker name, tenant and group. Use
 distinct names for independent brokers; do not reuse the same namespace for
@@ -190,9 +201,11 @@ exactly-once external effects.
 
 At the pinned Wolverine release, only [durable Kafka listeners](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/Internals/KafkaListener.cs#L78-L82)
 enable the [position-derived identity](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/Internals/KafkaRecordIdentity.cs#L61-L95).
-Wolverine uses the transport protocol name and includes a tenant component for
-tenant-specific clusters; Raddle uses the application's broker name and bound
-tenant. Wolverine applies the fallback [after envelope mapping](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/KafkaTransportExtensions.cs#L261-L301);
+Wolverine uses the transport protocol name (`kafka` by default, or the named
+broker's protocol) and includes a tenant only for a tenant-specific cluster.
+For a shared cluster, Wolverine leaves that component empty; Raddle includes
+the bound tenant, so the resulting IDs need not match.
+Wolverine applies the fallback [after envelope mapping](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/KafkaTransportExtensions.cs#L261-L301);
 a real mapper-provided ID wins, but the raw JSON mapper ignores the reserved `id`
 header. Raddle's native-envelope binding likewise retains its validated ID.
 
