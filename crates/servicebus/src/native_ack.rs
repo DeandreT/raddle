@@ -3,16 +3,19 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::{Pin, pin};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::FutureExt;
 use futures_util::future::{AbortHandle, Abortable, Aborted};
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
+use raddle::transport::TransportError;
 use raddle::wire::Envelope;
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
-use crate::{Connection, Error, HeldMessage, Receiver, Source};
+use crate::{Connection, Error, HeldMessage, Publisher, Receiver, Source};
+
+const RETRY_ROUTE: &str = "retry";
 
 /// Capacity and lease settings for one application-owned native-ack receiver.
 #[derive(Clone, Copy, Debug)]
@@ -76,12 +79,14 @@ pub enum AckDisposition {
     Abandon,
     /// Move the delivery to its native dead-letter subqueue with a redacted reason.
     DeadLetter(String),
+    /// Schedule this message on the same queue after a positive delay, then
+    /// complete the original. Requires an opt-in scheduled-retry receiver.
+    RetryAfter(Duration),
     /// Leave the delivery unsettled and allow the broker to recover it.
     Leave,
 }
 
-/// Independently observed result for a delivery. Only the first three
-/// outcomes establish a broker-confirmed disposition.
+/// Independently observed result for a delivery.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum AckOutcome {
@@ -97,8 +102,20 @@ pub enum AckOutcome {
     InvalidEnvelope,
     /// The callback panicked and the delivery was left unsettled.
     HandlerPanicked,
-    /// The callback returned an invalid dead-letter reason.
+    /// The callback requested an invalid or unsupported disposition.
     InvalidDisposition,
+    /// The broker confirmed both the retry schedule and the original's completion.
+    RetryScheduled {
+        /// Broker sequence number of the retry, scoped to the source queue.
+        sequence_number: i64,
+    },
+    /// No schedule confirmation was observed. The original was not settled.
+    RetryScheduleUnconfirmed,
+    /// The retry schedule was confirmed, but the original's completion was not.
+    RetryCompletionUnconfirmed {
+        /// Broker sequence number of the confirmed retry, scoped to the source queue.
+        sequence_number: i64,
+    },
     /// The broker-supplied lease expired or was missing.
     LeaseLost,
     /// Renewal failed or timed out. The driver attempted no settlement.
@@ -144,9 +161,14 @@ pub struct AckBatch {
 /// are tracked before a callback is admitted. SDK prefetch is disabled so no
 /// additional receipts are aging outside this driver's renewal window.
 pub struct NativeAckReceiver {
-    receiver: Option<Receiver>,
+    links: Option<Links>,
     options: NativeAckOptions,
     capacity: u32,
+}
+
+struct Links {
+    receiver: Receiver,
+    retry: Option<Publisher>,
 }
 
 impl Connection {
@@ -171,10 +193,42 @@ impl Connection {
             .map_err(|_| Error::Service)??;
         receiver.use_single_attempts(options.operation_timeout)?;
         Ok(NativeAckReceiver {
-            receiver: Some(receiver),
+            links: Some(Links {
+                receiver,
+                retry: None,
+            }),
             options,
             capacity,
         })
+    }
+
+    /// Opens native acknowledgments and enables broker-owned scheduled retries
+    /// on this same ordinary queue. No topic fan-out or durable inbox is involved.
+    pub async fn native_ack_queue_with_scheduled_retry(
+        &self,
+        queue: String,
+        options: NativeAckOptions,
+    ) -> Result<NativeAckReceiver, Error> {
+        let mut native = self
+            .native_ack_receiver(Source::Queue(queue.clone()), options)
+            .await?;
+        let publisher = time::timeout(
+            options.operation_timeout,
+            self.publisher([(RETRY_ROUTE.into(), queue)]),
+        )
+        .await
+        .map_err(|_| Error::Service)
+        .and_then(|result| result);
+        let mut links = native.links.take().ok_or(Error::Closed)?;
+        match publisher {
+            Ok(publisher) => links.retry = Some(publisher),
+            Err(error) => {
+                retire(links, options.operation_timeout).await;
+                return Err(error);
+            }
+        }
+        native.links = Some(links);
+        Ok(native)
     }
 }
 
@@ -193,37 +247,35 @@ impl NativeAckReceiver {
         F: Future<Output = AckDisposition> + Send,
         S: Future<Output = ()> + Send,
     {
-        let mut receiver = self.receiver.take().ok_or(Error::Closed)?;
+        let mut links = self.links.take().ok_or(Error::Closed)?;
         let mut stop = pin!(stop);
         let received = tokio::select! {
             biased;
             () = &mut stop => None,
-            result = receiver.receive(self.capacity, self.options.receive_wait) => Some(result),
+            result = links.receiver.receive(self.capacity, self.options.receive_wait) => Some(result),
         };
         let (receipts, stopped) = match received {
-            Some(Ok(messages)) => {
-                process(&mut receiver, messages, self.options, stop, &handle).await
-            }
+            Some(Ok(messages)) => process(&mut links, messages, self.options, stop, &handle).await,
             Some(Err(error)) => {
-                self.receiver = Some(receiver);
+                self.links = Some(links);
                 return Err(error);
             }
             None => (Vec::new(), true),
         };
         let shutdown = if stopped {
-            retire(receiver, self.options.operation_timeout).await
+            retire(links, self.options.operation_timeout).await
         } else {
-            self.receiver = Some(receiver);
+            self.links = Some(links);
             AckShutdown::Running
         };
         Ok(AckBatch { receipts, shutdown })
     }
 
-    /// Retires the receiving link within the configured operation timeout.
+    /// Retires the links within the configured operation timeout.
     /// Unsettled deliveries remain eligible for broker redelivery.
     pub async fn close(self) -> Result<(), Error> {
-        let receiver = self.receiver.ok_or(Error::Closed)?;
-        if retire(receiver, self.options.operation_timeout).await == AckShutdown::Retired {
+        let links = self.links.ok_or(Error::Closed)?;
+        if retire(links, self.options.operation_timeout).await == AckShutdown::Retired {
             Ok(())
         } else {
             Err(Error::Service)
@@ -231,9 +283,17 @@ impl NativeAckReceiver {
     }
 }
 
-async fn retire(receiver: Receiver, timeout: Duration) -> AckShutdown {
-    match time::timeout(timeout, receiver.close()).await {
-        Ok(Ok(())) => AckShutdown::Retired,
+async fn retire(links: Links, timeout: Duration) -> AckShutdown {
+    let close = async {
+        tokio::join!(links.receiver.close(), async {
+            match links.retry {
+                Some(publisher) => publisher.close().await,
+                None => Ok(()),
+            }
+        })
+    };
+    match time::timeout(timeout, close).await {
+        Ok((Ok(()), Ok(()))) => AckShutdown::Retired,
         _ => AckShutdown::Unconfirmed,
     }
 }
@@ -242,6 +302,7 @@ enum Work {
     Queued(Envelope),
     Active(AbortHandle),
     Ready(AckDisposition),
+    RetryScheduled(i64),
     Finished(AckOutcome),
 }
 
@@ -281,6 +342,14 @@ impl Slot {
         !matches!(self.work, Work::Finished(_))
     }
 
+    fn retained_outcome(&self, otherwise: AckOutcome) -> AckOutcome {
+        if let Work::RetryScheduled(sequence_number) = self.work {
+            AckOutcome::RetryCompletionUnconfirmed { sequence_number }
+        } else {
+            otherwise
+        }
+    }
+
     fn wake_at(&self, now: Instant) -> Instant {
         if matches!(self.work, Work::Queued(_) | Work::Active(_))
             && self.next_renewal < self.renewal_end
@@ -302,6 +371,8 @@ fn renewal_due(now: Instant, deadline: Instant, lock_duration: Duration) -> Inst
 enum Action {
     Renew,
     Settle(AckDisposition),
+    Schedule(Duration),
+    CompleteRetry(i64),
 }
 
 fn next_action(slots: &[Slot], now: Instant) -> Option<(usize, Action)> {
@@ -309,16 +380,17 @@ fn next_action(slots: &[Slot], now: Instant) -> Option<(usize, Action)> {
         .iter()
         .enumerate()
         .filter(|(_, slot)| match &slot.work {
-            Work::Ready(_) => true,
+            Work::Ready(_) | Work::RetryScheduled(_) => true,
             Work::Queued(_) | Work::Active(_) => now >= slot.next_renewal && now < slot.renewal_end,
             Work::Finished(_) => false,
         })
         .min_by_key(|(_, slot)| slot.deadline)
         .map(|(index, slot)| {
-            let action = if let Work::Ready(disposition) = &slot.work {
-                Action::Settle(disposition.clone())
-            } else {
-                Action::Renew
+            let action = match &slot.work {
+                Work::Ready(AckDisposition::RetryAfter(delay)) => Action::Schedule(*delay),
+                Work::Ready(disposition) => Action::Settle(disposition.clone()),
+                Work::RetryScheduled(sequence_number) => Action::CompleteRetry(*sequence_number),
+                _ => Action::Renew,
             };
             (index, action)
         })
@@ -359,13 +431,13 @@ fn expire(slots: &mut [Slot], except: Option<usize>) {
     let now = Instant::now();
     for (index, slot) in slots.iter_mut().enumerate() {
         if Some(index) != except && slot.open() && now >= slot.deadline {
-            slot.finish(AckOutcome::LeaseLost);
+            slot.finish(slot.retained_outcome(AckOutcome::LeaseLost));
         }
     }
 }
 
 async fn process<H, F, S>(
-    receiver: &mut Receiver,
+    links: &mut Links,
     mut messages: Vec<HeldMessage>,
     options: NativeAckOptions,
     mut stop: Pin<&mut S>,
@@ -418,7 +490,7 @@ where
         };
         if let Some((index, action)) = next_action(&slots, now) {
             if run_action(
-                receiver,
+                links,
                 &mut messages[index],
                 &mut slots,
                 &mut tasks,
@@ -447,7 +519,7 @@ where
             id: slot.id,
             outcome: match slot.work {
                 Work::Finished(outcome) => outcome,
-                _ => AckOutcome::Stopped,
+                _ => slot.retained_outcome(AckOutcome::Stopped),
             },
         })
         .collect();
@@ -456,7 +528,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn run_action<S, T>(
-    receiver: &mut Receiver,
+    links: &mut Links,
     message: &mut HeldMessage,
     slots: &mut [Slot],
     tasks: &mut T,
@@ -472,7 +544,8 @@ where
     let deadline = slots[index].deadline;
     let now = Instant::now();
     if now >= deadline {
-        slots[index].finish(AckOutcome::LeaseLost);
+        let slot = &mut slots[index];
+        slot.finish(slot.retained_outcome(AckOutcome::LeaseLost));
         return false;
     }
     let expires = (now + options.operation_timeout).min(deadline);
@@ -480,7 +553,7 @@ where
     let result = {
         let mut request = pin!(time::timeout_at(expires, async {
             started = true;
-            apply(receiver, message, &action).await
+            apply(links, message, &action).await
         }));
         loop {
             let other_expiry = slots
@@ -493,22 +566,27 @@ where
             tokio::select! {
                 biased;
                 () = &mut stop => break None,
-                result = &mut request => break Some(matches!(result, Ok(Ok(()))) && Instant::now() < deadline),
+                result = &mut request => break Some(result.unwrap_or(Err(Error::Service))),
                 () = time::sleep_until(other_expiry) => expire(slots, Some(index)),
                 Some(result) = tasks.next() => finish_handler(slots, result),
             }
         }
     };
     let slot = &mut slots[index];
-    let Some(confirmed) = result else {
-        if started && matches!(action, Action::Settle(_)) {
-            slot.finish(AckOutcome::SettlementUnconfirmed);
+    let Some(result) = result else {
+        if started {
+            match action {
+                Action::Settle(_) => slot.finish(AckOutcome::SettlementUnconfirmed),
+                Action::Schedule(_) => slot.finish(AckOutcome::RetryScheduleUnconfirmed),
+                _ => {}
+            }
         }
         return true;
     };
     if !slot.open() {
         return false;
     }
+    let confirmed = result.is_ok() && Instant::now() < deadline;
     match action {
         Action::Renew => match message.lock_deadline().filter(|_| confirmed) {
             Some(renewed) => {
@@ -523,27 +601,82 @@ where
                 AckDisposition::Complete => AckOutcome::Completed,
                 AckDisposition::Abandon => AckOutcome::Abandoned,
                 AckDisposition::DeadLetter(_) => AckOutcome::DeadLettered,
-                AckDisposition::Leave => AckOutcome::LeftUnsettled,
+                _ => AckOutcome::InvalidDisposition,
             }
         } else {
             AckOutcome::SettlementUnconfirmed
+        }),
+        Action::Schedule(_) => match result {
+            Ok(Observation::Scheduled(sequence_number)) => {
+                slot.work = Work::RetryScheduled(sequence_number);
+            }
+            Err(Error::Invalid(_)) => slot.finish(AckOutcome::InvalidDisposition),
+            _ => slot.finish(AckOutcome::RetryScheduleUnconfirmed),
+        },
+        Action::CompleteRetry(sequence_number) => slot.finish(if confirmed {
+            AckOutcome::RetryScheduled { sequence_number }
+        } else {
+            AckOutcome::RetryCompletionUnconfirmed { sequence_number }
         }),
     }
     false
 }
 
+enum Observation {
+    Applied,
+    Scheduled(i64),
+}
+
 async fn apply(
-    receiver: &mut Receiver,
+    links: &mut Links,
     message: &mut HeldMessage,
     action: &Action,
-) -> Result<(), Error> {
+) -> Result<Observation, Error> {
     match action {
-        Action::Renew => receiver.renew(message).await,
-        Action::Settle(AckDisposition::Complete) => receiver.complete(message).await,
-        Action::Settle(AckDisposition::Abandon) => receiver.abandon(message).await,
-        Action::Settle(AckDisposition::DeadLetter(reason)) => {
-            receiver.dead_letter(message, reason).await
+        Action::Renew => links.receiver.renew(message).await,
+        Action::Settle(AckDisposition::Complete) | Action::CompleteRetry(_) => {
+            links.receiver.complete(message).await
         }
-        Action::Settle(AckDisposition::Leave) => Ok(()),
+        Action::Settle(AckDisposition::Abandon) => links.receiver.abandon(message).await,
+        Action::Settle(AckDisposition::DeadLetter(reason)) => {
+            links.receiver.dead_letter(message, reason).await
+        }
+        Action::Schedule(delay) => {
+            let publisher = links
+                .retry
+                .as_ref()
+                .ok_or(Error::Invalid("scheduled retry is not enabled"))?;
+            return schedule_retry(publisher, message, *delay)
+                .await
+                .map(Observation::Scheduled);
+        }
+        Action::Settle(_) => Err(Error::Invalid("invalid settlement")),
     }
+    .map(|()| Observation::Applied)
+}
+
+async fn schedule_retry(
+    publisher: &Publisher,
+    message: &HeldMessage,
+    delay: Duration,
+) -> Result<i64, Error> {
+    let due = SystemTime::now()
+        .checked_add(delay)
+        .filter(|_| !delay.is_zero())
+        .ok_or(Error::Invalid("invalid scheduled retry delay"))?;
+    let envelope = message
+        .decode()
+        .map_err(|_| Error::Invalid("invalid original envelope"))?;
+    // A broker can positively acknowledge a deduplication hit without storing
+    // a delivery. Give each explicit retry its own broker ID while preserving
+    // the logical envelope ID for custody and application deduplication.
+    let native_id = format!("raddle-retry-{}", Uuid::new_v4());
+    publisher
+        .schedule_with_message_id(RETRY_ROUTE, &envelope, due, Some(native_id))
+        .await
+        .map(|scheduled| scheduled.sequence_number)
+        .map_err(|error| match error {
+            TransportError::Rejected => Error::Invalid("invalid scheduled retry"),
+            _ => Error::Service,
+        })
 }

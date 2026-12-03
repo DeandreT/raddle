@@ -22,7 +22,7 @@ pub struct Publisher {
 pub struct ScheduledMessage {
     owner: Uuid,
     destination: String,
-    sequence_number: i64,
+    pub(crate) sequence_number: i64,
 }
 
 impl Transport for Publisher {
@@ -48,6 +48,17 @@ impl Publisher {
         envelope: &Envelope,
         enqueue_at: SystemTime,
     ) -> Result<ScheduledMessage, TransportError> {
+        self.schedule_with_message_id(destination, envelope, enqueue_at, None)
+            .await
+    }
+
+    pub(crate) async fn schedule_with_message_id(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        enqueue_at: SystemTime,
+        native_id: Option<String>,
+    ) -> Result<ScheduledMessage, TransportError> {
         let sender = self.sender(destination)?;
         let nanos = enqueue_at
             .duration_since(UNIX_EPOCH)
@@ -59,7 +70,12 @@ impl Publisher {
         let nanos = i128::try_from(nanos).map_err(|_| TransportError::Rejected)?;
         let enqueue_at = OffsetDateTime::from_unix_timestamp_nanos(nanos)
             .map_err(|_| TransportError::Rejected)?;
-        let message = make_message(envelope)?;
+        let mut message = make_message(envelope)?;
+        if let Some(native_id) = native_id {
+            message
+                .set_message_id(native_id)
+                .map_err(|_| TransportError::Rejected)?;
+        }
         let sequences = Box::pin(sender.lock().await.schedule_messages([message], enqueue_at))
             .await
             .map_err(|_| TransportError::Transient)?;

@@ -87,6 +87,27 @@ driver. Treat the resulting work as at-least-once and keep handlers
 cancellation-safe and duplicate-safe. Keep driving successive batches until stop,
 or close the receiver explicitly.
 
+### Scheduled retries
+
+Enable `Connection::native_ack_queue_with_scheduled_retry` for an ordinary
+queue, then return `AckDisposition::RetryAfter` from `process_batch` with a
+positive delay. The receiver schedules the same envelope back to its configured
+queue, with its logical ID and headers unchanged. Every explicit retry uses a
+fresh broker `MessageId`: a duplicate-detection hit can return success without
+storing a delivery, so reusing the original ID could silently suppress a retry.
+
+[Wolverine 6.62.0's native-ack listener](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Azure/Wolverine.AzureServiceBus/Internal/BatchedAzureServiceBusListener.cs#L167-L190)
+completes the original before republishing the retry. Raddle requires confirmation
+of the schedule before attempting completion. `RetryScheduleUnconfirmed`
+leaves the original unsettled, including after a refusal or a lost schedule
+response. If the schedule is known but the original's completion is uncertain,
+`RetryCompletionUnconfirmed` includes the confirmed retry's broker sequence
+number. The driver neither reschedules nor cancels automatically in either
+case. The two operations are not atomic; both deliveries can survive, so use
+the Raddle envelope ID for idempotent business processing and enforce any retry
+budget in the handler's policy. This opt-in only changes the ordinary-queue
+native-ack path; buffered and durable inbox retries keep their own due times.
+
 ## Recovering native dead letters
 
 Open `Connection::dead_letter_recovery` on a queue or subscription dead-letter

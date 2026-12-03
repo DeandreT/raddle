@@ -5,6 +5,8 @@ mod common;
 mod dead_letter_recovery;
 #[path = "support/native_ack.rs"]
 mod native_ack;
+#[path = "support/scheduled_retry.rs"]
+mod scheduled_retry;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
