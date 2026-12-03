@@ -340,13 +340,27 @@ impl Cluster {
     /// On success, no new scope can use the revoked lease. Application tasks
     /// and effects outside the database are not stopped by this operation.
     pub async fn pause_agent(&self, leadership: &Lease, agent: &str) -> Result<(), ClusterError> {
-        self.set_agent_paused(leadership, agent, true).await
+        self.set_agent_paused(leadership, agent, true, None).await
+    }
+
+    /// Pauses the agent only if this lease still owns its assignment. A retry
+    /// can reaffirm the pause while the same epoch remains paused. A lease for
+    /// an earlier epoch cannot pause a successor. Requires current leadership
+    /// in this namespace. This operation does not stop the owner's task.
+    pub async fn pause_agent_if_owned(
+        &self,
+        leadership: &Lease,
+        owner: &Lease,
+    ) -> Result<(), ClusterError> {
+        self.lease_namespace(owner)?;
+        self.set_agent_paused(leadership, &owner.agent, true, Some(owner))
+            .await
     }
 
     /// Permits future acquisition of a paused agent. Requires the current
     /// leadership lease. Neither restores the revoked lease nor starts a task.
     pub async fn resume_agent(&self, leadership: &Lease, agent: &str) -> Result<(), ClusterError> {
-        self.set_agent_paused(leadership, agent, false).await
+        self.set_agent_paused(leadership, agent, false, None).await
     }
 
     /// Reads the persisted pause state of a configured ordinary agent.
@@ -374,6 +388,7 @@ impl Cluster {
         leadership: &Lease,
         agent: &str,
         paused: bool,
+        expected: Option<&Lease>,
     ) -> Result<(), ClusterError> {
         self.pausable_agent(agent)?;
         self.lease_namespace(leadership)?;
@@ -388,7 +403,15 @@ impl Cluster {
                 "UPDATE raddle_cluster_agents a
                  SET paused=$6, owner=CASE WHEN $6 THEN NULL ELSE a.owner END,
                      lease_until=CASE WHEN $6 THEN NULL ELSE a.lease_until END
-                 WHERE a.namespace=$1 AND a.name=$5 AND EXISTS (
+                 WHERE a.namespace=$1 AND a.name=$5
+                   AND ($7::uuid IS NULL OR (a.epoch=$8 AND (a.paused OR (
+                     a.owner=$7 AND a.lease_until>clock_timestamp() AND EXISTS (
+                         SELECT 1 FROM raddle_cluster_members owner
+                         WHERE owner.namespace=a.namespace AND owner.instance=$7
+                             AND owner.expires_at>clock_timestamp()
+                     )
+                   ))))
+                   AND EXISTS (
                      SELECT 1 FROM raddle_cluster_agents leader
                      JOIN raddle_cluster_members m
                          ON m.namespace=leader.namespace AND m.instance=leader.owner
@@ -403,6 +426,8 @@ impl Cluster {
             .bind(leadership.epoch)
             .bind(agent)
             .bind(paused)
+            .bind(expected.map(Lease::owner))
+            .bind(expected.map(Lease::epoch))
             .execute(&mut *tx)
             .await?;
             if changed.rows_affected() != 1 {
