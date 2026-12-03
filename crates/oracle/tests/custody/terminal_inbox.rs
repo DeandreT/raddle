@@ -21,17 +21,18 @@ fn database_utc(observer: &Connection) -> NaiveDateTime {
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires a fresh isolated Oracle OCI fixture"]
-async fn configured_rejection_moves_original_to_dead_letters_after_rollback() {
-    let (user, password, descriptor, pdb) = session_args();
-    let observer = Connection::connect(&user, &password, &descriptor)
+fn scoped_observer(
+    user: &str,
+    password: &str,
+    descriptor: &str,
+    pdb: &str,
+    call_timeout: Duration,
+) -> Connection {
+    let observer = Connection::connect(user, password, descriptor)
         .map_err(Error::from)
         .unwrap();
-    observer
-        .set_call_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let scope: (String, String, String, String) = observer
+    observer.set_call_timeout(Some(call_timeout)).unwrap();
+    let (session_user, schema, container, is_dba): (String, String, String, String) = observer
         .query_row_as(
             "SELECT SYS_CONTEXT('USERENV','SESSION_USER'), SYS_CONTEXT('USERENV','CURRENT_SCHEMA'),
                     SYS_CONTEXT('USERENV','CON_NAME'), SYS_CONTEXT('USERENV','ISDBA') FROM dual",
@@ -39,17 +40,23 @@ async fn configured_rejection_moves_original_to_dead_letters_after_rollback() {
         )
         .map_err(Error::from)
         .unwrap();
-    assert_eq!(scope, (user.clone(), user.clone(), pdb, "FALSE".into()));
-    println!(
-        "oracle_terminal_scope_verified server={} oci={}",
-        observer.server_version().map_err(Error::from).unwrap().0,
-        Version::client().map_err(Error::from).unwrap()
+    assert_eq!(
+        (
+            session_user.as_str(),
+            schema.as_str(),
+            container.as_str(),
+            is_dba.as_str()
+        ),
+        (user, user, pdb, "FALSE")
     );
+    observer
+}
 
-    let store = Store::new(user, password, descriptor, 1).unwrap();
-    store.initialize().await.unwrap();
-    store.initialize_outbox().await.unwrap();
-    store.initialize_native_queue().await.unwrap();
+#[test]
+#[ignore = "dedicated setup phase for the fresh Oracle terminal inbox fixture"]
+fn create_empty_app_effect_fixture() {
+    let (user, password, descriptor, pdb) = session_args();
+    let observer = scoped_observer(&user, &password, &descriptor, &pdb, Duration::from_secs(20));
     observer
         .execute(
             "CREATE TABLE app_effect (
@@ -63,6 +70,26 @@ async fn configured_rejection_moves_original_to_dead_letters_after_rollback() {
         )
         .map_err(Error::from)
         .unwrap();
+    assert_eq!(effects(&observer), 0);
+    println!("oracle_terminal_setup_app_effect_created_and_empty");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a fresh isolated Oracle OCI fixture with an empty APP_EFFECT table"]
+async fn configured_rejection_moves_original_to_dead_letters_after_rollback() {
+    let (user, password, descriptor, pdb) = session_args();
+    let observer = scoped_observer(&user, &password, &descriptor, &pdb, Duration::from_secs(5));
+    println!(
+        "oracle_terminal_scope_verified server={} oci={}",
+        observer.server_version().map_err(Error::from).unwrap().0,
+        Version::client().map_err(Error::from).unwrap()
+    );
+    assert_eq!(effects(&observer), 0);
+
+    let store = Store::new(user, password, descriptor, 1).unwrap();
+    store.initialize().await.unwrap();
+    store.initialize_outbox().await.unwrap();
+    store.initialize_native_queue().await.unwrap();
     println!("oracle_terminal_base_and_outgoing_schema_ready");
 
     let id = Uuid::parse_str("01234567-89ab-4def-8123-456789abcdef").unwrap();
