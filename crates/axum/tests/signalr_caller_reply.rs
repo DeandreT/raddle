@@ -11,8 +11,8 @@ use futures_util::{SinkExt, StreamExt};
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_axum::signalr::{
-    CoalescingError, CoalescingOptions, ConnectionPublishError, ConnectionTarget, GroupPublication,
-    Hub, ReplyError, add_caller_to_group, calling_connection,
+    CoalescingError, CoalescingOptions, CoalescingWorker, ConnectionPublishError, ConnectionTarget,
+    GroupPublication, Hub, ReplyError, add_caller_to_group, calling_connection,
     client::{Client, ClientEndpoint},
     remove_caller_from_group, respond_to_caller,
 };
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use uuid::Uuid;
@@ -90,6 +90,19 @@ fn register_hub(host: &mut Host, listener: TcpListener, router: Router) {
                 .with_graceful_shutdown(async move { service.cancelled().await })
                 .await
                 .map_err(|_| ServiceFailure::Permanent)
+        }
+    })
+    .unwrap();
+}
+
+fn register_coalescer(host: &mut Host, worker: CoalescingWorker) {
+    let worker = Mutex::new(Some(worker));
+    host.service("coalescer", RestartPolicy::NEVER, move |mut service| {
+        let worker = worker.try_lock().unwrap().take().unwrap();
+        async move {
+            service.set_ready(true);
+            worker.run(service.cancelled()).await;
+            Ok(())
         }
     })
     .unwrap();
@@ -637,16 +650,7 @@ async fn hosted_coalescing_flushes_real_batches_to_the_registered_client() {
             .nest("/viewers", hub.router());
         let mut host = Host::new(Duration::from_secs(5)).unwrap();
         register_hub(&mut host, listener, router);
-        let worker = Mutex::new(Some(worker));
-        host.service("coalescer", RestartPolicy::NEVER, move |mut service| {
-            let worker = worker.try_lock().unwrap().take().unwrap();
-            async move {
-                service.set_ready(true);
-                worker.run(service.cancelled()).await;
-                Ok(())
-            }
-        })
-        .unwrap();
+        register_coalescer(&mut host, worker);
         let shutdown = host.handle();
         let hosted = tokio::spawn(host.run());
 
@@ -734,6 +738,109 @@ async fn hosted_coalescing_flushes_real_batches_to_the_registered_client() {
         viewer.client.close().await.unwrap();
         probe.close(None).await.unwrap();
         assert!(matches!(probe.next().await, Some(Ok(Message::Close(_)))));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn idle_connection_window_flushes_on_age_while_the_host_is_live() {
+    timeout(WAIT, async {
+        const INTERVAL: Duration = Duration::from_secs(1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = Hub::new("order-service").unwrap();
+        let (publisher, worker) = hub
+            .coalesce_outgoing(CoalescingOptions {
+                flush_interval: INTERVAL,
+                max_batch_size: 3,
+            })
+            .unwrap();
+        let origin = TrustedOrigin::authenticated("orders", "configured-hub", None).unwrap();
+        let (capture, mut targets) = mpsc::channel(2);
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.local("capture", queue(QueueMode::Inline).0).unwrap();
+        bus.route::<OrderRequest>("capture").unwrap();
+        bus.handle("capture", {
+            let origin = origin.clone();
+            move |_: OrderRequest, context: MessageContext| {
+                assert_eq!(context.origin(), &origin);
+                let capture = capture.clone();
+                async move {
+                    capture
+                        .try_send(calling_connection(&context).unwrap())
+                        .map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        let router = Router::new().nest(
+            "/orders",
+            hub.router_with_ingress::<OrderRequest>(bus.build())
+                .layer(Extension(origin)),
+        );
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        register_hub(&mut host, listener, router);
+        register_coalescer(&mut host, worker);
+        let shutdown = host.handle();
+        let hosted = tokio::spawn(host.run());
+        let endpoint =
+            ClientEndpoint::new(&format!("http://{address}/orders"), "orders-app").unwrap();
+        let mut chosen = RegisteredPeer::connect(&endpoint, "chosen").await;
+        let mut sibling = RegisteredPeer::connect(&endpoint, "sibling").await;
+        let registration = Envelope::encode(&OrderRequest { number: 1 }).unwrap();
+        chosen.client.publish(&registration).await.unwrap();
+        let target = targets.recv().await.unwrap();
+        sibling.client.publish(&registration).await.unwrap();
+        let other_target = targets.recv().await.unwrap();
+
+        let originals = [1, 2].map(|number| {
+            Envelope::encode(&OrderNotice {
+                number,
+                text: format!("order {number}"),
+            })
+            .unwrap()
+        });
+        // Both synchronous admissions occur before the current-thread runtime
+        // can drive the worker. Neither count nor byte/window limits can flush.
+        let admitted = Instant::now();
+        for envelope in &originals {
+            publisher.publish_to_connection(&target, envelope).unwrap();
+        }
+        assert!(chosen.seen.try_recv().is_err());
+        println!("admitted two originals to one connection with count limit three");
+
+        let control = Envelope::encode(&OrderNotice {
+            number: 0,
+            text: "sibling control".into(),
+        })
+        .unwrap();
+        {
+            let sibling_receive = sibling.client.receive();
+            tokio::pin!(sibling_receive);
+            tokio::select! {
+                biased;
+                unexpected = &mut sibling_receive => panic!("sibling received a batch or closed: {unexpected:?}"),
+                received = chosen.client.receive() => received.unwrap(),
+            }
+            // There is only a lower bound, no precise wake-up expectation.
+            assert!(admitted.elapsed() >= INTERVAL);
+            assert!(!hosted.is_finished());
+            expect_notices(&mut chosen, &[(originals[0].id(), 1), (originals[1].id(), 2)]);
+            other_target.publish(&control).unwrap();
+            sibling_receive.await.unwrap();
+        }
+        let (notice, context) = sibling.seen.try_recv().unwrap();
+        assert_eq!(notice.text, "sibling control");
+        assert_eq!(context.envelope().id(), control.id());
+        assert_eq!(context.origin(), &sibling.origin);
+        assert!(sibling.seen.try_recv().is_err());
+        println!("age alone flushed both originals in one native receive; the sibling saw only its own control");
+
+        chosen.client.close().await.unwrap();
+        sibling.client.close().await.unwrap();
+        shutdown.shutdown();
+        hosted.await.unwrap().unwrap();
     })
     .await
     .unwrap();
