@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, oneshot};
 
 const WAIT: Duration = Duration::from_secs(8);
+const TEXT_LIFETIME: Duration = Duration::from_secs(120);
 
 struct DropSignal(Arc<Notify>);
 
@@ -36,6 +37,8 @@ struct Streams {
     release: Arc<Notify>,
     dropped: Arc<Notify>,
     produced: Arc<AtomicUsize>,
+    text_waiting: Arc<Notify>,
+    text_finished: Arc<AtomicUsize>,
 }
 
 impl Endpoint for Streams {
@@ -62,6 +65,24 @@ impl Endpoint for Streams {
         let normal = StreamOptions::try_new(4, WAIT).unwrap();
         let binary = "application/octet-stream".parse().unwrap();
         let response = match kind.as_str() {
+            "plain" => {
+                let signal = DropSignal(self.dropped.clone());
+                let waiting = self.text_waiting.clone();
+                let release = self.release.clone();
+                let finished = self.text_finished.clone();
+                let first = Bytes::from(format!("{label}\n"));
+                stream_response(
+                    "text/plain".parse().unwrap(),
+                    stream::iter([Ok::<_, Infallible>(first)]).chain(stream::once(async move {
+                        let _signal = signal;
+                        waiting.notify_one();
+                        release.notified().await;
+                        finished.fetch_add(1, Ordering::Relaxed);
+                        Ok(Bytes::from_static(b"last line\n"))
+                    })),
+                    StreamOptions::try_new(3, TEXT_LIFETIME).unwrap(),
+                )
+            }
             "sse" => {
                 let release = self.release.clone();
                 let first = Event::default()
@@ -133,9 +154,13 @@ impl Endpoint for Streams {
     }
 }
 
-#[tokio::test]
-async fn native_streams_flush_sse_format_abort_failures_and_bound_slow_peers() {
-    let streams = Streams::default();
+async fn serve(
+    streams: &Streams,
+) -> (
+    String,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let mut runtime = RuntimeBuilder::default();
     let mut contract = EndpointContract::new(HttpMethod::Get, "/stream/{kind}", "streams");
     contract.responses = vec![ResponseKind::Started];
@@ -174,6 +199,13 @@ async fn native_streams_flush_sse_format_abort_failures_and_bound_slow_peers() {
             })
             .await
     });
+    (url, stop, server)
+}
+
+#[tokio::test]
+async fn native_streams_flush_sse_format_abort_failures_and_bound_slow_peers() {
+    let streams = Streams::default();
+    let (url, stop, server) = serve(&streams).await;
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(WAIT)
@@ -250,6 +282,69 @@ async fn native_streams_flush_sse_format_abort_failures_and_bound_slow_peers() {
     );
     stop.send(()).unwrap();
     tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn registered_plain_text_flushes_each_line_and_disconnect_drops_waiting_producer() {
+    let streams = Streams::default();
+    let (url, stop, server) = serve(&streams).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let request = || {
+        client
+            .get(format!("{url}/stream/plain"))
+            .bearer_auth("fixture")
+            .header("x-label", "first line")
+    };
+    let first_line = |mut response: reqwest::Response| async move {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.version(), reqwest::Version::HTTP_11);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain");
+        let mut line = Vec::new();
+        while !line.ends_with(b"\n") {
+            line.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(line, b"first line\n");
+        response
+    };
+
+    let budget = Duration::from_secs(20);
+    let complete = first_line(request().send().await.unwrap()).await;
+    tokio::time::timeout(budget, streams.text_waiting.notified())
+        .await
+        .unwrap();
+    assert_eq!(streams.text_finished.load(Ordering::Relaxed), 0);
+    streams.release.notify_one();
+    assert_eq!(complete.text().await.unwrap(), "last line\n");
+    tokio::time::timeout(budget, streams.dropped.notified())
+        .await
+        .unwrap();
+    assert_eq!(streams.text_finished.load(Ordering::Relaxed), 1);
+    println!("HTTP/1.1 text/plain: first line received before release, then last line and EOF");
+
+    let interrupted = first_line(request().send().await.unwrap()).await;
+    tokio::time::timeout(budget, streams.text_waiting.notified())
+        .await
+        .unwrap();
+    // The producer is parked on the unreleased gate. Dropping the HTTP body
+    // must stop it before either the client timeout or the stream lifetime.
+    drop(interrupted);
+    tokio::time::timeout(budget, streams.dropped.notified())
+        .await
+        .unwrap();
+    assert_eq!(streams.text_finished.load(Ordering::Relaxed), 1);
+    println!("disconnect dropped the parked body producer without releasing its final line");
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(budget, server)
         .await
         .unwrap()
         .unwrap()
