@@ -26,4 +26,7 @@ pub enum Error {
     /// Accepting more pending work would exceed the configured tenant budget.
     #[error("durable queue capacity reached")]
     Capacity,
+    /// The inbox maintenance budget elapsed; an already submitted commit may have succeeded.
+    #[error("inbox recovery deadline elapsed")]
+    InboxRecoveryTimeout,
 }
