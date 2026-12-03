@@ -14,6 +14,8 @@ mod offsets;
 mod publisher;
 mod receiver;
 mod record;
+#[cfg(feature = "listener")]
+mod record_identity;
 #[cfg(feature = "replay")]
 mod replay;
 #[cfg(feature = "replay")]

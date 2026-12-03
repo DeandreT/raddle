@@ -19,6 +19,17 @@ pub struct ReceivingEndpoint {
 }
 
 impl ReceivingEndpoint {
+    /// Verifies durable inbox custody and returns the configured ingress origin.
+    pub fn require_durable(&self) -> Result<&TrustedOrigin, BusError> {
+        if !matches!(
+            self.bus.0.endpoints[&self.destination],
+            Endpoint::Durable(_)
+        ) {
+            return Err(BusError::Invalid("binding requires a durable endpoint"));
+        }
+        Ok(&self.origin)
+    }
+
     /// Verifies a transport binding that requires a registered inline handler
     /// for the given contract. Buffered or durable custody is not sufficient.
     pub fn require_inline_handler<M: WireMessage>(&self) -> Result<(), BusError> {

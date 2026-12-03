@@ -34,6 +34,8 @@ fn receiver() -> Receiver {
         incidental: None,
         strategy: CommitStrategy::PerMessage,
         live_tail: false,
+        #[cfg(feature = "listener")]
+        group: "controlled-owner".into(),
         last_flush: Instant::now(),
         warnings: Vec::new(),
     }
