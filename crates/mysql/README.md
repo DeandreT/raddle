@@ -1,0 +1,42 @@
+# raddle-mysql
+
+SQLx MySQL-protocol external-table ingress for Raddle. The initial provider
+scope is caller-polled admission and explicit raw quarantine replay, qualified
+against native MariaDB 13.1.2 on a private Unix socket. Oracle MySQL has not
+been qualified.
+
+Create a `Store` from an application-configured `MySqlPool`, then run
+`Store::migrate` explicitly. Use `external_tables::Listener` with a trusted
+tenant, source, destination, table mapping and explicit typed `Aliases`.
+The source catalog may differ from the custody catalog but must use the same
+server and InnoDB. The native columns are a single-column `CHAR(36)` UUID
+primary key, a `LONGBLOB` JSON body, a `DATETIME` diagnostic timestamp and
+an optional `VARCHAR` type alias. Identifiers are ASCII letters, digits and
+underscores up to 64 bytes. The listener uses a registered alias or the
+explicit default for null/empty aliases.
+
+Source control is off by default. With explicit control, `provision_source`
+can create the table in an existing catalog. Constructors and polling do no
+DDL. Each physical source table belongs to one trusted binding in the store.
+Configure a single custody store per physical table.
+
+Concurrent polls on one table share a nonblocking database advisory lock.
+Every source row is reselected with a row lock. Canonical admission or
+quarantine and source deletion commit together; malformed rows can be
+isolated while valid neighbors are admitted. Very large inputs, exhausted
+quarantine budgets, and locked rows are retained at source. The bounded scan
+cursor advances independently of admission. Closing or cancelling the poll
+releases the connection and its advisory lock; reconcile an uncertain commit
+by identity rather than interpreting a timeout as a rollback confirmation.
+
+`Listener::admitted` reads one committed envelope within the trusted binding.
+`search_quarantine` reveals bounded, private raw snapshots. Authorized callers
+can replay one occurrence with a typed body correction and an actor/reason
+audit; doing so preserves its original UUID and first quarantined time.
+Accepted and corrected inputs are deduplicated against retained stored
+body/alias bytes and their typed canonical content. Diagnostic timestamps
+never set canonical creation times.
+Do not authorize operators or routing from producer-supplied payload fields.
+
+This slice does not supply a durable handler worker, handler DLQ, transport
+queues, outbox, scheduling, saga state, database tenancy, or cluster placement.
