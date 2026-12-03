@@ -100,6 +100,13 @@ classification returning `None` falls back to the default mapping. Pass the
 final future after any application-owned resilience layer, so classification
 does not change which remote errors that layer receives.
 
+With `messaging`, `GrpcCall::with_message_context` can copy diagnostic
+correlation, tenant, message, parent and conversation metadata from an existing
+`MessageContext`. Explicit initial metadata takes precedence. The receiving
+adapter exposes a valid correlation UUID in `RpcContext`, and scoped handlers
+inherit it in their new envelope. It does not accept tenant identity, parent
+or conversation authority from those headers.
+
 Run the [loopback Telemetry example](../crates/grpc/examples/telemetry.rs) with
 `cargo run -p raddle-grpc --example telemetry`. It uses an ephemeral listener
 and fixture credentials.
@@ -145,6 +152,25 @@ post-commit phase failed, the response still contains the committed reply and
 `raddle-post-commit: incomplete`. A lost response or transport deadline is
 not a rollback acknowledgment. The same scoped handler can also be used by
 normal configured bus routes.
+
+### Logical idempotency keys
+
+With `messaging`, create a `LogicalRpcStore` from the application's PostgreSQL
+pool and provision its table with `migrate`. On a `TypedService`, call
+`require_idempotency("CreateOrder", "Idempotency-Key", window, store)` before
+mounting it. The configured header name is case-insensitive. Clients supply
+one nonempty key in initial metadata; it is scoped to the exact method and
+verified tenant. Missing or ambiguous keys get `InvalidArgument`. A duplicate
+gets `AlreadyExists` and does not invoke a handler or replay a previous reply.
+
+The claim commits before decoding and forwarding the request. Recognized
+terminal input or domain refusals release their own claim before the error is
+sent. A timeout, disconnected client, or uncertain effect/commit outcome leaves
+a bounded claim until expiry rather than silently granting permission to retry
+an operation that may have succeeded. The claim's window covers at least the
+active server budget; `prune_expired` removes a bounded page of expired claims.
+The claim is separate from any business transaction. Pass stable identities
+to external systems that need their own deduplication.
 
 ## Native gRPC peer transport
 

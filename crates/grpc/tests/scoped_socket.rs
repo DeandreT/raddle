@@ -83,6 +83,8 @@ impl ScopedHandler<Change> for SagaHandler {
         Box::pin(async move {
             assert_eq!(context.origin().tenant(), "tenant-a");
             assert_eq!(context.origin().source(), "grpc-saga-caller");
+            assert_eq!(context.correlation_id(), uuid::Uuid::from_u128(24));
+            assert_eq!(context.envelope().causation_id(), None);
             sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(scope.connection())
                 .await
@@ -200,10 +202,25 @@ impl telemetry_server::Telemetry for SagaRpc {
 type Client = telemetry::telemetry_client::TelemetryClient<tonic::transport::Channel>;
 
 async fn change(mut client: Client, body: &str) -> Result<Reading, raddle_grpc::RpcFailure> {
-    let mut call = GrpcCall::new("local-saga-fixture", BUDGET).unwrap();
-    let mut request = call.request(LookupRequest {
+    let diagnostic_context = MessageContext::new(
+        raddle_messaging::TrustedOrigin::authenticated("different", "untrusted", None).unwrap(),
+        Envelope::encode(&Notice(0))
+            .unwrap()
+            .correlated(uuid::Uuid::from_u128(42), uuid::Uuid::from_u128(43))
+            .unwrap(),
+        chrono::Utc::now(),
+    );
+    let mut call = GrpcCall::new("local-saga-fixture", BUDGET)
+        .unwrap()
+        .with_message_context(&diagnostic_context);
+    let mut request = Request::new(LookupRequest {
         sensor: body.into(),
     });
+    request.metadata_mut().insert(
+        "correlation-id",
+        uuid::Uuid::from_u128(24).to_string().parse().unwrap(),
+    );
+    let mut request = call.request(request);
     request
         .metadata_mut()
         .insert("tenant-id", "untrusted-other-tenant".parse().unwrap());

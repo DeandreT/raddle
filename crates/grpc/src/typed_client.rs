@@ -70,6 +70,8 @@ pub struct GrpcCall {
     deadline: Instant,
     classify: Option<Classify>,
     outgoing: CancelOutgoing,
+    #[cfg(feature = "messaging")]
+    context_headers: Vec<(&'static str, MetadataValue<Ascii>)>,
 }
 
 impl GrpcCall {
@@ -90,6 +92,8 @@ impl GrpcCall {
             deadline: Instant::now() + duration,
             classify: None,
             outgoing: CancelOutgoing(None),
+            #[cfg(feature = "messaging")]
+            context_headers: Vec::new(),
         })
     }
 
@@ -102,6 +106,31 @@ impl GrpcCall {
         self
     }
 
+    /// Opts in to propagating diagnostic envelope headers from a messaging
+    /// context. Explicit request metadata wins and propagation never authorizes
+    /// tenant selection on the server.
+    #[cfg(feature = "messaging")]
+    pub fn with_message_context(mut self, context: &raddle_messaging::MessageContext) -> Self {
+        let envelope = context.envelope();
+        self.context_headers = [
+            ("correlation-id", Some(context.correlation_id().to_string())),
+            ("tenant-id", Some(context.origin().tenant().to_owned())),
+            ("message-id", Some(envelope.id().to_string())),
+            (
+                "parent-id",
+                envelope.causation_id().map(|id| id.to_string()),
+            ),
+            (
+                "conversation-id",
+                envelope.correlation_id().map(|id| id.to_string()),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, MetadataValue::try_from(value?).ok()?)))
+        .collect();
+        self
+    }
+
     /// Adds credentials and the remaining standard gRPC timeout to a generated
     /// request. Caller-supplied application metadata and extensions stay intact.
     pub fn request<T>(&mut self, request: impl tonic::IntoRequest<T>) -> Request<T> {
@@ -109,6 +138,12 @@ impl GrpcCall {
         request
             .metadata_mut()
             .insert("authorization", self.credential.clone());
+        #[cfg(feature = "messaging")]
+        for (name, value) in &self.context_headers {
+            if !request.metadata().contains_key(*name) {
+                request.metadata_mut().insert(*name, value.clone());
+            }
+        }
         request.set_timeout(self.deadline.saturating_duration_since(Instant::now()));
         self.outgoing = CancelOutgoing(Some(request.cancellation_handle()));
         request

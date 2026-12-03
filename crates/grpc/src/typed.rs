@@ -16,6 +16,8 @@ use tonic::{Code, Response, Status, Streaming};
 use tower_service::Service;
 
 use crate::completion::Completion;
+#[cfg(feature = "messaging")]
+use crate::logical::LogicalPolicy;
 use crate::server::{Ingress, ResponseFuture, authenticate, canonical, deadline_status, immediate};
 use crate::{
     Authenticated, Authenticator, ConfigurationError, ErrorPolicy, MAX_MESSAGE_BYTES, Principal,
@@ -85,6 +87,8 @@ impl TypedGrpc {
             inner: service,
             grpc: self.clone(),
             routes: Arc::new(routes),
+            #[cfg(feature = "messaging")]
+            logical: Arc::new(BTreeMap::new()),
         })
     }
 
@@ -266,6 +270,34 @@ pub struct TypedService<S> {
     inner: S,
     grpc: TypedGrpc,
     routes: Arc<BTreeMap<String, String>>,
+    #[cfg(feature = "messaging")]
+    logical: Arc<BTreeMap<String, LogicalPolicy>>,
+}
+
+#[cfg(feature = "messaging")]
+impl<S: NamedService> TypedService<S> {
+    /// Requires a logical idempotency key in initial metadata for one registered
+    /// protobuf method. The header name is case-insensitive; key values are not.
+    /// The window is 1 ms–7 days, extended when needed to cover admitted work.
+    /// A repeat returns `AlreadyExists` without replaying the original reply.
+    pub fn require_idempotency(
+        &mut self,
+        method: &str,
+        header: &str,
+        window: std::time::Duration,
+        store: crate::LogicalRpcStore,
+    ) -> Result<&mut Self, ConfigurationError> {
+        if method.len() > 128 || !identifier(method) {
+            return Err(ConfigurationError::InvalidContract);
+        }
+        let route = format!("/{}/{method}", S::NAME);
+        if !self.routes.contains_key(&route) || self.logical.contains_key(&route) {
+            return Err(ConfigurationError::InvalidContract);
+        }
+        let policy = LogicalPolicy::new(header, window, store)?;
+        Arc::make_mut(&mut self.logical).insert(route, policy);
+        Ok(self)
+    }
 }
 
 impl<S: NamedService> NamedService for TypedService<S> {
@@ -296,6 +328,8 @@ where
         else {
             return immediate(Status::unimplemented("unknown RPC route"));
         };
+        #[cfg(feature = "messaging")]
+        let logical = self.logical.get(request.uri().path()).cloned();
         let (request, mut call) = match self.grpc.ingress.begin(request, true) {
             Ok(admitted) => admitted,
             Err(status) => return immediate(status),
@@ -320,12 +354,37 @@ where
                 if !principal.allows(&permission) {
                     return Err(Status::permission_denied("RPC permission required"));
                 }
+                #[cfg(feature = "messaging")]
+                let claim = match logical {
+                    Some(policy) => Some(
+                        policy
+                            .claim(
+                                &principal,
+                                &call.context,
+                                request.uri().path(),
+                                request.headers(),
+                            )
+                            .await?,
+                    ),
+                    None => None,
+                };
                 request.headers_mut().remove("authorization");
                 request.extensions_mut().insert(principal);
-                match inner.call(request).await {
-                    Ok(response) => Ok(response),
+                let response = match inner.call(request).await {
+                    Ok(response) => response,
                     Err(never) => match never {},
+                };
+                let response = match Status::from_header_map(response.headers())
+                    .and_then(|status| codec_status(&status))
+                {
+                    Some(status) => status.into_http(),
+                    None => response,
+                };
+                #[cfg(feature = "messaging")]
+                if let Some(claim) = claim {
+                    return Ok(claim.protect(response).await);
                 }
+                Ok(response)
             })
             .await;
 
@@ -337,11 +396,8 @@ where
                 Ok(Err(status)) => return Ok(status.into_http()),
                 Err(_) => return Ok(deadline_status().into_http()),
             };
-            if let Some(status) = Status::from_header_map(response.headers()) {
+            if Status::from_header_map(response.headers()).is_some() {
                 call.cancellation.disarm();
-                if let Some(status) = codec_status(&status) {
-                    return Ok(status.into_http());
-                }
                 return Ok(response);
             }
             Ok(response.map(|body| Completion::wrap(body, call)))

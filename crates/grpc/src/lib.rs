@@ -8,6 +8,8 @@ mod client;
 mod completion;
 mod error;
 mod json;
+#[cfg(feature = "messaging")]
+mod logical;
 pub mod peer;
 mod principal;
 mod registry;
@@ -26,6 +28,8 @@ pub mod protocol;
 pub use authenticated::Authenticated;
 pub use client::GrpcClient;
 pub use error::{ClientError, ConfigurationError};
+#[cfg(feature = "messaging")]
+pub use logical::LogicalRpcStore;
 pub use principal::{AuthenticationError, AuthenticationFuture, Authenticator, Principal};
 pub use registry::GrpcBuilder;
 pub use rich_status::{ErrorPolicy, Rejection, RichDetail, google_rpc};

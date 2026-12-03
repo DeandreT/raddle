@@ -1,6 +1,6 @@
 use chrono::Utc;
 use prost::Message;
-use raddle::wire::{Envelope, WireMessage};
+use raddle::wire::{Envelope, EnvelopeMetadata, WireMessage};
 use raddle_messaging::scoped::{Failure, ScopedHandler};
 use raddle_messaging::{MessageBus, MessageContext, ScopedRegistration, TrustedOrigin};
 use tonic::{Response, Status};
@@ -34,9 +34,21 @@ impl TypedGrpc {
         let domain = decode(protobuf).map_err(Rejection::into_status)?;
         let origin = TrustedOrigin::authenticated(principal.tenant(), principal.subject(), None)
             .map_err(|_| Status::internal("invalid verified origin"))?;
-        let envelope = Envelope::encode(&domain)
+        let now = Utc::now();
+        let metadata = EnvelopeMetadata {
+            id: uuid::Uuid::new_v4(),
+            contract: M::NAME.to_owned(),
+            version: M::VERSION,
+            created_at: now,
+            correlation_id: rpc.correlation_id(),
+            causation_id: None,
+            headers: Default::default(),
+        };
+        let payload = serde_json::to_value(domain)
             .map_err(|_| Status::invalid_argument("invalid scoped RPC request"))?;
-        let context = MessageContext::new(origin, envelope, Utc::now());
+        let envelope = Envelope::from_parts(metadata, payload, Default::default())
+            .map_err(|_| Status::invalid_argument("invalid scoped RPC request"))?;
+        let context = MessageContext::new(origin, envelope, now);
         let committed = bus
             .invoke_scoped(registration, context)
             .await

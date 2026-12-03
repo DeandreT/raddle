@@ -251,7 +251,13 @@ impl Ingress {
         let permit = Arc::clone(&self.admission)
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("RPC capacity exhausted"))?;
-        let context = RpcContext::new(arrived + duration);
+        let correlation_id = request
+            .headers()
+            .get("correlation-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .filter(|id| !id.is_nil());
+        let context = RpcContext::new(arrived + duration, correlation_id);
         let cancellation = CancelOnDrop::new(context.clone());
         request.extensions_mut().insert(context.clone());
         // Inspect raw trailers before Tonic can merge overwriting metadata.
