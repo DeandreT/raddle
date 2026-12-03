@@ -84,14 +84,21 @@ impl Runtime {
             .acquire()
             .await
             .map_err(|_| ExecutionError::Closed)?;
+        let span = tracing::debug_span!(
+            "raddle.invoke",
+            message = any::type_name::<M>(),
+            otel.status_code = tracing::field::Empty,
+        );
         let result = handler
             .call(Box::new(message), context)
-            .instrument(tracing::debug_span!(
-                "raddle.invoke",
-                message = any::type_name::<M>()
-            ))
+            .instrument(span.clone())
             .await;
-        handler::typed_result(result)
+        let result = handler::typed_result(result);
+        span.record(
+            "otel.status_code",
+            if result.is_ok() { "OK" } else { "ERROR" },
+        );
+        result
     }
 
     /// Runs independent local subscribers and returns every outcome.

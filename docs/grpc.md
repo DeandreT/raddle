@@ -197,6 +197,10 @@ and authorization. Credentials, bodies and status messages are not recorded.
 The span stays open through the response body, including terminal trailers,
 disconnects and deadline cleanup. The ordinary typed bridges run the existing
 `raddle.invoke` span under it and use `grpc.output` for streamed handler output.
+Completed `raddle.invoke` spans record `otel.status_code` as `OK` or `ERROR`
+from the local invocation result. This is separate from the RPC's terminal
+status, which can still reflect response encoding or streaming after the
+handler returns.
 
 Typed services accept one valid W3C version `00` `traceparent`. Absent, invalid
 or duplicate values start a new local trace. To continue a call on a second
