@@ -7,11 +7,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prost,
         &[
             "proto/raddle/v1/dispatch.proto",
+            "proto/raddle/v1/peer.proto",
             "proto/examples/v1/telemetry.proto",
         ],
         &["proto"],
     )?;
     println!("cargo:rerun-if-changed=proto/raddle/v1/dispatch.proto");
+    println!("cargo:rerun-if-changed=proto/raddle/v1/peer.proto");
     println!("cargo:rerun-if-changed=proto/examples/v1/telemetry.proto");
     Ok(())
 }

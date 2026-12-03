@@ -8,10 +8,13 @@ mod client;
 mod completion;
 mod error;
 mod json;
+pub mod peer;
 mod principal;
 mod registry;
 mod rich_status;
 mod rpc_context;
+#[cfg(feature = "messaging")]
+mod scoped;
 mod server;
 mod typed;
 mod typed_client;

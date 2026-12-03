@@ -32,7 +32,7 @@ pub struct TypedGrpc {
     pub(crate) runtime: Runtime,
     auth: Arc<dyn Authenticator>,
     pub(crate) ingress: Ingress,
-    errors: Arc<ErrorPolicy>,
+    pub(crate) errors: Arc<ErrorPolicy>,
 }
 
 impl TypedGrpc {
@@ -370,7 +370,7 @@ pub(crate) fn authenticated<T>(request: tonic::Request<T>) -> Result<Authenticat
 }
 
 #[allow(clippy::result_large_err)]
-fn bounded_message<T: Message>(message: T) -> Result<T, Status> {
+pub(crate) fn bounded_message<T: Message>(message: T) -> Result<T, Status> {
     if message.encoded_len() > MAX_MESSAGE_BYTES {
         return Err(Status::resource_exhausted("response size limit exceeded"));
     }

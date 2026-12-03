@@ -126,6 +126,59 @@ an oversized group is omitted while preserving the original code and message.
 On output streams, a rich error arrives as the final status after any previous
 items, and `RpcFailure::status` preserves those raw details.
 
+### Enrolled persistence
+
+Enable the `messaging` feature to invoke the application's existing
+`ScopedRegistration<M, H>` from a generated unary method using
+`typed.scoped_unary(request, &bus, &registration, map_request)`. The request
+mapping explicitly converts the protobuf model to the registered wire business
+contract. For saga calls, validate the saga identity in the protobuf body; a
+`saga-id` metadata field does not select the saga. Use distinct registrations
+for services that use different stores. In the handler, use the `MessageContext`
+origin derived from the verifier, and the transaction/resource scope given by
+the bus.
+
+The gRPC service does not open, commit, or retry a business transaction. A
+successful response follows the scoped commit; the host remains responsible
+for cancellation cleanup and outbox work. If the root committed but a separate
+post-commit phase failed, the response still contains the committed reply and
+`raddle-post-commit: incomplete`. A lost response or transport deadline is
+not a rollback acknowledgment. The same scoped handler can also be used by
+normal configured bus routes.
+
+## Native gRPC peer transport
+
+[`raddle.peer.v1.Peer`](../crates/grpc/proto/raddle/v1/peer.proto) carries Raddle
+envelopes between peers, separately from application-specific protobuf methods
+and generic `Dispatch`. The envelope field uses the native canonical Raddle
+encoding, including original identity, contract/version, correlation and
+causation. This is a native Raddle wire contract.
+
+- Use `PeerBuilder` with the built gRPC server's `TypedGrpc` and a
+  `PeerConsumer`. The resulting generated service uses the same verifier,
+  admission and deadline. Configure explicit, separate permission aliases for
+  `Ping`, send/batch, and inline call. `Ping` checks the peer endpoint; it
+  does not qualify storage readiness.
+- `Send` and `SendBatch` return per-message `Accepted`, `Retry` or `Rejected`.
+  A consumer returns `Accepted` only after it owns the dispatch. A configured
+  durable bus route commits custody before acknowledgment; a buffered route
+  confirms volatile custody. Batch members are processed in order with
+  independent outcomes, bounded to 64 members and the 1 MiB encoded RPC limit.
+  Retain original identities for unconfirmed messages. Never replay confirmed
+  siblings solely because another member failed.
+- Register `Call` request contracts explicitly through `PeerBuilder::request`
+  and ordinary `Authenticated<M>` handlers. Inline calls do not fall back to
+  remote execution at the receiving peer. The caller validates the reply
+  contract and checks that correlation and causation both point to the request.
+- `PeerClient` uses explicit endpoint aliases, configured channels, bearer
+  credentials, and one whole-operation budget. It implements confirmed
+  `raddle::transport::Transport`. With `messaging`, use `BusPeerConsumer` for
+  receive/path selection and register the client as the publishing transport
+  and `RemoteInvoker`. Remote invocation checks the originating trusted tenant
+  against the configured endpoint's credential tenant. Publishing routes
+  choose fixed credentials by alias; the application must configure routing
+  accordingly. Use authenticated TLS across trust boundaries.
+
 ## Stable generic Dispatch contract
 
 The included [`raddle/v1/dispatch.proto`](../crates/grpc/proto/raddle/v1/dispatch.proto)
