@@ -19,6 +19,7 @@ mod queue;
 mod request_reply;
 pub mod routing;
 pub mod scoped;
+pub mod tracking;
 
 pub use bus::ScopedRegistration;
 pub use bus::{BusBuilder, BusError, InvokeError, InvokeOptions, MessageBus, RemoteInvoker};

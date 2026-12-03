@@ -278,10 +278,7 @@ impl Drop for Running {
 async fn measured(state: Arc<State>, job: Job) -> Result<(), QueueError> {
     state.active.fetch_add(1, Ordering::AcqRel);
     let _guard = Active(Arc::clone(&state));
-    let result = AssertUnwindSafe(job)
-        .catch_unwind()
-        .await
-        .unwrap_or(Err(QueueError::Handler));
+    let result = handler_result(job).await;
     match &result {
         Ok(()) => {
             state.completed.fetch_add(1, Ordering::Relaxed);
@@ -294,6 +291,15 @@ async fn measured(state: Arc<State>, job: Job) -> Result<(), QueueError> {
         }
     }
     result
+}
+
+pub(crate) async fn handler_result(
+    job: impl Future<Output = Result<(), QueueError>>,
+) -> Result<(), QueueError> {
+    AssertUnwindSafe(job)
+        .catch_unwind()
+        .await
+        .unwrap_or(Err(QueueError::Handler))
 }
 
 #[cfg(test)]
