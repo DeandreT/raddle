@@ -150,6 +150,7 @@ async fn sqs_custody_heartbeat_fragmentation_and_redrive() {
         wait_seconds: 0,
         visibility_seconds: 2,
         mode: ListenMode::NativeAck,
+        reassemble_fragments: true,
         ..Default::default()
     };
     let mut receiver = fixture.receive(&queue, settings.clone());
@@ -270,6 +271,53 @@ async fn sqs_custody_heartbeat_fragmentation_and_redrive() {
     assert!(deliveries.iter().all(Delivery::completed));
     assert!(receiver.receive().await.unwrap().is_empty());
 
+    // Take real framed messages out of the fixture and alter one body while
+    // retaining the original producer's content hash on every fragment.
+    publisher.publish("custody", &large).await.unwrap();
+    let parts = fixture
+        .sqs
+        .receive_message()
+        .queue_url(queue.url())
+        .max_number_of_messages(10)
+        .wait_time_seconds(1)
+        .message_attribute_names("All")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        parts.messages().len(),
+        results[0].as_ref().unwrap().message_ids.len()
+    );
+    let corrupt_queue = fixture.queue("corrupt").await;
+    for (index, part) in parts.messages().iter().enumerate() {
+        let body = part.body().unwrap();
+        let body = if index == 0 {
+            format!("{body} ")
+        } else {
+            body.to_owned()
+        };
+        fixture
+            .sqs
+            .send_message()
+            .queue_url(corrupt_queue.url())
+            .message_body(body)
+            .set_message_attributes(part.message_attributes().cloned())
+            .send()
+            .await
+            .unwrap();
+    }
+    let mut corrupt = fixture.receive(
+        &corrupt_queue,
+        ReceiveSettings {
+            wait_seconds: 0,
+            reassemble_fragments: true,
+            ..Default::default()
+        },
+    );
+    let rejected = read(&mut corrupt, 1).await.remove(0);
+    assert!(matches!(rejected.envelope(), Err(Error::Mapping)));
+    assert!(!rejected.completed());
+
     let dead = fixture.queue("dead").await;
     let arn = fixture
         .queues
@@ -324,7 +372,10 @@ async fn sqs_custody_heartbeat_fragmentation_and_redrive() {
     let mut malformed = read(&mut receiver, 1).await.remove(0);
     assert!(matches!(malformed.envelope(), Err(Error::Mapping)));
     assert!(!malformed.completed());
-    receiver.forward(&mut malformed, &dead).await.unwrap();
+    receiver
+        .forward_to_quarantine(&mut malformed, &dead)
+        .await
+        .unwrap();
     assert_eq!(malformed.forwarded_to(), Some(&dead));
     assert!(malformed.completed());
     let mut quarantined = read(&mut dead_receiver, 1).await.remove(0);
@@ -342,6 +393,10 @@ impl EnvelopeMapper for RawWithAttributes {
         message
             .attributes
             .insert("kind".into(), Attribute::string("test"));
+        message.attributes.insert(
+            "raddle-fragment-id".into(),
+            Attribute::string("ordinary-user-attribute"),
+        );
         message.attributes.insert(
             "data".into(),
             Attribute::Binary {
@@ -502,11 +557,37 @@ async fn sns_fans_out_wrapped_and_raw_with_attributes_and_batching() {
     }
     let mut first = raw_messages.remove(0);
     let id = first.envelope().unwrap().id();
+    assert_eq!(
+        first.message().unwrap().attributes["raddle-fragment-id"].text(),
+        Some("ordinary-user-attribute")
+    );
     raw_receiver.retry_after(&mut first, 0).await.unwrap();
     let mut redelivered = read(&mut raw_receiver, 1).await.remove(0);
     assert_eq!(redelivered.envelope().unwrap().id(), id);
     assert_eq!(redelivered.receive_count(), Some(2));
-    raw_receiver.complete(&mut redelivered).await.unwrap();
+    let quarantine = fixture.queue("quarantine").await;
+    raw_receiver
+        .forward_to_quarantine(&mut redelivered, &quarantine)
+        .await
+        .unwrap();
+    let mut quarantine_receiver = fixture
+        .receive(
+            &quarantine,
+            ReceiveSettings {
+                wait_seconds: 0,
+                ..Default::default()
+            },
+        )
+        .mapper(Arc::new(RawWithAttributes {
+            json: RawJson::for_type::<Event>().unwrap(),
+        }));
+    let mut copy = read(&mut quarantine_receiver, 1).await.remove(0);
+    assert_eq!(
+        copy.message().unwrap().body,
+        redelivered.message().unwrap().body
+    );
+    assert_ne!(copy.envelope().unwrap().id(), id);
+    quarantine_receiver.complete(&mut copy).await.unwrap();
     assert!(
         raw_receiver
             .complete_batch(&mut raw_messages)
@@ -564,7 +645,6 @@ async fn fifo_preserves_group_order_and_deduplicates() {
     let mut settings = ReceiveSettings {
         mode: ListenMode::NativeAck,
         wait_seconds: 0,
-        batch_size: 1,
         ..Default::default()
     };
     assert!(matches!(
@@ -572,11 +652,40 @@ async fn fifo_preserves_group_order_and_deduplicates() {
         Err(Error::Configuration)
     ));
     settings.mode = ListenMode::Inline;
+    assert!(matches!(
+        Receiver::new(
+            fixture.sqs.clone(),
+            queue.clone(),
+            ReceiveSettings {
+                reassemble_fragments: true,
+                ..settings.clone()
+            }
+        ),
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        raddle_sqs::Publisher::new(
+            fixture.sqs.clone(),
+            BTreeMap::from([(
+                "bad".into(),
+                raddle_sqs::Route::new(queue.clone()).fragment_oversized()
+            )]),
+            Timing::default()
+        ),
+        Err(Error::Configuration)
+    ));
     let mut receiver = fixture.receive(&queue, settings);
-    for original in [&first, &second] {
+    let mut initial = read(&mut receiver, 1).await;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].envelope().unwrap().id(), first.id());
+    assert!(receiver.receive().await.unwrap().is_empty());
+    receiver.retry_after(&mut initial[0], 0).await.unwrap();
+    receiver.retry_after(&mut initial[0], 0).await.unwrap();
+    for (original, count) in [(&first, 2), (&second, 1)] {
         let mut delivery = read(&mut receiver, 1).await.remove(0);
         assert_eq!(delivery.envelope().unwrap().id(), original.id());
         assert_eq!(delivery.group(), Some("group-1"));
+        assert_eq!(delivery.receive_count(), Some(count));
         receiver.complete(&mut delivery).await.unwrap();
     }
     assert!(receiver.receive().await.unwrap().is_empty());
