@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use pulsar::consumer::ConsumerOptions;
+use pulsar::consumer::{ConsumerBuilder, ConsumerOptions};
 use pulsar::{Producer, Pulsar, SubType, TokioExecutor};
 use raddle::SubscriptionName;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
+use regex::Regex;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use url::{Host, Url};
@@ -43,11 +44,7 @@ impl Topic {
             .split('/');
         for _ in 0..3 {
             let part = parts.next().ok_or_else(invalid)?;
-            if matches!(part, "" | "." | "..")
-                || !part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-            {
+            if !valid_name_part(part) {
                 return Err(invalid());
             }
         }
@@ -61,6 +58,13 @@ impl Topic {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn valid_name_part(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// Creation position for a previously nonexistent durable subscription.
@@ -138,9 +142,53 @@ impl Connection {
         if !(1..=32).contains(&topics.len()) {
             return Err(Error::Invalid("expected 1 to 32 explicit topic paths"));
         }
+        let paths: BTreeSet<_> = topics.iter().map(Topic::as_str).collect();
+        let consumer = self.consumer(subscription, position)?.with_topics(paths);
+        open_receiver(consumer).await
+    }
+
+    /// Subscribes to persistent topics in one explicit `tenant/namespace`.
+    ///
+    /// `name_pattern` is a Rust regex matching the entire topic name within
+    /// that namespace, for example `orders-.*`. The client refreshes matching
+    /// topics while the receiver is polled. Each newly discovered topic gets a
+    /// durable exclusive subscription; an existing cursor is never reset.
+    pub async fn receiver_pattern(
+        &self,
+        namespace: &str,
+        name_pattern: &str,
+        subscription: &str,
+        position: InitialPosition,
+    ) -> Result<Receiver, Error> {
+        let (tenant, name) = namespace
+            .split_once('/')
+            .ok_or(Error::Invalid("expected tenant/namespace"))?;
+        if namespace.len() > 512 || !valid_name_part(tenant) || !valid_name_part(name) {
+            return Err(Error::Invalid("expected tenant/namespace"));
+        }
+        // The SDK lists both domains and matches the regex against native paths.
+        // Validate the standalone expression before placing it inside our scope.
+        let invalid = |_| Error::Invalid("invalid topic name pattern");
+        Regex::new(name_pattern).map_err(invalid)?;
+        let pattern = Regex::new(&format!(
+            r"\Apersistent://{}/(?:{name_pattern})\z",
+            regex::escape(namespace)
+        ))
+        .map_err(invalid)?;
+        let consumer = self
+            .consumer(subscription, position)?
+            .with_lookup_namespace(namespace)
+            .with_topic_regex(pattern);
+        open_receiver(consumer).await
+    }
+
+    fn consumer(
+        &self,
+        subscription: &str,
+        position: InitialPosition,
+    ) -> Result<ConsumerBuilder<TokioExecutor>, Error> {
         let subscription = SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription name"))?;
-        let paths: BTreeSet<_> = topics.iter().map(Topic::as_str).collect();
         let position = match position {
             InitialPosition::Latest => pulsar::consumer::InitialPosition::Latest,
             InitialPosition::Earliest => pulsar::consumer::InitialPosition::Earliest,
@@ -149,21 +197,22 @@ impl Connection {
             .durable(true)
             .with_initial_position(position)
             .with_receiver_queue_size(16);
-        let consumer = self
+        Ok(self
             .0
             .consumer()
-            .with_topics(paths)
             .with_subscription(subscription.as_str())
             .with_subscription_type(SubType::Exclusive)
             .with_batch_size(16)
-            .with_options(options)
-            .build::<Vec<u8>>();
-        timeout(OPERATION_TIMEOUT, consumer)
-            .await
-            .map_err(|_| Error::Broker)?
-            .map(Receiver)
-            .map_err(|_| Error::Broker)
+            .with_options(options))
     }
+}
+
+async fn open_receiver(builder: ConsumerBuilder<TokioExecutor>) -> Result<Receiver, Error> {
+    timeout(OPERATION_TIMEOUT, builder.build::<Vec<u8>>())
+        .await
+        .map_err(|_| Error::Broker)?
+        .map(Receiver)
+        .map_err(|_| Error::Broker)
 }
 
 fn allowed_endpoint(endpoint: &Url) -> bool {

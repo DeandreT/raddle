@@ -11,6 +11,7 @@ readme = "README.md"
 [dependencies]
 raddle.workspace = true
 pulsar = { version = "=6.9.1", default-features = false, features = ["tokio-rustls-runtime-ring"] }
+regex = "1"
 futures-util.workspace = true
 tokio = { workspace = true, features = ["time"] }
 thiserror.workspace = true
