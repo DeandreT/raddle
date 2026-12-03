@@ -121,7 +121,10 @@ async fn postgres_immutable_round_trip_and_bounded_cleanup() {
 #[tokio::test]
 #[ignore = "requires an isolated loopback JetStream server"]
 async fn nats_real_object_store_and_retained_sweep_cursor() {
-    use async_nats::jetstream::{self, object_store::Config, stream::StorageType};
+    use async_nats::jetstream::{
+        self, message::PublishMessage, object_store::Config, stream::StorageType,
+    };
+    use base64::{Engine, engine::general_purpose::URL_SAFE};
     use raddle_claim_check::Nats;
     use tokio::io::AsyncReadExt;
 
@@ -211,6 +214,28 @@ async fn nats_real_object_store_and_retained_sweep_cursor() {
     ));
     assert_eq!(reopened.load(&b, &other).await.unwrap().bytes, past.bytes);
     assert_eq!(reopened.load(&a, &live_token).await.unwrap().bytes, bytes);
+    // Keep the native chunks and the token intact but persist incorrect digest
+    // metadata, so only the SDK's final read-time digest check can fail.
+    let mut corrupt = entry;
+    corrupt.digest = Some(format!("SHA-256={}", URL_SAFE.encode([0_u8; 32])));
+    let subject = format!("$O.{bucket}.M.{}", URL_SAFE.encode(&corrupt.name));
+    context
+        .send_publish(
+            subject,
+            PublishMessage::build()
+                .header("Nats-Rollup", "sub")
+                .payload(serde_json::to_vec(&corrupt).unwrap().into()),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.load(&a, &live_token).await,
+        Err(Error::Corrupt)
+    ));
+    #[cfg(feature = "tcp")]
+    check_jetstream_rehydrate(&reopened, &a, live_token.clone()).await;
     reopened.delete(&a, &live_token).await.unwrap();
     reopened.delete(&a, &live_token).await.unwrap();
     assert!(matches!(
@@ -250,4 +275,82 @@ async fn nats_real_object_store_and_retained_sweep_cursor() {
         Err(Error::Expired)
     ));
     context.delete_object_store(&ttl_bucket).await.unwrap();
+}
+
+#[cfg(all(feature = "nats", feature = "tcp"))]
+async fn check_jetstream_rehydrate(
+    store: &raddle_claim_check::Nats,
+    tenant: &Tenant,
+    corrupt: raddle_claim_check::Token,
+) {
+    use std::sync::Arc;
+
+    use raddle::wire::{Envelope, WireMessage};
+    use raddle_claim_check::Token;
+    use raddle_claim_check::tcp::Rehydrate;
+    use raddle_tcp::{Consumer, Delivery, Peer};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize)]
+    struct Document(String);
+    impl WireMessage for Document {
+        const NAME: &'static str = "fixture.nats-document";
+        const VERSION: u32 = 1;
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct Pointer {
+        token: Token,
+    }
+    impl WireMessage for Pointer {
+        const NAME: &'static str = "raddle.claim-check.tcp";
+        const VERSION: u32 = 1;
+    }
+
+    struct Custody(Uuid);
+    impl Consumer for Custody {
+        async fn accept(&self, _: Peer, envelope: Envelope) -> Delivery {
+            assert_eq!(envelope.id(), self.0);
+            assert_eq!(envelope.decode::<Document>().unwrap().0, "healthy");
+            Delivery::Accepted
+        }
+    }
+
+    let original = Envelope::encode(&Document("healthy".into())).unwrap();
+    let body = original.to_vec().unwrap();
+    let healthy = store
+        .put(
+            tenant,
+            Put {
+                id: original.id(),
+                content_type: "application/vnd.raddle.envelope+json",
+                ..put(&body)
+            },
+        )
+        .await
+        .unwrap();
+    let consumer = Rehydrate::new(
+        Arc::new(store.clone()),
+        tenant.clone(),
+        Default::default(),
+        Custody(original.id()),
+    );
+    let peer = Peer {
+        address: "127.0.0.1:12345".parse().unwrap(),
+    };
+    let bad = Envelope::encode(&Pointer { token: corrupt }).unwrap();
+    assert!(matches!(
+        consumer.accept(peer, bad).await,
+        Delivery::Rejected
+    ));
+    let good = Envelope::with_identity(
+        original.id(),
+        original.created_at(),
+        &Pointer { token: healthy },
+    )
+    .unwrap();
+    assert!(matches!(
+        consumer.accept(peer, good).await,
+        Delivery::Accepted
+    ));
 }

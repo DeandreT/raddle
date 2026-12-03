@@ -329,7 +329,11 @@ impl Store for Nats {
                 .take((record.length + 1) as u64)
                 .read_to_end(&mut bytes)
                 .await
-                .map_err(|_| Error::Uncertain)?;
+                .map_err(|error| match error.kind() {
+                    // The Object Store reader verifies the JetStream digest before returning.
+                    std::io::ErrorKind::InvalidData => Error::Corrupt,
+                    _ => Error::Uncertain,
+                })?;
             record.payload(bytes)
         })
         .await
