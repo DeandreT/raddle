@@ -228,6 +228,10 @@ async fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--help"] || args == ["-h"] {
         println!("{USAGE}");
+        println!(
+            "\nStorage rebuild uses RADDLE_REBUILD_DATABASE_URL and requires the target DATABASE, SCHEMA, and --confirm-rebuild.\n\
+             It applies pending migrations, then clears that store's envelope data. Committed migrations remain if the clear fails."
+        );
         return std::process::ExitCode::SUCCESS;
     }
     let command = match parse(&args) {
