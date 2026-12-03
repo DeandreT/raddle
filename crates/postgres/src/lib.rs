@@ -13,6 +13,7 @@ pub mod operations;
 pub mod recurring;
 mod saga;
 pub mod saga_dispatch;
+mod scheduled;
 mod scope;
 mod store;
 mod worker;
@@ -29,6 +30,7 @@ pub use recurring::{
 };
 pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
+pub use scheduled::{ScheduledSagaTimeout, ScheduledSagaTimeoutPage, ScheduledSagaTimeoutQuery};
 pub use scope::Scope;
 pub use store::Store;
 pub use worker::{HandlerFailure, HandlerFuture, OutboxWorker, Worker};

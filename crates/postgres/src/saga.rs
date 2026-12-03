@@ -7,6 +7,8 @@ use sqlx::Row;
 
 use crate::{Delivery, DeliveryKind, Error, Scope};
 
+pub(crate) const SAGA_TIMEOUT_SOURCE: &str = "raddle.sagas";
+
 /// Versioned persisted state. Migrations are explicit application operations.
 pub trait SagaState: Serialize + DeserializeOwned + Send + Sync {
     /// Stable saga identity, independent of Rust type paths.
@@ -182,7 +184,7 @@ impl Scope<'_> {
         };
         let envelope = Envelope::encode(&timeout)?;
         self.stage(
-            "raddle.sagas",
+            SAGA_TIMEOUT_SOURCE,
             &saga.tenant,
             &envelope,
             &[Delivery::new(DeliveryKind::Local, subscription, due)],
