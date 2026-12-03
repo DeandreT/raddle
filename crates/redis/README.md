@@ -13,6 +13,28 @@ writes when a later command fails, so partial-state and corrected retries matter
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for durability, scheduling format, ownership, lease and interoperability limits.
 
+## Mapped documents
+
+Use `DocumentStore<D, Id>::from_connection` to map one Serde document type to
+Redis string keys. Supply an application-owned `MultiplexedConnection` already
+on the desired Redis database, an identity extractor for `D`, and a key function
+that takes the ID and an optional trusted tenant. `None` is unscoped. Choose a
+key layout that separates your document types and tenant scopes, and use the
+same database and layout on every client that shares the mapping. Keep document
+and saga keys distinct.
+
+`load` returns `None` for a missing key. `store` serializes the document as JSON
+and replaces the value at its key. `delete` extracts the document's ID;
+`delete_by_id` uses the supplied ID. Deleting a missing key succeeds. `with_expiry`
+sets a TTL that resets on each store; loading a document leaves its TTL alone.
+The default is no TTL.
+
+Each successful write is visible to other clients on the same Redis server
+and database without a `save` step. Documents are last-write-wins; saga saves
+check the loaded revision and instance. A Redis reply of uncertain outcome can
+follow an applied write. Document operations do not enlist Redis Streams
+settlement or the application's inbox/outbox.
+
 ## Typed saga persistence
 
 Use `SagaStore::<State, Id>::from_connection` to explicitly select Redis for
@@ -32,6 +54,6 @@ after a revision conflict or a Redis reply of uncertain outcome. Timing out or
 dropping the future does not cancel a write Redis has already received.
 
 The application configures Redis persistence and eviction and owns the JSON
-state schema. This API covers saga state only: it has no generic document,
-expiry, query, or transaction API. Saving or completing a saga does not
-acknowledge a Redis Streams delivery or commit an inbox, outbox or external effect.
+state schema. The saga API has no expiry, query, or transaction support.
+Saving or completing a saga does not acknowledge a Redis Streams delivery or
+commit an inbox, outbox or external effect.
