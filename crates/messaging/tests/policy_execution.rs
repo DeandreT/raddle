@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::Utc;
 use raddle::RuntimeBuilder;
@@ -587,6 +587,87 @@ async fn endpoint_rate_overrides_message_default_in_host_owned_dispatch() {
     );
     stop.shutdown();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn separate_policy_clients_resume_at_the_same_utc_window_boundary() {
+    // 2026-01-01T00:00:00Z is four seconds into a seven-second window
+    // measured from 0001-01-01, but exactly on a Unix-epoch boundary.
+    let midnight = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    let started = tokio::time::Instant::now();
+    let boundary = Duration::from_secs(3);
+    let mut clients = Vec::new();
+    for offset in [Duration::ZERO, Duration::from_secs(2)] {
+        tokio::time::advance(offset).await;
+        let mut quotas = ScopedQuotas::default();
+        quotas
+            .message(
+                Work::NAME.into(),
+                Quota::fixed_window_utc_with_clock(1, Duration::from_secs(7), move || {
+                    midnight + started.elapsed()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let mut builder = PolicyQueueBuilder::new(
+            "orders",
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(PolicySet::default()).with_quotas(Arc::new(quotas)),
+        )
+        .unwrap();
+        let handled = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |work, _| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().await.push(work.0);
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        let (queue, runner) = builder.build().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>("orders").unwrap();
+        let bus = bus.build();
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        runner.attach(&mut host, "orders").unwrap();
+        let stop = host.handle();
+        let task = tokio::spawn(host.run());
+
+        bus.send(&Work(1), origin()).await.unwrap();
+        wait(&queue, |s| {
+            s.len() == 1 && s[0].status == MemoryStatus::Completed
+        })
+        .await;
+        bus.send(&Work(2), origin()).await.unwrap();
+        let due = boundary - offset;
+        let states = wait(&queue, |s| s.len() == 2 && s[1].due == due).await;
+        assert_eq!(states[1].status, MemoryStatus::Ready);
+        assert_eq!(states[1].attempts.handling, 0);
+        assert_eq!(*handled.lock().await, [1]);
+        clients.push((queue, handled, states[1].envelope.id(), stop, task));
+    }
+
+    tokio::time::advance(boundary - started.elapsed() - Duration::from_millis(1)).await;
+    for (queue, handled, _, _, _) in &clients {
+        assert_eq!(queue.deliveries().unwrap()[1].attempts.handling, 0);
+        assert_eq!(*handled.lock().await, [1]);
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for (queue, handled, deferred, stop, task) in clients {
+        let states = wait(&queue, |s| s[1].status == MemoryStatus::Completed).await;
+        assert_eq!(states[1].envelope.id(), deferred);
+        assert_eq!(states[1].attempts.handling, 1);
+        assert_eq!(*handled.lock().await, [1, 2]);
+        stop.shutdown();
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]

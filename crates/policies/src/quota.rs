@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::time::Instant;
 
 use crate::PolicyErrorCode;
+
+// Gregorian 0001-01-01T00:00:00Z, the origin for Wolverine's UTC ticks.
+const UTC_ORIGIN_TO_UNIX: Duration = Duration::from_secs(62_135_596_800);
 
 /// In-process quota algorithms, not distributed admission promises.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,12 +50,18 @@ struct State {
     times: VecDeque<Duration>,
 }
 
+#[derive(Clone)]
+enum Clock {
+    Elapsed(Arc<Mutex<Option<Instant>>>),
+    Utc(Arc<dyn Fn() -> SystemTime + Send + Sync>),
+}
+
 /// One shared, bounded quota state. Clones share admission atomically.
 #[derive(Clone)]
 pub struct Quota {
     kind: QuotaKind,
     state: Arc<Mutex<State>>,
-    clock: Arc<Mutex<Option<Instant>>>,
+    clock: Clock,
 }
 
 /// Successful permit or a deterministic retry time (None for concurrency).
@@ -95,6 +104,31 @@ impl Drop for QuotaPermit {
 impl Quota {
     /// Validates bounds. Every queue and token count is limited to one million.
     pub fn new(kind: QuotaKind) -> Result<Self, PolicyErrorCode> {
+        Self::with_clock(kind, Clock::Elapsed(Arc::new(Mutex::new(None))))
+    }
+
+    /// Creates an in-process fixed window aligned to UTC from 0001-01-01.
+    /// Managed endpoint policies sample the system clock when admitting work.
+    pub fn fixed_window_utc(permits: u32, window: Duration) -> Result<Self, PolicyErrorCode> {
+        Self::fixed_window_utc_with_clock(permits, window, SystemTime::now)
+    }
+
+    /// Uses a supplied wall clock for UTC window admission. The clock is called
+    /// under the quota lock; it must return promptly and must not call the quota.
+    /// A backwards wall-clock step defers admission until the previous sample
+    /// is reached, so a past window cannot gain fresh capacity.
+    pub fn fixed_window_utc_with_clock(
+        permits: u32,
+        window: Duration,
+        clock: impl Fn() -> SystemTime + Send + Sync + 'static,
+    ) -> Result<Self, PolicyErrorCode> {
+        Self::with_clock(
+            QuotaKind::FixedWindow { permits, window },
+            Clock::Utc(Arc::new(clock)),
+        )
+    }
+
+    fn with_clock(kind: QuotaKind, clock: Clock) -> Result<Self, PolicyErrorCode> {
         let (capacity, duration) = match kind {
             QuotaKind::TokenBucket {
                 capacity,
@@ -115,7 +149,7 @@ impl Quota {
         }
         Ok(Self {
             kind,
-            clock: Arc::new(Mutex::new(None)),
+            clock,
             state: Arc::new(Mutex::new(State {
                 last: Duration::ZERO,
                 anchor: Duration::ZERO,
@@ -125,23 +159,53 @@ impl Quota {
             })),
         })
     }
-    /// Acquires using one quota-owned monotonic clock shared by all clones.
+    /// Acquires using one quota-owned clock shared by all clones.
     /// Sampling and admission are serialized together, so competing endpoints
     /// cannot present different clock origins or out-of-order observations.
     /// Returns the admission and its sampled time; subtract that time from a
     /// limited `retry_at` when translating into an endpoint's scheduling clock.
-    /// Zero is established on first use. Do not mix this method with explicit-
-    /// clock `acquire` calls on the same quota state.
+    /// Elapsed quotas establish zero on first use. UTC quotas report time
+    /// since 0001-01-01T00:00:00Z. Do not mix with explicit elapsed acquisitions.
     pub fn acquire_current(&self) -> Result<(QuotaAdmission, Duration), PolicyErrorCode> {
-        let mut clock = self.clock.lock().map_err(|_| PolicyErrorCode)?;
-        let now = clock.get_or_insert_with(Instant::now).elapsed();
-        let admission = self.acquire(now)?;
-        drop(clock);
-        Ok((admission, now))
+        match &self.clock {
+            Clock::Elapsed(clock) => {
+                let mut clock = clock.lock().map_err(|_| PolicyErrorCode)?;
+                let now = clock.get_or_insert_with(Instant::now).elapsed();
+                Ok((self.acquire(now)?, now))
+            }
+            Clock::Utc(clock) => {
+                let mut state = self.state.lock().map_err(|_| PolicyErrorCode)?;
+                let origin = UNIX_EPOCH
+                    .checked_sub(UTC_ORIGIN_TO_UNIX)
+                    .ok_or(PolicyErrorCode)?;
+                let now = clock()
+                    .duration_since(origin)
+                    .map_err(|_| PolicyErrorCode)?;
+                if now < state.last {
+                    return Ok((
+                        QuotaAdmission::Limited {
+                            retry_at: Some(state.last),
+                        },
+                        now,
+                    ));
+                }
+                state.last = now;
+                Ok((self.acquire_at(&mut state, now)?, now))
+            }
+        }
     }
-    /// Rejects backwards clocks. No waiting queue is allocated on rejection.
+    /// Acquires at an explicit elapsed time. Rejects UTC quotas and backwards
+    /// clocks. No waiting queue is allocated on rejection.
     pub fn acquire(&self, now: Duration) -> Result<QuotaAdmission, PolicyErrorCode> {
         let mut state = self.state_at(now)?;
+        self.acquire_at(&mut state, now)
+    }
+
+    fn acquire_at(
+        &self,
+        state: &mut State,
+        now: Duration,
+    ) -> Result<QuotaAdmission, PolicyErrorCode> {
         let retry_at = match self.kind {
             QuotaKind::Concurrency { permits } => {
                 if state.used == u64::from(permits) {
@@ -174,7 +238,7 @@ impl Quota {
                 Some(state.anchor.checked_add(period).ok_or(PolicyErrorCode)?)
             }
             QuotaKind::FixedWindow { permits, window } => {
-                let result = fixed_window(&mut state, now, window, permits, NonZeroU32::MIN)?;
+                let result = fixed_window(state, now, window, permits, NonZeroU32::MIN)?;
                 if result.allowed {
                     return Ok(QuotaAdmission::Granted(QuotaPermit { release: None }));
                 }
@@ -210,7 +274,7 @@ impl Quota {
     /// Windows align to zero on the caller's elapsed clock, just as in
     /// [`Self::acquire`]. Use the same clock for all clones and do not mix with
     /// [`Self::acquire_current`]. Denial records the full quantity without
-    /// waiting or scheduling. Other quota algorithms and backwards time fail.
+    /// waiting or scheduling. UTC quotas, other algorithms and backwards time fail.
     pub fn acquire_quantity(
         &self,
         now: Duration,
@@ -223,7 +287,14 @@ impl Quota {
         fixed_window(&mut state, now, window, permits, quantity)
     }
 
+    pub(crate) fn uses_utc_clock(&self) -> bool {
+        matches!(self.clock, Clock::Utc(_))
+    }
+
     fn state_at(&self, now: Duration) -> Result<MutexGuard<'_, State>, PolicyErrorCode> {
+        if self.uses_utc_clock() {
+            return Err(PolicyErrorCode);
+        }
         let mut state = self.state.lock().map_err(|_| PolicyErrorCode)?;
         if now < state.last {
             return Err(PolicyErrorCode);

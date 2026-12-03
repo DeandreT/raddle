@@ -3,7 +3,8 @@
 
 use std::io;
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use raddle::wire::{Envelope, WireMessage};
 use raddle_policies::{
@@ -263,6 +264,37 @@ fn fixed_window_acquires_whole_quantities_counts_denials_and_reopens_at_boundary
             retry_at: Some(window * 2),
         }
     );
+}
+
+#[test]
+fn utc_window_does_not_reopen_an_old_bucket_after_wall_clock_regression() {
+    let window = Duration::from_secs(60);
+    let start = UNIX_EPOCH + window;
+    let time = Arc::new(Mutex::new(start));
+    let sample = Arc::clone(&time);
+    let quota =
+        Quota::fixed_window_utc_with_clock(1, window, move || *sample.lock().unwrap()).unwrap();
+    let (admission, now) = quota.acquire_current().unwrap();
+    assert!(granted(admission));
+    assert!(quota.acquire(Duration::ZERO).is_err());
+    assert!(
+        quota
+            .acquire_quantity(Duration::ZERO, NonZeroU32::MIN)
+            .is_err()
+    );
+
+    *time.lock().unwrap() = start - Duration::from_secs(1);
+    assert!(matches!(
+        quota.acquire_current().unwrap().0,
+        QuotaAdmission::Limited { retry_at: Some(due) } if due == now
+    ));
+    *time.lock().unwrap() = start;
+    assert!(matches!(
+        quota.acquire_current().unwrap().0,
+        QuotaAdmission::Limited { retry_at: Some(due) } if due == now + window
+    ));
+    *time.lock().unwrap() = start + window;
+    assert!(granted(quota.acquire_current().unwrap().0));
 }
 
 #[test]

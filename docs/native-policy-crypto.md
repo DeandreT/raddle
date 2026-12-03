@@ -76,8 +76,13 @@ windows and RAII concurrency permits. Clones share atomic in-process admission.
 allocates per attacker-supplied header or endpoint. `with_quotas` checks before
 every actual execution, including inline retries and after cooldown, retains
 limited work and pauses/reschedules until the next known
-eligibility time. These are not a distributed store, timezone calendar policies,
-or a SQL Server provider.
+eligibility time. `Quota::fixed_window_utc` opts an endpoint or contract into
+wall-clock windows aligned from 0001-01-01 UTC. The quota still owns its own
+counter, shared only through clones. Managed endpoints turn the remaining wall
+time into a local pause and reschedule delay. The default fixed window and
+explicit elapsed-time APIs keep their existing clock. These quotas do not
+provide a distributed store, time-of-day schedule overrides, or a SQL Server
+provider.
 
 For a fixed window, `Quota::acquire_quantity` adds a positive quantity to the
 same in-process counter used by single-permit acquisitions and returns the new
