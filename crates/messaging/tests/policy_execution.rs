@@ -671,6 +671,112 @@ async fn separate_policy_clients_resume_at_the_same_utc_window_boundary() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn separately_configured_buses_share_one_quota_but_not_another_rule() {
+    let window = Duration::from_secs(10);
+    let shared = Quota::new(QuotaKind::FixedWindow { permits: 2, window }).unwrap();
+    let mut clients = Vec::new();
+    for name in ["first", "second"] {
+        let mut quotas = ScopedQuotas::default();
+        quotas.message(Work::NAME.into(), shared.clone()).unwrap();
+        quotas
+            .message(
+                Unmetered::NAME.into(),
+                Quota::new(QuotaKind::FixedWindow { permits: 1, window }).unwrap(),
+            )
+            .unwrap();
+        let mut builder = PolicyQueueBuilder::new(
+            name,
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(PolicySet::default()).with_quotas(Arc::new(quotas)),
+        )
+        .unwrap();
+        let handled = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |work, _| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().await.push(work.0);
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Unmetered, TypedFailure, _, _>(
+                move |_, _| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().await.push(0);
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        let (queue, runner) = builder.build().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>(name).unwrap();
+        bus.route::<Unmetered>(name).unwrap();
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        runner.attach(&mut host, name).unwrap();
+        let stop = host.handle();
+        clients.push((bus.build(), queue, handled, stop, tokio::spawn(host.run())));
+    }
+    let [
+        (first, first_queue, first_seen, ..),
+        (second, second_queue, second_seen, ..),
+    ] = clients.as_slice()
+    else {
+        unreachable!()
+    };
+
+    first.send(&Work(1), origin()).await.unwrap();
+    wait(first_queue, |s| {
+        s.len() == 1 && s[0].status == MemoryStatus::Completed
+    })
+    .await;
+    second.send(&Work(2), origin()).await.unwrap();
+    wait(second_queue, |s| {
+        s.len() == 1 && s[0].status == MemoryStatus::Completed
+    })
+    .await;
+    second.send(&Work(3), origin()).await.unwrap();
+    let states = wait(second_queue, |s| s.len() == 2 && s[1].due == window).await;
+    let deferred = states[1].envelope.id();
+    assert_eq!(states[1].status, MemoryStatus::Ready);
+    assert_eq!(states[1].attempts.handling, 0);
+    assert_eq!(*first_seen.lock().await, [1]);
+    assert_eq!(*second_seen.lock().await, [2]);
+
+    // The denying endpoint is paused, but a different rule key on the first
+    // endpoint still has its full allowance before the shared window resets.
+    first.send(&Unmetered, origin()).await.unwrap();
+    wait(first_queue, |s| {
+        s.len() == 2 && s[1].status == MemoryStatus::Completed
+    })
+    .await;
+    assert_eq!(*first_seen.lock().await, [1, 0]);
+
+    tokio::time::advance(window - Duration::from_millis(1)).await;
+    assert_eq!(second_queue.deliveries().unwrap()[1].attempts.handling, 0);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let states = wait(second_queue, |s| s[1].status == MemoryStatus::Completed).await;
+    assert_eq!(states[1].envelope.id(), deferred);
+    assert_eq!(states[1].attempts.handling, 1);
+    assert_eq!(*second_seen.lock().await, [2, 3]);
+    for (_, _, _, stop, task) in clients {
+        stop.shutdown();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn shared_quota_uses_one_clock_across_queues_started_at_different_times() {
     let quota = raddle_policies::Quota::new(raddle_policies::QuotaKind::FixedWindow {
         permits: 1,
