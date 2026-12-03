@@ -12,3 +12,19 @@ shutdown. Service code must yield and must not detach its own work.
 
 See [application hosting](https://github.com/DeandreT/raddle/blob/main/docs/hosting.md) and the
 [PostgreSQL example](examples/postgres_host.rs). MIT licensed.
+
+### PostgreSQL outgoing recovery
+
+`postgres_outbox` is the continuous polling helper. When an application needs
+bounded, reportable recovery instead, register one `Host::service` per store
+and have each service call its own `OutboxWorker::run_recovery_pass` on the
+application's schedule. Give each worker a pool for its store and a sender
+that reports acceptance for the requested destination. Acknowledgement settles
+the claim in the store that made it.
+
+The pass only recovers ordinary remote deliveries. A skipped store has not
+been scanned; a row locked inside a scanned store may still count as remaining.
+A full batch does not by itself mean a later pass has work. An admitted batch
+settles before the pass returns, even if the batch-start deadline has elapsed.
+Do not run the continuous worker and reportable recovery together against the
+same store.
