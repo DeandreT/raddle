@@ -158,9 +158,10 @@ slice does not add a broker registry, timestamp bounds, or multi-partition
 plans. It neither follows the tail nor implements hot-tail broadcast.
 
 Replay stops on a read, validation or admission failure or when its deadline
-expires. Under `read_committed`, an EOF below the captured high watermark is
-not evidence that the snapshot is complete. If progress to the end cannot be
-established, the request reaches its deadline instead of reporting success.
+expires. An EOF can come from a lagging fetch replica or reflect a lower last
+stable offset. Replay completes at EOF only if the consumer position confirms
+the captured end. If progress cannot be established, the request reaches its
+deadline instead of reporting success.
 Earlier admissions may already have effects. A new request can revisit the
 same messages; use the listener's normal deduplication or idempotence rules.
 

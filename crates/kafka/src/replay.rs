@@ -237,9 +237,9 @@ async fn run(
             None => continue,
             Some(Ok(message)) => message,
             Some(Err(KafkaError::PartitionEOF(at))) if at == partition => {
-                // With read_committed, EOF can be the last stable offset,
-                // below the captured high watermark. Require positive progress.
-                if read_uncommitted || reached_end(&consumer, topic, partition, report.end)? {
+                // EOF only names a partition. The fetch replica's high
+                // watermark or last stable offset can be below our snapshot.
+                if reached_end(&consumer, topic, partition, report.end)? {
                     break;
                 }
                 continue;
