@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use pulsar::consumer::ConsumerOptions;
@@ -118,8 +119,28 @@ impl Connection {
         subscription: &str,
         position: InitialPosition,
     ) -> Result<Receiver, Error> {
+        self.receiver_topics(std::slice::from_ref(topic), subscription, position)
+            .await
+    }
+
+    /// Opens one named, exclusive listener over an explicit list of persistent
+    /// topics. Supply the full membership list; duplicate paths are folded.
+    ///
+    /// The list must contain 1–32 entries. Each topic has its own durable
+    /// cursor under the same subscription name. `position` applies only where
+    /// that subscription does not already exist. No pattern lookup is used.
+    pub async fn receiver_topics(
+        &self,
+        topics: &[Topic],
+        subscription: &str,
+        position: InitialPosition,
+    ) -> Result<Receiver, Error> {
+        if !(1..=32).contains(&topics.len()) {
+            return Err(Error::Invalid("expected 1 to 32 explicit topic paths"));
+        }
         let subscription = SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription name"))?;
+        let paths: BTreeSet<_> = topics.iter().map(Topic::as_str).collect();
         let position = match position {
             InitialPosition::Latest => pulsar::consumer::InitialPosition::Latest,
             InitialPosition::Earliest => pulsar::consumer::InitialPosition::Earliest,
@@ -131,7 +152,7 @@ impl Connection {
         let consumer = self
             .0
             .consumer()
-            .with_topic(topic.as_str())
+            .with_topics(paths)
             .with_subscription(subscription.as_str())
             .with_subscription_type(SubType::Exclusive)
             .with_batch_size(16)
