@@ -70,3 +70,18 @@ regardless of producer headers. The same `durable::Worker` can also poll the
 durable inbox of an external-table listener. Authorize each binding before
 operating on it; handler transactions do not make external network effects
 atomic.
+
+## Exact native dead-letter replay
+
+After authorizing the selected tenant and recipient, use
+`NativeQueue::dead_letter(id)` to read its current terminal episode. Pass that
+selection, the authorized tenant, actor, and reason to `Store::replay_dead_letter`.
+Reopening the original inbox row and writing its audit share one InnoDB
+transaction. The UUID, exact envelope bytes, and recipient stay fixed. A
+stale or consumed selection reopens nothing. A database error or timeout
+does not establish the commit outcome.
+
+The next ordinary native worker poll can handle the reopened row. Replay does
+not resend through the queue, edit the body, or settle the handler in the
+operator transaction. This is the exact-selection counterpart to
+[Wolverine V6.62.0 relational replay](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/Durability/MoveReplayableErrorMessagesToIncomingOperation.cs#L20-L55).

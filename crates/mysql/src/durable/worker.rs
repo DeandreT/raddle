@@ -247,10 +247,12 @@ impl Worker {
             .bind(key),
             WorkKey::Native(destination) => sqlx::query(
                 "UPDATE raddle_mysql_native_queue_items SET
-                     work_state=?, failed_at=CASE WHEN ? THEN UTC_TIMESTAMP(6) END, failure_code=?
+                     work_state=?, failure_episode=failure_episode+?,
+                     failed_at=CASE WHEN ? THEN UTC_TIMESTAMP(6) END, failure_code=?
                  WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='ready'",
             )
             .bind(state)
+            .bind(u8::from(failure.is_some()))
             .bind(failure.is_some())
             .bind(failure.map(str::as_bytes))
             .bind(self.tenant.as_bytes())
