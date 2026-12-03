@@ -17,6 +17,7 @@ use super::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a fresh isolated Oracle OCI fixture"]
 async fn selected_terminal_record_requeues_unchanged_for_the_normal_worker() {
+    println!("oracle_replay_phase=setup");
     let (user, password, descriptor, pdb) = session_args();
     let observer = scoped_observer(&user, &password, &descriptor, &pdb, Duration::from_secs(5));
     println!(
@@ -24,7 +25,8 @@ async fn selected_terminal_record_requeues_unchanged_for_the_normal_worker() {
         observer.server_version().map_err(Error::from).unwrap().0,
         Version::client().map_err(Error::from).unwrap()
     );
-    let store = Store::new(user, password, descriptor, 1).unwrap();
+    drop(observer);
+    let store = Store::new(user.as_str(), password.as_str(), descriptor.as_str(), 1).unwrap();
     store.initialize().await.unwrap();
     store.initialize_dead_letters().await.unwrap();
     store.initialize_dead_letter_replay().await.unwrap();
@@ -34,7 +36,9 @@ async fn selected_terminal_record_requeues_unchanged_for_the_normal_worker() {
     let created = Envelope::encode(&Message(String::new()))
         .unwrap()
         .created_at();
-    let original = Envelope::with_identity(id, created, &Message("Ω".repeat(4_000)))
+    // This case proves replay identity and bytes; the accepted custody tests
+    // already cover larger BLOB transfers.
+    let original = Envelope::with_identity(id, created, &Message("original Ω order".into()))
         .unwrap()
         .with_header("destination".into(), "untrusted-alias".into())
         .unwrap()
@@ -50,10 +54,18 @@ async fn selected_terminal_record_requeues_unchanged_for_the_normal_worker() {
     let target = key("shop", "orders", id);
     let sibling = key("shop", "review", id);
     for (binding, envelope) in [(&target, original), (&sibling, other)] {
+        let alias = binding.destination().as_str();
+        println!("oracle_replay_admit_begin binding={alias}");
         assert_eq!(
-            store.admit(binding.clone(), envelope).await.unwrap(),
+            store
+                .admit(binding.clone(), envelope)
+                .await
+                .unwrap_or_else(|error| panic!(
+                    "admission did not confirm for binding {alias}: {error:?}"
+                )),
             Admission::Accepted
         );
+        println!("oracle_replay_admit_committed binding={alias}");
         let mut worker = InboxWorker::new(
             store.clone(),
             binding.tenant(),
@@ -61,13 +73,17 @@ async fn selected_terminal_record_requeues_unchanged_for_the_normal_worker() {
             |_: &Envelope, _: &mut Scope<'_>| -> Result<(), Error> { Err(Error::Rejected) },
         )
         .unwrap();
+        println!("oracle_replay_terminal_begin binding={alias}");
         assert_eq!(
             worker
                 .run_once_with_policy(FailurePolicy::DeadLetterRejected)
                 .await
-                .unwrap(),
+                .unwrap_or_else(|error| panic!(
+                    "terminal move did not confirm for binding {alias}: {error:?}"
+                )),
             PollOutcome::DeadLettered(binding.clone())
         );
+        println!("oracle_replay_terminal_committed binding={alias}");
         assert_eq!(store.incoming_state(binding.clone()).await.unwrap(), None);
     }
     let selected = store
@@ -83,9 +99,14 @@ async fn selected_terminal_record_requeues_unchanged_for_the_normal_worker() {
     assert_eq!(unaffected.key, sibling);
     assert_eq!(unaffected.envelope.to_vec().unwrap(), other_bytes);
     println!("oracle_replay_same_id_terminal_records_verified");
+    println!("oracle_replay_setup_complete");
 
+    println!("oracle_replay_phase=behavior");
+    let observer = scoped_observer(&user, &password, &descriptor, &pdb, Duration::from_secs(5));
     let before = database_utc(&observer);
+    println!("oracle_replay_move_begin binding=orders");
     assert!(store.replay_dead_letter(&selected).await.unwrap());
+    println!("oracle_replay_move_committed binding=orders");
     let after = database_utc(&observer);
     assert!(!store.replay_dead_letter(&selected).await.unwrap());
     assert!(store.dead_letter(target.clone()).await.unwrap().is_none());
@@ -132,6 +153,7 @@ async fn selected_terminal_record_requeues_unchanged_for_the_normal_worker() {
         |envelope: &Envelope, _: &mut Scope<'_>| Ok(envelope.to_vec()?),
     )
     .unwrap();
+    println!("oracle_replay_worker_begin binding=orders");
     assert_eq!(
         worker.run_once().await.unwrap(),
         Some((target.clone(), original_bytes))
