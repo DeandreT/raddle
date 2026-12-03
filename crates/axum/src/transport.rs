@@ -23,7 +23,10 @@ use crate::{ApiError, Authenticator, ErrorCode, Permission, Principal};
 mod client;
 mod invoke;
 #[cfg(feature = "transport-client")]
-pub use client::{BatchEndpoint, BatchMember, BatchReport, TransportClient, TransportClientError};
+pub use client::{
+    BatchEndpoint, BatchMember, BatchReport, BufferedBatchSettings, BufferedTransport,
+    BufferedTransportRunner, TransportClient, TransportClientError,
+};
 #[cfg(feature = "transport-client")]
 pub use invoke::client::{InvokeClient, InvokeEndpoint, InvokeError};
 pub use invoke::{INVOKE_CONTENT_TYPE, INVOKE_PATH, InvokeIngress};
@@ -362,17 +365,22 @@ fn frame_envelopes<'a>(
 ) -> Result<Vec<u8>, ApiError> {
     let mut result = Vec::new();
     for envelope in envelopes {
-        envelope
-            .validate(EnvelopeLimits::default())
-            .map_err(|_| ApiError::invalid())?;
-        let bytes = envelope.to_vec().map_err(|_| ApiError::invalid())?;
-        if result.len() + 4 + bytes.len() > MAX_BATCH_BYTES {
-            return Err(ApiError::invalid());
-        }
-        result.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        result.extend_from_slice(&bytes);
+        append_frame(&mut result, envelope)?;
     }
     Ok(result)
+}
+
+fn append_frame(result: &mut Vec<u8>, envelope: &Envelope) -> Result<(), ApiError> {
+    envelope
+        .validate(EnvelopeLimits::default())
+        .map_err(|_| ApiError::invalid())?;
+    let bytes = envelope.to_vec().map_err(|_| ApiError::invalid())?;
+    if result.len() + 4 + bytes.len() > MAX_BATCH_BYTES {
+        return Err(ApiError::invalid());
+    }
+    result.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    result.extend_from_slice(&bytes);
+    Ok(())
 }
 
 fn frames(mut bytes: &[u8]) -> Result<Vec<&[u8]>, ApiError> {
