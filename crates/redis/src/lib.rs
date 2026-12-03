@@ -1,10 +1,11 @@
-//! Redis Streams broker custody, explicit pending ownership and bounded polling.
+//! Redis Streams broker custody and explicitly mapped Redis saga state.
 
 mod clients;
 mod config;
 mod connection;
 mod delivery;
 mod receiver;
+mod saga;
 mod schedule;
 
 pub use clients::Clients;
@@ -13,4 +14,5 @@ pub use connection::{Broker, Capabilities, Receipt};
 pub use delivery::HeldMessage;
 pub use receiver::{GroupStart, Pending, Receiver};
 pub use redis::aio::MultiplexedConnection;
+pub use saga::{Saga, SagaError, SagaStore};
 pub use schedule::SchedulePass;
