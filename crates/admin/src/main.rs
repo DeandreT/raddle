@@ -3,12 +3,12 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use raddle_postgres::Store;
+use raddle_postgres::{LogicalDeduplicationMode, Store};
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use url::Url;
 
-const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay | storage rebuild DATABASE SCHEMA --confirm-rebuild";
+const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay | storage rebuild DATABASE SCHEMA [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -24,6 +24,7 @@ enum Command {
     Rebuild {
         database: String,
         schema: String,
+        logical_mode: Option<LogicalDeduplicationMode>,
     },
 }
 
@@ -54,16 +55,27 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
                 reason: reason.clone(),
             })
         }
-        [storage, action, database, schema, confirm]
+        [storage, action, database, schema, options @ .., confirm]
             if storage == "storage"
                 && action == "rebuild"
                 && confirm == "--confirm-rebuild"
                 && bounded(database, 63)
                 && bounded(schema, 63) =>
         {
+            let logical_mode = match options {
+                [] => Some(LogicalDeduplicationMode::CompareByHash),
+                [flag, mode] if flag == "--logical-deduplication-mode" => match mode.as_str() {
+                    "hash" => Some(LogicalDeduplicationMode::CompareByHash),
+                    "string" => Some(LogicalDeduplicationMode::CompareByString),
+                    "disabled" => None,
+                    _ => return Err(USAGE),
+                },
+                _ => return Err(USAGE),
+            };
             Ok(Command::Rebuild {
                 database: database.clone(),
                 schema: schema.clone(),
+                logical_mode,
             })
         }
         _ => Err(USAGE),
@@ -96,7 +108,11 @@ fn rebuild_options(url: &str, database: &str) -> Result<PgConnectOptions, &'stat
     Ok(options.disable_statement_logging())
 }
 
-async fn rebuild(database: String, schema: String) -> Result<serde_json::Value, &'static str> {
+async fn rebuild(
+    database: String,
+    schema: String,
+    logical_mode: Option<LogicalDeduplicationMode>,
+) -> Result<serde_json::Value, &'static str> {
     let url = std::env::var("RADDLE_REBUILD_DATABASE_URL")
         .map_err(|_| "RADDLE_REBUILD_DATABASE_URL is required")?;
     let options = rebuild_options(&url, &database)?;
@@ -137,7 +153,7 @@ async fn rebuild(database: String, schema: String) -> Result<serde_json::Value, 
             .await
             .map_err(|_| "rebuild migration failed; envelope clear was not attempted")?;
         store
-            .clear_envelope_storage(&database)
+            .clear_envelope_storage_with_logical_mode(&database, logical_mode)
             .await
             .map_err(|_| "rebuild envelope clear failed after migration")?;
         Ok(serde_json::json!({"rebuilt":true,"database":database,"schema":schema}))
@@ -148,8 +164,13 @@ async fn rebuild(database: String, schema: String) -> Result<serde_json::Value, 
 }
 
 async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
-    if let Command::Rebuild { database, schema } = command {
-        return rebuild(database, schema).await;
+    if let Command::Rebuild {
+        database,
+        schema,
+        logical_mode,
+    } = command
+    {
+        return rebuild(database, schema, logical_mode).await;
     }
     let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
     let mut options = PgConnectOptions::from_str(&url)
@@ -230,7 +251,8 @@ async fn main() -> std::process::ExitCode {
         println!("{USAGE}");
         println!(
             "\nStorage rebuild uses RADDLE_REBUILD_DATABASE_URL and requires the target DATABASE, SCHEMA, and --confirm-rebuild.\n\
-             It applies pending migrations, then clears that store's envelope data. Committed migrations remain if the clear fails."
+             It applies pending migrations, then clears that store's envelope data. Committed migrations remain if the clear fails.\n\
+             Use --logical-deduplication-mode string for string comparison, or disabled to retain dormant claims. The default is hash."
         );
         return std::process::ExitCode::SUCCESS;
     }

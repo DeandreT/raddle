@@ -253,6 +253,15 @@ async fn rebuild_migrates_legacy_storage_then_clears_it_and_workers_resume(pool:
         all_versions
     );
     assert!(store.inspect("tenant", old_id).await.unwrap().is_none());
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('raddle_logical_deduplication_hashed') IS NULL
+               AND to_regclass('raddle_logical_deduplication') IS NULL"
+        )
+        .fetch_one(&selected)
+        .await
+        .unwrap()
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>("SELECT value FROM public.app_sentinel")
             .fetch_one(&pool)

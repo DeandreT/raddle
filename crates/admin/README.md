@@ -10,7 +10,7 @@ raddle-admin check
 raddle-admin stats <trusted-tenant>
 raddle-admin inspect <trusted-tenant> <job-uuid>
 raddle-admin replay <trusted-tenant> <job-uuid> <actor> '<reason>' --confirm-replay
-raddle-admin storage rebuild <database> <schema> --confirm-rebuild
+raddle-admin storage rebuild <database> <schema> [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild
 ```
 
 `check`, `stats`, `inspect`, and `replay` use `DATABASE_URL`. The first three
@@ -34,3 +34,11 @@ other stores, or purge external transport queues. Application tables are outside
 the operation. The migrations and clear commit separately: if the clear fails,
 successfully applied migrations remain. If the connection is lost at commit,
 inspect the store before rerunning.
+
+Rebuild also clears logical handler claims for the selected comparison mode
+when its table exists. The default is `hash`, matching `Store::new`. Pass
+`--logical-deduplication-mode string` for string comparison or
+`--logical-deduplication-mode disabled` to retain dormant claims when the
+application is not using logical deduplication. Put the option before
+`--confirm-rebuild`. Rebuild does not provision claim tables or clear the
+other mode's claims.
