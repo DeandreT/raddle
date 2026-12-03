@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -112,11 +113,19 @@ impl HeldMessage {
 
     /// Validates the wire envelope without losing the lock on malformed input.
     pub fn decode(&self) -> Result<Envelope, WireError> {
-        let bytes = self
-            .message
+        Envelope::from_slice(self.data_body()?, EnvelopeLimits::default())
+    }
+
+    /// The original bytes for a single AMQP data section, even when not a Raddle envelope.
+    pub fn data_body(&self) -> Result<&[u8], WireError> {
+        self.message
             .body()
-            .map_err(|_| WireError::Invalid("unsupported AMQP body"))?;
-        Envelope::from_slice(bytes, EnvelopeLimits::default())
+            .map_err(|_| WireError::Invalid("unsupported AMQP body"))
+    }
+
+    /// Application-supplied native message identity, when present. Treat it as untrusted.
+    pub fn native_message_id(&self) -> Option<Cow<'_, str>> {
+        self.message.message_id()
     }
 
     /// The native broker delivery attempt, beginning at one when present.
@@ -156,7 +165,7 @@ impl Receiver {
     pub(crate) fn use_single_attempts(&mut self, timeout: Duration) -> Result<(), Error> {
         let Link::Ordinary(receiver) = &mut self.link else {
             return Err(Error::Invalid(
-                "native acknowledgments cannot own a session",
+                "operation requires an ordinary receiving link",
             ));
         };
         receiver.set_retry_options(ServiceBusRetryOptions {

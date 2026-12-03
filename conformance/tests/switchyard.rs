@@ -1,6 +1,8 @@
 //! Actual loopback AMQP compatibility with an immutable Switchyard revision.
 
 mod common;
+#[path = "support/dead_letter_recovery.rs"]
+mod dead_letter_recovery;
 #[path = "support/native_ack.rs"]
 mod native_ack;
 

@@ -87,6 +87,23 @@ driver. Treat the resulting work as at-least-once and keep handlers
 cancellation-safe and duplicate-safe. Keep driving successive batches until stop,
 or close the receiver explicitly.
 
+## Recovering native dead letters
+
+Open `Connection::dead_letter_recovery` on a queue or subscription dead-letter
+subqueue. `recover_one` passes one held delivery to an application-owned durable
+sink and completes it at Service Bus only after the sink confirms its commit.
+The callback can inspect broker diagnostics and the original single-section AMQP
+data body even when envelope decoding fails. Use the configured source and
+validated message identity for deduplication; native properties are untrusted.
+
+If the sink fails or times out, the driver leaves the original unsettled.
+If the sink commits but broker completion cannot be confirmed, retry the
+handoff on redelivery using the same sink identity. The driver sends one
+completion attempt and does not renew the recovery lease. Keep each commit
+within the live lease and make the sink safe to call again after cancellation.
+
+## Settlement and receive bounds
+
 Settlement uses Service Bus management request/reply with the delivery's lock
 token and associated receiver link (and session ID when applicable). Success
 requires the broker's successful response, not merely enqueueing a link
