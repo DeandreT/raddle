@@ -14,6 +14,7 @@ use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
 mod routed;
+pub use routed::ReceivingEndpoint;
 mod streaming;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
 

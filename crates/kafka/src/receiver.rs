@@ -7,7 +7,7 @@ use rdkafka::client::ClientContext;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance};
 use rdkafka::error::KafkaError;
-use rdkafka::message::{Headers, Message, OwnedMessage};
+use rdkafka::message::{Message, OwnedMessage};
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -260,25 +260,7 @@ impl Receiver {
 
     fn observe(&mut self, message: OwnedMessage) -> Result<Received, Error> {
         self.synchronize()?;
-        let mut bytes = message
-            .payload()
-            .map_or(0, <[u8]>::len)
-            .checked_add(message.key().map_or(0, <[u8]>::len));
-        let mut validity = Ok(());
-        if let Some(headers) = message.headers() {
-            if headers.count() > self.limits.max_headers {
-                validity = Err(Error::Rejected);
-            } else {
-                for header in headers.iter() {
-                    bytes = bytes
-                        .and_then(|bytes| bytes.checked_add(header.key.len()))
-                        .and_then(|bytes| bytes.checked_add(header.value.map_or(0, <[u8]>::len)));
-                }
-            }
-        }
-        if bytes.is_none_or(|bytes| bytes > self.limits.max_record_bytes) {
-            validity = Err(Error::Rejected);
-        }
+        let validity = crate::record::validate_received(&message, self.limits);
         let partition = (message.topic().to_owned(), message.partition());
         let generation = *self
             .ownership
