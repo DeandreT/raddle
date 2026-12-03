@@ -109,6 +109,9 @@ not imply ASP.NET or CLR integration.
 serialization. `raddle-rabbitmq` supports AMQP 0-9-1 confirms, mandatory routing,
 and bounded explicit-ack consumption. See [adapter guarantees](docs/adapters.md).
 
+[`raddle-pubsub`](crates/pubsub/README.md) pulls from an existing Google Pub/Sub
+subscription and acknowledges after durable PostgreSQL custody.
+
 Run the [SQLite durable walkthrough](crates/sqlite/examples/sqlite_durable.rs)
 against a dedicated example file, or the
 [PostgreSQL purchase/receipt walkthrough](crates/postgres/examples/postgres_durable.rs)
