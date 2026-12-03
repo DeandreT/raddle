@@ -3,8 +3,8 @@
 `raddle-servicebus` uses the AMQP 1.0 client in `azservicebus`. It supports
 authenticated TLS or secure WebSockets, named outgoing endpoint aliases,
 peek-lock queues and subscriptions, explicit message settlement and renewal,
-and named session receivers with session renewal. It does not provision Azure
-entities. Supply existing test or application queues/subscriptions.
+and named session receivers with session renewal. AMQP connections use existing
+entities. An application can separately opt into [startup topology](#explicit-startup-topology).
 
 Create a connection using a connection string supplied through an approved
 secret mechanism, or an Azure token credential such as managed identity. Never
@@ -85,6 +85,57 @@ application background task is spawned to finish recovery or cleanup.
 Close receivers and publishers before closing the shared connection. Reconnection
 and bounded protocol retries use the client library; durable retry decisions
 belong to the outbox rather than an unbounded send loop.
+
+## Explicit startup topology
+
+The `atom-topology` feature exposes `topology::Topology` and
+`topology::AtomAdministration`. A startup service can call `ensure` with a
+validated set of ordinary queues, topics, and named subscriptions before it
+opens AMQP links or reports readiness. The plan provisions subscriptions after
+their declared topics. Queues and topics can specify a duplicate-detection
+history; subscriptions are non-session and use the broker's default match-all
+rule on creation.
+
+Configure the namespace's management HTTPS origin and its bearer credential
+separately from the AMQP connection. For a local private CA, pass the CA PEM to
+`AtomAdministration::new`. The management credential needs Manage rights on the
+selected paths; a separate data-plane identity can be limited to Send and
+Listen. The client verifies TLS and uses direct HTTPS without redirects or proxy
+discovery.
+
+```rust
+use raddle_servicebus::topology::{AtomAdministration, Definition, Topology};
+
+let plan = Topology::new([
+    Definition::Queue {
+        name: "orders".into(),
+        duplicate_history_seconds: Some(60),
+    },
+    Definition::Topic {
+        name: "events".into(),
+        duplicate_history_seconds: Some(60),
+    },
+    Definition::Subscription {
+        topic: "events".into(),
+        name: "billing".into(),
+    },
+])?;
+// Inside the application's startup, before opening publishers or receivers:
+let admin = AtomAdministration::new(management_origin, private_ca_pem)?;
+admin.ensure(&plan, management_bearer).await?;
+```
+
+The client reads each definition and creates it only when missing. Existing
+definitions are checked for kind and the supported session and duplicate
+settings. It does not reconcile unrelated settings or existing subscription
+rules, purge messages, update, or delete. An interrupted or refused run can
+leave some definitions created; rerunning the same configuration checks and
+reuses them.
+
+Local conformance uses Switchyard's documented Atom HTTPS definition endpoint
+and separate AMQP listener. Its offline management JWT is a fixture credential,
+not Azure token or network qualification. This API does not create Azure
+namespaces or provision identities.
 
 ## Emulator and conformance
 
