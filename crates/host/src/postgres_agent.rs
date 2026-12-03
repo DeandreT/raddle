@@ -26,8 +26,8 @@ pub enum PostgresAgentStopError {
 /// Control of one registered agent lease on this local host.
 #[derive(Clone)]
 pub struct PostgresAgentHandle {
-    cluster: Cluster,
-    lease: Lease,
+    pub(crate) cluster: Cluster,
+    pub(crate) lease: Lease,
     stop: watch::Sender<bool>,
     joined: watch::Receiver<Option<Result<(), ServiceFailure>>>,
 }
@@ -46,21 +46,27 @@ impl PostgresAgentHandle {
         self.cluster
             .pause_agent_if_owned(leadership, &self.lease)
             .await?;
+        self.request_stop();
+        tokio::time::timeout(confirmation_timeout, self.join_stopped())
+            .await
+            .map_err(|_| PostgresAgentStopError::Unconfirmed)?
+    }
+
+    pub(crate) fn request_stop(&self) {
         self.stop.send_replace(true);
+    }
+
+    pub(crate) async fn join_stopped(&self) -> Result<(), PostgresAgentStopError> {
         let mut joined = self.joined.clone();
-        tokio::time::timeout(confirmation_timeout, async {
-            let result = joined
-                .wait_for(Option::is_some)
-                .await
-                .map_err(|_| PostgresAgentStopError::Unconfirmed)?;
-            match *result {
-                Some(Err(reason)) => Err(PostgresAgentStopError::TaskFailed(reason)),
-                Some(Ok(())) => Ok(()),
-                None => Err(PostgresAgentStopError::Unconfirmed),
-            }
-        })
-        .await
-        .map_err(|_| PostgresAgentStopError::Unconfirmed)?
+        let result = joined
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| PostgresAgentStopError::Unconfirmed)?;
+        match *result {
+            Some(Err(reason)) => Err(PostgresAgentStopError::TaskFailed(reason)),
+            Some(Ok(())) => Ok(()),
+            None => Err(PostgresAgentStopError::Unconfirmed),
+        }
     }
 }
 

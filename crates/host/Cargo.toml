@@ -8,21 +8,30 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+postgres-agent-grpc = ["dep:raddle-grpc", "dep:serde", "dep:uuid"]
+
 [dependencies]
 raddle.workspace = true
+raddle-grpc = { workspace = true, optional = true }
 raddle-postgres.workspace = true
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 sqlx.workspace = true
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
 url.workspace = true
 raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
 lapin = { version = "4.12.3", default-features = false, features = ["tokio"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14", features = ["transport"] }
 
 [lints]
 workspace = true
