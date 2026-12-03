@@ -48,8 +48,8 @@ pub enum Error {
     /// The inbox delivery is still reserved for a persisted node.
     #[error("oracle inbox delivery is reserved for a node")]
     InboxOwned,
-    /// The inbox node is no longer registered.
-    #[error("oracle inbox node is no longer registered")]
+    /// The inbox node is no longer registered or its deadline has expired.
+    #[error("oracle inbox node is no longer live")]
     InboxNodeDeparted,
     /// The failed attempt no longer owns the same pending intake for settlement.
     #[error("oracle inbox delivery changed before dead-letter settlement")]

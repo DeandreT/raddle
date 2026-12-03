@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use oracle::Connection;
 use raddle::{SubscriptionName, wire::Envelope};
 use uuid::Uuid;
@@ -9,12 +11,14 @@ use crate::{
 
 /// A registered incarnation of an ordinary inbox receiver.
 ///
-/// Dropping a handle does not change durable membership. A supervisor must
-/// record confirmed node departure through [`Store::depart_inbox_node`].
+/// Dropping a handle does not change durable membership. A supervisor records
+/// confirmed departure through [`Store::depart_inbox_node`]. An opt-in
+/// heartbeating member can instead be removed by a live peer's expiry scan.
 #[derive(Clone)]
 pub struct InboxNode {
     store: Store,
     id: Uuid,
+    heartbeat_ms: Option<i64>,
 }
 
 impl Store {
@@ -50,14 +54,59 @@ impl Store {
     }
 
     /// Registers a new incarnation in this Oracle schema's node registry.
+    /// This membership has no heartbeat deadline.
     pub async fn register_inbox_node(&self) -> Result<InboxNode, Error> {
+        self.register_inbox_member(None).await
+    }
+
+    /// Enables database-clock heartbeat deadlines after ordinary ownership
+    /// setup. Run once outside handler transactions. Existing members remain
+    /// registered with no deadline.
+    pub async fn initialize_inbox_heartbeats(&self) -> Result<(), Error> {
+        self.run(|connection| {
+            connection.execute(include_str!("../migrations/0013_inbox_heartbeat.sql"), &[])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Registers a new incarnation with an Oracle-clock membership deadline.
+    ///
+    /// The trusted host sets the lifetime and calls [`InboxNode::heartbeat`]
+    /// before it expires. The lifetime must be between 1 ms and 2 h in whole
+    /// milliseconds. Requires [`Store::initialize_inbox_heartbeats`].
+    pub async fn register_heartbeating_inbox_node(
+        &self,
+        lifetime: Duration,
+    ) -> Result<InboxNode, Error> {
+        if !(Duration::from_millis(1)..=Duration::from_hours(2)).contains(&lifetime)
+            || !lifetime.subsec_nanos().is_multiple_of(1_000_000)
+        {
+            return Err(Error::Invalid(
+                "inbox heartbeat lifetime must be 1 ms to 2 h in whole milliseconds",
+            ));
+        }
+        self.register_inbox_member(Some(lifetime.as_millis() as i64))
+            .await
+    }
+
+    async fn register_inbox_member(&self, heartbeat_ms: Option<i64>) -> Result<InboxNode, Error> {
         let id = Uuid::new_v4();
         self.run(move |connection| {
             transaction(connection, || {
-                connection.execute(
-                    "INSERT INTO raddle_inbox_nodes (node_id) VALUES (:1)",
-                    &[&id.as_bytes().as_slice()],
-                )?;
+                let node = id.as_bytes().as_slice();
+                if let Some(lifetime) = heartbeat_ms {
+                    connection.execute(
+                        "INSERT INTO raddle_inbox_nodes (node_id,heartbeat_until)
+                         VALUES (:1,SYSTIMESTAMP+NUMTODSINTERVAL(:2/1000,'SECOND'))",
+                        &[&node, &lifetime],
+                    )?;
+                } else {
+                    connection.execute(
+                        "INSERT INTO raddle_inbox_nodes (node_id) VALUES (:1)",
+                        &[&node],
+                    )?;
+                }
                 Ok(())
             })
         })
@@ -65,6 +114,7 @@ impl Store {
         Ok(InboxNode {
             store: self.clone(),
             id,
+            heartbeat_ms,
         })
     }
 
@@ -108,6 +158,61 @@ impl InboxNode {
     /// The incarnation identity the trusted host can use to record departure.
     pub fn id(&self) -> Uuid {
         self.id
+    }
+
+    /// Extends this incarnation's deadline from the current Oracle clock.
+    ///
+    /// An expired incarnation cannot renew. Register a new incarnation
+    /// instead; its former reservations remain subject to the recovery rule.
+    pub async fn heartbeat(&self) -> Result<(), Error> {
+        let lifetime = self
+            .heartbeat_ms
+            .ok_or(Error::Invalid("inbox node has no heartbeat deadline"))?;
+        self.run_live(move |connection, node| {
+            let updated = connection.execute(
+                "UPDATE raddle_inbox_nodes SET heartbeat_until=SYSTIMESTAMP+NUMTODSINTERVAL(:1/1000,'SECOND')
+                 WHERE node_id=:2 AND heartbeat_until>SYSTIMESTAMP",
+                &[&lifetime, &node],
+            )?.row_count()?;
+            if updated != 1 {
+                return Err(Error::InboxNodeDeparted);
+            }
+            Ok(())
+        }).await
+    }
+
+    /// Removes at most one unlocked expired peer from this schema's registry.
+    ///
+    /// Only a live heartbeating member can run the scan. Manual members and
+    /// peers with a current deadline stay registered. The transaction touches
+    /// membership only; call [`InboxNode::recover_one`] separately to release
+    /// a departed member's ordinary inbox reservation. No timer is started.
+    pub async fn reap_expired_peer(&self) -> Result<Option<Uuid>, Error> {
+        if self.heartbeat_ms.is_none() {
+            return Err(Error::Invalid("inbox node has no heartbeat deadline"));
+        }
+        self.run_live(move |connection, node| {
+            let mut statement = connection
+                .statement(
+                    "SELECT node_id FROM raddle_inbox_nodes
+                 WHERE node_id<>:1 AND heartbeat_until<=SYSTIMESTAMP
+                 ORDER BY heartbeat_until,node_id FOR UPDATE SKIP LOCKED",
+                )
+                .prefetch_rows(0)
+                .fetch_array_size(1)
+                .build()?;
+            let Some(peer) = optional(statement.query_row_as::<Vec<u8>>(&[&node]))? else {
+                return Ok(None);
+            };
+            drop(statement);
+            let id = Uuid::from_slice(&peer).map_err(|_| Error::Custody)?;
+            let removed = connection.execute(
+                "DELETE FROM raddle_inbox_nodes WHERE node_id=:1 AND heartbeat_until<=SYSTIMESTAMP",
+                &[&peer.as_slice()],
+            )?.row_count()?;
+            Ok((removed == 1).then_some(id))
+        })
+        .await
     }
 
     /// Commits incoming custody reserved for this live ordinary receiver.
@@ -186,14 +291,18 @@ impl InboxNode {
         operation: impl FnOnce(&Connection, &[u8]) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let id = self.id;
+        let heartbeating = self.heartbeat_ms.is_some();
         self.store
             .run(move |connection| {
                 transaction(connection, || {
                     let node = id.as_bytes().as_slice();
-                    let registered = connection.query_row_as::<i64>(
-                        "SELECT 1 FROM raddle_inbox_nodes WHERE node_id=:1 FOR UPDATE NOWAIT",
-                        &[&node],
-                    );
+                    let sql = if heartbeating {
+                        "SELECT 1 FROM raddle_inbox_nodes
+                         WHERE node_id=:1 AND heartbeat_until>SYSTIMESTAMP FOR UPDATE NOWAIT"
+                    } else {
+                        "SELECT 1 FROM raddle_inbox_nodes WHERE node_id=:1 FOR UPDATE NOWAIT"
+                    };
+                    let registered = connection.query_row_as::<i64>(sql, &[&node]);
                     if registered
                         .as_ref()
                         .is_err_and(|error| error.oci_code() == Some(54))

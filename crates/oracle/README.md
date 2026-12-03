@@ -98,8 +98,36 @@ listeners and global partition queues are excluded from that ordinary dispatch
 pass and are recovered on the listening node.
 
 Raddle models same-schema ordinary inbox membership and the separate orphan
-release step. This API does not implement automatic node ejection, ancillary
-membership caching, exclusive listeners, or orphaned outbox recovery.
+release step. It does not implement ancillary membership caching, exclusive
+listeners, or orphaned outbox recovery.
+
+#### Expired membership
+
+Wolverine's main Oracle store persists `health_check` with the node's identity
+and assignment capabilities. The
+[`OracleNodePersistence` heartbeat](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleNodePersistence.cs#L345)
+updates it using the Oracle clock. The shared
+[`NodeAgentController` health check](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs#L587)
+compares it against the stale timeout and requires consecutive stale
+observations before ejecting a peer. Only a node holding the leadership lock
+can eject the recorded leader. Capabilities and the optional load
+advertisement are for assignment, not proof of liveness.
+
+For an ordinary same-schema Oracle deployment, opt in with
+`initialize_inbox_heartbeats`, then register a new incarnation with
+`register_heartbeating_inbox_node` and renew it using `InboxNode::heartbeat`.
+Oracle computes and checks the persisted membership deadline. A missed
+deadline blocks the incarnation from renewing or acquiring or handing off
+work. The host can poll `InboxNode::reap_expired_peer` from a live
+heartbeating incarnation to remove at most one expired member. This scan
+does not name a victim or modify its inbox rows. A subsequent binding-scoped
+`recover_one` makes an orphaned reservation eligible for the normal worker.
+Manually registered nodes without a deadline still require an explicit
+departure and are excluded from the expiry scan.
+
+This is a caller-driven scan with a hard database-clock deadline, not
+Wolverine's repeated-observation or leader-protection policy. It starts no
+heartbeat or scheduler tasks and introduces no leader role or election.
 
 ### Terminal handler rejection
 
