@@ -30,6 +30,8 @@ pub mod conversation;
 mod delivery;
 mod error;
 mod execution_context;
+#[cfg(feature = "execution-metrics")]
+mod execution_metrics;
 mod family;
 mod handler;
 mod message;
