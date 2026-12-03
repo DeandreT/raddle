@@ -8,7 +8,7 @@ use raddle_postgres::{Delivery, DeliveryKind};
 use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
 use crate::effects::Outgoing;
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
-use crate::{Cancellation, MessageContext, TrustedOrigin};
+use crate::{Cancellation, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
 impl BusBuilder {
     /// Freezes declared layered publication plans and explanations. No I/O or
@@ -87,6 +87,22 @@ impl MessageBus {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
+        if context
+            .envelope()
+            .headers()
+            .contains_key(super::response::REQUIRED_RESPONSE)
+        {
+            let [route] = routes else {
+                return Err(BusError::Ambiguous);
+            };
+            if !route.path.is_empty()
+                || !matches!(self.0.endpoints.get(&route.destination), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline)
+            {
+                return Err(BusError::Invalid(
+                    "a required response needs one direct inline handler",
+                ));
+            }
+        }
         let context = context.with_bus(self.clone());
         let mut prepared = BTreeMap::new();
         let mut failure = None;
@@ -139,9 +155,30 @@ impl MessageBus {
                     .or_else(|| self.0.timeouts.get(&key).copied())
                     .unwrap_or(self.0.timeout);
                 let deadline = tokio::time::Instant::now() + timeout;
-                queue
-                    .submit(async move { handler(context, deadline).await })
+                if queue.mode() == QueueMode::Buffered {
+                    queue
+                        .submit(async move { handler(context, deadline).await.map(drop) })
+                        .await?;
+                    return Ok(());
+                }
+                let required = context.required_response(self)?;
+                let cancellation = context.cancellation().clone();
+                let returned = queue
+                    .submit_inline(handler(context.clone(), deadline))
                     .await?;
+                if !returned.is_empty() || required.is_some() {
+                    // Return dispatch uses normal admission, including on this queue.
+                    // The parent must give up its permit before a child acquires it.
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => return Err(QueueError::Cancelled.into()),
+                        _ = tokio::time::sleep_until(deadline) => {
+                            cancellation.cancel();
+                            return Err(QueueError::Handler.into());
+                        }
+                        result = context.route_returned_messages(self, returned, required) => result?,
+                    }
+                }
             }
             Endpoint::Durable(store) => {
                 let mut scope = store.begin().await?;

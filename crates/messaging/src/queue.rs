@@ -171,20 +171,28 @@ impl LocalQueue {
             return Err(QueueError::Closed);
         }
         if self.settings.mode == QueueMode::Inline {
-            let _permit = self
-                .inline_admission
-                .acquire()
-                .await
-                .map_err(|_| QueueError::Closed)?;
-            if !self.state.accepting.load(Ordering::Acquire) {
-                return Err(QueueError::Closed);
-            }
-            // Its caller owns cancellation, but admission is independently bounded.
-            return measured(Arc::clone(&self.state), Box::pin(job)).await;
+            return self.submit_inline(job).await;
         }
         let permit = self.reserve_buffered().await?;
         permit.send(Box::pin(job));
         Ok(())
+    }
+
+    /// Obtains a result under the same inline admission limit as `submit`.
+    pub(crate) async fn submit_inline<F, R>(&self, job: F) -> Result<R, QueueError>
+    where
+        F: Future<Output = Result<R, QueueError>> + Send,
+    {
+        debug_assert_eq!(self.mode(), QueueMode::Inline);
+        let _permit = self
+            .inline_admission
+            .acquire()
+            .await
+            .map_err(|_| QueueError::Closed)?;
+        if !self.state.accepting.load(Ordering::Acquire) {
+            return Err(QueueError::Closed);
+        }
+        measured(Arc::clone(&self.state), job).await
     }
 
     async fn reserve_buffered(&self) -> Result<mpsc::Permit<'_, Job>, QueueError> {
@@ -275,7 +283,10 @@ impl Drop for Running {
     }
 }
 
-async fn measured(state: Arc<State>, job: Job) -> Result<(), QueueError> {
+async fn measured<R>(
+    state: Arc<State>,
+    job: impl Future<Output = Result<R, QueueError>>,
+) -> Result<R, QueueError> {
     state.active.fetch_add(1, Ordering::AcqRel);
     let _guard = Active(Arc::clone(&state));
     let result = AssertUnwindSafe(job)
@@ -283,7 +294,7 @@ async fn measured(state: Arc<State>, job: Job) -> Result<(), QueueError> {
         .await
         .unwrap_or(Err(QueueError::Handler));
     match &result {
-        Ok(()) => {
+        Ok(_) => {
             state.completed.fetch_add(1, Ordering::Relaxed);
         }
         Err(QueueError::Cancelled) => {

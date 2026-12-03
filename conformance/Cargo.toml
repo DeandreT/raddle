@@ -22,7 +22,7 @@ chrono = "0.4.45"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "process", "time"] }
 tempfile = "3"
 azservicebus = { version = "0.25.1", default-features = false, features = ["rustls", "unsecured"] }
 url = "2.5"
@@ -32,3 +32,6 @@ sw-domain = { package = "domain", git = "https://github.com/DeandreT/switchyard"
 sw-storage = { package = "storage", git = "https://github.com/DeandreT/switchyard", rev = "c7556195c1ac9cec62167e78950cf93717e95ef4" }
 sw-protocol = { package = "protocol-amqp", git = "https://github.com/DeandreT/switchyard", rev = "c7556195c1ac9cec62167e78950cf93717e95ef4" }
 sw-auth = { package = "auth", git = "https://github.com/DeandreT/switchyard", rev = "c7556195c1ac9cec62167e78950cf93717e95ef4" }
+
+[dev-dependencies]
+raddle-messaging = { path = "../crates/messaging" }
