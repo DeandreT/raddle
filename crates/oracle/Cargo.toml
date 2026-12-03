@@ -12,10 +12,11 @@ readme = "README.md"
 oracle = "=0.6.3"
 raddle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 uuid.workspace = true
 
 [dev-dependencies]
+raddle-testkit.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -15,6 +15,7 @@ use raddle::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+pub mod outbox;
 mod scope;
 pub use scope::{Bind, QueryRow, Scope};
 
@@ -37,6 +38,9 @@ pub enum Error {
     /// Another transaction owns the requested inbox row.
     #[error("oracle inbox delivery is locked")]
     Locked,
+    /// An outgoing claim no longer authorizes publication or settlement.
+    #[error("oracle outgoing claim is no longer current")]
+    StaleOutgoingClaim,
     /// The application refused handling; its transaction was rolled back.
     #[error("oracle inbox handler refused the delivery")]
     Rejected,
@@ -93,7 +97,7 @@ impl DeliveryKey {
         message_id: Uuid,
     ) -> Result<Self, Error> {
         let tenant = tenant.into();
-        if tenant.is_empty() || tenant.len() > 128 || message_id.is_nil() {
+        if !valid_tenant(&tenant) || message_id.is_nil() {
             return Err(Error::Invalid("tenant length or message ID"));
         }
         Ok(Self {
@@ -338,6 +342,10 @@ fn key_bytes(key: &DeliveryKey) -> [&[u8]; 3] {
     ]
 }
 
+fn valid_tenant(tenant: &str) -> bool {
+    (1..=128).contains(&tenant.len())
+}
+
 fn encode(key: &DeliveryKey, envelope: &Envelope) -> Result<Vec<u8>, Error> {
     if envelope.id() != key.message_id {
         return Err(Error::Invalid("delivery key does not match envelope ID"));
@@ -388,6 +396,10 @@ fn fetch(
     let Some((state, blob)) = optional(result)? else {
         return Ok(None);
     };
+    Ok(Some((state, read_blob(blob)?)))
+}
+
+fn read_blob(blob: Blob) -> Result<Vec<u8>, Error> {
     let maximum = EnvelopeLimits::default().max_bytes;
     let mut bytes = Vec::new();
     blob.take(maximum as u64 + 1)
@@ -396,7 +408,7 @@ fn fetch(
     if bytes.len() > maximum {
         return Err(Error::Custody);
     }
-    Ok(Some((state, bytes)))
+    Ok(bytes)
 }
 
 /// `None` is insertion; `Some` is retained state for byte-identical custody.

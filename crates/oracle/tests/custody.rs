@@ -12,6 +12,9 @@ use raddle_oracle::{Admission, Bind, DeliveryKey, Error, Handling, InboxState, S
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[path = "custody/outbox.rs"]
+mod outbox;
+
 #[derive(Serialize, Deserialize)]
 struct Message(String);
 
