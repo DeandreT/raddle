@@ -22,33 +22,66 @@ final name; reads and deletes are confined to that capability and tenant.
 The filesystem must support hard links; use normal local permissions to
 prevent unrelated writers from modifying or replacing storage. On Unix,
 publish and delete also flush directory metadata.
+The bounded sweep also removes abandoned staging files. Writers and sweepers
+coordinate through a stable lock in each tenant directory. Upgrade all writers
+before enabling staging cleanup on a shared directory.
 
 The S3 store writes the native object's content type and uses a conditional
 PutObject. It does not create the bucket or set account/IAM policy. The
 binary store can hold PDFs, archives and serialized document bodies; it
 does not define mutable document identity, a saga session or a transaction.
+Allow `s3:GetObject` for reads and scoped `s3:ListBucket` for sweeps. For a
+missing key, AWS can return `403 AccessDenied` instead of `404 NoSuchKey` if
+the caller lacks `s3:ListBucket`. The store confirms absence only from the
+modeled `GetObject` `NoSuchKey`; a `403` alone cannot prove the key is missing.
+Temporary credential expiry, throttling, and uncertain writes are retryable.
+Keep the configured credential provider able to refresh and reuse the same
+immutable write on retry.
 
 ## Native TCP
 
 Enable `tcp`, create the standard `raddle_tcp::Publisher` and wrap the
-selected destination as `raddle_claim_check::tcp::Publisher`. It implements
-`Transport` for ordinary `publish` and bus remote registration. Independently
-wrap the declared TCP `Consumer` with `Rehydrate` using the receiver's
-trusted tenant. Require an independently secured network: TCP itself
-does not authenticate a peer or authorize a tenant.
+selected destination as `raddle_claim_check::tcp::Publisher`. At your
+authenticated application boundary, extract the authorized tenant from the
+verified origin and pass it to `publish_scoped`. For example, when the
+application already has a `raddle_messaging::TrustedOrigin` from its
+authentication and authorization layer:
+
+```rust,ignore
+let tenant = raddle_claim_check::Tenant::new(verified_origin.tenant())?;
+publisher.publish_scoped(&tenant, "documents", &envelope).await?;
+```
+
+`Tenant::new` validates the identifier's format. An endpoint alias or a tenant
+header supplies no authority. A missing trusted tenant or a mismatch with the
+configured route is refused before storage or network I/O. Generic
+`Transport::publish`, including generic `MessageBus` routes and outbox
+dispatch, cannot supply the required context to this wrapper. Automatic
+tenant-aware bus and outbox routing require a separate trusted context path.
+
+Wrap the TCP `Consumer` with `Rehydrate` using the receiver's trusted tenant.
+Require an independently secured network or authenticated ingress that
+restricts the listener to that tenant. TCP itself does not authenticate peers
+or authorize tenants.
 
 Choose a threshold below the TCP envelope limit, allowing room for the
 carrier. Small messages retain their ordinary framing. Large messages put
 the canonical envelope into storage and send a small carrier. The
 receiver checks and reconstructs the original envelope, including identity,
 correlation and metadata, before running the application consumer. Missing
-or temporarily unavailable payloads return a retry disposition without
-calling the consumer. A corrupt or wrongly scoped token is rejected.
+payloads within retention and temporarily unavailable payloads return a retry
+disposition without calling the consumer. A corrupt or wrongly scoped token
+is rejected. A confirmed missing object after retention is an expired pointer
+and is rejected; retained bytes can still be read during cleanup grace.
 Accepting custody or losing the acknowledgement never deletes the payload.
 
 Set retention to cover the original creation-to-send delay, retries and
-dead-letter replay. A send whose retention window has expired fails rather
-than creating an object eligible for immediate cleanup. Explicit deletion
+dead-letter replay. Offload refuses an expired original before upload, and
+checks the persisted deadline again immediately before sending the carrier.
+Retries within the window reuse the same token. Replay of a carrier needs the
+bytes that token points to; it cannot restore a swept object. An application
+that still holds the original payload can deliberately submit a fresh message
+with its own identity and lifetime. Explicit deletion
 is idempotent and should occur only after the application knows references
 are no longer needed. When that cannot be known, use retention: the
 filesystem sweeper inspects a bounded number of names per step, and the

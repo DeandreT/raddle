@@ -39,6 +39,7 @@ pub struct Settings {
 }
 
 /// One explicitly configured Raddle TCP route with automatic whole-body offload.
+/// The generic `Transport` method refuses it because that boundary has no trusted origin.
 pub struct Publisher<S> {
     sender: raddle_tcp::Publisher,
     endpoint: String,
@@ -77,11 +78,19 @@ impl<S: Store> Publisher<S> {
             retention,
         })
     }
-}
-
-impl<S: Store> Transport for Publisher<S> {
-    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
-        if destination != self.endpoint || envelope.contract() == Carrier::NAME {
+    /// Publishes for a tenant extracted from the application's authenticated
+    /// origin. `Tenant` validates spelling only; callers must authenticate and
+    /// authorize before calling. An alias, envelope or header supplies no scope.
+    pub async fn publish_scoped(
+        &self,
+        tenant: &Tenant,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        if tenant != &self.tenant
+            || destination != self.endpoint
+            || envelope.contract() == Carrier::NAME
+        {
             return Err(TransportError::Rejected);
         }
         envelope
@@ -94,7 +103,7 @@ impl<S: Store> Transport for Publisher<S> {
         let retain_until = envelope
             .created_at()
             .checked_add_signed(self.retention)
-            .filter(|expires| *expires > Utc::now())
+            .filter(|expires| expires.timestamp_millis() > Utc::now().timestamp_millis())
             .ok_or(TransportError::Rejected)?;
         let token = self
             .storage
@@ -109,18 +118,31 @@ impl<S: Store> Transport for Publisher<S> {
             )
             .await
             .map_err(send_error)?;
+        let persisted_expiry = token.expiry_ms().map_err(send_error)?;
+        if persisted_expiry != retain_until.timestamp_millis() {
+            return Err(TransportError::Rejected);
+        }
         let carrier =
             Envelope::with_identity(envelope.id(), envelope.created_at(), &Carrier { token })
                 .map_err(|_| TransportError::Rejected)?;
+        if persisted_expiry <= Utc::now().timestamp_millis() {
+            return Err(TransportError::Rejected);
+        }
         // The TCP attempt may have reached custody even if we never observe
         // its reply. Never compensate by deleting a possibly referenced object.
         self.sender.publish(destination, &carrier).await
     }
 }
 
+impl<S: Store> Transport for Publisher<S> {
+    async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
+        Err(TransportError::Rejected)
+    }
+}
+
 fn send_error(error: Error) -> TransportError {
     match error {
-        Error::Invalid | Error::Token | Error::Corrupt | Error::Rejected => {
+        Error::Invalid | Error::Token | Error::Corrupt | Error::Rejected | Error::Expired => {
             TransportError::Rejected
         }
         Error::Missing | Error::Uncertain => TransportError::Transient,

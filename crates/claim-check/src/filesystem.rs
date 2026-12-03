@@ -84,7 +84,12 @@ impl Store for Filesystem {
         let name = token.name(&record);
         let root = Arc::clone(&self.root);
         tokio::task::spawn_blocking(move || {
-            let dir = root.open_dir_nofollow(namespace).map_err(io_error)?;
+            let dir = root
+                .open_dir_nofollow(namespace)
+                .map_err(|error| match io_error(error) {
+                    Error::Missing => record.missing(),
+                    error => error,
+                })?;
             read_object(&dir, &name, record)
         })
         .await
@@ -117,6 +122,10 @@ fn write_object(
     record: &Record,
     bytes: &[u8],
 ) -> Result<(), Error> {
+    // Take a shared namespace lock before creating the staging file. A
+    // sweeper takes that same lock exclusively before unlinking part files.
+    let gate = staging_gate(dir)?;
+    gate.lock_shared().map_err(io_error)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     let mut file = dir.open_with(temp, &options).map_err(io_error)?;
@@ -149,8 +158,28 @@ fn write_object(
 }
 
 fn read_object(dir: &Dir, name: &str, record: Record) -> Result<Payload, Error> {
-    let bytes = read_frame(dir, name, &record)?;
+    let bytes = read_frame(dir, name, &record).map_err(|error| {
+        if error == Error::Missing {
+            record.missing()
+        } else {
+            error
+        }
+    })?;
     record.payload(bytes)
+}
+
+fn staging_gate(dir: &Dir) -> Result<std::fs::File, Error> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .follow(FollowSymlinks::No);
+    let file = dir.open_with(".staging-lock", &options).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(Error::Rejected);
+    }
+    Ok(file.into_std())
 }
 
 fn read_frame(dir: &Dir, name: &str, record: &Record) -> Result<Vec<u8>, Error> {
@@ -230,7 +259,7 @@ pub struct Sweep {
 pub struct SweepProgress {
     /// Count of directory entries inspected, including skips.
     pub scanned: usize,
-    /// Number of expired finalized objects removed.
+    /// Number of expired finalized objects or abandoned staging files removed.
     pub removed: usize,
     /// Reached the end of this scan.
     pub complete: bool,
@@ -259,10 +288,17 @@ impl Sweep {
             progress.scanned += 1;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if expires(name).is_some_and(|expires| expires < self.cutoff)
-                && remove_if_present(dir, name)?
-            {
-                progress.removed += 1;
+            if expires(name).is_some_and(|expires| expires < self.cutoff) {
+                progress.removed += usize::from(remove_if_present(dir, name)?);
+            } else if part_name(name) {
+                let gate = staging_gate(dir)?;
+                match gate.try_lock() {
+                    Ok(()) => {
+                        progress.removed += usize::from(remove_if_present(dir, name)?);
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::Error(error)) => return Err(io_error(error)),
+                }
             }
         }
         if progress.removed > 0 {
@@ -273,4 +309,9 @@ impl Sweep {
         }
         Ok(progress)
     }
+}
+
+fn part_name(name: &str) -> bool {
+    name.strip_prefix(".part-")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }

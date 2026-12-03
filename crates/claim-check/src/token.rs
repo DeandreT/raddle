@@ -15,12 +15,13 @@ const MAX_MIME: usize = 128;
 const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 type Seal = Hmac<Sha256>;
 
-/// Trusted application tenant configured independently of a message body or header.
+/// Tenant scope supplied by a trusted application boundary.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Tenant(String);
 
 impl Tenant {
-    /// Accepts bounded identifiers without control characters.
+    /// Accepts bounded identifiers without control characters. This does not
+    /// authenticate the identifier or authorize access to the tenant.
     pub fn new(tenant: impl Into<String>) -> Result<Self, Error> {
         let tenant = tenant.into();
         if tenant.is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control) {
@@ -141,9 +142,30 @@ impl Token {
         let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(self.0.as_bytes()));
         format!("{}.{}.claim", record.expires, digest)
     }
+
+    /// Providers must issue tokens for the submitted retention deadline.
+    #[cfg(feature = "tcp")]
+    pub(crate) fn expiry_ms(&self) -> Result<i64, Error> {
+        if self.0.len() > MAX_TOKEN {
+            return Err(Error::Token);
+        }
+        let (body, _) = self.0.split_once('.').ok_or(Error::Token)?;
+        let body = URL_SAFE_NO_PAD.decode(body).map_err(|_| Error::Token)?;
+        Ok(serde_json::from_slice::<Record>(&body)
+            .map_err(|_| Error::Token)?
+            .expires)
+    }
 }
 
 impl Record {
+    pub(crate) fn missing(&self) -> Error {
+        if self.expires <= chrono::Utc::now().timestamp_millis() {
+            Error::Expired
+        } else {
+            Error::Missing
+        }
+    }
+
     pub(crate) fn payload(self, bytes: Vec<u8>) -> Result<Payload, Error> {
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         if bytes.len() != self.length || hash != self.hash {

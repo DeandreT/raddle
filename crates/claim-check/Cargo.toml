@@ -31,7 +31,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 url.workspace = true
 

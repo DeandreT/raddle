@@ -161,7 +161,10 @@ impl Store for S3 {
         .map_err(|_| Error::Uncertain)?;
         match response {
             Ok(_) => Ok(token),
-            Err(SdkError::ServiceError(context)) if context.raw().status().as_u16() == 412 => {
+            Err(SdkError::ServiceError(context))
+                if context.raw().status().as_u16() == 412
+                    && context.err().code() == Some("PreconditionFailed") =>
+            {
                 // A previous retry may have stored this stable object already.
                 // Confirm the prior body rather than overwriting it.
                 self.load(tenant, &token).await?;
@@ -182,7 +185,15 @@ impl Store for S3 {
                 .key(key)
                 .send()
                 .await
-                .map_err(classify)?;
+                .map_err(|error| match error {
+                    SdkError::ServiceError(context)
+                        if context.raw().status().as_u16() == 404
+                            && context.err().is_no_such_key() =>
+                    {
+                        record.missing()
+                    }
+                    error => classify(error),
+                })?;
             if output.content_type() != Some(record.content_type.as_str())
                 || output
                     .content_length()
@@ -225,15 +236,186 @@ fn classify<E: ProvideErrorMetadata>(error: SdkError<E>) -> Error {
         SdkError::ConstructionFailure(_) => Error::Invalid,
         SdkError::ServiceError(context) => {
             let status = context.raw().status().as_u16();
-            match (context.err().code(), status) {
-                (Some("NoSuchKey") | None, 404) => Error::Missing,
-                (Some("RequestTimeout" | "SlowDown" | "Throttling"), _) | (_, 408 | 409 | 429) => {
-                    Error::Uncertain
-                }
-                (_, 400..=499) => Error::Rejected,
-                _ => Error::Uncertain,
-            }
+            classify_service(context.err().code(), status)
         }
         _ => Error::Uncertain,
+    }
+}
+
+fn classify_service(code: Option<&str>, status: u16) -> Error {
+    match (code, status) {
+        (
+            Some(
+                "ExpiredToken"
+                | "ExpiredTokenException"
+                | "RequestTimeout"
+                | "RequestTimeoutException"
+                | "SlowDown"
+                | "Throttling"
+                | "ThrottlingException"
+                | "RequestThrottled"
+                | "TokenRefreshRequired",
+            ),
+            _,
+        )
+        | (_, 408 | 409 | 429) => Error::Uncertain,
+        (_, 400..=499) => Error::Rejected,
+        _ => Error::Uncertain,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use aws_sdk_s3::config::{Credentials, Region};
+    use chrono::TimeDelta;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+    use uuid::Uuid;
+
+    use super::*;
+
+    async fn fixture(
+        method: &'static str,
+        status: &str,
+        code: Option<&str>,
+    ) -> (S3, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let body = code.map_or_else(String::new, |code| {
+            format!("<Error><Code>{code}</Code></Error>")
+        });
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/xml\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        );
+        let request = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(method), "{line}");
+                let mut signed = false;
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    let lower = line.to_ascii_lowercase();
+                    signed |= lower.starts_with("authorization: aws4-hmac-sha256 ");
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                assert!(signed);
+                assert!(length <= 32);
+                let mut bytes = [0; 32];
+                socket.read_exact(&mut bytes[..length]).await.unwrap();
+                // Dropping the connection after receiving the body leaves the PUT outcome ambiguous.
+                if !response.starts_with("HTTP/1.1 \r\n") {
+                    socket
+                        .get_mut()
+                        .write_all(response.as_bytes())
+                        .await
+                        .unwrap();
+                    socket.get_mut().shutdown().await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let client = Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .force_path_style(true)
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::new(
+                    "fixture",
+                    "fixture",
+                    Some("temporary-fixture".into()),
+                    None,
+                    "loopback",
+                ))
+                .endpoint_url(format!("http://{endpoint}"))
+                .build(),
+        );
+        let authority = Authority::new(Uuid::new_v4(), [1; 32], 1024).unwrap();
+        (
+            S3::new(client, "fixture-bucket", authority, Duration::from_secs(5)).unwrap(),
+            request,
+        )
+    }
+
+    #[tokio::test]
+    async fn sdk_get_distinguishes_a_known_missing_key_from_permission_and_refresh() {
+        for (status, code, expected) in [
+            ("404 Not Found", Some("NoSuchKey"), Error::Missing),
+            ("404 Not Found", Some("NoSuchBucket"), Error::Rejected),
+            ("404 Not Found", None, Error::Rejected),
+            ("403 Forbidden", Some("AccessDenied"), Error::Rejected),
+            ("403 Forbidden", None, Error::Rejected),
+            ("403 Forbidden", Some("ExpiredToken"), Error::Uncertain),
+        ] {
+            let (store, request) = fixture("GET /fixture-bucket/raddle/", status, code).await;
+            let tenant = Tenant::new("fixture").unwrap();
+            let (token, _) = store.authority.issue(&tenant, sample()).unwrap();
+            assert_eq!(store.load(&tenant, &token).await.err(), Some(expected));
+            request.await.unwrap();
+        }
+        let (store, request) = fixture(
+            "GET /fixture-bucket/?list-type=2",
+            "403 Forbidden",
+            Some("AccessDenied"),
+        )
+        .await;
+        let tenant = Tenant::new("fixture").unwrap();
+        assert_eq!(
+            store.sweep(&tenant, Utc::now(), 1, None).await.err(),
+            Some(Error::Rejected)
+        );
+        request.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sdk_put_preserves_ambiguous_and_retryable_outcomes() {
+        for (status, code, expected) in [
+            ("400 Bad Request", Some("ExpiredToken"), Error::Uncertain),
+            (
+                "400 Bad Request",
+                Some("ThrottlingException"),
+                Error::Uncertain,
+            ),
+            (
+                "503 Service Unavailable",
+                Some("SlowDown"),
+                Error::Uncertain,
+            ),
+            (
+                "409 Conflict",
+                Some("ConditionalRequestConflict"),
+                Error::Uncertain,
+            ),
+            ("403 Forbidden", Some("AccessDenied"), Error::Rejected),
+            ("", None, Error::Uncertain),
+        ] {
+            let (store, request) = fixture("PUT /fixture-bucket/raddle/", status, code).await;
+            let tenant = Tenant::new("fixture").unwrap();
+            assert_eq!(store.put(&tenant, sample()).await, Err(expected));
+            request.await.unwrap();
+        }
+    }
+
+    fn sample() -> Put<'static> {
+        Put {
+            id: Uuid::new_v4(),
+            bytes: b"test",
+            content_type: "application/octet-stream",
+            retain_until: Utc::now() + TimeDelta::days(1),
+        }
     }
 }

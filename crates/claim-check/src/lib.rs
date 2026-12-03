@@ -31,6 +31,9 @@ pub enum Error {
     /// The referenced payload was not found.
     #[error("claim-check payload unavailable")]
     Missing,
+    /// The retention window ended and the referenced payload is no longer available.
+    #[error("claim-check payload expired")]
+    Expired,
     /// Stored bytes or metadata do not match the issued token.
     #[error("claim-check payload integrity check failed")]
     Corrupt,
