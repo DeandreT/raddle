@@ -4,8 +4,9 @@ use raddle::{SubscriptionName, wire::Envelope};
 use uuid::Uuid;
 
 use crate::{
-    Admission, DeliveryKey, Error, InboxState, Store, encode, envelope_blob, inbox_state,
-    key_bytes, optional, read_blob, transaction, valid_tenant,
+    Admission, DeliveryKey, Error, InboxState, Store, encode, envelope_blob,
+    inbox_nodes::has_custody_constraint, inbox_state, key_bytes, optional, read_blob, transaction,
+    valid_tenant,
 };
 
 impl Store {
@@ -16,10 +17,15 @@ impl Store {
     /// inspect the schema before proceeding; this method does not resume DDL.
     pub async fn initialize_scheduled_incoming(&self) -> Result<(), Error> {
         self.run(|connection| {
+            let node_ownership = has_custody_constraint(connection, "RADDLE_CUSTODY_OWNED_CK")?;
             connection.execute(include_str!("../migrations/0004_scheduled_due_at.sql"), &[])?;
-            // Install the full replacement check before dropping the old one.
-            connection.execute(include_str!("../migrations/0005_scheduled_state.sql"), &[])?;
-            connection.execute(include_str!("../migrations/0006_allow_scheduled.sql"), &[])?;
+            if node_ownership {
+                connection.execute(include_str!("../migrations/0012_inbox_due_guard.sql"), &[])?;
+            } else {
+                // Install the full replacement check before dropping the old one.
+                connection.execute(include_str!("../migrations/0005_scheduled_state.sql"), &[])?;
+                connection.execute(include_str!("../migrations/0006_allow_scheduled.sql"), &[])?;
+            }
             Ok(())
         })
         .await
