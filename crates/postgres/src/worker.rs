@@ -135,7 +135,7 @@ impl Worker {
             + Sync
             + 'static,
     {
-        if M::NAME == HandlerFault::NAME {
+        if matches!(M::NAME, HandlerFault::NAME | "raddle.fault") {
             return Err(Error::Invalid("recursive fault notification"));
         }
         let destination = raddle::SubscriptionName::try_new(fault_destination)
