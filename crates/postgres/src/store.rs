@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::dead_letters::{ReplayMode, edited_replay_bytes};
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, JobStatus, RetryPolicy, Scope};
 
 /// PostgreSQL-backed inbox/outbox. Clones share only SQLx's connection pool.
@@ -246,7 +247,7 @@ impl Store {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
-        self.replay_inner(tenant, id, actor, reason, now, None)
+        self.replay_inner(tenant, id, actor, reason, now, ReplayMode::Original(None))
             .await
     }
 
@@ -257,11 +258,15 @@ impl Store {
         actor: &str,
         reason: &str,
         now: DateTime<Utc>,
-        statement_timeout: Option<Duration>,
+        mode: ReplayMode,
     ) -> Result<bool, Error> {
         if actor.is_empty() || actor.len() > 128 || reason.is_empty() || reason.len() > 1024 {
             return Err(Error::Invalid("invalid replay audit"));
         }
+        let statement_timeout = match &mode {
+            ReplayMode::Original(timeout) => *timeout,
+            ReplayMode::Edited(_) => Some(Duration::from_secs(2)),
+        };
         if statement_timeout.is_some_and(|timeout| {
             !(Duration::from_millis(1)..=Duration::from_secs(2)).contains(&timeout)
         }) {
@@ -288,11 +293,24 @@ impl Store {
                 .fetch_one(&mut *transaction)
                 .await?;
         // Never wait on a running execution while holding the admission lock.
-        let candidate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
-            .bind(tenant).bind(id).bind(now).fetch_optional(&mut *transaction).await?;
-        if candidate.is_none() {
-            return Ok(false);
-        }
+        let edited = match mode {
+            ReplayMode::Original(_) => {
+                let candidate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
+                    .bind(tenant).bind(id).bind(now).fetch_optional(&mut *transaction).await?;
+                if candidate.is_none() {
+                    return Ok(false);
+                }
+                None
+            }
+            ReplayMode::Edited(payload) => {
+                let candidate: Option<(Uuid, Vec<u8>)> = sqlx::query_as("SELECT message_id,envelope FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND kind='local' AND status='dead' AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
+                    .bind(tenant).bind(id).bind(now).fetch_optional(&mut *transaction).await?;
+                let Some((message_id, envelope)) = candidate else {
+                    return Ok(false);
+                };
+                Some(edited_replay_bytes(&envelope, message_id, payload)?)
+            }
+        };
         let pending: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM raddle_jobs WHERE tenant=$1 AND status IN ('ready','active')",
         )
@@ -301,6 +319,10 @@ impl Store {
         .await?;
         if pending >= i64::from(capacity) {
             return Err(Error::Capacity);
+        }
+        if let Some(edited) = edited {
+            sqlx::query("UPDATE raddle_jobs SET admitted_envelope=COALESCE(admitted_envelope,envelope),envelope=$2 WHERE id=$1")
+                .bind(id).bind(edited).execute(&mut *transaction).await?;
         }
         let result = sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=$3,attempts=0,last_error=NULL WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at > $3)")
             .bind(tenant).bind(id).bind(now).execute(&mut *transaction).await?;
