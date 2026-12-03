@@ -1,0 +1,49 @@
+// Wire subset of the public Google Cloud Pub/Sub v1 Subscriber RPC schema.
+// https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
+syntax = "proto3";
+
+package google.pubsub.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service Subscriber {
+  rpc Pull(PullRequest) returns (PullResponse);
+  rpc Acknowledge(AcknowledgeRequest) returns (google.protobuf.Empty);
+  rpc ModifyAckDeadline(ModifyAckDeadlineRequest) returns (google.protobuf.Empty);
+}
+
+message PullRequest {
+  string subscription = 1;
+  reserved 2; // Deprecated return_immediately; use server's default.
+  int32 max_messages = 3;
+}
+
+message PullResponse {
+  repeated ReceivedMessage received_messages = 1;
+}
+
+message ReceivedMessage {
+  string ack_id = 1;
+  PubsubMessage message = 2;
+  int32 delivery_attempt = 3;
+}
+
+message PubsubMessage {
+  bytes data = 1;
+  map<string, string> attributes = 2;
+  string message_id = 3;
+  google.protobuf.Timestamp publish_time = 4;
+  string ordering_key = 5;
+}
+
+message AcknowledgeRequest {
+  string subscription = 1;
+  repeated string ack_ids = 2;
+}
+
+message ModifyAckDeadlineRequest {
+  string subscription = 1;
+  int32 ack_deadline_seconds = 3;
+  repeated string ack_ids = 4;
+}
