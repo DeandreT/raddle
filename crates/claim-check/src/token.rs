@@ -146,14 +146,23 @@ impl Token {
     /// Providers must issue tokens for the submitted retention deadline.
     #[cfg(feature = "tcp")]
     pub(crate) fn expiry_ms(&self) -> Result<i64, Error> {
+        Ok(self.unverified_record()?.expires)
+    }
+
+    /// Use only after `Store::load` authenticated this exact token.
+    #[cfg(feature = "tcp")]
+    pub(crate) fn reference_id(&self) -> Result<Uuid, Error> {
+        Ok(self.unverified_record()?.id)
+    }
+
+    #[cfg(feature = "tcp")]
+    fn unverified_record(&self) -> Result<Record, Error> {
         if self.0.len() > MAX_TOKEN {
             return Err(Error::Token);
         }
         let (body, _) = self.0.split_once('.').ok_or(Error::Token)?;
         let body = URL_SAFE_NO_PAD.decode(body).map_err(|_| Error::Token)?;
-        Ok(serde_json::from_slice::<Record>(&body)
-            .map_err(|_| Error::Token)?
-            .expires)
+        serde_json::from_slice(&body).map_err(|_| Error::Token)
     }
 }
 
@@ -190,7 +199,7 @@ pub(crate) fn expires(name: &str) -> Option<i64> {
     expires.parse().ok()
 }
 
-fn valid_mime(value: &str) -> bool {
+pub(crate) fn valid_mime(value: &str) -> bool {
     value.len() <= MAX_MIME
         && value.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
         && value.parse::<mime::Mime>().is_ok()
