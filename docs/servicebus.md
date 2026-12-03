@@ -61,6 +61,32 @@ the grant. Use one receiver per concurrent session. `with_session_renewal`
 renews a held session while an operation is in flight, within a configured
 time window. Callers still own ordering, settlement and shutdown.
 
+## Native acknowledgments
+
+`Connection::native_ack_receiver` opens an ordinary queue or subscription for
+bounded parallel handling. The mode cannot select sessions or dead-letter
+subqueues. Use a source configured without required sessions; named and
+next-available session receivers use the separate ordered processing APIs.
+
+Drive `NativeAckReceiver::process_batch` with a stop future and a handler that
+returns an `AckDisposition`. Return `Complete` after business effects or inbox
+custody commit. The driver takes one bounded batch at a time. It defaults to
+holding twice the number of active lanes and uses no SDK prefetch, so waiting
+receipts are protected by the same renewal loop as executing receipts. Callbacks
+share the task that drives renewal and settlement, so they must yield during
+long operations. Set
+`lock_duration` to match the deployed entity; the driver also uses each
+broker-supplied lock deadline to account for time already spent on the lease.
+At the renewal limit, a live lease can still finish.
+
+The report preserves per-delivery results. A refused or unconfirmed renewal
+stops only that receipt's callback; invalid envelopes remain unsettled. A stop
+drops pending callbacks and attempts link retirement within `operation_timeout`.
+An interrupted broker settlement stays unconfirmed and is not retried by this
+driver. Treat the resulting work as at-least-once and keep handlers
+cancellation-safe and duplicate-safe. Keep driving successive batches until stop,
+or close the receiver explicitly.
+
 Settlement uses Service Bus management request/reply with the delivery's lock
 token and associated receiver link (and session ID when applicable). Success
 requires the broker's successful response, not merely enqueueing a link

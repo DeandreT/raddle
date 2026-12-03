@@ -6,7 +6,7 @@ use std::time::Duration;
 use azservicebus::receiver::DeadLetterOptions;
 use azservicebus::{
     ServiceBusReceivedMessage, ServiceBusReceiver, ServiceBusReceiverOptions,
-    ServiceBusSessionReceiver, ServiceBusSessionReceiverOptions, SubQueue,
+    ServiceBusRetryOptions, ServiceBusSessionReceiver, ServiceBusSessionReceiverOptions, SubQueue,
 };
 use azure_core::date::{self, OffsetDateTime};
 use raddle::wire::{Envelope, EnvelopeLimits, WireError};
@@ -104,6 +104,12 @@ pub struct SessionRenewal {
 }
 
 impl HeldMessage {
+    pub(crate) fn lock_deadline(&self) -> Option<Instant> {
+        let remaining =
+            Duration::try_from(self.message.locked_until()? - OffsetDateTime::now_utc()).ok()?;
+        Instant::now().checked_add(remaining)
+    }
+
     /// Validates the wire envelope without losing the lock on malformed input.
     pub fn decode(&self) -> Result<Envelope, WireError> {
         let bytes = self
@@ -147,6 +153,20 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    pub(crate) fn use_single_attempts(&mut self, timeout: Duration) -> Result<(), Error> {
+        let Link::Ordinary(receiver) = &mut self.link else {
+            return Err(Error::Invalid(
+                "native acknowledgments cannot own a session",
+            ));
+        };
+        receiver.set_retry_options(ServiceBusRetryOptions {
+            max_retries: 0,
+            try_timeout: timeout,
+            ..Default::default()
+        });
+        Ok(())
+    }
+
     pub(crate) async fn open(
         connection: &Connection,
         source: Source,

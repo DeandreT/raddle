@@ -1,6 +1,8 @@
 //! Actual loopback AMQP compatibility with an immutable Switchyard revision.
 
 mod common;
+#[path = "support/native_ack.rs"]
+mod native_ack;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -30,9 +32,9 @@ const HOST: &str = "raddle.servicebus.windows.net";
 // Public fixture-only key. It is not used outside this ephemeral loopback broker.
 const CONNECTION: &str = "Endpoint=sb://raddle.servicebus.windows.net/;SharedAccessKeyName=test;SharedAccessKey=raddle-public-fixture-key";
 
-struct Node {
+struct Node<C = ManualClock> {
     broker: Broker,
-    clock: ManualClock,
+    clock: C,
     address: SocketAddr,
     listener: JoinHandle<std::io::Result<()>>,
 }
@@ -52,18 +54,33 @@ impl Node {
                 .as_millis()
                 .try_into()?,
         );
+        Self::start_with_clock(store, clock, QueueConfig::default(), decorate).await
+    }
+}
+
+impl<C: Clock + Clone> Node<C> {
+    async fn start_with_clock<S: StateStore, B: sw_protocol::Broker>(
+        store: S,
+        clock: C,
+        orders: QueueConfig,
+        decorate: impl FnOnce(BrokerHandle) -> B,
+    ) -> TestResult<Self> {
         let broker = Broker::spawn(LocalProposer::new(StateMachine::new(store), clock.clone()));
         let namespace = NamespaceName::new("raddle")?;
-        for (entity, sessions) in [("orders", false), ("sessions", true)] {
+        for (entity, config) in [
+            ("orders", orders),
+            (
+                "sessions",
+                QueueConfig {
+                    requires_session: true,
+                    ..QueueConfig::default()
+                },
+            ),
+        ] {
             broker.handle().submit_blocking(
                 namespace.clone(),
                 EntityPath::new(entity)?,
-                CommandKind::CreateQueue {
-                    config: QueueConfig {
-                        requires_session: sessions,
-                        ..QueueConfig::default()
-                    },
-                },
+                CommandKind::CreateQueue { config },
             )?;
         }
         broker.handle().submit_blocking(

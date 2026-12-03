@@ -2,8 +2,9 @@
 
 AMQP 1.0 Service Bus transport for raddle: authenticated TLS or secure WebSockets,
 configured publishers, bounded peek-lock receivers, explicit settlement and lock
-renewal, named and next-available sessions, broker-native scheduling, and
-subscription rules. Applications supply existing queues, topics, and subscriptions.
+renewal, named and next-available sessions, bounded parallel native acknowledgments,
+broker-native scheduling, and subscription rules. Applications supply existing
+queues, topics, and subscriptions.
 
 Commit durable custody before completing an incoming delivery. Publisher success
 means broker acceptance, not business completion. Retries must retain stable

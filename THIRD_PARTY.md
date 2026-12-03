@@ -55,6 +55,9 @@ The rule manager supports explicitly paged enumeration and treats a correlated
 204 No Content response as an empty page. Received dead-letter text accessors
 ignore non-string application properties, and delivery counts saturate at the
 maximum representable value.
+The ordinary receiver accepts per-receiver retry options so the native-ack
+driver can enforce one management attempt without changing shared connections.
+Single-message renewal requires exactly one broker expiration in its response.
 
 Bounded receives apply a single total deadline around protocol retries and cleanup,
 fill only the remaining batch capacity, and return acquired partial batches on a

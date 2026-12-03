@@ -1,0 +1,549 @@
+//! Bounded parallel execution over ordinary Service Bus peek-lock deliveries.
+
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::{Pin, pin};
+use std::time::Duration;
+
+use futures_util::FutureExt;
+use futures_util::future::{AbortHandle, Abortable, Aborted};
+use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
+use raddle::wire::Envelope;
+use tokio::time::{self, Instant};
+use uuid::Uuid;
+
+use crate::{Connection, Error, HeldMessage, Receiver, Source};
+
+/// Capacity and lease settings for one application-owned native-ack receiver.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeAckOptions {
+    /// Maximum number of handlers polled concurrently, in `1..=128`.
+    pub parallelism: u32,
+    /// Maximum held deliveries, between `parallelism` and 256.
+    /// The default is twice the lane count.
+    pub capacity: Option<u32>,
+    /// The configured broker lease. Renewals start no later than half this
+    /// period, shortened when a receipt arrives with less time left.
+    pub lock_duration: Duration,
+    /// Time since acquisition after which no new renewals are started.
+    pub maximum_renewal: Duration,
+    /// Deadline for one management request or retiring the receiver.
+    pub operation_timeout: Duration,
+    /// Maximum wait for an incoming batch, up to a quarter of the configured
+    /// lease and at most 60 seconds.
+    pub receive_wait: Duration,
+}
+
+impl Default for NativeAckOptions {
+    fn default() -> Self {
+        Self {
+            parallelism: 4,
+            capacity: None,
+            lock_duration: Duration::from_secs(60),
+            maximum_renewal: Duration::from_secs(3600),
+            operation_timeout: Duration::from_secs(5),
+            receive_wait: Duration::from_millis(500),
+        }
+    }
+}
+
+impl NativeAckOptions {
+    fn validate(self) -> Result<u32, Error> {
+        let capacity = self.capacity.unwrap_or(self.parallelism.saturating_mul(2));
+        if !(1..=128).contains(&self.parallelism)
+            || !(self.parallelism..=256).contains(&capacity)
+            || !(Duration::from_millis(10)..=Duration::from_secs(300)).contains(&self.lock_duration)
+            || self.maximum_renewal.is_zero()
+            || Instant::now().checked_add(self.maximum_renewal).is_none()
+            || !(Duration::from_millis(1)..=Duration::from_secs(30))
+                .contains(&self.operation_timeout)
+            || self.receive_wait.is_zero()
+            || self.receive_wait > (self.lock_duration / 4).min(Duration::from_secs(60))
+        {
+            return Err(Error::Invalid("invalid native-ack bounds"));
+        }
+        Ok(capacity)
+    }
+}
+
+/// The handler's decision for a single delivery.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum AckDisposition {
+    /// Business processing or durable custody has committed.
+    Complete,
+    /// Return the delivery to the broker for redelivery.
+    Abandon,
+    /// Move the delivery to its native dead-letter subqueue with a redacted reason.
+    DeadLetter(String),
+    /// Leave the delivery unsettled and allow the broker to recover it.
+    Leave,
+}
+
+/// Independently observed result for a delivery. Only the first three
+/// outcomes establish a broker-confirmed disposition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AckOutcome {
+    /// The broker confirmed completion.
+    Completed,
+    /// The broker confirmed release for redelivery.
+    Abandoned,
+    /// The broker confirmed dead-letter transfer.
+    DeadLettered,
+    /// The callback chose no disposition.
+    LeftUnsettled,
+    /// The envelope could not be validated; no callback or settlement ran.
+    InvalidEnvelope,
+    /// The callback panicked and the delivery was left unsettled.
+    HandlerPanicked,
+    /// The callback returned an invalid dead-letter reason.
+    InvalidDisposition,
+    /// The broker-supplied lease expired or was missing.
+    LeaseLost,
+    /// Renewal failed or timed out. The driver attempted no settlement.
+    RenewalUnconfirmed,
+    /// Settlement failed, timed out, or had no observed confirmation before stop.
+    SettlementUnconfirmed,
+    /// The driver stopped before attempting settlement.
+    Stopped,
+}
+
+/// Result for a received envelope, in the broker delivery order of the batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct AckReceipt {
+    /// Validated envelope identity, if decoding succeeded.
+    pub id: Option<Uuid>,
+    /// Observed result for this delivery alone.
+    pub outcome: AckOutcome,
+}
+
+/// State of the link after a signalled stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AckShutdown {
+    /// The link can be used for another batch.
+    Running,
+    /// The broker confirmed link retirement.
+    Retired,
+    /// The link was discarded locally without confirmed retirement.
+    Unconfirmed,
+}
+
+/// Results from one bounded receive-and-process cycle.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct AckBatch {
+    /// One result per delivered message.
+    pub receipts: Vec<AckReceipt>,
+    /// Whether a stop retired this receiver.
+    pub shutdown: AckShutdown,
+}
+
+/// A caller-driven native-ack receiver. All deliveries in the local backlog
+/// are tracked before a callback is admitted. SDK prefetch is disabled so no
+/// additional receipts are aging outside this driver's renewal window.
+pub struct NativeAckReceiver {
+    receiver: Option<Receiver>,
+    options: NativeAckOptions,
+    capacity: u32,
+}
+
+impl Connection {
+    /// Opens native acknowledgments on an ordinary queue or subscription.
+    ///
+    /// This mode has no session selection and rejects dead-letter subqueues.
+    /// The named entity must allow ordinary receivers. Use [`Self::receiver`]
+    /// or [`Self::next_session_receiver`] for ordered session ownership.
+    pub async fn native_ack_receiver(
+        &self,
+        source: Source,
+        options: NativeAckOptions,
+    ) -> Result<NativeAckReceiver, Error> {
+        if !matches!(source, Source::Queue(_) | Source::Subscription { .. }) {
+            return Err(Error::Invalid(
+                "native acknowledgments require a primary source",
+            ));
+        }
+        let capacity = options.validate()?;
+        let mut receiver = time::timeout(options.operation_timeout, self.receiver(source, None, 0))
+            .await
+            .map_err(|_| Error::Service)??;
+        receiver.use_single_attempts(options.operation_timeout)?;
+        Ok(NativeAckReceiver {
+            receiver: Some(receiver),
+            options,
+            capacity,
+        })
+    }
+}
+
+impl NativeAckReceiver {
+    /// Receives and processes one bounded batch with automatic receipt renewal.
+    ///
+    /// The handler must be cancellation safe and return `Complete` only after
+    /// processing or durable admission commits. A signalled stop drops pending
+    /// handlers, records any interrupted settlement as unconfirmed, and attempts
+    /// bounded link retirement. Dropping this future also drops the link and all
+    /// handlers; the receiver cannot be reused and broker retirement is unconfirmed.
+    /// This driver does not spawn tasks.
+    pub async fn process_batch<H, F, S>(&mut self, stop: S, handle: H) -> Result<AckBatch, Error>
+    where
+        H: Fn(Envelope) -> F + Send + Sync,
+        F: Future<Output = AckDisposition> + Send,
+        S: Future<Output = ()> + Send,
+    {
+        let mut receiver = self.receiver.take().ok_or(Error::Closed)?;
+        let mut stop = pin!(stop);
+        let received = tokio::select! {
+            biased;
+            () = &mut stop => None,
+            result = receiver.receive(self.capacity, self.options.receive_wait) => Some(result),
+        };
+        let (receipts, stopped) = match received {
+            Some(Ok(messages)) => {
+                process(&mut receiver, messages, self.options, stop, &handle).await
+            }
+            Some(Err(error)) => {
+                self.receiver = Some(receiver);
+                return Err(error);
+            }
+            None => (Vec::new(), true),
+        };
+        let shutdown = if stopped {
+            retire(receiver, self.options.operation_timeout).await
+        } else {
+            self.receiver = Some(receiver);
+            AckShutdown::Running
+        };
+        Ok(AckBatch { receipts, shutdown })
+    }
+
+    /// Retires the receiving link within the configured operation timeout.
+    /// Unsettled deliveries remain eligible for broker redelivery.
+    pub async fn close(self) -> Result<(), Error> {
+        let receiver = self.receiver.ok_or(Error::Closed)?;
+        if retire(receiver, self.options.operation_timeout).await == AckShutdown::Retired {
+            Ok(())
+        } else {
+            Err(Error::Service)
+        }
+    }
+}
+
+async fn retire(receiver: Receiver, timeout: Duration) -> AckShutdown {
+    match time::timeout(timeout, receiver.close()).await {
+        Ok(Ok(())) => AckShutdown::Retired,
+        _ => AckShutdown::Unconfirmed,
+    }
+}
+
+enum Work {
+    Queued(Envelope),
+    Active(AbortHandle),
+    Ready(AckDisposition),
+    Finished(AckOutcome),
+}
+
+struct Slot {
+    id: Option<Uuid>,
+    deadline: Instant,
+    renewal_end: Instant,
+    next_renewal: Instant,
+    work: Work,
+}
+
+impl Slot {
+    fn new(message: &HeldMessage, now: Instant, options: NativeAckOptions) -> Self {
+        let deadline = message.lock_deadline().unwrap_or(now);
+        let (id, work) = match message.decode() {
+            Ok(envelope) if deadline > now => (Some(envelope.id()), Work::Queued(envelope)),
+            Ok(envelope) => (Some(envelope.id()), Work::Finished(AckOutcome::LeaseLost)),
+            Err(_) => (None, Work::Finished(AckOutcome::InvalidEnvelope)),
+        };
+        Self {
+            id,
+            deadline,
+            renewal_end: now.checked_add(options.maximum_renewal).unwrap_or(now),
+            next_renewal: renewal_due(now, deadline, options.lock_duration),
+            work,
+        }
+    }
+
+    fn finish(&mut self, outcome: AckOutcome) {
+        if let Work::Active(handle) = &self.work {
+            handle.abort();
+        }
+        self.work = Work::Finished(outcome);
+    }
+
+    fn open(&self) -> bool {
+        !matches!(self.work, Work::Finished(_))
+    }
+
+    fn wake_at(&self, now: Instant) -> Instant {
+        if matches!(self.work, Work::Queued(_) | Work::Active(_))
+            && self.next_renewal < self.renewal_end
+            && now < self.renewal_end
+        {
+            self.next_renewal.min(self.deadline)
+        } else {
+            self.deadline
+        }
+    }
+}
+
+fn renewal_due(now: Instant, deadline: Instant, lock_duration: Duration) -> Instant {
+    let delay = (deadline.saturating_duration_since(now).min(lock_duration) / 2)
+        .max(Duration::from_millis(1));
+    now + delay
+}
+
+enum Action {
+    Renew,
+    Settle(AckDisposition),
+}
+
+fn next_action(slots: &[Slot], now: Instant) -> Option<(usize, Action)> {
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| match &slot.work {
+            Work::Ready(_) => true,
+            Work::Queued(_) | Work::Active(_) => now >= slot.next_renewal && now < slot.renewal_end,
+            Work::Finished(_) => false,
+        })
+        .min_by_key(|(_, slot)| slot.deadline)
+        .map(|(index, slot)| {
+            let action = if let Work::Ready(disposition) = &slot.work {
+                Action::Settle(disposition.clone())
+            } else {
+                Action::Renew
+            };
+            (index, action)
+        })
+}
+
+enum HandlerResult {
+    Disposition(AckDisposition),
+    Panicked,
+}
+
+type HandlerCompletion = (usize, Result<HandlerResult, Aborted>);
+
+fn finish_handler(slots: &mut [Slot], (index, result): HandlerCompletion) {
+    let slot = &mut slots[index];
+    if !matches!(slot.work, Work::Active(_)) {
+        return;
+    }
+    if Instant::now() >= slot.deadline {
+        slot.finish(AckOutcome::LeaseLost);
+        return;
+    }
+    match result {
+        Ok(HandlerResult::Disposition(AckDisposition::Leave)) => {
+            slot.finish(AckOutcome::LeftUnsettled);
+        }
+        Ok(HandlerResult::Disposition(AckDisposition::DeadLetter(reason)))
+            if reason.is_empty() || reason.len() > 256 =>
+        {
+            slot.finish(AckOutcome::InvalidDisposition);
+        }
+        Ok(HandlerResult::Disposition(disposition)) => slot.work = Work::Ready(disposition),
+        Ok(HandlerResult::Panicked) => slot.finish(AckOutcome::HandlerPanicked),
+        Err(_) => slot.finish(AckOutcome::Stopped),
+    }
+}
+
+fn expire(slots: &mut [Slot], except: Option<usize>) {
+    let now = Instant::now();
+    for (index, slot) in slots.iter_mut().enumerate() {
+        if Some(index) != except && slot.open() && now >= slot.deadline {
+            slot.finish(AckOutcome::LeaseLost);
+        }
+    }
+}
+
+async fn process<H, F, S>(
+    receiver: &mut Receiver,
+    mut messages: Vec<HeldMessage>,
+    options: NativeAckOptions,
+    mut stop: Pin<&mut S>,
+    handle: &H,
+) -> (Vec<AckReceipt>, bool)
+where
+    H: Fn(Envelope) -> F + Sync,
+    F: Future<Output = AckDisposition> + Send,
+    S: Future<Output = ()>,
+{
+    let now = Instant::now();
+    let mut slots: Vec<_> = messages
+        .iter()
+        .map(|message| Slot::new(message, now, options))
+        .collect();
+    let mut tasks = FuturesUnordered::new();
+    let stopped = loop {
+        expire(&mut slots, None);
+        for (index, slot) in slots.iter_mut().enumerate() {
+            if tasks.len() >= options.parallelism as usize {
+                break;
+            }
+            if matches!(slot.work, Work::Queued(_)) {
+                let (abort, registration) = AbortHandle::new_pair();
+                if let Work::Queued(envelope) =
+                    std::mem::replace(&mut slot.work, Work::Active(abort))
+                {
+                    tasks.push(async move {
+                        let job = AssertUnwindSafe(async { handle(envelope).await }).catch_unwind();
+                        let result =
+                            Abortable::new(job, registration)
+                                .await
+                                .map(|result| match result {
+                                    Ok(disposition) => HandlerResult::Disposition(disposition),
+                                    Err(_) => HandlerResult::Panicked,
+                                });
+                        (index, result)
+                    });
+                }
+            }
+        }
+        let now = Instant::now();
+        let Some(wake) = slots
+            .iter()
+            .filter(|slot| slot.open())
+            .map(|slot| slot.wake_at(now))
+            .min()
+        else {
+            break stop.as_mut().now_or_never().is_some();
+        };
+        if let Some((index, action)) = next_action(&slots, now) {
+            if run_action(
+                receiver,
+                &mut messages[index],
+                &mut slots,
+                &mut tasks,
+                stop.as_mut(),
+                index,
+                action,
+                options,
+            )
+            .await
+            {
+                break true;
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut stop => break true,
+                () = time::sleep_until(wake) => {},
+                Some(result) = tasks.next(), if !tasks.is_empty() => finish_handler(&mut slots, result),
+            }
+        }
+    };
+    drop(tasks);
+    let receipts = slots
+        .into_iter()
+        .map(|slot| AckReceipt {
+            id: slot.id,
+            outcome: match slot.work {
+                Work::Finished(outcome) => outcome,
+                _ => AckOutcome::Stopped,
+            },
+        })
+        .collect();
+    (receipts, stopped)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_action<S, T>(
+    receiver: &mut Receiver,
+    message: &mut HeldMessage,
+    slots: &mut [Slot],
+    tasks: &mut T,
+    mut stop: Pin<&mut S>,
+    index: usize,
+    action: Action,
+    options: NativeAckOptions,
+) -> bool
+where
+    S: Future<Output = ()>,
+    T: Stream<Item = HandlerCompletion> + Unpin,
+{
+    let deadline = slots[index].deadline;
+    let now = Instant::now();
+    if now >= deadline {
+        slots[index].finish(AckOutcome::LeaseLost);
+        return false;
+    }
+    let expires = (now + options.operation_timeout).min(deadline);
+    let mut started = false;
+    let result = {
+        let mut request = pin!(time::timeout_at(expires, async {
+            started = true;
+            apply(receiver, message, &action).await
+        }));
+        loop {
+            let other_expiry = slots
+                .iter()
+                .enumerate()
+                .filter(|(other, slot)| *other != index && slot.open())
+                .map(|(_, slot)| slot.deadline)
+                .min()
+                .unwrap_or(expires);
+            tokio::select! {
+                biased;
+                () = &mut stop => break None,
+                result = &mut request => break Some(matches!(result, Ok(Ok(()))) && Instant::now() < deadline),
+                () = time::sleep_until(other_expiry) => expire(slots, Some(index)),
+                Some(result) = tasks.next() => finish_handler(slots, result),
+            }
+        }
+    };
+    let slot = &mut slots[index];
+    let Some(confirmed) = result else {
+        if started && matches!(action, Action::Settle(_)) {
+            slot.finish(AckOutcome::SettlementUnconfirmed);
+        }
+        return true;
+    };
+    if !slot.open() {
+        return false;
+    }
+    match action {
+        Action::Renew => match message.lock_deadline().filter(|_| confirmed) {
+            Some(renewed) => {
+                let now = Instant::now();
+                slot.deadline = renewed;
+                slot.next_renewal = renewal_due(now, renewed, options.lock_duration);
+            }
+            None => slot.finish(AckOutcome::RenewalUnconfirmed),
+        },
+        Action::Settle(disposition) => slot.finish(if confirmed {
+            match disposition {
+                AckDisposition::Complete => AckOutcome::Completed,
+                AckDisposition::Abandon => AckOutcome::Abandoned,
+                AckDisposition::DeadLetter(_) => AckOutcome::DeadLettered,
+                AckDisposition::Leave => AckOutcome::LeftUnsettled,
+            }
+        } else {
+            AckOutcome::SettlementUnconfirmed
+        }),
+    }
+    false
+}
+
+async fn apply(
+    receiver: &mut Receiver,
+    message: &mut HeldMessage,
+    action: &Action,
+) -> Result<(), Error> {
+    match action {
+        Action::Renew => receiver.renew(message).await,
+        Action::Settle(AckDisposition::Complete) => receiver.complete(message).await,
+        Action::Settle(AckDisposition::Abandon) => receiver.abandon(message).await,
+        Action::Settle(AckDisposition::DeadLetter(reason)) => {
+            receiver.dead_letter(message, reason).await
+        }
+        Action::Settle(AckDisposition::Leave) => Ok(()),
+    }
+}

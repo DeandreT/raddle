@@ -5,12 +5,17 @@
 
 mod connection;
 mod error;
+mod native_ack;
 mod publisher;
 mod receiver;
 pub mod rules;
 
 pub use connection::{Connection, NetworkTransport};
 pub use error::Error;
+pub use native_ack::{
+    AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckOptions,
+    NativeAckReceiver,
+};
 pub use publisher::{Publisher, ScheduledMessage};
 pub use receiver::{
     DeadLetterDiagnostics, DeadLetterMetadata, HeldMessage, Receiver, SessionRenewal, Source,
