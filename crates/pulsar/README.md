@@ -31,6 +31,16 @@ an exclusive receiver does not wait for the timestamp. Delivery precision
 depends on the broker's tick and strict-delivery settings. A send receipt
 confirms broker acceptance even when dispatch is still pending.
 
+Use `Connection::tail_from_latest` for live fan-out from one persistent topic.
+Each call attaches its own non-durable reader at the current tail. Two active
+readers can each receive the same live messages, while a new attachment skips
+any history already on the topic, including messages published while it was
+away. `Tail::receive` returns `None` on idle timeout; the reader stays open.
+Neither dropping a tail nor opening a new one changes a named subscription.
+With `handler-tail`, `Tail::listen` drives the reader through a configured
+`MessageBus::bind_inline_ingress` binding. A dispatch error exits the listener;
+there is no broker-backed retry.
+
 Use `Connection::replay` to read the retained history of one non-partitioned
 persistent topic. It creates a non-durable reader and captures the broker's
 last message ID when the replay opens. `Replay::read_next` yields messages
@@ -73,5 +83,5 @@ to its loopback endpoints and `RADDLE_PULSAR_TEST_NAMESPACE` naming a disposable
 The ignored pattern test also needs `RADDLE_PULSAR_TEST_OTHER_NAMESPACE` for
 a second disposable `public/<namespace>` on the same broker.
 
-The ignored `bounded_replay` tests use the same loopback and retention fixture
-as `subscription_initial_position`.
+The ignored `bounded_replay` and hot-tail tests use the same loopback and
+retention fixture as `subscription_initial_position`.

@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use url::{Host, Url};
 
-use crate::{Receiver, Replay, ReplayRange};
+use crate::{Receiver, Replay, ReplayRange, Tail};
 
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -129,6 +129,23 @@ impl Connection {
     /// [`Self::replay`]. A window with no matches returns no messages.
     pub async fn replay_range(&self, topic: &Topic, range: ReplayRange) -> Result<Replay, Error> {
         Replay::open(&self.0, topic, range).await
+    }
+
+    /// Attaches an independent non-durable reader at the current end of one
+    /// persistent topic. A new attachment skips earlier messages, including
+    /// those published since an earlier reader was dropped.
+    ///
+    /// Returns after the broker has accepted the reader. There is no saved
+    /// cursor or replay boundary. The reader uses a generated name without
+    /// touching any durable subscription. The topic must resolve to one
+    /// physical stream.
+    pub async fn tail_from_latest(&self, topic: &Topic) -> Result<Tail, Error> {
+        let reader = self.0.reader().with_topic(topic.as_str()).into_reader();
+        timeout(OPERATION_TIMEOUT, reader)
+            .await
+            .map_err(|_| Error::Broker)?
+            .map(Tail)
+            .map_err(|_| Error::Broker)
     }
 
     /// Opens a named, exclusive and durable subscription. Reopening leaves its
