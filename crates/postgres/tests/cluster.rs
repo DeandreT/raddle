@@ -406,6 +406,163 @@ async fn stale_node_ticks_keep_lapsed_recorded_leader_until_public_takeover(pool
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn racing_contenders_replace_an_expired_leader_before_observer_ejection(pool: PgPool) {
+    let policy = options("test")
+        .with_timing(
+            Duration::from_secs(16),
+            Duration::from_secs(45),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .with_stale_node_policy(Duration::from_millis(100))
+        .unwrap();
+    sqlx::query("CREATE TABLE leader_effects (epoch bigint PRIMARY KEY, owner uuid NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let left_pool = peer_pool(&pool).await;
+    let right_pool = peer_pool(&pool).await;
+    let previous = Cluster::connect(pool.clone(), policy.clone())
+        .await
+        .unwrap();
+    let left = Cluster::connect(left_pool.clone(), policy.clone())
+        .await
+        .unwrap();
+    let right = Cluster::connect(right_pool.clone(), policy).await.unwrap();
+    let former = previous.register("former", &["worker"]).await.unwrap();
+    let old_lease = previous.acquire_leadership(&former).await.unwrap().unwrap();
+    let a = left.register("left", &["worker"]).await.unwrap();
+    let b = right.register("right", &["worker"]).await.unwrap();
+    let mut observer = left.stale_node_observer(&a).unwrap();
+    let member = previous
+        .members(3)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.instance == former.instance())
+        .unwrap();
+
+    wait_past_database_deadline(
+        &pool,
+        member.heartbeat_at + chrono::Duration::milliseconds(100),
+    )
+    .await;
+    assert!(observer.tick().await.unwrap().is_empty());
+    assert!(observer.tick().await.unwrap().is_empty());
+    let held = left.assignments(1).await.unwrap().remove(0);
+    assert_eq!(held.owner, Some(former.instance()));
+    assert!(held.live);
+    assert!(membership_row_exists(&pool, former.instance()).await);
+    let (left_while_live, right_while_live) =
+        tokio::join!(left.acquire_leadership(&a), right.acquire_leadership(&b));
+    assert!(left_while_live.unwrap().is_none());
+    assert!(right_while_live.unwrap().is_none());
+    let mut scope = Scope::enroll(pool.begin().await.unwrap());
+    scope.enforce_agent(&previous, &old_lease).await.unwrap();
+    sqlx::query("INSERT INTO leader_effects VALUES ($1, $2)")
+        .bind(old_lease.epoch())
+        .bind(former.instance())
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+
+    // Stop scheduling only the former leader's heartbeat. Refresh both
+    // contenders near the persisted deadline so they remain live for the race.
+    wait_past_database_deadline(&pool, member.expires_at - chrono::Duration::seconds(3)).await;
+    left.heartbeat(&a).await.unwrap();
+    right.heartbeat(&b).await.unwrap();
+    wait_past_database_deadline(&pool, member.expires_at).await;
+    let live = left.members(3).await.unwrap();
+    assert_eq!(live.len(), 2);
+    assert!(live.iter().any(|m| m.instance == a.instance()));
+    assert!(live.iter().any(|m| m.instance == b.instance()));
+    assert!(observer.tick().await.unwrap().is_empty());
+    assert!(observer.tick().await.unwrap().is_empty());
+    assert!(membership_row_exists(&pool, former.instance()).await);
+    let before_race = left.assignments(1).await.unwrap().remove(0);
+    assert_eq!(before_race.owner, held.owner);
+    assert_eq!(before_race.epoch, old_lease.epoch());
+    assert!(!before_race.live);
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(before_race.lease_until.unwrap() > now);
+    println!(
+        "leader {} protected while live; membership expired at {}, assignment deadline {} still future and member row still present",
+        former.instance(),
+        member.expires_at,
+        before_race.lease_until.unwrap()
+    );
+
+    let gate = Barrier::new(2);
+    let (left_result, right_result) = tokio::join!(
+        async {
+            gate.wait().await;
+            left.acquire_leadership(&a).await.unwrap()
+        },
+        async {
+            gate.wait().await;
+            right.acquire_leadership(&b).await.unwrap()
+        },
+    );
+    let (winner, winner_pool, next) = match (left_result, right_result) {
+        (Some(lease), None) => (&left, &left_pool, lease),
+        (None, Some(lease)) => (&right, &right_pool, lease),
+        _ => panic!("expected one winner in the leadership race"),
+    };
+    assert_eq!(next.epoch(), old_lease.epoch() + 1);
+    let takeover = winner.assignments(1).await.unwrap().remove(0);
+    assert_eq!(takeover.owner, Some(next.owner()));
+    assert_eq!(takeover.epoch, next.epoch());
+    assert!(takeover.live);
+    assert!(membership_row_exists(&pool, former.instance()).await);
+    assert_eq!(observer.tick().await.unwrap(), vec![former.instance()]);
+    assert!(!membership_row_exists(&pool, former.instance()).await);
+    let retained = winner.assignments(1).await.unwrap().remove(0);
+    assert_eq!(retained.owner, takeover.owner);
+    assert_eq!(retained.epoch, takeover.epoch);
+    assert_eq!(retained.lease_until, takeover.lease_until);
+
+    let mut stale = Scope::enroll(pool.begin().await.unwrap());
+    assert!(matches!(
+        stale.enforce_agent(&previous, &old_lease).await,
+        Err(ClusterError::StaleLease)
+    ));
+    stale.rollback().await.unwrap();
+    let mut current = Scope::enroll(winner_pool.begin().await.unwrap());
+    current.enforce_agent(winner, &next).await.unwrap();
+    sqlx::query("INSERT INTO leader_effects VALUES ($1, $2)")
+        .bind(next.epoch())
+        .bind(next.owner())
+        .execute(current.connection())
+        .await
+        .unwrap();
+    current.commit(Utc::now()).await.unwrap();
+    let effects: Vec<(i64, uuid::Uuid)> =
+        sqlx::query_as("SELECT epoch, owner FROM leader_effects ORDER BY epoch")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        effects,
+        [
+            (old_lease.epoch(), former.instance()),
+            (next.epoch(), next.owner()),
+        ]
+    );
+    println!(
+        "two independent contenders, one recorded winner {} at epoch {}; observer ejected the former leader; old fence refused and successor effect committed",
+        next.owner(),
+        next.epoch()
+    );
+    left_pool.close().await;
+    right_pool.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn stale_node_ticks_remove_released_former_leader_without_election(pool: PgPool) {
     let policy = options("test")
         .with_timing(
