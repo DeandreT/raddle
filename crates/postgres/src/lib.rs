@@ -24,6 +24,7 @@ pub use conversation::{
 pub use dead_letters::{DeadLetter, DeadLetterQuery, DeadLetterScan, UnavailableDeadLetter};
 pub use error::Error;
 pub use job::{Claim, Delivery, DeliveryKind, FailureDisposition, Job, JobStatus, RetryPolicy};
+pub use logical_deduplication::{LogicalDeduplicationMode, LogicalDeduplicationScope};
 pub use recurring::{
     MissedTickPolicy, RecurringSchedule, RecurringScheduler, ScheduleFailure, ScheduleKey,
     SchedulePage,

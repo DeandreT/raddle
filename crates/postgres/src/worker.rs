@@ -8,7 +8,8 @@ use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 
 use crate::{
-    DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store, logical_deduplication,
+    DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode, LogicalDeduplicationScope,
+    RetryPolicy, Scope, Store, logical_deduplication,
 };
 
 /// Handler retry disposition. Domain error messages are not persisted.
@@ -32,7 +33,12 @@ type Handler = Box<
 
 struct Registration {
     handler: Handler,
-    logical_window: Option<TimeDelta>,
+    logical_claim: Option<LogicalClaim>,
+}
+
+struct LogicalClaim {
+    window: TimeDelta,
+    chain: String,
 }
 
 impl Registration {
@@ -40,8 +46,9 @@ impl Registration {
         &self,
         envelope: &Envelope,
         scope: &mut Scope<'static>,
+        mode: LogicalDeduplicationMode,
     ) -> Result<Result<(), HandlerFailure>, Error> {
-        if let Some(window) = self.logical_window {
+        if let Some(claim) = &self.logical_claim {
             let Some(id) = envelope
                 .headers()
                 .get("deduplication-id")
@@ -49,7 +56,12 @@ impl Registration {
             else {
                 return Ok(Err(HandlerFailure::Reject));
             };
-            match logical_deduplication::try_claim(scope, id, window).await {
+            if mode == LogicalDeduplicationMode::CompareByString && id.chars().count() > 250 {
+                return Ok(Err(HandlerFailure::Reject));
+            }
+            match logical_deduplication::try_claim(scope, mode, &claim.chain, id, claim.window)
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => return Ok(Ok(())),
                 Err(Error::Database(sqlx::Error::Database(error)))
@@ -101,12 +113,16 @@ impl Worker {
 
     /// Registers an ordinary typed handler requiring a `deduplication-id`
     /// envelope header. Missing, blank, or NUL-containing IDs are rejected.
-    /// First provision storage with [`Store::enable_logical_deduplication`].
+    /// String mode also rejects IDs longer than 250 characters.
+    /// First provision the store's selected mode with
+    /// [`Store::enable_logical_deduplication`].
     ///
-    /// The SHA-256 of the exact UTF-8 ID is shared within the store schema,
-    /// across tenants and destinations. A retained claim completes the inbox
-    /// job without invoking the handler. A new claim, scoped writes and inbox
-    /// completion share one transaction. Expiry does not remove the claim.
+    /// This uses a single namespace across tenants and destinations in the
+    /// store schema. Hash mode keys on the SHA-256 of the exact UTF-8 ID;
+    /// string mode compares IDs using PostgreSQL's column collation.
+    /// A retained claim completes the inbox job without invoking the handler.
+    /// The claim, scoped writes and inbox completion share one transaction;
+    /// a rollback discards the claim. Expiry alone does not remove the claim.
     pub fn handle_deduplicated<M, F>(
         &mut self,
         subscription: &str,
@@ -121,18 +137,58 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.handle_deduplicated_in_scope(
+            subscription,
+            codecs,
+            window,
+            LogicalDeduplicationScope::Store,
+            handler,
+        )
+    }
+
+    /// Registers a deduplicated handler with an explicit claim namespace.
+    ///
+    /// Use [`LogicalDeduplicationScope::HandlerChain`] for independently
+    /// registered chains that must each process the same ID. A chain's stable
+    /// identity is its `(subscription, contract)`, not the worker or tenant.
+    /// Changing an existing registration's scope does not move its claims.
+    /// Provision the store as for [`Worker::handle_deduplicated`].
+    pub fn handle_deduplicated_in_scope<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        window: Duration,
+        scope: LogicalDeduplicationScope,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
         let window = TimeDelta::from_std(window)
             .ok()
             .filter(|window| *window > TimeDelta::zero())
             .ok_or(Error::Invalid("invalid logical deduplication window"))?;
-        self.register(subscription, codecs, Some(window), handler)
+        let chain = match scope {
+            LogicalDeduplicationScope::Store => String::new(),
+            LogicalDeduplicationScope::HandlerChain => format!("{subscription}/{}", M::NAME),
+        };
+        self.register(
+            subscription,
+            codecs,
+            Some(LogicalClaim { window, chain }),
+            handler,
+        )
     }
 
     fn register<M, F>(
         &mut self,
         subscription: &str,
         codecs: Codecs,
-        logical_window: Option<TimeDelta>,
+        logical_claim: Option<LogicalClaim>,
         handler: F,
     ) -> Result<(), Error>
     where
@@ -155,7 +211,7 @@ impl Worker {
                     Ok(message) => handler(message, scope),
                     Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
                 }),
-                logical_window,
+                logical_claim,
             },
         );
         Ok(())
@@ -226,7 +282,7 @@ impl Worker {
                     .await?;
                 match tokio::time::timeout(
                     self.policy.timeout(),
-                    handler.run(&envelope, &mut scope),
+                    handler.run(&envelope, &mut scope, self.store.logical_deduplication_mode),
                 )
                 .await
                 {
