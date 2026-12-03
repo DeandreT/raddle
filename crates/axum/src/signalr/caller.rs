@@ -45,11 +45,16 @@ pub enum ReplyError {
 
 /// Queues a typed publication for the live connection that supplied `context`.
 ///
-/// Call this from a registered handler for an incoming hub invocation.
-/// The hub binds the caller before dispatch independently of envelope data.
-/// The reply is a new correlated `ReceiveMessage` publication, with no client
-/// acknowledgment. Success only means the bounded connection queue accepted it.
-/// This capability stays in the local context and is not stored in the envelope.
+/// The caller binding is carried by the context (and its clones) from a
+/// server-side `ReceiveMessage` dispatched through [`super::Hub::router_with_ingress`].
+/// Other contexts, including newly dispatched child messages and native client
+/// ingress, return [`ReplyError::NoCaller`].
+///
+/// This sends a new correlated `ReceiveMessage` publication without soliciting
+/// client acknowledgment. Success means submission to the original socket's
+/// bounded queue; a disconnect can discard the publication before delivery.
+/// An already closed queue returns [`ReplyError::Closed`]. The reply never
+/// falls back to broadcast or follows the caller to a replacement connection.
 pub fn respond_to_caller<M: WireMessage>(
     context: &MessageContext,
     message: &M,

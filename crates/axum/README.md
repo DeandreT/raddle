@@ -66,13 +66,18 @@ connection before dispatch. The handler supplies the reply; the client cannot
 choose its recipient through headers, payload fields, or user identity.
 Authorization and the trusted origin still come from the host.
 
-The reply is a new, correlated `ReceiveMessage` publication, separate from the
-client invocation's optional void completion. A successful call means the
-connection's bounded queue accepted the publication. It does not confirm
-socket receipt or client handling. A full queue, a closed connection or a
-context without a live hub caller returns an error. The caller binding is
-process-local and does not survive a reconnect or travel with outgoing
-envelopes. Ordinary `Hub::publish` still broadcasts to the configured audience.
+Only the original server-side dispatch context and its clones carry the
+caller binding. Ordinary local sends, child messages, and native client
+ingress have no binding and return `ReplyError::NoCaller`.
+
+The reply is a new, correlated `ReceiveMessage` publication. A successful
+call submits it to the original socket's bounded queue. Socket receipt,
+client handling, and the initial invocation's optional void completion are
+separate. If the caller disconnects, a queued reply can be lost. An already
+closed or full queue returns an error. Replies never spill over to a
+broadcast or a replacement connection.
+
+`Hub::publish` still broadcasts to the configured audience.
 Caller replies and broadcasts use separate queues, with no ordering guarantee
 between the two.
 Group membership, user addressing, negotiation v0, fallback transport and
