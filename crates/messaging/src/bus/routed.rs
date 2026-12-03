@@ -229,6 +229,7 @@ impl MessageBus {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
+        self.preflight_routes(routes, context.origin().tenant())?;
         let context = context.with_bus(self.clone());
         let mut authority: Option<&raddle_postgres::Store> = None;
         for route in routes {
@@ -353,6 +354,18 @@ impl MessageBus {
             Err(unsupported)
         }
     }
+
+    fn preflight_routes(&self, routes: &[Route], tenant: &str) -> Result<(), BusError> {
+        // Reject an authority mismatch for the entire plan before any sibling
+        // takes custody. Ordinary projection and delivery failures stay local.
+        for route in routes {
+            if let Endpoint::Remote(transport) = &self.0.endpoints[&route.destination] {
+                transport.preflight_publish(&route.destination, tenant)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn admit(
         &self,
         destination: &str,
@@ -442,7 +455,9 @@ impl MessageBus {
                 scope.commit(Utc::now()).await?;
             }
             Endpoint::Remote(transport) => {
-                transport.publish(destination, context.envelope()).await?
+                transport
+                    .publish(destination, context.origin().tenant(), context.envelope())
+                    .await?
             }
         }
         Ok(())
@@ -546,6 +561,7 @@ impl MessageBus {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
+        self.preflight_routes(routes, context.origin().tenant())?;
         let mut outputs: Vec<Outgoing> = Vec::new();
         let mut prepared = BTreeMap::new();
         for route in routes {
