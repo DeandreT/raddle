@@ -1,5 +1,8 @@
 # HTTP integration
 
+For Google Pub/Sub delivery, the optional [wrapped push adapter](pubsub-push.md)
+accepts authenticated messages into PostgreSQL custody.
+
 `raddle-axum` produces an Axum router and its OpenAPI 3.1 document from the same
 registrations. It starts no listener or administration service automatically.
 The application owns binding, TLS termination, and graceful shutdown.
