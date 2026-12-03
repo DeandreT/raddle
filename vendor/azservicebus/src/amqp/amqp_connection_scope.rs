@@ -529,7 +529,7 @@ cfg_not_wasm32! {
                     log::error!("Error ending session during recovering: {:?}", err);
                 }
 
-                self.session.handle = Session::begin(&mut self.connection.handle).await?;
+                self.session = AmqpSession::new(Session::begin(&mut self.connection.handle).await?);
 
                 // Transaction controller link must be re-created
                 // TODO: can txn controller be re-attached?
@@ -622,7 +622,7 @@ cfg_wasm32! {
                     Session::builder().begin_on_current_local_set(&mut self.connection.handle)
                 )
                 .await??;
-                self.session.handle = session_handle;
+                self.session = AmqpSession::new(session_handle);
 
                 // Transaction controller link must be re-created
                 // TODO: can txn controller be re-attached?

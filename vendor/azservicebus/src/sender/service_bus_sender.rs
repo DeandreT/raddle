@@ -105,6 +105,9 @@ impl ServiceBusSender {
     }
 
     /// Schedules a set of [`ServiceBusMessage`] to appear on the Queue/Topic at a later time.
+    ///
+    /// Sends one management request. A lost confirmation can leave a schedule
+    /// at the broker, and this method does not resubmit after an ambiguous outcome.
     pub async fn schedule_messages<M, I>(
         &mut self,
         messages: M,

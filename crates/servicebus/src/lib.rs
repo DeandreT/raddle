@@ -4,11 +4,21 @@
 //! `emulator` feature and is restricted to a numeric loopback address.
 
 mod connection;
+mod dead_letter_recovery;
 mod error;
+mod native_ack;
 mod publisher;
 mod receiver;
+pub mod rules;
 
 pub use connection::{Connection, NetworkTransport};
+pub use dead_letter_recovery::{DeadLetterRecovery, RecoveryOutcome};
 pub use error::Error;
-pub use publisher::Publisher;
-pub use receiver::{HeldMessage, Receiver, Source};
+pub use native_ack::{
+    AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckOptions,
+    NativeAckReceiver,
+};
+pub use publisher::{Publisher, ScheduledMessage};
+pub use receiver::{
+    DeadLetterDiagnostics, DeadLetterMetadata, HeldMessage, Receiver, SessionRenewal, Source,
+};
