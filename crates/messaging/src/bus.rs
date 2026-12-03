@@ -13,8 +13,10 @@ use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
+mod response;
 mod routed;
 mod streaming;
+pub use response::{MissingResponse, ReturnedMessages};
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
 
 /// Application routing/admission failure, deliberately separate from typed handler errors.
@@ -138,7 +140,10 @@ pub(crate) enum Endpoint {
 }
 type Key = (String, u32);
 type Handler = Arc<
-    dyn Fn(MessageContext, tokio::time::Instant) -> BoxFuture<'static, Result<(), QueueError>>
+    dyn Fn(
+            MessageContext,
+            tokio::time::Instant,
+        ) -> BoxFuture<'static, Result<Vec<Envelope>, QueueError>>
         + Send
         + Sync,
 >;
@@ -162,6 +167,7 @@ pub struct BusBuilder {
     pub(crate) routed_receivers: BTreeMap<Key, BTreeSet<String>>,
     handlers: BTreeMap<(String, Key), Handler>,
     remote: Option<Arc<dyn RemoteInvoker>>,
+    response_routes: BTreeMap<(String, String), String>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
     allow_remote: bool,
@@ -183,6 +189,7 @@ impl BusBuilder {
             routed_receivers: BTreeMap::new(),
             handlers: BTreeMap::new(),
             remote: None,
+            response_routes: BTreeMap::new(),
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
             allow_remote: true,
@@ -244,6 +251,9 @@ impl BusBuilder {
     }
     /// Allowlists one application header for outgoing correlation propagation.
     pub fn propagate_header(&mut self, name: &str) -> Result<(), BusError> {
+        if matches!(name, response::RESPONSE_TO | response::REQUIRED_RESPONSE) {
+            return Err(BusError::Invalid("response headers cannot be propagated"));
+        }
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -320,6 +330,18 @@ impl BusBuilder {
         F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<(), QueueError>> + Send + 'static,
     {
+        self.register_handler(endpoint, move |message, context| {
+            let handled = handler(message, context);
+            async move { handled.await.map(|()| Vec::new()) }
+        })
+    }
+
+    fn register_handler<M, F, Fut>(&mut self, endpoint: &str, handler: F) -> Result<(), BusError>
+    where
+        M: WireMessage,
+        F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Vec<Envelope>, QueueError>> + Send + 'static,
+    {
         if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(_))) {
             return Err(BusError::Invalid("handler needs a local endpoint"));
         }
@@ -389,7 +411,7 @@ impl BusBuilder {
                     let scope = store.begin().await.map_err(|_| QueueError::Handler)?;
                     scoped::run::<M, H>(handler, scope, context, deadline, flush)
                         .await
-                        .map(|_| ())
+                        .map(|_| Vec::new())
                         .map_err(|error| {
                             if matches!(error, Failure::Cancelled) {
                                 QueueError::Cancelled
