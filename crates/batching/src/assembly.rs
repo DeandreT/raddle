@@ -61,6 +61,11 @@ pub struct BatchKey {
 }
 
 impl BatchKey {
+    #[cfg(feature = "postgres")]
+    pub(crate) fn from_resolved_group(tenant: String, group: Option<String>) -> Self {
+        Self { tenant, group }
+    }
+
     /// Creates a tenant/group boundary; absent group is an explicit ungrouped lane.
     pub fn new(tenant: impl Into<String>, group: Option<String>) -> Result<Self, &'static str> {
         let tenant = tenant.into();

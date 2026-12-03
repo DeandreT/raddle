@@ -963,3 +963,123 @@ async fn message_bus_preflights_dispatch_before_any_fanout() {
             .is_empty()
     );
 }
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires the isolated Floci and PostgreSQL fixtures"]
+async fn mixed_postgres_and_aws_enforce_receipt_and_dispatch_preflights(pool: sqlx::PgPool) {
+    use raddle_messaging::MessageBus;
+    use raddle_postgres::grouping::{Grouping, Mode};
+    use raddle_postgres::{Error as PgError, Store};
+
+    let fixture = Fixture::new();
+    let fifo = fixture.queue("aggregate.fifo").await;
+    let ordinary = fixture.queue("aggregate-ordinary").await;
+    let settings = ReceiveSettings {
+        wait_seconds: 0,
+        ..Default::default()
+    };
+    let mut fifo_receiver = fixture.receive(&fifo, settings.clone());
+    let mut ordinary_receiver = fixture.receive(&ordinary, settings);
+    let primary_pool = sqlx::PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let store = Store::new(primary_pool.clone());
+    let grouping = Grouping::new("aggregate-orders", 1, Mode::Batch).unwrap();
+    let make_bus = |remote: Option<(&str, Queue)>| -> MessageBus {
+        let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+        builder
+            .partitioned_batch::<Event>("grouped-custody", store.clone(), grouping.clone())
+            .unwrap();
+        builder.route::<Event>("grouped-custody").unwrap();
+        if let Some((alias, queue)) = remote {
+            let sender = raddle_sqs::Publisher::new(
+                fixture.sqs.clone(),
+                BTreeMap::from([(alias.to_owned(), raddle_sqs::Route::new(queue))]),
+                Timing::default(),
+            )
+            .unwrap();
+            builder.remote(alias, sender).unwrap();
+            builder.route::<Event>(alias).unwrap();
+        }
+        builder.build_routed(Default::default()).unwrap()
+    };
+    let origin = TrustedOrigin::authenticated("tenant", "aggregate-fixture", None).unwrap();
+    let group = DispatchOptions {
+        group: Some(GroupId::new("order-a")),
+        partition_key: None,
+    };
+    let mixed = make_bus(Some(("a-aws", fifo.clone())));
+    mixed
+        .send_with_options(&Event("mixed-route".into()), origin.clone(), group.clone())
+        .await
+        .unwrap();
+    let mut delivered = read(&mut fifo_receiver, 1).await.remove(0);
+    assert_eq!(delivered.group(), Some("order-a"));
+    let rows = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_grouping_receipts")
+            .fetch_one(&pool)
+    };
+    assert_eq!(rows().await.unwrap(), 1);
+    let pg_root: Uuid = sqlx::query_scalar("SELECT root_id FROM raddle_grouping_receipts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_str(&delivered.message().unwrap().body).unwrap();
+    assert_eq!(body["id"], pg_root.to_string());
+    fifo_receiver.complete(&mut delivered).await.unwrap();
+
+    let incompatible = make_bus(Some(("a-ordinary", ordinary.clone())));
+    assert!(matches!(
+        incompatible
+            .send_with_options(&Event("cannot-fanout".into()), origin.clone(), group)
+            .await,
+        Err(BusError::Invalid(
+            "native dispatch unsupported by destination"
+        ))
+    ));
+    assert_eq!(rows().await.unwrap(), 1);
+    assert!(ordinary_receiver.receive().await.unwrap().is_empty());
+
+    let source = Envelope::encode(&Event("retained-original".into())).unwrap();
+    let bytes = source.to_vec().unwrap();
+    let decoder = JsonIngress::new(EnvelopeLimits::default());
+    make_bus(None)
+        .receive(&decoder, &bytes, origin.clone(), Utc::now(), true)
+        .await
+        .unwrap();
+    assert_eq!(rows().await.unwrap(), 2);
+    assert!(matches!(
+        mixed
+            .receive(&decoder, &bytes, origin.clone(), Utc::now(), true)
+            .await,
+        Err(IngressError::Admission(BusError::Storage(
+            PgError::IdentityConflict
+        )))
+    ));
+    let incoming = Envelope::encode(&Event("untrusted-branch".into())).unwrap();
+    assert!(matches!(
+        mixed
+            .receive(
+                &decoder,
+                &incoming.to_vec().unwrap(),
+                origin.clone(),
+                Utc::now(),
+                true
+            )
+            .await,
+        Err(IngressError::Admission(BusError::Invalid(
+            "native dispatch unsupported by destination"
+        )))
+    ));
+    primary_pool.close().await;
+    assert!(matches!(
+        mixed
+            .receive(&decoder, &bytes, origin, Utc::now(), true)
+            .await,
+        Err(IngressError::Admission(BusError::Storage(
+            PgError::Database(sqlx::Error::PoolClosed)
+        )))
+    ));
+    assert_eq!(rows().await.unwrap(), 2);
+    assert!(fifo_receiver.receive().await.unwrap().is_empty());
+}
