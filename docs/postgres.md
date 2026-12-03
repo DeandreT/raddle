@@ -90,6 +90,16 @@ After its batch futures finish, `outbox.into_transport()` returns the owned
 publisher so the application can close it explicitly before closing its broker
 connection. Consuming the worker does not abandon a hidden background task.
 
+For an externally triggered, single-store outbox drain, call
+`OutboxWorker::run_recovery_pass(batch_size, max_duration)` with a pool of at
+least two connections. It uses the ordinary outbox claim and retry rules.
+`report.has_more_work()` is true if the pass observes eligible work left,
+hits its batch-start deadline, or skips a store another pass is working on.
+A skipped pass never claims any rows. A locked job can leave work remaining
+even if no claims were made. Backed-off retries beyond the pass's initial
+cutoff wait for a later pass. Cap repeated passes, and use this entry point
+instead of a background outbox worker for the same store.
+
 Each tenant defaults to a finite 100,000 pending jobs; `set_capacity` changes that
 budget. Admission serializes quota checks within each tenant's transaction.
 Duplicate custody remains acceptable even when the budget is full. A completing
