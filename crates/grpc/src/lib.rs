@@ -6,6 +6,7 @@
 mod authenticated;
 mod client;
 mod completion;
+mod diagnostics;
 mod error;
 mod json;
 #[cfg(feature = "messaging")]
@@ -27,6 +28,7 @@ pub mod protocol;
 
 pub use authenticated::Authenticated;
 pub use client::GrpcClient;
+pub use diagnostics::{RegisteredContract, RpcEndpoint, RpcShape};
 pub use error::{ClientError, ConfigurationError};
 #[cfg(feature = "messaging")]
 pub use logical::LogicalRpcStore;

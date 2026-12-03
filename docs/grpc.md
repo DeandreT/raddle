@@ -49,7 +49,7 @@ by ordinary Prost decode.
    "permission.alias"), ...])` and pass the resulting `TypedService` to Tonic's
    `add_service`. Use the exact case-sensitive protobuf method names. A method
    omitted from the allowlist is unavailable regardless of its implementation.
-   `TypedService::methods()` lists the mounted method paths and permissions
+   `TypedService::methods()` lists the configured method paths and permissions
    without inspecting request data.
 
 The verifier and exact method permission run before the generated decoder or
@@ -112,6 +112,29 @@ or conversation authority from those headers.
 Run the [loopback Telemetry example](../crates/grpc/examples/telemetry.rs) with
 `cargo run -p raddle-grpc --example telemetry`. It uses an ephemeral listener
 and fixture credentials.
+
+### Endpoint diagnostics
+
+Use `TypedGrpc::service_with_descriptors` to report the protobuf contract as
+well as the route. Generate a `FileDescriptorSet` in the same build as the
+Tonic server (`prost_build::Config::file_descriptor_set_path`), and pass its
+bytes alongside the existing method allowlist. A missing or ambiguous service
+or a method missing from that schema fails registration. The allowlist drives
+both request admission and `TypedService::endpoint_descriptors()`.
+
+Read the descriptors from the same configured service instances you give to
+Tonic. The serializable results include the canonical path, input and output
+protobuf type names, streaming directions and permission alias. A streaming
+type names an individual item. The native peer builder supplies its schema
+automatically. For generic Dispatch, `GrpcService::endpoint_descriptor()`
+describes `/raddle.v1.Dispatch/Invoke` and `registered_contracts()` lists the
+JSON-in-protobuf contracts actually enabled on that service.
+
+These local diagnostics do not inspect listeners or infer where hand-written
+methods dispatch. A descriptor does not attest that the application has
+started its listener or registered a corresponding runtime handler. The
+path-only `service` registration remains available; neither registration
+publishes a gRPC reflection service or enables dynamic discovery.
 
 ### Public errors and validation details
 

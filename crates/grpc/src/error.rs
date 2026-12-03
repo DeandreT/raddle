@@ -11,6 +11,9 @@ pub enum ConfigurationError {
     /// The registry, concurrency or duration budget exceeded supported bounds.
     #[error("invalid RPC budget")]
     InvalidBudget,
+    /// The supplied protobuf descriptor set does not describe the configured methods.
+    #[error("invalid protobuf descriptor for configured RPC methods")]
+    InvalidDescriptor,
 }
 
 /// A typed client call failed. Serialization diagnostics never expose payload data.
