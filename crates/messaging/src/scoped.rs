@@ -238,7 +238,8 @@ where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    run_inner::<M, H>(handler, scope, context, deadline, flush, false).await
+    let strict = scope.is_grouped_execution();
+    run_inner::<M, H>(handler, scope, context, deadline, flush, strict).await
 }
 
 // Policy retries must never hide a rollback failure as an ordinary domain error.
@@ -268,7 +269,9 @@ where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    context.envelope().require_legacy_dispatch()?;
+    if !scope.is_grouped_execution() {
+        context.envelope().require_legacy_dispatch()?;
+    }
     let message = context.envelope().decode::<M>()?;
     let mut scope = scope;
     let mut resources = match bounded(deadline, &context, async {
@@ -407,7 +410,7 @@ fn known_commit_rejection(error: &raddle_postgres::Error) -> bool {
 // reports infrastructure failure. This classification does NOT attest rollback
 // or authorize recovery: existing tainted custody stays untouched. In particular,
 // do not include data/constraint errors, 40003, transport errors or FATAL here.
-fn shared_completion_failure(error: &raddle_postgres::Error) -> bool {
+pub(crate) fn shared_completion_failure(error: &raddle_postgres::Error) -> bool {
     let raddle_postgres::Error::Database(sqlx::Error::Database(error)) = error else {
         return false;
     };
@@ -455,12 +458,14 @@ where
         .await
         .map_err(Failure::Handler)?;
     let mut outgoing = Vec::new();
+    let mut prepared_outgoing = Vec::new();
     for effect in output.effects.into_items() {
         match effect {
             Effect::Inline(action) | Effect::External(action) => {
                 action(resources, scope, context).await?
             }
             Effect::Outgoing(intent) => outgoing.push(intent),
+            Effect::Prepared(intent) => prepared_outgoing.push(intent),
             Effect::Nothing => {}
         }
     }
@@ -474,6 +479,9 @@ where
         tenant: context.origin().tenant().to_owned(),
         ..Default::default()
     };
+    for outgoing in prepared_outgoing {
+        receipt.jobs.push(outgoing.stage(scope, context).await?);
+    }
     for outgoing in outgoing {
         let envelope = outgoing
             .envelope
