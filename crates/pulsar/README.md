@@ -49,6 +49,16 @@ Cancellation abandons unfinished inline work; effects already performed
 remain. The replay does not save progress or retry; a fresh invocation can
 repeat those effects.
 
+`Connection::replay_range` and `Connection::replay_handlers_in_range` accept
+one optional inclusive `ReplayBound` at each edge: a `ReplayMessageId` from
+the same topic or a `SystemTime` compared to Pulsar's stored publish time.
+The edges may use different kinds. Envelope UUIDs, creation times, event
+times and headers do not set the bounds. The reader still takes a broker
+snapshot and stops at its end or at the first message strictly past the
+explicit upper bound, even if a later entry would have an earlier publish
+time. A window with no matches completes empty; `end_message_id` still
+reports the broker snapshot.
+
 Call `HeldMessage::complete` after committing custody or effects. It queues an
 individual ACK in the Rust client; it does not wait for a broker ACK receipt.
 If an ACK is lost before reaching the broker, a later receiver may see the

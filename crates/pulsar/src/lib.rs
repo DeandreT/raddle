@@ -10,4 +10,4 @@ pub use connection::{Connection, Error, InitialPosition, Publisher, Topic};
 pub use delivery::{HeldMessage, Receiver};
 #[cfg(feature = "handler-replay")]
 pub use handler_replay::{HandlerReplayError, HandlerReplayReport};
-pub use replay::{Replay, ReplayMessage, ReplayMessageId};
+pub use replay::{Replay, ReplayBound, ReplayMessage, ReplayMessageId, ReplayRange};

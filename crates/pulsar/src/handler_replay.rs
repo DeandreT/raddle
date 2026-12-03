@@ -1,13 +1,14 @@
 use raddle::wire::WireError;
 use raddle_messaging::{BusError, Cancellation, InlineIngress, QueueError};
 
-use crate::{Connection, Error, ReplayMessageId, Topic};
+use crate::{Connection, Error, ReplayMessageId, ReplayRange, Topic};
 
 /// Completion of a bounded replay through registered inline handlers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct HandlerReplayReport {
-    /// The inclusive broker boundary, or `None` for an empty snapshot.
+    /// The inclusive broker snapshot ID, independent of explicit bounds,
+    /// or `None` for an empty snapshot.
     pub end_message_id: Option<ReplayMessageId>,
     /// The number of messages whose inline dispatch returned success.
     pub messages_replayed: u64,
@@ -58,8 +59,22 @@ impl Connection {
         ingress: &InlineIngress,
         cancellation: &Cancellation,
     ) -> Result<HandlerReplayReport, HandlerReplayError> {
+        self.replay_handlers_in_range(topic, ReplayRange::default(), ingress, cancellation)
+            .await
+    }
+
+    /// Runs registered inline handlers only for messages selected by
+    /// [`Self::replay_range`]. Failure and cancellation work as in
+    /// [`Self::replay_handlers`]; a valid range with no matches reports zero.
+    pub async fn replay_handlers_in_range(
+        &self,
+        topic: &Topic,
+        range: ReplayRange,
+        ingress: &InlineIngress,
+        cancellation: &Cancellation,
+    ) -> Result<HandlerReplayReport, HandlerReplayError> {
         let replay = async {
-            let mut replay = self.replay(topic).await?;
+            let mut replay = self.replay_range(topic, range).await?;
             let mut report = HandlerReplayReport {
                 end_message_id: replay.end_message_id(),
                 messages_replayed: 0,

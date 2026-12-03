@@ -14,6 +14,9 @@ use tokio::sync::Notify;
 use super::{Envelope, InitialPosition, Map, Transport, timeout};
 use super::{Event, Fixture, LIVE, WAIT, assert_position, expect_live};
 
+#[path = "handlers/ranges.rs"]
+mod ranges;
+
 const ENDPOINT: &str = "historical-orders";
 
 fn local_queue(mode: QueueMode) -> LocalQueue {

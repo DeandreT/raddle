@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use url::{Host, Url};
 
-use crate::{Receiver, Replay};
+use crate::{Receiver, Replay, ReplayRange};
 
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -121,7 +121,14 @@ impl Connection {
     /// Supports a single non-partitioned persistent topic. The reader has its
     /// own non-durable cursor and does not use or reset a named subscription.
     pub async fn replay(&self, topic: &Topic) -> Result<Replay, Error> {
-        Replay::open(&self.0, topic).await
+        self.replay_range(topic, ReplayRange::default()).await
+    }
+
+    /// Opens a non-durable replay on one non-partitioned persistent topic,
+    /// applying the requested bounds within the same broker snapshot as
+    /// [`Self::replay`]. A window with no matches returns no messages.
+    pub async fn replay_range(&self, topic: &Topic, range: ReplayRange) -> Result<Replay, Error> {
+        Replay::open(&self.0, topic, range).await
     }
 
     /// Opens a named, exclusive and durable subscription. Reopening leaves its
