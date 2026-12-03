@@ -17,7 +17,9 @@ use crate::config::{MAX_VISIBILITY, NATIVE_BATCH, client_without_retries};
 use crate::error::{classify, entry_error};
 use crate::publisher::one_outcome;
 use crate::wire::Notification;
-use crate::{Canonical, EnvelopeMapper, Error, Inbound, Message, Queue, Timing, fragments};
+use crate::{
+    Canonical, EnvelopeMapper, Error, Inbound, ListenerControl, Message, Queue, Timing, fragments,
+};
 
 /// Listener execution contract.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -228,6 +230,7 @@ pub struct Receiver {
     identity: Uuid,
     permits: Arc<Semaphore>,
     partials: fragments::Reassembler,
+    listener: ListenerControl,
 }
 
 impl Receiver {
@@ -269,6 +272,7 @@ impl Receiver {
             })),
             settings,
             partials: Default::default(),
+            listener: ListenerControl::new(),
         })
     }
 
@@ -278,9 +282,17 @@ impl Receiver {
         self
     }
 
+    /// Gets the local admission control for this receiver. Initially accepting.
+    pub fn listener_control(&self) -> ListenerControl {
+        self.listener.clone()
+    }
+
     /// Bounded poll; expired incomplete fragments are released locally without deletion.
     /// FIFO restricts each receive to one receipt, and does not poll while a
     /// previously returned receipt is still locally held. SQS then owns group gating.
+    /// A paused, stopped, or interrupted poll returns an empty batch. SQS may
+    /// already have reserved messages for an interrupted poll; they reappear
+    /// under their broker visibility timeout.
     pub async fn receive(&mut self) -> Result<Vec<Delivery>, Error> {
         self.partials.expire();
         let amount = self
@@ -301,21 +313,27 @@ impl Receiver {
         let wait = Duration::from_secs(u64::from(self.settings.wait_seconds));
         let since = Instant::now();
         let until = since + Duration::from_secs(u64::from(self.settings.visibility_seconds));
-        let response = tokio::time::timeout(
-            self.settings.timing.timeout() + wait,
-            self.client
-                .receive_message()
-                .queue_url(self.queue.url())
-                .max_number_of_messages(amount as i32)
-                .wait_time_seconds(i32::from(self.settings.wait_seconds))
-                .visibility_timeout(self.settings.visibility_seconds as i32)
-                .message_attribute_names("All")
-                .message_system_attribute_names(MessageSystemAttributeName::All)
-                .send(),
-        )
-        .await
-        .map_err(|_| Error::Uncertain)?
-        .map_err(|error| classify(error, false))?;
+        let response = self
+            .listener
+            .receive(tokio::time::timeout(
+                self.settings.timing.timeout() + wait,
+                self.client
+                    .receive_message()
+                    .queue_url(self.queue.url())
+                    .max_number_of_messages(amount as i32)
+                    .wait_time_seconds(i32::from(self.settings.wait_seconds))
+                    .visibility_timeout(self.settings.visibility_seconds as i32)
+                    .message_attribute_names("All")
+                    .message_system_attribute_names(MessageSystemAttributeName::All)
+                    .send(),
+            ))
+            .await;
+        let Some(response) = response else {
+            return Ok(Vec::new());
+        };
+        let response = response
+            .map_err(|_| Error::Uncertain)?
+            .map_err(|error| classify(error, false))?;
         let mut deliveries = Vec::new();
         self.partials.expire();
         for (record, permit) in response.messages().iter().zip(permits) {
@@ -725,6 +743,12 @@ impl Receiver {
             delivery.forwarded_to = Some(destination.clone());
         }
         self.complete(delivery).await
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.listener.close();
     }
 }
 

@@ -13,8 +13,8 @@ use raddle_sns::{Subscription, SubscriptionOptions, TopicDefinition};
 use raddle_sqlite::{Delivery as InboxDelivery, DeliveryKind, Store};
 use raddle_sqs::{
     Attribute, Delivery, DeliveryOptions, Disposition, EnvelopeMapper, Error, Inbound, ListenMode,
-    Message, Queue, QueueDefinition, QueueName, RawJson, ReceiveSettings, Receiver, Redrive,
-    Schedule, Timing,
+    ListenerStatus, Message, Queue, QueueDefinition, QueueName, RawJson, ReceiveSettings, Receiver,
+    Redrive, Schedule, Timing,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -121,6 +121,143 @@ async fn read(receiver: &mut Receiver, count: usize) -> Vec<Delivery> {
 
 #[tokio::test]
 #[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
+async fn sns_to_sqs_listener_stops_restarts_and_reports_broker_redelivery() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue("controlled").await;
+    let topic = fixture
+        .topics
+        .declare(TopicDefinition::new(fixture.name("controlled-topic")).unwrap())
+        .await
+        .unwrap();
+    let subscription = fixture
+        .topics
+        .subscribe_sqs(
+            &topic,
+            &fixture.queues,
+            &queue,
+            SubscriptionOptions {
+                raw_message_delivery: true,
+                grant_queue_send: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sender = raddle_sns::Publisher::new(
+        fixture.sns.clone(),
+        BTreeMap::from([("events".into(), raddle_sns::Route::new(topic.clone()))]),
+        Timing::default(),
+    )
+    .unwrap();
+    let mut receiver = fixture.receive(
+        &queue,
+        ReceiveSettings {
+            mode: ListenMode::NativeAck,
+            wait_seconds: 5,
+            visibility_seconds: 15,
+            ..Default::default()
+        },
+    );
+    let control = receiver.listener_control();
+    assert_eq!(control.status(), ListenerStatus::Accepting);
+    assert_eq!(
+        fixture.queues.health(&queue).await.unwrap().visible,
+        Some(0)
+    );
+
+    {
+        // A cancelled client poll can still reserve messages at the broker.
+        // Exercise that cancellation on an empty queue separate from this test's deliveries.
+        let idle_queue = fixture.queue("idle-poll").await;
+        let mut idle = fixture.receive(&idle_queue, ReceiveSettings::default());
+        let idle_control = idle.listener_control();
+        let pending = idle.receive();
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("empty long poll completed before pause"),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        idle_control.pause();
+        assert_eq!(idle_control.status(), ListenerStatus::TooBusy);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        fixture.queues.delete(&idle_queue).await.unwrap();
+    }
+
+    control.pause();
+    let first = Envelope::encode(&Event("while paused".into())).unwrap();
+    sender.publish("events", &first).await.unwrap();
+    assert!(receiver.receive().await.unwrap().is_empty());
+    assert_eq!(
+        fixture.queues.health(&queue).await.unwrap().visible,
+        Some(1)
+    );
+    control.start();
+    assert!(control.wait_until_accepting().await);
+    let mut first_delivery = read(&mut receiver, 1).await.pop().unwrap();
+    assert_eq!(first_delivery.envelope().unwrap().id(), first.id());
+    assert_eq!(first_delivery.receive_count(), Some(1));
+    assert_eq!(
+        fixture.queues.health(&queue).await.unwrap().in_flight,
+        Some(1)
+    );
+
+    control.stop();
+    assert_eq!(control.status(), ListenerStatus::Stopped);
+    let second = Envelope::encode(&Event("while stopped".into())).unwrap();
+    sender.publish("events", &second).await.unwrap();
+    // Stopping does not settle the original or forbid its explicit disposition.
+    assert!(!first_delivery.completed());
+    receiver
+        .process(&mut first_delivery, async |_| Disposition::RetryAfter(0))
+        .await
+        .unwrap();
+    assert!(receiver.receive().await.unwrap().is_empty());
+
+    control.start();
+    let mut deliveries = read(&mut receiver, 2).await;
+    for delivery in &mut deliveries {
+        let id = delivery.envelope().unwrap().id();
+        if id == first.id() {
+            assert_eq!(delivery.receive_count(), Some(2));
+            assert_eq!(delivery.message_id(), first_delivery.message_id());
+        } else {
+            assert_eq!(id, second.id());
+            assert_eq!(delivery.receive_count(), Some(1));
+        }
+        receiver
+            .process(delivery, async |_| Disposition::Complete)
+            .await
+            .unwrap();
+        assert!(delivery.completed());
+    }
+    assert_ne!(
+        deliveries[0].envelope().unwrap().id(),
+        deliveries[1].envelope().unwrap().id()
+    );
+    let empty = fixture.queues.health(&queue).await.unwrap();
+    assert_eq!(
+        (empty.visible, empty.in_flight, empty.delayed),
+        (Some(0), Some(0), Some(0))
+    );
+    drop(receiver);
+    control.start();
+    assert_eq!(control.status(), ListenerStatus::Closed);
+    assert!(!control.wait_until_accepting().await);
+    fixture.topics.unsubscribe(&subscription).await.unwrap();
+    fixture.topics.delete(&topic).await.unwrap();
+    fixture.queues.delete(&queue).await.unwrap();
+    assert!(fixture.queues.health(&queue).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
 async fn sqs_custody_heartbeat_fragmentation_and_redrive() {
     let fixture = Fixture::new();
     let queue = fixture.queue("custody").await;
@@ -148,6 +285,11 @@ async fn sqs_custody_heartbeat_fragmentation_and_redrive() {
     };
     let mut receiver = fixture.receive(&queue, settings.clone());
     let mut outsider = fixture.receive(&queue, settings);
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("aws.sqlite"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
     let original = Envelope::encode(&Event("take custody".into())).unwrap();
     publisher
         .publish_with(
@@ -168,11 +310,6 @@ async fn sqs_custody_heartbeat_fragmentation_and_redrive() {
         Err(Error::Configuration)
     );
 
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::open(directory.path().join("aws.sqlite"))
-        .await
-        .unwrap();
-    store.migrate().await.unwrap();
     let accepted = async {
         receiver
             .process(&mut first, async |envelope| {

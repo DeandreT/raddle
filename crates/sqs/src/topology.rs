@@ -59,6 +59,18 @@ pub struct Topology {
     timing: Timing,
 }
 
+/// Approximate queue depth from the broker. An omitted attribute is unknown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct QueueHealth {
+    /// Messages available to receive.
+    pub visible: Option<u64>,
+    /// Messages currently invisible after a receive.
+    pub in_flight: Option<u64>,
+    /// Messages delayed by the broker.
+    pub delayed: Option<u64>,
+}
+
 impl Topology {
     /// Creates an admin handle without performing network operations.
     pub fn new(client: Client, timing: Timing) -> Self {
@@ -154,6 +166,37 @@ impl Topology {
             .await?
             .map_err(|error| classify(error, false))?;
         Ok(response.attributes().cloned().unwrap_or_default())
+    }
+
+    /// Probes broker access and approximate depth for this exact queue.
+    /// Requires `sqs:GetQueueAttributes`; does not receive or write anything.
+    pub async fn health(&self, queue: &Queue) -> Result<QueueHealth, Error> {
+        use Attribute::{
+            ApproximateNumberOfMessages, ApproximateNumberOfMessagesDelayed,
+            ApproximateNumberOfMessagesNotVisible,
+        };
+
+        let attributes = self
+            .attributes(
+                queue,
+                vec![
+                    ApproximateNumberOfMessages,
+                    ApproximateNumberOfMessagesDelayed,
+                    ApproximateNumberOfMessagesNotVisible,
+                ],
+            )
+            .await?;
+        let count = |name| {
+            attributes
+                .get(&name)
+                .map(|value| value.parse().map_err(|_| Error::Uncertain))
+                .transpose()
+        };
+        Ok(QueueHealth {
+            visible: count(ApproximateNumberOfMessages)?,
+            in_flight: count(ApproximateNumberOfMessagesNotVisible)?,
+            delayed: count(ApproximateNumberOfMessagesDelayed)?,
+        })
     }
 
     /// Applies an explicit application-owned topology change.

@@ -100,6 +100,22 @@ changes. No untrusted attribute supplies a canonical identity or tenant. A
 lost response can duplicate the copy. A single observed AWS acceptance
 does not establish exactly-once delivery or business completion.
 
+### Listener control and queue health
+
+Use `Receiver::listener_control` to pause polling when the application is too
+busy, stop it, or start the same receiver again. A new receiver is accepting.
+`pause` and `stop` cancel a pending local long poll and have no effect on
+deliveries already handed to the caller. A message SQS reserved during a
+cancelled poll may stay invisible until its existing visibility expires.
+Use `wait_until_accepting` to wait for restart without spinning on empty polls.
+Stopping receive does not drain handlers or delete their receipts; the
+application still owns each handler and its chosen disposition.
+
+`sqs::Topology::health` reads the exact queue's approximate visible, in-flight,
+and delayed depths using `GetQueueAttributes`. Missing counts are unknown,
+and failed probes return an error. These broker observations are separate
+from a receiver's local `ListenerStatus`.
+
 ## Local verification
 
 The ignored integration tests run real signed SDK requests against a disposable
