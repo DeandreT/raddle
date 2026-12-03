@@ -79,6 +79,12 @@ limited work and pauses/reschedules until the next known
 eligibility time. These are not a distributed store, timezone calendar policies,
 or a SQL Server provider.
 
+For a fixed window, `Quota::acquire_quantity` adds a positive quantity to the
+same in-process counter used by single-permit acquisitions and returns the new
+count with its admission decision. Denied quantities still count in that
+window; the result gives the next boundary without waiting or moving any work.
+Callers supply elapsed time from one clock shared by the quota's clones.
+
 Concurrency admission is held only for the actual operation and released before
 recovery/cooldown, cancellation or future drop. A retry must acquire its own
 permit, never a second permit while holding the previous one. Time quota refusal

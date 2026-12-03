@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -41,7 +42,7 @@ pub enum QuotaKind {
 struct State {
     last: Duration,
     anchor: Duration,
-    used: u32,
+    used: u64,
     tokens: u32,
     times: VecDeque<Duration>,
 }
@@ -63,6 +64,17 @@ pub enum QuotaAdmission {
         /// Next known eligibility time, or None until another permit drops.
         retry_at: Option<Duration>,
     },
+}
+
+/// Result of adding a quantity to a fixed-window counter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FixedWindowAcquisition {
+    /// Whether the new count is within the configured limit.
+    pub allowed: bool,
+    /// Total requested this window, including denied acquisitions. Saturates at `u64::MAX`.
+    pub current_count: u64,
+    /// End of this window on denial, in the caller's elapsed time.
+    pub retry_at: Option<Duration>,
 }
 
 /// Concurrency admission is returned by Drop; time quotas remain consumed.
@@ -129,14 +141,10 @@ impl Quota {
     }
     /// Rejects backwards clocks. No waiting queue is allocated on rejection.
     pub fn acquire(&self, now: Duration) -> Result<QuotaAdmission, PolicyErrorCode> {
-        let mut state = self.state.lock().map_err(|_| PolicyErrorCode)?;
-        if now < state.last {
-            return Err(PolicyErrorCode);
-        }
-        state.last = now;
+        let mut state = self.state_at(now)?;
         let retry_at = match self.kind {
             QuotaKind::Concurrency { permits } => {
-                if state.used == permits {
+                if state.used == u64::from(permits) {
                     return Ok(QuotaAdmission::Limited { retry_at: None });
                 }
                 state.used += 1;
@@ -166,18 +174,11 @@ impl Quota {
                 Some(state.anchor.checked_add(period).ok_or(PolicyErrorCode)?)
             }
             QuotaKind::FixedWindow { permits, window } => {
-                let anchor = now
-                    .checked_sub(from_nanos(now.as_nanos() % window.as_nanos())?)
-                    .ok_or(PolicyErrorCode)?;
-                if anchor != state.anchor {
-                    state.anchor = anchor;
-                    state.used = 0;
-                }
-                if state.used < permits {
-                    state.used += 1;
+                let result = fixed_window(&mut state, now, window, permits, NonZeroU32::MIN)?;
+                if result.allowed {
                     return Ok(QuotaAdmission::Granted(QuotaPermit { release: None }));
                 }
-                Some(anchor.checked_add(window).ok_or(PolicyErrorCode)?)
+                result.retry_at
             }
             QuotaKind::SlidingWindow { permits, window } => {
                 while state
@@ -203,6 +204,61 @@ impl Quota {
         };
         Ok(QuotaAdmission::Limited { retry_at })
     }
+
+    /// Adds a positive quantity to this fixed window and returns its decision.
+    ///
+    /// Windows align to zero on the caller's elapsed clock, just as in
+    /// [`Self::acquire`]. Use the same clock for all clones and do not mix with
+    /// [`Self::acquire_current`]. Denial records the full quantity without
+    /// waiting or scheduling. Other quota algorithms and backwards time fail.
+    pub fn acquire_quantity(
+        &self,
+        now: Duration,
+        quantity: NonZeroU32,
+    ) -> Result<FixedWindowAcquisition, PolicyErrorCode> {
+        let QuotaKind::FixedWindow { permits, window } = self.kind else {
+            return Err(PolicyErrorCode);
+        };
+        let mut state = self.state_at(now)?;
+        fixed_window(&mut state, now, window, permits, quantity)
+    }
+
+    fn state_at(&self, now: Duration) -> Result<MutexGuard<'_, State>, PolicyErrorCode> {
+        let mut state = self.state.lock().map_err(|_| PolicyErrorCode)?;
+        if now < state.last {
+            return Err(PolicyErrorCode);
+        }
+        state.last = now;
+        Ok(state)
+    }
+}
+
+fn fixed_window(
+    state: &mut State,
+    now: Duration,
+    window: Duration,
+    permits: u32,
+    quantity: NonZeroU32,
+) -> Result<FixedWindowAcquisition, PolicyErrorCode> {
+    let anchor = now
+        .checked_sub(from_nanos(now.as_nanos() % window.as_nanos())?)
+        .ok_or(PolicyErrorCode)?;
+    if anchor != state.anchor {
+        state.anchor = anchor;
+        state.used = 0;
+    }
+    state.used = state.used.saturating_add(u64::from(quantity.get()));
+    let allowed = state.used <= u64::from(permits);
+    let retry_at = if allowed {
+        None
+    } else {
+        Some(anchor.checked_add(window).ok_or(PolicyErrorCode)?)
+    };
+    Ok(FixedWindowAcquisition {
+        allowed,
+        current_count: state.used,
+        retry_at,
+    })
 }
 fn from_nanos(nanos: u128) -> Result<Duration, PolicyErrorCode> {
     let seconds = u64::try_from(nanos / 1_000_000_000).map_err(|_| PolicyErrorCode)?;

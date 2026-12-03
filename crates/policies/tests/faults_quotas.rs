@@ -2,12 +2,13 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use raddle::wire::{Envelope, WireMessage};
 use raddle_policies::{
-    AttemptCounters, ExceptionNode, FailureDisposition, FailureOrigin, Fault, FaultOptions, Quota,
-    QuotaAdmission, QuotaKind, ScopedQuotas, UnknownMessageOptions,
+    AttemptCounters, ExceptionNode, FailureDisposition, FailureOrigin, Fault, FaultOptions,
+    FixedWindowAcquisition, Quota, QuotaAdmission, QuotaKind, ScopedQuotas, UnknownMessageOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -215,6 +216,53 @@ fn bounded_time_quotas_have_exact_boundaries_and_independent_endpoint_state() {
         QuotaAdmission::Limited { .. }
     ));
     assert!(scoped.select("unconfigured", "unknown").is_none());
+}
+
+#[test]
+fn fixed_window_acquires_whole_quantities_counts_denials_and_reopens_at_boundary() {
+    let window = Duration::from_secs(60);
+    let quota = Quota::new(QuotaKind::FixedWindow { permits: 3, window }).unwrap();
+    let other = quota.clone();
+    let two = NonZeroU32::new(2).unwrap();
+    let now = Duration::from_secs(40);
+    let before_boundary = window - Duration::from_millis(1);
+    assert_eq!(
+        quota.acquire_quantity(now, two).unwrap(),
+        FixedWindowAcquisition {
+            allowed: true,
+            current_count: 2,
+            retry_at: None,
+        }
+    );
+    assert_eq!(
+        other.acquire_quantity(now, two).unwrap(),
+        FixedWindowAcquisition {
+            allowed: false,
+            current_count: 4,
+            retry_at: Some(window),
+        }
+    );
+    assert!(matches!(
+        quota.acquire(before_boundary).unwrap(),
+        QuotaAdmission::Limited { retry_at: Some(t) } if t == window
+    ));
+    assert_eq!(
+        quota.acquire_quantity(window, two).unwrap(),
+        FixedWindowAcquisition {
+            allowed: true,
+            current_count: 2,
+            retry_at: None,
+        }
+    );
+    assert!(granted(other.acquire(window).unwrap()));
+    assert_eq!(
+        quota.acquire_quantity(window, NonZeroU32::MIN).unwrap(),
+        FixedWindowAcquisition {
+            allowed: false,
+            current_count: 4,
+            retry_at: Some(window * 2),
+        }
+    );
 }
 
 #[test]
