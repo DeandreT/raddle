@@ -138,6 +138,10 @@ impl std::fmt::Debug for Claim {
 }
 
 impl Claim {
+    pub(crate) fn terminal(&self, disposition: FailureDisposition) -> bool {
+        disposition == FailureDisposition::Reject || self.attempts >= self.max_attempts
+    }
+
     /// Delivery identity, distinct from message identity during fan-out.
     pub fn id(&self) -> Uuid {
         self.id

@@ -1,5 +1,27 @@
 # raddle-postgres
 
+## Terminal handler notifications
+
+Register an ordinary local worker handler with
+`Worker::handle_with_faults(subscription, codecs, fault_destination, handler)`
+to opt into a native `HandlerFault`. Return a `FaultFailure` with an explicit
+retry or rejection disposition. A rejection, or a typed retry that exhausts
+the attempt budget, first follows ordinary rollback and dead-letter settlement.
+The worker then attempts to stage one fault to the configured remote outbox
+alias in a separate transaction. Use `OutboxWorker` with a confirmed transport
+to deliver faults.
+
+The fault carries the decoded original message, concrete Rust error type,
+attempt count, original identity and contract, and persisted tenant and source.
+The outgoing envelope correlates to the original and carries `fault-auto-published`.
+Exception messages, stack traces and original headers are omitted. Only enable
+this on routes authorized to receive the original application payload.
+
+Fault staging is best-effort. A failure or unconfirmed commit is logged and
+cannot undo the dead letter. Nonterminal retries, decoding and transport
+failures, and handler timeouts do not generate a notification. The fault
+contract itself cannot opt into fault publication.
+
 SQLx PostgreSQL persistence for raddle: transactional inbox/outbox, independently
 retried subscribers, scheduling, fenced claims, audited replay, versioned sagas,
 and durable request/reply. Application writes and messaging effects share the

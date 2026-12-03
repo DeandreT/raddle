@@ -193,8 +193,7 @@ impl Store {
         code: &'static str,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
-        let terminal =
-            disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
+        let terminal = claim.terminal(disposition);
         let due = if terminal {
             now
         } else {

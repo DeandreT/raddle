@@ -23,6 +23,7 @@ sha2.workspace = true
 thiserror.workspace = true
 futures-util.workspace = true
 tokio = { workspace = true, features = ["time", "macros"] }
+tracing.workspace = true
 
 [dev-dependencies]
 raddle-testkit.workspace = true
