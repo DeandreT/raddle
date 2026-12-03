@@ -1,11 +1,14 @@
-//! Independent Switchyard process with two ordinary queues.
+//! Independent Switchyard process with ordinary queue and topic fixtures.
 
 use std::error::Error;
 
 use sw_auth::{
     PermissionSet, ResourceScope, SharedAccessKey, SharedAccessPolicy, SharedAccessRule,
 };
-use sw_domain::{CommandKind, EntityPath, NamespaceName, QueueConfig, StateMachine};
+use sw_domain::{
+    CommandKind, EntityPath, NamespaceName, QueueConfig, StateMachine, SubscriptionConfig,
+    SubscriptionName, TopicConfig,
+};
 use sw_server::{Broker, LocalProposer, SystemClock};
 use sw_storage::MemoryStore;
 use tokio::net::TcpListener;
@@ -18,8 +21,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         StateMachine::new(MemoryStore::default()),
         SystemClock,
     ));
+    let handle = broker.handle();
     for (name, enabled) in [("with-detection", true), ("without-detection", false)] {
-        broker.handle().submit_blocking(
+        handle.submit_blocking(
             namespace.clone(),
             EntityPath::new(name)?,
             CommandKind::CreateQueue {
@@ -31,6 +35,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
             },
         )?;
     }
+    let topic = EntityPath::new("events-with-detection")?;
+    handle.submit_blocking(
+        namespace.clone(),
+        topic.clone(),
+        CommandKind::CreateTopic {
+            config: TopicConfig {
+                requires_duplicate_detection: true,
+                duplicate_detection_history_millis: 60_000,
+                ..TopicConfig::default()
+            },
+        },
+    )?;
+    for subscription in ["audit", "reporting"] {
+        handle.submit_blocking(
+            namespace.clone(),
+            topic.clone(),
+            CommandKind::CreateSubscription {
+                name: SubscriptionName::new(subscription)?,
+                config: SubscriptionConfig::default(),
+            },
+        )?;
+    }
     let policy = SharedAccessPolicy::new([SharedAccessRule::new(
         "test",
         ResourceScope::namespace(host)?,
@@ -38,7 +64,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None,
         PermissionSet::MANAGE,
     )?])?;
-    let listener = sw_protocol::AmqpListener::new(broker.handle(), namespace)
+    let listener = sw_protocol::AmqpListener::new(handle, namespace)
         .with_shared_access_authentication(sw_protocol::SharedAccessAuthentication::new(
             policy, host,
         )?);

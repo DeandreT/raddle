@@ -1,4 +1,4 @@
-//! Ordinary publishes into independently provisioned Switchyard queues.
+//! Ordinary publishes into independently provisioned Switchyard queues and topics.
 
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 
@@ -7,7 +7,7 @@ use raddle::{
     transport::Transport,
     wire::{Envelope, WireMessage},
 };
-use raddle_servicebus::{Connection, Source};
+use raddle_servicebus::{Connection, HeldMessage, Receiver, Source};
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncBufReadExt, process::Command};
 use uuid::Uuid;
@@ -16,8 +16,9 @@ use uuid::Uuid;
 const CONNECTION: &str = "Endpoint=sb://duplicates.servicebus.windows.net/;SharedAccessKeyName=test;SharedAccessKey=raddle-public-fixture-key";
 const ENABLED: &str = "with-detection";
 const DISABLED: &str = "without-detection";
+const TOPIC: &str = "events-with-detection";
 
-type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Deserialize, Serialize)]
 struct Order {
@@ -29,13 +30,9 @@ impl WireMessage for Order {
     const VERSION: u32 = 1;
 }
 
-async fn exercise(address: SocketAddr) -> TestResult {
-    let connection = Connection::emulator(CONNECTION, address).await?;
+async fn publish_triplet(connection: &Connection, routes: &[&str]) -> TestResult<[Envelope; 3]> {
     let publisher = connection
-        .publisher([
-            (ENABLED.into(), ENABLED.into()),
-            (DISABLED.into(), DISABLED.into()),
-        ])
+        .publisher(routes.iter().map(|&route| (route.into(), route.into())))
         .await?;
     let repeated_id = Uuid::new_v4();
     let now = Utc::now();
@@ -48,12 +45,48 @@ async fn exercise(address: SocketAddr) -> TestResult {
     let distinct = Envelope::encode(&Order { number: 3 })?
         .with_header("deduplication-id".into(), "same-application-key".into())?;
     assert_ne!(repeated_id, distinct.id());
-    for route in [ENABLED, DISABLED] {
+    for route in routes {
         for envelope in [&first, &second, &distinct] {
             publisher.publish(route, envelope).await?;
         }
     }
     publisher.close().await?;
+    Ok([first, second, distinct])
+}
+
+async fn receive_expected(receiver: &mut Receiver, envelope: &Envelope) -> TestResult<HeldMessage> {
+    let held = receiver
+        .receive(1, Duration::from_secs(5))
+        .await?
+        .pop()
+        .ok_or("expected another delivery")?;
+    assert_eq!(
+        held.native_message_id().as_deref(),
+        Some(envelope.id().to_string().as_str())
+    );
+    assert_eq!(held.delivery_count(), Some(1));
+    assert_eq!(held.data_body()?, envelope.to_vec()?);
+    Ok(held)
+}
+
+async fn complete_expected(receiver: &mut Receiver, expected: &[&Envelope]) -> TestResult {
+    for envelope in expected {
+        let mut held = receive_expected(receiver, envelope).await?;
+        receiver.complete(&mut held).await?;
+        assert!(held.is_settled());
+    }
+    assert!(
+        receiver
+            .receive(1, Duration::from_millis(350))
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+async fn exercise_queues(address: SocketAddr) -> TestResult {
+    let connection = Connection::emulator(CONNECTION, address).await?;
+    let [first, second, distinct] = publish_triplet(&connection, &[ENABLED, DISABLED]).await?;
     eprintln!("broker accepted all three individual publishes on each queue");
 
     let peer = Connection::emulator(CONNECTION, address).await?;
@@ -62,27 +95,7 @@ async fn exercise(address: SocketAddr) -> TestResult {
         (DISABLED, &[&first, &second, &distinct][..]),
     ] {
         let mut receiver = peer.receiver(Source::Queue(queue.into()), None, 0).await?;
-        for envelope in expected {
-            let mut held = receiver
-                .receive(1, Duration::from_secs(5))
-                .await?
-                .pop()
-                .ok_or_else(|| format!("expected another delivery on {queue}"))?;
-            assert_eq!(
-                held.native_message_id().as_deref(),
-                Some(envelope.id().to_string().as_str())
-            );
-            assert_eq!(held.delivery_count(), Some(1));
-            assert_eq!(held.data_body()?, envelope.to_vec()?);
-            receiver.complete(&mut held).await?;
-            assert!(held.is_settled());
-        }
-        assert!(
-            receiver
-                .receive(1, Duration::from_millis(350))
-                .await?
-                .is_empty()
-        );
+        complete_expected(&mut receiver, expected).await?;
         eprintln!(
             "{queue}: completed {} expected deliveries and bounded receive found no remainder",
             expected.len()
@@ -94,8 +107,45 @@ async fn exercise(address: SocketAddr) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn duplicate_detection_suppresses_only_same_native_id_on_enabled_queue() -> TestResult {
+fn subscription(name: &str) -> Source {
+    Source::Subscription {
+        topic: TOPIC.into(),
+        subscription: name.into(),
+    }
+}
+
+async fn exercise_topic(address: SocketAddr) -> TestResult {
+    let publisher = Connection::emulator(CONNECTION, address).await?;
+    let [first, _, distinct] = publish_triplet(&publisher, &[TOPIC]).await?;
+    publisher.close().await?;
+    eprintln!("topic accepted all three individual publishes before subscribers attached");
+
+    let audit_peer = Connection::emulator(CONNECTION, address).await?;
+    let reporting_peer = Connection::emulator(CONNECTION, address).await?;
+    let mut audit = audit_peer.receiver(subscription("audit"), None, 0).await?;
+    let mut reporting = reporting_peer
+        .receiver(subscription("reporting"), None, 0)
+        .await?;
+
+    // The reporting peer can settle its copy while audit still holds its own.
+    let mut audit_first = receive_expected(&mut audit, &first).await?;
+    complete_expected(&mut reporting, &[&first, &distinct]).await?;
+    assert!(!audit_first.is_settled());
+    audit.complete(&mut audit_first).await?;
+    assert!(audit_first.is_settled());
+    complete_expected(&mut audit, &[&distinct]).await?;
+    eprintln!(
+        "audit and reporting each completed the first and distinct native IDs; neither received the repeated send"
+    );
+
+    reporting.close().await?;
+    audit.close().await?;
+    reporting_peer.close().await?;
+    audit_peer.close().await?;
+    Ok(())
+}
+
+async fn with_broker(exercise: impl AsyncFnOnce(SocketAddr) -> TestResult) -> TestResult {
     let mut broker = Command::new(env!("CARGO_BIN_EXE_switchyard_duplicate_detection_fixture"))
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -117,4 +167,14 @@ async fn duplicate_detection_suppresses_only_same_native_id_on_enabled_queue() -
     assert!(broker.try_wait()?.is_some());
     eprintln!("Switchyard stopped and reaped");
     result?
+}
+
+#[tokio::test]
+async fn duplicate_detection_suppresses_only_same_native_id_on_enabled_queue() -> TestResult {
+    with_broker(exercise_queues).await
+}
+
+#[tokio::test]
+async fn topic_duplicate_detection_precedes_fanout_to_each_subscription() -> TestResult {
+    with_broker(exercise_topic).await
 }
