@@ -35,6 +35,32 @@ awaiting future is dropped. Configure connection deadlines and handle `Busy`,
 incoming key to reconcile uncertain outcomes. The store starts no background
 workers.
 
+## Polling the inbox
+
+Register a synchronous transaction handler for a trusted tenant and destination
+with `inbox::InboxWorker::new`, then call `run_once` from the application's
+polling loop. It discovers one pending row in that binding, preferring the
+oldest available row, and skips rows locked by other workers. The handler uses
+the same `Scope` as `Store::handle`: its business writes, outgoing staging and
+the pending-to-handled change commit together. The worker reports success only
+after commit.
+
+A handler error rolls back and leaves the row eligible on a later poll. The
+caller controls cadence and whether to poll again after an error. A persistently
+failing head row can be selected again; there is no automatic backoff,
+attempt limit, scheduled retry or dead-letter move.
+
+In Wolverine V6.62.0, `PersistMessagesWithOracle` enrolls the Oracle message
+store, whose [`BuildAgent`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleMessageStore.cs)
+starts the per-database durability agent. Its
+[`RecoverIncomingMessagesCommand`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Persistence/Durability/RecoverIncomingMessagesCommand.cs)
+loads globally owned incoming rows by receiving address, claims them for the
+node and enqueues them into the registered listener's normal handler pipeline.
+Oracle also supports marking the exact incoming delivery handled in the
+handler's transaction. Raddle's caller-polled worker takes the row lock and runs
+the synchronous handler in that same transaction; it needs neither a separate
+durable owner assignment nor a listener buffer.
+
 ## Using both delivery modes
 
 `Store::initialize` creates only the original custody table. In a fresh schema

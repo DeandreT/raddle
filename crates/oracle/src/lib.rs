@@ -15,6 +15,7 @@ use raddle::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+pub mod inbox;
 pub mod native_queue;
 pub mod outbox;
 mod scope;
@@ -277,27 +278,46 @@ impl Store {
         F: FnOnce(&Envelope, &mut Scope<'_>) -> Result<T, Error> + Send + 'static,
     {
         let store = self.clone();
-        self.run(move |connection| transaction(connection, || {
-            let Some((state, bytes)) = fetch(connection, &key, Lane::Incoming, true)? else {
-                return Ok(Handling::Missing);
-            };
-            if inbox_state(&state)? == InboxState::Handled {
-                return Ok(Handling::AlreadyHandled);
-            }
-            let envelope = decode(&key, &bytes)?;
-            let mut scope = Scope::new(connection, &key, &store);
-            let value = handler(&envelope, &mut scope)?;
-            if scope.is_rollback_only() {
-                return Err(Error::RollbackOnly);
-            }
-            let sql = "UPDATE raddle_custody SET state='H', handled_at=SYSTIMESTAMP
-                       WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I' AND state='P'";
-            let [tenant, destination, id] = key_bytes(&key);
-            if connection.execute(sql, &[&tenant, &destination, &id])?.row_count()? != 1 {
-                return Err(Error::Custody);
-            }
-            Ok(Handling::Applied(value))
-        })).await
+        self.run(move |connection| {
+            transaction(connection, || {
+                let Some((state, bytes)) = fetch(connection, &key, Lane::Incoming, true)? else {
+                    return Ok(Handling::Missing);
+                };
+                if inbox_state(&state)? == InboxState::Handled {
+                    return Ok(Handling::AlreadyHandled);
+                }
+                let value = store.apply_pending(connection, &key, &bytes, handler)?;
+                Ok(Handling::Applied(value))
+            })
+        })
+        .await
+    }
+
+    // The caller owns the transaction and has locked this pending inbox row.
+    fn apply_pending<T>(
+        &self,
+        connection: &Connection,
+        key: &DeliveryKey,
+        bytes: &[u8],
+        handler: impl FnOnce(&Envelope, &mut Scope<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let envelope = decode(key, bytes)?;
+        let mut scope = Scope::new(connection, key, self);
+        let value = handler(&envelope, &mut scope)?;
+        if scope.is_rollback_only() {
+            return Err(Error::RollbackOnly);
+        }
+        let sql = "UPDATE raddle_custody SET state='H', handled_at=SYSTIMESTAMP
+                   WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I' AND state='P'";
+        let [tenant, destination, id] = key_bytes(key);
+        if connection
+            .execute(sql, &[&tenant, &destination, &id])?
+            .row_count()?
+            != 1
+        {
+            return Err(Error::Custody);
+        }
+        Ok(value)
     }
 
     async fn run<T: Send + 'static>(

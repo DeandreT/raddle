@@ -12,6 +12,8 @@ use raddle_oracle::{Admission, Bind, DeliveryKey, Error, Handling, InboxState, S
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[path = "custody/inbox_poll.rs"]
+mod inbox_poll;
 #[path = "custody/mixed_transport.rs"]
 mod mixed_transport;
 #[path = "custody/native_queue.rs"]
