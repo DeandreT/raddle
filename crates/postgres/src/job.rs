@@ -125,6 +125,7 @@ pub struct Claim {
     pub(crate) destination: String,
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
+    pub(crate) ordinary_inbox: bool,
 }
 
 impl std::fmt::Debug for Claim {

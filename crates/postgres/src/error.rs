@@ -20,6 +20,9 @@ pub enum Error {
     /// The worker no longer owns the claimed generation.
     #[error("claim was lost or expired")]
     StaleClaim,
+    /// The caller-side inbox heartbeat deadline elapsed; commit may be unconfirmed.
+    #[error("inbox heartbeat timed out")]
+    InboxHeartbeatTimeout,
     /// A failed operation made this transaction unsafe to commit.
     #[error("transaction is rollback-only")]
     RollbackOnly,

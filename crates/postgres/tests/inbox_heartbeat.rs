@@ -1,0 +1,308 @@
+//! Explicit owner-scoped inbox renewal through ordinary PostgreSQL claims.
+#![allow(clippy::unwrap_used)]
+
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use raddle::wire::{Envelope, WireMessage};
+use raddle_postgres::{Delivery, DeliveryKind, Error, JobStatus, Store};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use uuid::Uuid;
+
+#[derive(Deserialize, Serialize)]
+struct Work;
+
+impl WireMessage for Work {
+    const NAME: &'static str = "heartbeat.work";
+    const VERSION: u32 = 1;
+}
+
+async fn database_now(pool: &PgPool) -> DateTime<Utc> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn stage(
+    store: &Store,
+    tenant: &str,
+    kind: DeliveryKind,
+    destination: &str,
+    due: DateTime<Utc>,
+) -> Uuid {
+    let mut scope = store.begin().await.unwrap();
+    let ids = scope
+        .stage(
+            "fixture",
+            tenant,
+            &Envelope::encode(&Work).unwrap(),
+            &[Delivery::new(kind, destination, due)],
+        )
+        .await
+        .unwrap();
+    scope.commit(due).await.unwrap();
+    ids[0]
+}
+
+async fn snapshot(pool: &PgPool, id: Uuid) -> (DateTime<Utc>, serde_json::Value) {
+    sqlx::query_as("SELECT lease_until, to_jsonb(j) - 'lease_until' FROM raddle_jobs j WHERE id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn expire(pool: &PgPool, ids: &[Uuid]) {
+    assert_eq!(
+        sqlx::query(
+            "UPDATE raddle_jobs SET lease_until=clock_timestamp()-interval '1 second'
+             WHERE id=ANY($1)",
+        )
+        .bind(ids)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        ids.len() as u64
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn inbox_heartbeat_renews_a_selected_owner_set_and_fences_reassigned_claims(pool: PgPool) {
+    let peer = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let a = Store::new(pool.clone());
+    let b = Store::new(peer.clone());
+    let now = database_now(&pool).await;
+    for _ in 0..4 {
+        stage(&a, "tenant-a", DeliveryKind::Local, "orders", now).await;
+    }
+    let initial_lease = Duration::from_secs(120);
+    let claims_a = a
+        .claim_for(DeliveryKind::Local, "orders", 4, initial_lease, now)
+        .await
+        .unwrap();
+    let [first, second, locked, omitted] = claims_a.as_slice() else {
+        panic!("expected one four-row claim page");
+    };
+    let id_b = stage(&b, "tenant-b", DeliveryKind::Local, "orders", now).await;
+    let claims_b = b
+        .claim_for(DeliveryKind::Local, "orders", 1, initial_lease, now)
+        .await
+        .unwrap();
+    let foreign = &claims_b[0];
+    assert_eq!(foreign.id(), id_b);
+
+    let before = snapshot(&peer, first.id()).await;
+    let sibling_before = snapshot(&peer, second.id()).await;
+    let locked_before = snapshot(&peer, locked.id()).await;
+    let omitted_before = snapshot(&peer, omitted.id()).await;
+    let foreign_before = snapshot(&peer, foreign.id()).await;
+    let running = a.execution(locked, now).await.unwrap();
+    let before_heartbeat = database_now(&peer).await;
+    let mut renewed = a
+        .heartbeat_inbox(
+            first,
+            &[first, second, second, locked, foreign],
+            Duration::from_secs(600),
+        )
+        .await
+        .unwrap();
+    let after_heartbeat = database_now(&peer).await;
+    renewed.sort_unstable();
+    let mut expected = [first.id(), second.id()];
+    expected.sort_unstable();
+    assert_eq!(renewed, expected);
+    for (claim, prior) in [(first, before), (second, sibling_before)] {
+        let after = snapshot(&peer, claim.id()).await;
+        assert!(after.0 > prior.0);
+        assert!(after.0 >= before_heartbeat + TimeDelta::minutes(10));
+        assert!(after.0 <= after_heartbeat + TimeDelta::minutes(10));
+        assert_eq!(after.1, prior.1);
+    }
+    assert_eq!(snapshot(&peer, locked.id()).await, locked_before);
+    assert_eq!(snapshot(&peer, omitted.id()).await, omitted_before);
+    assert_eq!(snapshot(&peer, foreign.id()).await, foreign_before);
+    running.rollback().await.unwrap();
+
+    let long_lease = snapshot(&peer, first.id()).await;
+    assert_eq!(
+        a.heartbeat_inbox(first, &[first], Duration::from_millis(1))
+            .await
+            .unwrap(),
+        [first.id()]
+    );
+    assert_eq!(snapshot(&peer, first.id()).await, long_lease);
+
+    // Expire the unrenewed neighbors on the database clock. The ordinary
+    // claim path can reclaim them but cannot take either renewed row.
+    expire(&peer, &[omitted.id(), foreign.id()]).await;
+    let reclaimed = b
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            4,
+            initial_lease,
+            database_now(&peer).await,
+        )
+        .await
+        .unwrap();
+    let mut reclaimed: Vec<_> = reclaimed.iter().map(|claim| claim.id()).collect();
+    reclaimed.sort_unstable();
+    let mut expected = [omitted.id(), foreign.id()];
+    expected.sort_unstable();
+    assert_eq!(reclaimed, expected);
+    assert_eq!(snapshot(&peer, first.id()).await, long_lease);
+
+    expire(&peer, &[first.id()]).await;
+    assert!(
+        a.heartbeat_inbox(first, &[first], initial_lease)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let after_expiry = database_now(&peer).await;
+    let reassigned = b
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            1,
+            initial_lease,
+            after_expiry,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(reassigned.id(), first.id());
+    assert_eq!(
+        reassigned.envelope().unwrap().to_vec().unwrap(),
+        first.envelope().unwrap().to_vec().unwrap()
+    );
+    let successor = snapshot(&peer, reassigned.id()).await;
+    assert_ne!(successor.1["owner"], long_lease.1["owner"]);
+    assert_eq!(
+        successor.1["generation"].as_i64().unwrap(),
+        long_lease.1["generation"].as_i64().unwrap() + 1
+    );
+    assert!(
+        a.heartbeat_inbox(first, &[first, &reassigned], initial_lease)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        a.complete(first, now).await,
+        Err(Error::StaleClaim)
+    ));
+    assert!(matches!(
+        a.execution(first, now).await,
+        Err(Error::StaleClaim)
+    ));
+    assert_eq!(snapshot(&peer, reassigned.id()).await, successor);
+    let execution = b.execution(&reassigned, after_expiry).await.unwrap();
+    execution.commit(after_expiry).await.unwrap();
+    let completed = b.inspect("tenant-a", first.id()).await.unwrap().unwrap();
+    assert_eq!(
+        (completed.status, completed.attempts),
+        (JobStatus::Completed, 2)
+    );
+    peer.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn inbox_heartbeat_refuses_nonordinary_claims_and_enforces_bounds(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let now = database_now(&pool).await;
+    let lease = Duration::from_secs(120);
+    stage(&store, "tenant-a", DeliveryKind::Local, "ordinary", now).await;
+    stage(&store, "tenant-a", DeliveryKind::Local, "policy", now).await;
+    stage(&store, "tenant-a", DeliveryKind::Remote, "remote", now).await;
+    let ordinary = store
+        .claim_for(DeliveryKind::Local, "ordinary", 1, lease, now)
+        .await
+        .unwrap()
+        .remove(0);
+    let policy = store
+        .claim_policy_for("policy", 1, lease, now)
+        .await
+        .unwrap()
+        .remove(0);
+    let remote = store
+        .claim_for(DeliveryKind::Remote, "remote", 1, lease, now)
+        .await
+        .unwrap()
+        .remove(0);
+    for claim in [&policy, &remote] {
+        let before = snapshot(&pool, claim.id()).await;
+        assert!(matches!(
+            store.heartbeat_inbox(claim, &[claim], lease).await,
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(snapshot(&pool, claim.id()).await, before);
+    }
+    assert!(
+        store
+            .heartbeat_inbox(&ordinary, &[], lease)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        store
+            .heartbeat_inbox(&ordinary, &[&ordinary; 257], lease)
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .heartbeat_inbox(&ordinary, &[&ordinary], Duration::ZERO)
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .heartbeat_inbox(&ordinary, &[&ordinary], Duration::from_micros(1500))
+            .await,
+        Err(Error::Invalid(_))
+    ));
+
+    let expiry: DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE raddle_jobs SET expires_at=clock_timestamp()+interval '5 minutes'
+         WHERE id=$1 RETURNING expires_at",
+    )
+    .bind(ordinary.id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        store
+            .heartbeat_inbox(&ordinary, &[&ordinary], Duration::from_secs(600))
+            .await
+            .unwrap(),
+        [ordinary.id()]
+    );
+    assert_eq!(snapshot(&pool, ordinary.id()).await.0, expiry);
+    sqlx::query(
+        "UPDATE raddle_jobs SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(ordinary.id())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let expired = snapshot(&pool, ordinary.id()).await;
+    assert!(
+        store
+            .heartbeat_inbox(&ordinary, &[&ordinary], lease)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(snapshot(&pool, ordinary.id()).await, expired);
+}

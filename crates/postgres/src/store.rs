@@ -149,6 +149,7 @@ impl Store {
                     destination: row.try_get("destination")?,
                     attempts: row.try_get("attempts")?,
                     max_attempts: row.try_get("max_attempts")?,
+                    ordinary_inbox: kind == DeliveryKind::Local,
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()?;

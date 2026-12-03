@@ -8,6 +8,7 @@ mod error;
 pub mod events;
 pub mod external_tables;
 pub mod http_responses;
+mod inbox_heartbeat;
 mod job;
 pub mod operations;
 pub mod recurring;
