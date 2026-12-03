@@ -25,6 +25,8 @@ chrono.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+raddle-host = { path = "../host", version = "0.1.0" }
+raddle-messaging = { path = "../messaging", version = "0.1.0" }
 raddle-postgres.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

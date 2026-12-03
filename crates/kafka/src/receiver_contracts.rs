@@ -33,6 +33,7 @@ fn receiver() -> Receiver {
         commit: None,
         incidental: None,
         strategy: CommitStrategy::PerMessage,
+        live_tail: false,
         last_flush: Instant::now(),
         warnings: Vec::new(),
     }
