@@ -19,6 +19,11 @@ use tokio::sync::Semaphore;
 
 use crate::{ApiError, Authenticator, ErrorCode, Permission, Principal};
 
+#[cfg(feature = "transport-client")]
+mod client;
+#[cfg(feature = "transport-client")]
+pub use client::{BatchEndpoint, BatchMember, BatchReport, TransportClient, TransportClientError};
+
 /// Receiver route; the queue segment selects an explicitly configured destination.
 pub const BATCH_PATH: &str = "/_raddle/batch/{queue}";
 /// Native length-delimited envelope batch format.
@@ -45,6 +50,17 @@ pub enum BatchReceipt {
 pub struct BatchReceipts {
     /// One result per member; request-wide failures have no receipt body.
     pub members: Vec<BatchReceipt>,
+}
+
+/// Extended response with the original identity for each well-formed envelope.
+/// An unparseable or unread member has no identity. Older clients can read
+/// the unchanged `members` field as [`BatchReceipts`].
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IdentifiedBatchReceipts {
+    /// One result per member in submission order.
+    pub members: Vec<BatchReceipt>,
+    /// One optional identity per member in the same order.
+    pub message_ids: Vec<Option<uuid::Uuid>>,
 }
 
 type Validator = fn(&Envelope) -> bool;
@@ -234,30 +250,47 @@ async fn receive(
     // envelope within known boundaries is only a member-level refusal.
     let members = frames(&body)?;
     let mut receipts = Vec::with_capacity(members.len());
+    let mut message_ids = Vec::with_capacity(members.len());
     for bytes in members {
         if tokio::time::Instant::now() >= deadline {
             receipts.push(BatchReceipt::Retry);
+            message_ids.push(None);
             continue;
         }
-        let receipt =
-            tokio::time::timeout_at(deadline, accept(queue, &principal, &queue_name, bytes))
+        let Ok(envelope) = Envelope::from_slice(bytes, EnvelopeLimits::default()) else {
+            receipts.push(BatchReceipt::Rejected);
+            message_ids.push(None);
+            continue;
+        };
+        message_ids.push(Some(envelope.id()));
+        let receipt = if queue.accepts(&envelope) {
+            tokio::time::timeout_at(deadline, accept(queue, &principal, &queue_name, &envelope))
                 .await
-                .unwrap_or(BatchReceipt::Retry);
+                .unwrap_or(BatchReceipt::Retry)
+        } else {
+            BatchReceipt::Rejected
+        };
         receipts.push(receipt);
     }
-    let status = if receipts.iter().all(|item| *item == BatchReceipt::Accepted) {
+    Ok((
+        receipt_status(&receipts),
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(IdentifiedBatchReceipts {
+            members: receipts,
+            message_ids,
+        }),
+    )
+        .into_response())
+}
+
+fn receipt_status(receipts: &[BatchReceipt]) -> StatusCode {
+    if receipts.iter().all(|item| *item == BatchReceipt::Accepted) {
         StatusCode::OK
     } else if receipts.contains(&BatchReceipt::Retry) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
-    };
-    Ok((
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(BatchReceipts { members: receipts }),
-    )
-        .into_response())
+    }
 }
 
 async fn read_body(body: Body) -> Result<axum::body::Bytes, ApiError> {
@@ -282,12 +315,8 @@ async fn accept(
     queue: &BatchQueue,
     principal: &Principal,
     name: &str,
-    bytes: &[u8],
+    envelope: &Envelope,
 ) -> BatchReceipt {
-    let envelope = match Envelope::from_slice(bytes, EnvelopeLimits::default()) {
-        Ok(envelope) if queue.accepts(&envelope) => envelope,
-        _ => return BatchReceipt::Rejected,
-    };
     let now = Utc::now();
     let outcome = async {
         let mut scope = queue.store.begin().await?;
@@ -295,7 +324,7 @@ async fn accept(
             .stage_received(
                 principal.subject(),
                 principal.tenant(),
-                &envelope,
+                envelope,
                 &[Delivery::new(DeliveryKind::Local, name, now)],
             )
             .await?;
@@ -317,6 +346,12 @@ pub fn encode_batch(envelopes: &[Envelope]) -> Result<Vec<u8>, ApiError> {
     if !(1..=MAX_BATCH_MEMBERS).contains(&envelopes.len()) {
         return Err(ApiError::invalid());
     }
+    frame_envelopes(envelopes.iter())
+}
+
+fn frame_envelopes<'a>(
+    envelopes: impl IntoIterator<Item = &'a Envelope>,
+) -> Result<Vec<u8>, ApiError> {
     let mut result = Vec::new();
     for envelope in envelopes {
         envelope

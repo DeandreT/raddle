@@ -41,6 +41,10 @@ order. The receiver processes commits sequentially within a request. HTTP batch
 intake does not order concurrent requests or promise business-handler execution
 order.
 
+The response also includes `message_ids` in the same order. A well-formed
+envelope gets its original UUID; an unreadable envelope or an unread timeout
+suffix has `null`. Existing clients can continue to read `members` alone.
+
 - `accepted`: the member's PostgreSQL transaction committed, or identical
   custody already existed. This confirms custody, not business execution.
 - `retry`: custody was not confirmed. Retry this member with the original
@@ -56,8 +60,24 @@ ordinary bounded HTTP error body instead of member receipts. Cancellation or a
 lost response never confirms an otherwise unreported member. Admission is
 immediate and bounded; a whole-batch deadline includes body read and custody.
 
+## Sending batches
+
+Enable `raddle-axum/transport-client` and configure a `TransportClient` with
+explicit aliases and `BatchEndpoint` values. An endpoint uses an HTTP(S) origin,
+a registered queue and a bearer for that peer. The client uses ordinary HTTP
+and refuses redirects. It implements `raddle::transport::Transport`: a
+single publish succeeds only after the matching member receipt confirms custody.
+
+Use `send_batch(alias, &envelopes)` for finite batches with unique identity IDs.
+Each `BatchReport` entry retains the original envelope and validates the
+receiver's receipt order and ID. Missing, mismatched, or unreadable receipts
+never confirm custody. To retry, call `send_batch(alias, report.retryable())`
+only when that iterator is nonempty. Confirmed and permanently rejected members
+are excluded; this reuses the original envelopes and IDs. No implicit repeat is
+performed by the HTTP client.
+
 This implements the native durable batch-receive and acknowledgment behavior
 from Wolverine **V6.62.0** (`3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e`).
 Its binary encoding and legacy aggregate receipt are not Raddle's wire format.
-The separate native HTTP sender, `/invoke`, interoperable encodings, and
+The separate `/invoke`, interoperable encodings, and
 arbitrary HTTP streaming have independent contracts.

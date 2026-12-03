@@ -22,6 +22,63 @@ use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "transport-client")]
+#[tokio::test]
+async fn malformed_or_wrong_id_receipts_never_confirm_custody() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Json;
+    use axum::routing::post;
+    use raddle_axum::transport::{BatchEndpoint, IdentifiedBatchReceipts, TransportClient};
+
+    let suspect = command(90);
+    let wrong = command(91).id();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let capture = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/_raddle/batch/orders",
+        post(move || {
+            let capture = Arc::clone(&capture);
+            async move {
+                capture.fetch_add(1, Ordering::SeqCst);
+                Json(IdentifiedBatchReceipts {
+                    members: vec![BatchReceipt::Accepted],
+                    message_ids: vec![Some(wrong)],
+                })
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    let sender = TransportClient::new(
+        [(
+            "orders".to_owned(),
+            BatchEndpoint::new(&format!("http://{address}"), "orders", "orders").unwrap(),
+        )],
+        WAIT,
+    )
+    .unwrap();
+    let report = sender.send_batch("orders", [&suspect]).await.unwrap();
+    assert_eq!(report.members()[0].receipt(), BatchReceipt::Retry);
+    assert_eq!(report.retryable().next().unwrap().id(), suspect.id());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    stop.send(()).unwrap();
+    tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[derive(Deserialize, Serialize)]
 struct Command {
     value: u32,
@@ -242,21 +299,74 @@ async fn authenticated_ordered_receipts_require_commit_and_allow_failed_only_ret
     .unwrap();
     assert_eq!(accepted_order, [1, 3]);
 
+    #[cfg(feature = "transport-client")]
+    let publisher_and_report = {
+        use raddle_axum::transport::{BatchEndpoint, TransportClient};
+
+        let sender = TransportClient::new(
+            [(
+                "orders".to_owned(),
+                BatchEndpoint::new(&format!("http://{address}"), "orders", "orders").unwrap(),
+            )],
+            WAIT,
+        )
+        .unwrap();
+        let report = sender
+            .send_batch("orders", [&first, &retry, &last])
+            .await
+            .unwrap();
+        assert_eq!(
+            report
+                .members()
+                .iter()
+                .map(|item| (item.id(), item.receipt()))
+                .collect::<Vec<_>>(),
+            [
+                (first.id(), BatchReceipt::Accepted),
+                (retry.id(), BatchReceipt::Retry),
+                (last.id(), BatchReceipt::Accepted)
+            ]
+        );
+        assert_eq!(
+            report.retryable().map(Envelope::id).collect::<Vec<_>>(),
+            [retry.id()]
+        );
+        assert!(sender.send_batch("orders", [&first, &first]).await.is_err());
+        (sender, report)
+    };
+
     sqlx::query("DROP TRIGGER fixture_commit_fails ON raddle_jobs")
         .execute(&pool)
         .await
         .unwrap();
     // Retrying only the unconfirmed original member leaves confirmed siblings alone.
-    let reply = batch("orders", "orders")
-        .body(encode_batch(std::slice::from_ref(&retry)).unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(reply.status(), StatusCode::OK);
-    assert_eq!(
-        reply.json::<BatchReceipts>().await.unwrap().members,
-        [BatchReceipt::Accepted]
-    );
+    #[cfg(not(feature = "transport-client"))]
+    {
+        let reply = batch("orders", "orders")
+            .body(encode_batch(std::slice::from_ref(&retry)).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(
+            reply.json::<BatchReceipts>().await.unwrap().members,
+            [BatchReceipt::Accepted]
+        );
+    }
+    #[cfg(feature = "transport-client")]
+    {
+        use raddle::transport::Transport;
+
+        let (sender, report) = publisher_and_report;
+        let corrected = sender
+            .send_batch("orders", report.retryable())
+            .await
+            .unwrap();
+        assert_eq!(corrected.members()[0].id(), retry.id());
+        assert_eq!(corrected.members()[0].receipt(), BatchReceipt::Accepted);
+        assert_eq!(corrected.retryable().count(), 0);
+        sender.publish("orders", &retry).await.unwrap();
+    }
     let changed = retry
         .rebody(&Command { value: 20 }, Default::default())
         .unwrap();
