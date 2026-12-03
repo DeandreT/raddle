@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use axum::{Extension, Router};
 use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_axum::signalr::{
-    ConnectionPublishError, ConnectionTarget, GroupPublication, Hub, ReplyError,
-    add_caller_to_group, calling_connection,
+    CoalescingError, CoalescingOptions, ConnectionPublishError, ConnectionTarget, GroupPublication,
+    Hub, ReplyError, add_caller_to_group, calling_connection,
     client::{Client, ClientEndpoint},
     remove_caller_from_group, respond_to_caller,
 };
@@ -21,9 +22,12 @@ use raddle_messaging::{
     TrustedOrigin,
 };
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use serde_json::Value;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(15);
@@ -535,6 +539,201 @@ async fn application_publishes_to_a_saved_connection_after_dispatch() {
 
         shutdown.shutdown();
         hosted.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+type WireProbe = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn publication_record(probe: &mut WireProbe, operation: &str) -> Value {
+    let text = probe.next().await.unwrap().unwrap().into_text().unwrap();
+    let record: Value = serde_json::from_str(text.strip_suffix('\x1e').unwrap()).unwrap();
+    assert_eq!(record["type"], 1);
+    assert_eq!(record["target"], operation);
+    assert!(record.get("invocationId").is_none());
+    let arguments = record["arguments"].as_array().unwrap();
+    assert_eq!(arguments.len(), 1);
+    serde_json::from_str(arguments[0].as_str().unwrap()).unwrap()
+}
+
+async fn submit_notice(bus: &MessageBus, number: u32) -> Uuid {
+    let envelope = Envelope::encode(&OrderNotice {
+        number,
+        text: format!("order {number}"),
+    })
+    .unwrap();
+    let id = envelope.id();
+    let origin = TrustedOrigin::authenticated("orders", "app-publisher", None).unwrap();
+    bus.dispatch(MessageContext::new(origin, envelope, Utc::now()), true)
+        .await
+        .unwrap();
+    id
+}
+
+fn expect_notices(peer: &mut RegisteredPeer, expected: &[(Uuid, u32)]) {
+    for (id, number) in expected {
+        let (message, context) = peer.seen.try_recv().unwrap();
+        assert_eq!(context.envelope().id(), *id);
+        assert_eq!(context.origin(), &peer.origin);
+        assert_eq!(message.number, *number);
+        assert_eq!(message.text, format!("order {number}"));
+    }
+    assert!(peer.seen.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn hosted_coalescing_flushes_real_batches_to_the_registered_client() {
+    timeout(WAIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = Hub::new("order-service").unwrap();
+        // The count and drain cases cannot be flushed by the timer.
+        let (publisher, worker) = hub
+            .coalesce_outgoing(CoalescingOptions {
+                flush_interval: Duration::from_secs(60),
+                max_batch_size: 3,
+            })
+            .unwrap();
+        let editors = TrustedOrigin::authenticated("orders", "editors-path", None).unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.local("membership", queue(QueueMode::Inline).0).unwrap();
+        bus.local("publish", queue(QueueMode::Inline).0).unwrap();
+        bus.route::<MembershipChange>("membership").unwrap();
+        bus.route::<OrderNotice>("publish").unwrap();
+        bus.handle("membership", {
+            let editors = editors.clone();
+            move |_: MembershipChange, context: MessageContext| {
+                assert_eq!(context.origin(), &editors);
+                async move {
+                    add_caller_to_group(&context, ORDERS_GROUP).map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        bus.handle("publish", {
+            let publisher = publisher.clone();
+            move |notice: OrderNotice, context: MessageContext| {
+                let publisher = publisher.clone();
+                async move {
+                    assert_eq!(context.origin().source(), "app-publisher");
+                    let result = if notice.number < 10 {
+                        publisher.publish(context.envelope())
+                    } else {
+                        publisher.publish_to_group(ORDERS_GROUP, context.envelope())
+                    };
+                    result.map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        let bus = bus.build();
+        let router = Router::new()
+            .nest(
+                "/editors",
+                hub.router_with_ingress::<MembershipChange>(bus.clone())
+                    .layer(Extension(editors)),
+            )
+            .nest("/viewers", hub.router());
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        register_hub(&mut host, listener, router);
+        let worker = Mutex::new(Some(worker));
+        host.service("coalescer", RestartPolicy::NEVER, move |mut service| {
+            let worker = worker.try_lock().unwrap().take().unwrap();
+            async move {
+                service.set_ready(true);
+                worker.run(service.cancelled()).await;
+                Ok(())
+            }
+        })
+        .unwrap();
+        let shutdown = host.handle();
+        let hosted = tokio::spawn(host.run());
+
+        let edit = ClientEndpoint::new(&format!("http://{address}/editors"), "editor").unwrap();
+        let view = ClientEndpoint::new(&format!("http://{address}/viewers"), "viewer").unwrap();
+        let mut editor = RegisteredPeer::connect(&edit, "editor").await;
+        let mut viewer = RegisteredPeer::connect(&view, "viewer").await;
+        editor.change_membership(MembershipChange::Join).await;
+        let (mut probe, _) = connect_async(format!("ws://{address}/viewers")).await.unwrap();
+        probe
+            .send(Message::Text("{\"protocol\":\"json\",\"version\":1}\x1e".into()))
+            .await
+            .unwrap();
+        assert_eq!(probe.next().await.unwrap().unwrap().into_text().unwrap(), "{}\x1e");
+
+        let first = submit_notice(&bus, 1).await;
+        let group_first = submit_notice(&bus, 11).await;
+        let second = submit_notice(&bus, 2).await;
+        let group_second = submit_notice(&bus, 12).await;
+        let group_third = submit_notice(&bus, 13).await;
+        editor.client.receive().await.unwrap();
+        expect_notices(
+            &mut editor,
+            &[(group_first, 11), (group_second, 12), (group_third, 13)],
+        );
+        println!("count flushed the group independently of the partial broadcast window");
+
+        let third = submit_notice(&bus, 3).await;
+        let broadcast = [(first, 1), (second, 2), (third, 3)];
+        let batch = publication_record(&mut probe, "ReceiveCoalescedMessages").await;
+        assert_eq!(batch["wolverineBatch"], true);
+        let items = batch["items"].as_array().unwrap();
+        assert_eq!(items.len(), broadcast.len());
+        for (item, (id, number)) in items.iter().zip(broadcast) {
+            let event: Value = serde_json::from_str(item.as_str().unwrap()).unwrap();
+            assert_eq!(event["id"], id.to_string());
+            assert_eq!(event["type"], OrderNotice::NAME);
+            assert_eq!(event["data"]["number"], number);
+            assert_eq!(event["data"]["text"], format!("order {number}"));
+        }
+        for peer in [&mut editor, &mut viewer] {
+            peer.client.receive().await.unwrap();
+            expect_notices(peer, &broadcast);
+        }
+        println!("wire probe received one type-1 batch of three CloudEvents strings; native clients dispatched the originals in order");
+
+        let immediate = Envelope::encode(&OrderNotice {
+            number: 0,
+            text: "immediate".into(),
+        })
+        .unwrap();
+        assert_eq!(hub.publish(&immediate).unwrap(), 3);
+        let event = publication_record(&mut probe, "ReceiveMessage").await;
+        assert_eq!(event["id"], immediate.id().to_string());
+        editor.expect(immediate.id(), 0, "immediate").await;
+        viewer.expect(immediate.id(), 0, "immediate").await;
+
+        let single = submit_notice(&bus, 4).await;
+        let tail_first = submit_notice(&bus, 14).await;
+        let tail_second = submit_notice(&bus, 15).await;
+        shutdown.shutdown();
+        hosted.await.unwrap().unwrap();
+        assert!(matches!(publisher.publish(&immediate), Err(CoalescingError::Closed)));
+        let event = publication_record(&mut probe, "ReceiveMessage").await;
+        assert_eq!(event["id"], single.to_string());
+        viewer.expect(single, 4, "order 4").await;
+        editor.client.receive().await.unwrap();
+        editor.client.receive().await.unwrap();
+        let mut tail = Vec::new();
+        for _ in 0..3 {
+            let (notice, context) = editor.seen.try_recv().unwrap();
+            assert_eq!(context.origin(), &editor.origin);
+            assert_eq!(notice.text, format!("order {}", notice.number));
+            if notice.number == 4 {
+                assert_eq!(context.envelope().id(), single);
+            } else {
+                tail.push((context.envelope().id(), notice.number));
+            }
+        }
+        assert_eq!(tail, [(tail_first, 14), (tail_second, 15)]);
+        assert!(editor.seen.try_recv().is_err());
+        println!("clean host shutdown drained a partial group batch and a singleton on ReceiveMessage");
+
+        editor.client.close().await.unwrap();
+        viewer.client.close().await.unwrap();
+        probe.close(None).await.unwrap();
+        assert!(matches!(probe.next().await, Some(Ok(Message::Close(_)))));
     })
     .await
     .unwrap();
