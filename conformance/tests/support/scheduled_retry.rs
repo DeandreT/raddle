@@ -1,21 +1,25 @@
 //! Broker-owned handler retries over the public ordinary-queue driver.
 
+#[path = "scheduled_retry/detach.rs"]
+mod detach;
+
 use std::future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use raddle::transport::Transport;
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_servicebus::{
     AckDisposition, AckOutcome, Connection, NativeAckOptions, Receiver, Source,
 };
 use sw_domain::{BrokerError, CommandKind, CommandOutcome, EntityPath, NamespaceName, QueueConfig};
 use sw_protocol::BrokerRejection;
-use sw_server::{BrokerHandle, ManualClock, TimerWorker};
+use sw_server::{BrokerHandle, Clock, ManualClock, TimerWorker};
 use sw_storage::MemoryStore;
 use tokio::sync::Notify;
 
+use self::detach::DetachProxy;
 use super::{CONNECTION, Node, Order, TestResult};
 
 const WAIT: Duration = Duration::from_secs(2);
@@ -30,7 +34,7 @@ enum Fault {
     WithholdCompletion,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Schedule {
     native_id: String,
     due: u64,
@@ -353,6 +357,186 @@ async fn unconfirmed_completion_reports_the_confirmed_schedule_identity() -> Tes
     })
     .await;
     events.reply.notify_one();
+    node.close().await;
+    result?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publisher_reopens_after_a_schedule_reply_link_detaches() -> TestResult {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    let (node, events) = fixture(Fault::None).await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        node.broker.handle().submit_blocking(
+            NamespaceName::new("raddle")?,
+            EntityPath::new("healthy")?,
+            CommandKind::CreateQueue {
+                config: QueueConfig::default(),
+            },
+        )?;
+        let proxy = DetachProxy::start(node.address).await?;
+        let connection = Connection::emulator(CONNECTION, proxy.address)
+            .await
+            .map_err(|e| format!("publisher connection through proxy: {e}"))?;
+        let publisher = connection
+            .publisher([
+                ("orders".into(), "orders".into()),
+                ("healthy".into(), "healthy".into()),
+            ])
+            .await
+            .map_err(|e| format!("open publisher: {e}"))?;
+        let first = Envelope::encode(&Order { number: 1 })?;
+        let second = Envelope::encode(&Order { number: 2 })?;
+        let healthy = Envelope::encode(&Order { number: 3 })?;
+        let due = UNIX_EPOCH + Duration::from_millis(node.clock.now().as_millis()) + RETRY_DELAY;
+        assert!(matches!(
+            publisher.schedule_at("orders", &first, due).await,
+            Err(TransportError::Transient)
+        ));
+        assert!(proxy.fired.load(Ordering::Relaxed));
+        // This is a separate route on the exact same socket, before repair.
+        publisher
+            .schedule_at("healthy", &healthy, due)
+            .await
+            .map_err(|e| format!("healthy schedule: {e:?}"))?;
+        let second_handle = publisher
+            .schedule_at("orders", &second, due)
+            .await
+            .map_err(|e| format!("second schedule: {e:?}"))?;
+        let schedules = events.schedules.lock().unwrap().clone();
+        let [a, other, b] = schedules.as_slice() else {
+            panic!("expected exactly one dispatch per explicit schedule");
+        };
+        assert_eq!(a.native_id, first.id().to_string());
+        assert_eq!(other.native_id, healthy.id().to_string());
+        assert_eq!(b.native_id, second.id().to_string());
+        assert!(schedules.iter().all(|schedule| schedule.stored == 1));
+        assert_ne!(a.sequence, b.sequence);
+        assert_eq!(events.cancellations.load(Ordering::Relaxed), 0);
+
+        // Cancel the known second handle only after witnessing the three
+        // schedules. Delivery of the first proves the handle names the second.
+        publisher.cancel_scheduled(&second_handle).await?;
+        publisher.close().await?;
+        connection.close().await?;
+        node.clock.set(a.due);
+        assert_eq!(
+            TimerWorker::new(&node.broker.handle())
+                .sweep_once()?
+                .scheduled_activated,
+            2
+        );
+        let reader_connection = Connection::emulator(CONNECTION, node.address).await?;
+        let mut orders = reader_connection.receiver(source(), None, 0).await?;
+        let mut other_queue = reader_connection
+            .receiver(Source::Queue("healthy".into()), None, 0)
+            .await?;
+        take(&mut orders, &first, &a.native_id).await?;
+        take(&mut other_queue, &healthy, &other.native_id).await?;
+        assert!(orders.receive(1, IDLE).await?.is_empty());
+        orders.close().await?;
+        other_queue.close().await?;
+
+        let terminal = reader_connection
+            .publisher([("orders".into(), "orders".into())])
+            .await?;
+        reader_connection.close().await?;
+        for _ in 0..2 {
+            let message = Envelope::encode(&Order { number: 4 })?;
+            assert!(matches!(
+                tokio::time::timeout(
+                    WAIT,
+                    terminal.schedule_after("orders", &message, RETRY_DELAY)
+                )
+                .await?,
+                Err(TransportError::Transient)
+            ));
+        }
+        assert_eq!(events.schedules.lock().unwrap().len(), 3);
+        Ok(())
+    })
+    .await;
+    node.close().await;
+    result?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dedicated_retry_sender_recovers_for_the_next_native_ack_batch() -> TestResult {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
+    let (node, events) = fixture(Fault::None).await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let seeder = Connection::emulator(CONNECTION, node.address).await?;
+        let first = seed(&seeder, false).await?;
+        let second = seed(&seeder, false).await?;
+        seeder.close().await?;
+        let proxy = DetachProxy::start(node.address).await?;
+        let connection = Connection::emulator(CONNECTION, proxy.address)
+            .await
+            .map_err(|e| format!("NativeAck connection through proxy: {e}"))?;
+        let mut receiver = connection
+            .native_ack_queue_with_scheduled_retry("orders".into(), options())
+            .await
+            .map_err(|e| format!("open NativeAck: {e}"))?;
+        let retry = |_| async { AckDisposition::RetryAfter(RETRY_DELAY) };
+        let uncertain = receiver
+            .process_batch(future::pending(), retry)
+            .await
+            .map_err(|e| format!("first NativeAck batch: {e}"))?;
+        assert_eq!(uncertain.receipts[0].id, Some(first.id()));
+        assert_eq!(
+            uncertain.receipts[0].outcome,
+            AckOutcome::RetryScheduleUnconfirmed
+        );
+        assert!(proxy.fired.load(Ordering::Relaxed));
+        assert_eq!(events.completions.load(Ordering::Relaxed), 0);
+        let confirmed = receiver
+            .process_batch(future::pending(), retry)
+            .await
+            .map_err(|e| format!("second NativeAck batch: {e}"))?;
+        let schedules = events.schedules.lock().unwrap().clone();
+        let [a, b] = schedules.as_slice() else {
+            panic!("expected two distinct explicit retry dispatches: {schedules:?}; {confirmed:?}");
+        };
+        assert_eq!(confirmed.receipts[0].id, Some(second.id()));
+        assert_eq!(
+            confirmed.receipts[0].outcome,
+            AckOutcome::RetryScheduled {
+                sequence_number: b.sequence.unwrap(),
+            }
+        );
+        assert_eq!((a.stored, b.stored), (1, 1));
+        assert_ne!(a.sequence, b.sequence);
+        assert_ne!(a.native_id, b.native_id);
+        assert_eq!(events.completions.load(Ordering::Relaxed), 1);
+        assert_eq!(events.cancellations.load(Ordering::Relaxed), 0);
+        receiver
+            .close()
+            .await
+            .map_err(|e| format!("close NativeAck: {e}"))?;
+        connection
+            .close()
+            .await
+            .map_err(|e| format!("close NativeAck connection: {e}"))?;
+
+        node.clock.set(a.due.max(b.due));
+        assert_eq!(
+            TimerWorker::new(&node.broker.handle())
+                .sweep_once()?
+                .scheduled_activated,
+            2
+        );
+        let restarted = Connection::emulator(CONNECTION, node.address).await?;
+        let mut reader = restarted.receiver(source(), None, 0).await?;
+        take(&mut reader, &first, &first.id().to_string()).await?;
+        take(&mut reader, &first, &a.native_id).await?;
+        take(&mut reader, &second, &b.native_id).await?;
+        assert!(reader.receive(1, IDLE).await?.is_empty());
+        Ok(())
+    })
+    .await;
     node.close().await;
     result?
 }

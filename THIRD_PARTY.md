@@ -50,7 +50,12 @@ The management wrapper assigns unique request IDs, discards replies with another
 correlation ID, and decodes status and typed bodies only after matching. This
 also isolates late replies after cancellation without patching another dependency.
 Scheduling sends one management request and never reissues it automatically
-after a lost confirmation.
+after a lost confirmation. Late replies on a live link remain isolated by
+correlation. After a scheduling link-state failure, the sender recovers its
+management link before the next explicit
+schedule or cancellation. It keeps the existing send link when its session is
+still current and retires the old management pair before opening a replacement.
+Recovery failure is returned before dispatch.
 The rule manager supports explicitly paged enumeration and treats a correlated
 204 No Content response as an empty page. Received dead-letter text accessors
 ignore non-string application properties, and delivery counts saturate at the
