@@ -76,6 +76,15 @@ actor, and reason and retains an audit record; already expired work is not repla
 Candidate selection independently excludes exhausted work, even if a locked row
 was skipped by the preceding dead-letter sweep and unlocks before selection.
 
+An authorized operator can use `Store::edit_and_replay_dead_letter` to correct
+the JSON body of one readable local dead letter. The replacement uses the
+existing wire contract and version. Changing the body, requeuing the delivery,
+and writing the replay audit commit together. Worker dispatch and later dead-letter
+reads see the corrected body; duplicate admission still compares against the
+original message. Tenant, route, delivery identity, and wire metadata stay fixed.
+Protected or unreadable envelopes and remote outbox jobs are outside this edit
+operation. The typed handler still validates the corrected body on dispatch.
+
 An optional partition key serializes unfinished visible work for that tenant,
 destination, and delivery kind. It does not establish a global ordering between
 uncommitted producers. Dead-lettering releases the key; replaying an older dead
