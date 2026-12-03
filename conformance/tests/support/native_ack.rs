@@ -11,7 +11,10 @@ use raddle::wire::Envelope;
 use raddle_servicebus::{
     AckDisposition, AckOutcome, AckShutdown, Connection, Error, NativeAckOptions, Source,
 };
-use sw_domain::{BrokerError, CommandKind, CommandOutcome, EntityPath, NamespaceName, QueueConfig};
+use sw_domain::{
+    BrokerError, CommandKind, CommandOutcome, EntityPath, NamespaceName, QueueConfig,
+    SequenceNumber,
+};
 use sw_protocol::BrokerRejection;
 use sw_server::{BrokerHandle, Clock, SystemClock, TimerWorker};
 use sw_storage::MemoryStore;
@@ -232,6 +235,107 @@ async fn renews_queued_and_running_receipts_before_confirmed_completion() -> Tes
         }
         receiver.close().await?;
         assert_ready(&connection, &[]).await?;
+        connection.close().await?;
+        Ok(())
+    })
+    .await;
+    node.close().await;
+    result?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_handler_holds_ordinary_lock_past_original_interval() -> TestResult {
+    let node = Node::start_with_clock(
+        MemoryStore::default(),
+        SystemClock,
+        QueueConfig {
+            lock_duration_millis: LEASE.as_millis().try_into()?,
+            ..QueueConfig::default()
+        },
+        |broker| broker,
+    )
+    .await?;
+    let result = tokio::time::timeout(WATCHDOG, async {
+        let connection = Connection::emulator(CONNECTION, node.address).await?;
+        let peer = Connection::emulator(CONNECTION, node.address).await?;
+        let source = Source::Queue("orders".into());
+        let mut listener = connection
+            .native_ack_receiver(
+                source.clone(),
+                NativeAckOptions {
+                    capacity: Some(1),
+                    ..options(1)
+                },
+            )
+            .await?;
+        let mut peer_receiver = peer.receiver(source, None, 0).await?;
+        let expected = publish_orders(&connection, 1).await?[0].id();
+        let entered = Notify::new();
+        let release = Notify::new();
+
+        let processing = listener.process_batch(future::pending(), |envelope| {
+            let entered = &entered;
+            let release = &release;
+            async move {
+                assert_eq!(envelope.id(), expected);
+                assert_eq!(envelope.decode::<Order>().expect("test order").number, 1);
+                entered.notify_one();
+                release.notified().await;
+                AckDisposition::Complete
+            }
+        });
+        let handle = node.broker.handle();
+        let peek = || -> TestResult<CommandOutcome> {
+            Ok(handle.submit_blocking(
+                NamespaceName::new("raddle")?,
+                EntityPath::new("orders")?,
+                CommandKind::Peek {
+                    from_sequence: SequenceNumber::new(0),
+                    max_messages: 2,
+                    session: None,
+                },
+            )?)
+        };
+        let observe_while_held = async {
+            entered.notified().await;
+            // The ordinary receipt was locked before the handler entered.
+            let held_since = tokio::time::Instant::now();
+            tokio::time::sleep(LEASE + Duration::from_millis(100)).await;
+            let sweep = TimerWorker::new(&handle).sweep_once()?;
+            assert_eq!(sweep.commands_failed, 0);
+            assert_eq!(sweep.locks_returned_to_ready, 0);
+            assert!(peer_receiver.receive(1, Duration::from_millis(350)).await?.is_empty());
+            let CommandOutcome::Peeked(messages) = peek()? else {
+                panic!("unexpected broker peek outcome");
+            };
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].message_id, expected.to_string());
+            println!(
+                "ordinary queue lock={LEASE:?}; handler gated for {:?}: {expected} still stored, no expired lock or peer receipt",
+                held_since.elapsed()
+            );
+            release.notify_one();
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        };
+        let (batch, ()) = tokio::try_join!(
+            async {
+                processing
+                    .await
+                    .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+            },
+            observe_while_held,
+        )?;
+
+        assert_eq!(batch.shutdown, AckShutdown::Running);
+        assert_eq!(batch.receipts.len(), 1);
+        assert_eq!(batch.receipts[0].id, Some(expected));
+        assert_eq!(batch.receipts[0].outcome, AckOutcome::Completed);
+        assert_eq!(peek()?, CommandOutcome::Peeked(Vec::new()));
+        assert!(peer_receiver.receive(1, Duration::from_millis(350)).await?.is_empty());
+        println!("original listener confirmed Complete for {expected}; broker browse and peer receive empty with both connections open");
+        listener.close().await?;
+        peer_receiver.close().await?;
+        peer.close().await?;
         connection.close().await?;
         Ok(())
     })
