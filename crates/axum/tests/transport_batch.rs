@@ -62,7 +62,8 @@ async fn malformed_or_wrong_id_receipts_never_confirm_custody() {
     let sender = TransportClient::new(
         [(
             "orders".to_owned(),
-            BatchEndpoint::new(&format!("http://{address}"), "orders", "orders").unwrap(),
+            BatchEndpoint::new(&format!("http://{address}"), "orders", "orders", "tenant-a")
+                .unwrap(),
         )],
         WAIT,
     )
@@ -306,7 +307,8 @@ async fn authenticated_ordered_receipts_require_commit_and_allow_failed_only_ret
         let sender = TransportClient::new(
             [(
                 "orders".to_owned(),
-                BatchEndpoint::new(&format!("http://{address}"), "orders", "orders").unwrap(),
+                BatchEndpoint::new(&format!("http://{address}"), "orders", "orders", "tenant-a")
+                    .unwrap(),
             )],
             WAIT,
         )
@@ -365,7 +367,10 @@ async fn authenticated_ordered_receipts_require_commit_and_allow_failed_only_ret
         assert_eq!(corrected.members()[0].id(), retry.id());
         assert_eq!(corrected.members()[0].receipt(), BatchReceipt::Accepted);
         assert_eq!(corrected.retryable().count(), 0);
-        sender.publish("orders", &retry).await.unwrap();
+        sender
+            .publish_scoped("orders", Some("tenant-a"), &retry)
+            .await
+            .unwrap();
     }
     let changed = retry
         .rebody(&Command { value: 20 }, Default::default())

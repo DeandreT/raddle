@@ -64,11 +64,16 @@ immediate and bounded; a whole-batch deadline includes body read and custody.
 
 Enable `raddle-axum/transport-client` and configure a `TransportClient` with
 explicit aliases and `BatchEndpoint` values. An endpoint uses an HTTP(S) origin,
-a registered queue and a bearer for that peer. The client uses ordinary HTTP
-and refuses redirects. It implements `raddle::transport::Transport`: a
-single publish succeeds only after the matching member receipt confirms custody.
+a registered queue and a bearer bound to an explicit tenant by the peer's
+verifier. The client uses ordinary HTTP and refuses redirects.
+`Transport::publish_scoped` requires that exact trusted tenant before any
+network I/O. The `MessageBus` checks every remote binding before taking local
+or remote custody; outbox workers use the tenant of the persisted row. Calls
+through legacy `Transport::publish` have no tenant and are refused.
 
 Use `send_batch(alias, &envelopes)` for finite batches with unique identity IDs.
+This explicit application-owned API sends under the alias's configured
+credential; authorize the chosen alias before calling it.
 Each `BatchReport` entry retains the original envelope and validates the
 receiver's receipt order and ID. Missing, mismatched, or unreadable receipts
 never confirm custody. To retry, call `send_batch(alias, report.retryable())`

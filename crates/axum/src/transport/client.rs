@@ -16,22 +16,37 @@ use super::{
 
 const MAX_RECEIPT_BYTES: usize = 8192;
 
-/// Exact peer HTTP origin, queue, and independently configured bearer credential.
+/// Exact peer HTTP origin and queue with a credential bound to one tenant.
 pub struct BatchEndpoint {
     url: Url,
     authorization: HeaderValue,
+    tenant: String,
 }
 
 impl BatchEndpoint {
     /// Builds the native batch route from an HTTP(S) origin and registered queue.
-    /// An origin must have no path, credentials, query, or fragment.
-    pub fn new(origin: &str, queue: &str, bearer: &str) -> Result<Self, TransportClientError> {
-        if !valid_name(queue) {
+    /// The verifier on that peer must bind the bearer to `tenant`. An origin
+    /// must have no path, credentials, query, or fragment.
+    pub fn new(
+        origin: &str,
+        queue: &str,
+        bearer: &str,
+        tenant: &str,
+    ) -> Result<Self, TransportClientError> {
+        if !valid_name(queue) || !valid_tenant(tenant) {
             return Err(TransportClientError::Invalid);
         }
         let (url, authorization) = peer(origin, &format!("/_raddle/batch/{queue}"), bearer)?;
-        Ok(Self { url, authorization })
+        Ok(Self {
+            url,
+            authorization,
+            tenant: tenant.to_owned(),
+        })
     }
+}
+
+pub(super) fn valid_tenant(tenant: &str) -> bool {
+    !tenant.is_empty() && tenant.len() <= 128 && !tenant.chars().any(char::is_control)
 }
 
 pub(super) fn peer(
@@ -290,7 +305,33 @@ pub(super) async fn collect_response(
 }
 
 impl Transport for TransportClient {
-    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+    fn preflight_publish(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.endpoints
+            .get(destination)
+            .filter(|endpoint| tenant == Some(endpoint.tenant.as_str()))
+            .map(|_| ())
+            .ok_or(TransportError::Rejected)
+    }
+
+    async fn publish(
+        &self,
+        _destination: &str,
+        _envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Rejected)
+    }
+
+    async fn publish_scoped(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.preflight_publish(destination, tenant)?;
         let report =
             self.send_batch(destination, [envelope])
                 .await

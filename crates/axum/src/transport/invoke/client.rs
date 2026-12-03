@@ -8,7 +8,7 @@ use tokio::time::{Instant, timeout_at};
 use url::Url;
 
 use super::{HandlerFailure, INVOKE_CONTENT_TYPE, INVOKE_PATH, REPLY_CONTRACT, encode_inline};
-use crate::transport::client::{collect_response, configure, peer};
+use crate::transport::client::{collect_response, configure, peer, valid_tenant};
 use crate::transport::{TransportClientError, valid_name};
 
 /// An exact HTTP(S) peer, bearer and independently configured tenant.
@@ -22,7 +22,7 @@ impl InvokeEndpoint {
     /// Configures a peer origin with no path, credentials, query or fragment.
     /// Use a credential whose verifier binds it to this tenant.
     pub fn new(origin: &str, bearer: &str, tenant: &str) -> Result<Self, TransportClientError> {
-        if tenant.is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control) {
+        if !valid_tenant(tenant) {
             return Err(TransportClientError::Invalid);
         }
         let (url, authorization) = peer(origin, INVOKE_PATH, bearer)?;

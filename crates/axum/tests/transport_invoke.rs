@@ -322,7 +322,7 @@ mod scoped {
         let transport = TransportClient::new(
             [(
                 "orders".into(),
-                BatchEndpoint::new(&origin, "orders", "operations").unwrap(),
+                BatchEndpoint::new(&origin, "orders", "operations", "tenant-one").unwrap(),
             )],
             WAIT,
         )
