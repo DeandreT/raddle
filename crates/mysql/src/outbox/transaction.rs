@@ -1,5 +1,6 @@
 use std::{future::Future, pin::Pin};
 
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeDelta, Utc};
 use raddle::wire::{Envelope, EnvelopeLimits};
 use sqlx::{Acquire, MySqlConnection};
 
@@ -33,19 +34,49 @@ impl Scope<'_> {
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), Error> {
+        self.stage_native_inner(destination, envelope, None).await
+    }
+
+    /// Stages one unchanged envelope with a persisted one-time UTC deadline.
+    ///
+    /// The deadline commits with the business transaction. Native handoff can
+    /// claim it only after commit and when database UTC reaches the deadline.
+    /// Values finer than a microsecond round up, so they cannot run early.
+    /// A deadline already reached is eligible for the next handoff.
+    /// Failed or cancelled staging prevents the transaction from committing.
+    pub async fn stage_native_at(
+        &mut self,
+        destination: &str,
+        envelope: &Envelope,
+        not_before: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        self.stage_native_inner(destination, envelope, Some(not_before))
+            .await
+    }
+
+    async fn stage_native_inner(
+        &mut self,
+        destination: &str,
+        envelope: &Envelope,
+        not_before: Option<DateTime<Utc>>,
+    ) -> Result<(), Error> {
         if *self.staging_failed {
             return Err(Error::StagingFailed);
         }
         *self.staging_failed = true;
         validate_destination(destination)?;
         envelope.validate(EnvelopeLimits::default())?;
+        let ready_at = not_before.map(round_deadline).transpose()?;
         let inserted = sqlx::query(
-            "INSERT INTO raddle_mysql_outbox (envelope_id, envelope, tenant, destination, delivery)
-             SELECT ?, ?, tenant, destination, 'native' FROM raddle_mysql_native_queues
+            "INSERT INTO raddle_mysql_outbox
+                (envelope_id, envelope, tenant, destination, delivery, ready_at)
+             SELECT ?, ?, tenant, destination, 'native', COALESCE(?, UTC_TIMESTAMP(6))
+             FROM raddle_mysql_native_queues
              WHERE tenant=? AND destination=?",
         )
         .bind(envelope.id())
         .bind(envelope.to_vec()?)
+        .bind(ready_at)
         .bind(self.tenant.as_bytes())
         .bind(destination.as_bytes())
         .execute(&mut *self.connection)
@@ -56,6 +87,21 @@ impl Scope<'_> {
         *self.staging_failed = false;
         Ok(())
     }
+}
+
+fn round_deadline(deadline: DateTime<Utc>) -> Result<NaiveDateTime, Error> {
+    let invalid = Error::Invalid("native deadline is outside the database timestamp range");
+    let nanos = deadline.timestamp_subsec_nanos();
+    // MySQL DATETIME represents ordinary UTC seconds at microsecond precision.
+    if nanos >= 1_000_000_000 {
+        return Err(invalid);
+    }
+    let round_up = (1_000 - nanos % 1_000) % 1_000;
+    let rounded = deadline
+        .checked_add_signed(TimeDelta::nanoseconds(i64::from(round_up)))
+        .filter(|time| (1000..=9999).contains(&time.year()))
+        .ok_or(invalid)?;
+    Ok(rounded.naive_utc())
 }
 
 impl Store {
