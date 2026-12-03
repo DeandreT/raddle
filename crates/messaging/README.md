@@ -27,23 +27,33 @@ session stops observation. The timeout covers the wait itself, and leaves the
 session and handlers running. Remote and durable execution, request/reply
 invocation, and queue drain or app-wide idle detection are outside this scope.
 
-For a test action followed by a wait for all observed local deliveries, use
+For a test action followed by a wait for the observed local deliveries, use
 `session.execute_and_wait(timeout, async { /* ordinary bus sends */ }).await`.
-This counts work dispatched to `BusBuilder::handle` during the operation, even
-while a delivery is queued or waiting for admission. After a successful action
-return it waits for those deliveries, including downstream sends during the
-wait. Clones of the same bus share that window; unrelated tenants and message
-chains can also extend the wait. It makes no claim about future traffic or
-another bus.
+The operation counts only deliveries dispatched to ordinary local
+`BusBuilder::handle` registrations on this bus and its clones during the
+action and the subsequent wait. Counting starts before queue admission, so
+both deliveries waiting for capacity and buffered deliveries whose handler
+hasn't started can keep the wait pending. Downstream sends count when they
+reach these registrations. Unrelated traffic on the same bus can also extend
+the wait, even from another tenant or message chain. Work dispatched before
+the operation began, scoped transactional work, remote peers, and durable
+settlement are outside the wait's scope.
 
-The action and completion wait have separate timeouts of the supplied length.
+The supplied duration applies separately to the action and the completion wait.
+After the action succeeds, all observed deliveries share one fresh wait budget
+of the full duration.
+For example, a 5-second timeout can spend almost 5 seconds running the action
+and another 5 seconds waiting for deliveries. Handler deadlines are separate.
 An action error returns immediately; a failed, cancelled, or dropped delivery
-fails an otherwise completed wait. Inspect the same session's bounded history
-for dispatch and handler records. If the history truncates, the operation
-reports `HistoryFull`. A timeout keeps history available and does not cancel
-host-owned buffered work. An action timeout drops the action future, including
-any inline work it owns. This operation does not wait for durability,
-transaction commit, remote peers, or work dispatched before it began.
+fails an otherwise completed wait. Inspect the session's bounded history for
+dispatch and handler records. If history truncates, the operation reports
+`HistoryFull`.
+
+If either stage times out, already queued buffered work stays with the host
+and can still run; the timeout neither removes it from the queue nor cancels
+it. An action timeout drops the action future and any inline work it owns.
+A delivery-wait timeout stops only the wait. The session's history remains
+available after either timeout.
 
 ## Local streaming
 
