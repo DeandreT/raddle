@@ -15,11 +15,13 @@ use raddle::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+mod dead_letters;
 pub mod inbox;
 pub mod native_queue;
 pub mod outbox;
 mod scheduled;
 mod scope;
+pub use dead_letters::DeadLetter;
 pub use scope::{Bind, QueryRow, Scope};
 
 /// An Oracle store operation failure. Driver failures omit SQL and credentials.
@@ -41,6 +43,18 @@ pub enum Error {
     /// Another transaction owns the requested inbox row.
     #[error("oracle inbox delivery is locked")]
     Locked,
+    /// The failed attempt no longer owns the same pending intake for settlement.
+    #[error("oracle inbox delivery changed before dead-letter settlement")]
+    StaleInboxDelivery,
+    /// A rolled-back handler's separate dead-letter settlement did not report success.
+    #[error("oracle inbox dead-letter move failed: {source}")]
+    DeadLetterMove {
+        /// The discovered key to reconcile after a failed or uncertain move.
+        key: DeliveryKey,
+        /// The settlement error, independent of the handler's refusal.
+        #[source]
+        source: Box<Error>,
+    },
     /// An outgoing claim no longer authorizes publication or settlement.
     #[error("oracle outgoing claim is no longer current")]
     StaleOutgoingClaim,

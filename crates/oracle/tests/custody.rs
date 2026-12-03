@@ -24,6 +24,8 @@ mod outbox;
 mod scheduled_incoming;
 #[path = "custody/scheduled_management.rs"]
 mod scheduled_management;
+#[path = "custody/terminal_inbox.rs"]
+mod terminal_inbox;
 
 #[derive(Serialize, Deserialize)]
 struct Message(String);

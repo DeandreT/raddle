@@ -45,10 +45,9 @@ the same `Scope` as `Store::handle`: its business writes, outgoing staging and
 the pending-to-handled change commit together. The worker reports success only
 after commit.
 
-A handler error rolls back and leaves the row eligible on a later poll. The
-caller controls cadence and whether to poll again after an error. A persistently
-failing head row can be selected again; there is no automatic backoff,
-attempt limit, scheduled retry or dead-letter move.
+With `run_once`, a handler error rolls back and leaves the row eligible on a
+later poll. The caller controls cadence and whether to poll again after an error.
+There is no automatic backoff, attempt limit or scheduled retry.
 
 In Wolverine V6.62.0, `PersistMessagesWithOracle` enrolls the Oracle message
 store, whose [`BuildAgent`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleMessageStore.cs)
@@ -60,6 +59,38 @@ Oracle also supports marking the exact incoming delivery handled in the
 handler's transaction. Raddle's caller-polled worker takes the row lock and runs
 the synchronous handler in that same transaction; it needs neither a separate
 durable owner assignment nor a listener buffer.
+
+### Terminal handler rejection
+
+After `Store::initialize`, create the separate table with
+`Store::initialize_dead_letters`. Poll the registered handler with
+`InboxWorker::run_once_with_policy(FailurePolicy::DeadLetterRejected)` to make
+an explicit `Error::Rejected` terminal for that poll. Other errors still
+propagate. `run_once` and `Store::handle` continue to leave refusals pending.
+
+The handler's business writes and any staged native or remote outgoing rows
+roll back on the handler session. Only after a successful rollback does a new
+session delete the exact still-pending inbox row and insert its original bytes,
+tenant, destination, UUID, rejection code and message, and Oracle failure time
+in one settlement transaction. A known settlement failure rolls back the move;
+`DeadLettered` reports only a confirmed commit. A concurrent worker that has
+already settled the row takes precedence. Inspect `incoming_state` and
+`dead_letter` by the original key after an uncertain outcome.
+
+The move leaves no handled marker. A later admission can create a new inbox
+row at that key; `dead_letter` reads the latest terminal failure. There is no
+replay operation or fault notification.
+
+Wolverine V6.62.0's
+[`MoveToErrorQueue`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/ErrorHandling/MoveToErrorQueue.cs)
+policy asks the ordinary durable receiver to move the failed envelope. Without
+an external dead-letter sender, the
+[`DurableReceiver`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/WorkerQueues/DurableReceiver.cs)
+uses Oracle's
+[`MoveToDeadLetterStorageAsync`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleMessageStore.Incoming.cs#L228),
+which deletes incoming custody and inserts the failure record in its own
+transaction. Raddle guards the move by the full original binding and leaves
+failure metadata outside the native envelope bytes.
 
 ## Explicitly scheduled inbox delivery
 
