@@ -5,7 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use crate::{Error, Store};
@@ -57,11 +57,11 @@ pub struct DeadLetterScan {
     pub next_after: Option<i64>,
 }
 
-fn bounded(value: &str, maximum: usize) -> bool {
+pub(super) fn bounded(value: &str, maximum: usize) -> bool {
     !value.trim().is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
 }
 
-fn readable_envelope(bytes: &[u8], message_id: Uuid) -> Option<Envelope> {
+pub(super) fn readable_envelope(bytes: &[u8], message_id: Uuid) -> Option<Envelope> {
     let envelope = Envelope::from_slice(bytes, Default::default()).ok()?;
     if envelope.id() != message_id {
         return None;
@@ -205,17 +205,38 @@ impl Store {
         if candidate.is_none() {
             return Ok(false);
         }
-        let changed = sqlx::query("UPDATE raddle_jobs SET status='discarded',owner=NULL,lease_until=NULL WHERE tenant=$1 AND id=$2 AND status='dead'")
-            .bind(tenant).bind(id).execute(&mut *transaction).await?;
-        if changed.rows_affected() != 1 {
+        if !discard_locked(&mut transaction, tenant, id, actor, reason, now).await? {
             return Ok(false);
-        }
-        let audit = sqlx::query("INSERT INTO raddle_discard_audit(job_id,actor,reason,discarded_at) VALUES($1,$2,$3,$4)")
-            .bind(id).bind(actor).bind(reason).bind(now).execute(&mut *transaction).await?;
-        if audit.rows_affected() != 1 {
-            return Err(Error::Invalid("discard audit was not retained"));
         }
         transaction.commit().await?;
         Ok(true)
     }
+}
+
+pub(crate) async fn discard_locked(
+    transaction: &mut PgConnection,
+    tenant: &str,
+    id: Uuid,
+    actor: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let changed = sqlx::query("UPDATE raddle_jobs SET status='discarded',owner=NULL,lease_until=NULL WHERE tenant=$1 AND id=$2 AND status='dead'")
+        .bind(tenant).bind(id).execute(&mut *transaction).await?;
+    if changed.rows_affected() != 1 {
+        return Ok(false);
+    }
+    let audit = sqlx::query(
+        "INSERT INTO raddle_discard_audit(job_id,actor,reason,discarded_at) VALUES($1,$2,$3,$4)",
+    )
+    .bind(id)
+    .bind(actor)
+    .bind(reason)
+    .bind(now)
+    .execute(&mut *transaction)
+    .await?;
+    if audit.rows_affected() != 1 {
+        return Err(Error::Invalid("discard audit was not retained"));
+    }
+    Ok(true)
 }

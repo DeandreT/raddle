@@ -276,47 +276,75 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         }
-        sqlx::query("INSERT INTO raddle_quotas(tenant) VALUES($1) ON CONFLICT DO NOTHING")
-            .bind(tenant)
-            .execute(&mut *transaction)
-            .await?;
-        // Replay participates in the same tuple-version fence as staging,
-        // including admissions enrolled with an older Repeatable Read snapshot.
-        let capacity: i32 =
-            sqlx::query_scalar("UPDATE raddle_quotas SET max_pending=max_pending WHERE tenant=$1 RETURNING max_pending")
-                .bind(tenant)
-                .fetch_one(&mut *transaction)
-                .await?;
+        let capacity = lock_replay_quota(&mut transaction, tenant).await?;
         // Never wait on a running execution while holding the admission lock.
         let candidate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
             .bind(tenant).bind(id).bind(now).fetch_optional(&mut *transaction).await?;
         if candidate.is_none() {
             return Ok(false);
         }
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM raddle_jobs WHERE tenant=$1 AND status IN ('ready','active')",
-        )
-        .bind(tenant)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let pending = pending_count(&mut transaction, tenant).await?;
         if pending >= i64::from(capacity) {
             return Err(Error::Capacity);
         }
-        let result = sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=$3,attempts=0,last_error=NULL WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at > $3)")
-            .bind(tenant).bind(id).bind(now).execute(&mut *transaction).await?;
-        if result.rows_affected() == 0 {
+        if !replay_locked(&mut transaction, tenant, id, actor, reason, now).await? {
             return Ok(false);
         }
-        sqlx::query(
-            "INSERT INTO raddle_replay_audit(job_id,actor,reason,replayed_at) VALUES($1,$2,$3,$4)",
-        )
-        .bind(id)
-        .bind(actor)
-        .bind(reason)
-        .bind(now)
-        .execute(&mut *transaction)
-        .await?;
         transaction.commit().await?;
         Ok(true)
     }
+}
+
+pub(crate) async fn lock_replay_quota(
+    transaction: &mut sqlx::PgConnection,
+    tenant: &str,
+) -> Result<i32, Error> {
+    sqlx::query("INSERT INTO raddle_quotas(tenant) VALUES($1) ON CONFLICT DO NOTHING")
+        .bind(tenant)
+        .execute(&mut *transaction)
+        .await?;
+    // Write under the same tuple-version fence as staging, even if unchanged.
+    Ok(sqlx::query_scalar(
+        "UPDATE raddle_quotas SET max_pending=max_pending WHERE tenant=$1 RETURNING max_pending",
+    )
+    .bind(tenant)
+    .fetch_one(&mut *transaction)
+    .await?)
+}
+
+pub(crate) async fn pending_count(
+    transaction: &mut sqlx::PgConnection,
+    tenant: &str,
+) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM raddle_jobs WHERE tenant=$1 AND status IN ('ready','active')",
+    )
+    .bind(tenant)
+    .fetch_one(transaction)
+    .await?)
+}
+
+pub(crate) async fn replay_locked(
+    transaction: &mut sqlx::PgConnection,
+    tenant: &str,
+    id: Uuid,
+    actor: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, Error> {
+    let result = sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=$3,attempts=0,last_error=NULL WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at > $3)")
+        .bind(tenant).bind(id).bind(now).execute(&mut *transaction).await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO raddle_replay_audit(job_id,actor,reason,replayed_at) VALUES($1,$2,$3,$4)",
+    )
+    .bind(id)
+    .bind(actor)
+    .bind(reason)
+    .bind(now)
+    .execute(&mut *transaction)
+    .await?;
+    Ok(true)
 }
