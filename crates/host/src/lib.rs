@@ -10,7 +10,7 @@ mod service;
 
 pub use external_tables::postgres_external_table;
 pub use host::{Host, HostError, HostHandle, Snapshot};
-pub use postgres::{PollSettings, postgres_outbox, postgres_worker};
+pub use postgres::{PollSettings, postgres_exclusive_inbox, postgres_outbox, postgres_worker};
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,
 };

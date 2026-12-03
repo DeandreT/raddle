@@ -1,0 +1,335 @@
+use sqlx::{Acquire, PgConnection, Row, Transaction, postgres::PgRow};
+use uuid::Uuid;
+
+use super::{Assignment, Worker, finish_batch};
+use crate::cluster::{Cluster, ClusterError, Lease, Node, exclusive_inbox_agent};
+use crate::{Claim, Error};
+
+#[cfg(test)]
+mod tests;
+
+/// Caller-polled Solo listener for a single PostgreSQL store, tenant and endpoint.
+///
+/// Stage its deliveries as [`crate::DeliveryKind::ExclusiveInbox`]. Ordinary
+/// local workers cannot claim those rows. Use a direct or session-affine
+/// PostgreSQL connection: ownership is held by the backend session through
+/// the normal handler transaction. No distributed placement is implied.
+pub struct ExclusiveInbox {
+    worker: Worker,
+    tenant: String,
+    destination: String,
+    accepting: bool,
+}
+
+/// Host-driven listener assigned to one live PostgreSQL cluster member.
+pub struct CoordinatedExclusiveInbox {
+    inbox: ExclusiveInbox,
+    cluster: Cluster,
+    node: Node,
+    agent: String,
+    lease: Option<Lease>,
+}
+
+impl Worker {
+    /// Binds this worker's registered handlers to an exclusive inbox listener.
+    /// Supply the tenant and destination from trusted listener configuration.
+    /// The returned listener starts accepting; applications drive it explicitly.
+    pub fn into_exclusive_inbox(
+        self,
+        tenant: &str,
+        destination: &str,
+    ) -> Result<ExclusiveInbox, Error> {
+        if tenant.is_empty() || tenant.len() > 128 || tenant.contains('\0') {
+            return Err(Error::Invalid("invalid exclusive inbox tenant"));
+        }
+        if !self.handlers.keys().any(|(name, _)| name == destination) {
+            return Err(Error::Invalid(
+                "exclusive listener has no endpoint handlers",
+            ));
+        }
+        Ok(ExclusiveInbox {
+            worker: self,
+            tenant: tenant.into(),
+            destination: destination.into(),
+            accepting: true,
+        })
+    }
+}
+
+impl ExclusiveInbox {
+    /// Binds this inbox to the endpoint singleton configured with
+    /// [`crate::cluster::AgentSpec::exclusive_inbox`]. The cluster and inbox
+    /// must use the same database and schema, and all hosts of the endpoint
+    /// must use the same cluster namespace. Do not mix this with Solo polling
+    /// for the endpoint. The tenant limits which rows this listener dispatches;
+    /// it is not part of the endpoint assignment. The Solo inbox must be
+    /// accepting before it can be registered as a hosted listener.
+    pub fn coordinated(
+        self,
+        cluster: Cluster,
+        node: Node,
+    ) -> Result<CoordinatedExclusiveInbox, Error> {
+        if !self.accepting {
+            return Err(Error::Invalid("cannot host a latched exclusive inbox"));
+        }
+        let agent = exclusive_inbox_agent(&self.destination)?;
+        Ok(CoordinatedExclusiveInbox {
+            inbox: self,
+            cluster,
+            node,
+            agent,
+            lease: None,
+        })
+    }
+
+    /// Latches or resumes this listener between polls.
+    pub fn set_accepting(&mut self, accepting: bool) {
+        self.accepting = accepting;
+    }
+
+    /// Returns up to `limit` abandoned claims (1–256) for this binding to Ready.
+    ///
+    /// Only an accepting listener can release work. A busy endpoint or latched
+    /// listener returns zero. With the endpoint lock held, this releases only
+    /// Active claims whose lease has expired on the PostgreSQL clock, skipping
+    /// rows still locked by an execution. Attempts, identity and the retained
+    /// generation are unchanged; the next `run_once` issues a new generation
+    /// or applies the usual expiry and attempt limits.
+    pub async fn release_abandoned(&mut self, limit: u32) -> Result<u64, Error> {
+        self.release_with_assignment(limit, None).await
+    }
+
+    async fn release_with_assignment(
+        &self,
+        limit: u32,
+        assignment: Assignment<'_>,
+    ) -> Result<u64, Error> {
+        if !(1..=256).contains(&limit) {
+            return Err(Error::Invalid("invalid exclusive inbox release page size"));
+        }
+        if !self.accepting {
+            return Ok(0);
+        }
+
+        let mut tx = self.worker.store.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        let key = self.lock_key(&mut tx).await?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await?;
+        if !acquired {
+            tx.rollback().await?;
+            return Ok(0);
+        }
+        if let Some((cluster, lease)) = assignment {
+            cluster.fence(&mut tx, lease, false).await?;
+        }
+
+        let released = sqlx::query(
+            "WITH abandoned AS MATERIALIZED (
+                 SELECT j.id,j.owner,j.generation FROM raddle_jobs j
+                 WHERE j.kind='exclusive-inbox' AND j.tenant=$1 AND j.destination=$2
+                   AND j.status='active' AND j.owner IS NOT NULL
+                   AND j.lease_until<=statement_timestamp()
+                 ORDER BY j.lease_until,j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED
+             )
+             UPDATE raddle_jobs j SET status='ready',owner=NULL,lease_until=NULL
+             FROM abandoned a
+             WHERE j.id=a.id AND j.owner=a.owner AND j.generation=a.generation",
+        )
+        .bind(&self.tenant)
+        .bind(&self.destination)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(released.rows_affected())
+    }
+
+    /// Observes at most one due, unowned inbox row for this listener and runs
+    /// the ordinary durable handler. Returns false if latched, busy or empty;
+    /// true can also mean a terminal row was disposed of without a handler.
+    ///
+    /// Dormant means Ready and unowned, not an abandoned Active claim.
+    /// Use [`Self::release_abandoned`] separately to return expired claims to Ready.
+    pub async fn run_once(&mut self) -> Result<bool, Error> {
+        self.run_with_assignment(None).await
+    }
+
+    async fn run_with_assignment(&self, assignment: Assignment<'_>) -> Result<bool, Error> {
+        if !self.accepting {
+            return Ok(false);
+        }
+        let mut connection = self.worker.store.pool.acquire().await?;
+        // A cancelled acquisition can have won the session lock. Never return
+        // the session to the pool, including when a handler future is dropped.
+        connection.close_on_drop();
+        sqlx::query("SET statement_timeout='2s'")
+            .execute(&mut *connection)
+            .await?;
+        let key = self.lock_key(&mut connection).await?;
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut *connection)
+            .await?;
+        if !acquired {
+            return Ok(false);
+        }
+
+        let row = if let Some((cluster, lease)) = assignment {
+            let mut tx = connection.begin().await?;
+            cluster.fence(&mut tx, lease, false).await?;
+            let row = self.claim_one(&mut tx).await?;
+            tx.commit().await?;
+            row
+        } else {
+            self.claim_one(&mut connection).await?
+        };
+        let Some(row) = row else {
+            connection.close().await?;
+            return Ok(false);
+        };
+        if !row.try_get::<bool, _>("claimed")? {
+            connection.close().await?;
+            return Ok(true);
+        }
+        let claim = Claim::from_row(&row)?;
+        // Keep ownership across the claim commit. On the same connection,
+        // transfer the lock to the execution transaction before unlocking
+        // the session. Commit or rollback then releases it with the work.
+        let mut transaction = Transaction::begin(connection, None).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+        let released: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(key)
+            .fetch_one(&mut *transaction)
+            .await?;
+        if !released {
+            return Err(Error::StaleClaim);
+        }
+        // The assignment can change after the claim commits. Verify again
+        // before the handler, holding the same fence through its transaction.
+        if let Some((cluster, lease)) = assignment {
+            cluster.fence(&mut transaction, lease, false).await?;
+        }
+        let result = self
+            .worker
+            .process(claim, Some(transaction), assignment)
+            .await;
+        finish_batch(1, vec![result])?;
+        Ok(true)
+    }
+
+    async fn claim_one(&self, connection: &mut PgConnection) -> Result<Option<PgRow>, Error> {
+        let lease_ms = (self.worker.policy.timeout().as_millis() as i64) + 5000;
+        Ok(sqlx::query(
+            "WITH candidate AS MATERIALIZED (
+                 SELECT j.id, CASE
+                     WHEN j.expires_at<=statement_timestamp() THEN 'expired'
+                     WHEN j.attempts>=j.max_attempts THEN 'attempts-exhausted'
+                 END AS terminal
+                 FROM raddle_jobs j
+                 WHERE j.kind='exclusive-inbox' AND j.tenant=$1 AND j.destination=$2
+                   AND j.status='ready' AND j.owner IS NULL AND j.lease_until IS NULL
+                   AND j.available_at<=statement_timestamp()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM raddle_jobs p
+                       WHERE j.partition_key IS NOT NULL AND p.tenant=j.tenant
+                         AND p.kind=j.kind AND p.destination=j.destination
+                         AND p.partition_key=j.partition_key AND p.sequence<j.sequence
+                         AND p.status NOT IN ('completed','dead','discarded'))
+                 ORDER BY j.sequence LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+             )
+             UPDATE raddle_jobs j SET
+                 status=CASE WHEN c.terminal IS NULL THEN 'active' ELSE 'dead' END,
+                 owner=CASE WHEN c.terminal IS NULL THEN $3 END,
+                 lease_until=CASE WHEN c.terminal IS NULL
+                     THEN clock_timestamp()+$4::bigint*interval '1 millisecond' END,
+                 generation=j.generation+CASE WHEN c.terminal IS NULL THEN 1 ELSE 0 END,
+                 attempts=j.attempts+CASE WHEN c.terminal IS NULL THEN 1 ELSE 0 END,
+                 last_error=COALESCE(c.terminal,j.last_error)
+             FROM candidate c WHERE j.id=c.id
+             RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,
+                       j.attempts,j.max_attempts,j.status='active' AS claimed",
+        )
+        .bind(&self.tenant)
+        .bind(&self.destination)
+        .bind(Uuid::new_v4())
+        .bind(lease_ms)
+        .fetch_optional(&mut *connection)
+        .await?)
+    }
+
+    async fn lock_key(&self, connection: &mut PgConnection) -> Result<i64, Error> {
+        // Relation identity avoids different keys for the same jobs table when
+        // callers have different search paths.
+        Ok(sqlx::query_scalar(
+            "SELECT hashtextextended(
+                 'raddle-exclusive-inbox:' || 'raddle_jobs'::regclass::oid::text || ':' ||
+                 jsonb_build_array($1::text,$2::text)::text, 0)",
+        )
+        .bind(&self.tenant)
+        .bind(&self.destination)
+        .fetch_one(connection)
+        .await?)
+    }
+}
+
+impl CoordinatedExclusiveInbox {
+    /// Heartbeats this incarnation, renews or acquires the endpoint assignment,
+    /// then releases a bounded page of abandoned claims and dispatches at most
+    /// one dormant job. `true` means this listener owns the endpoint, even if
+    /// the inbox was empty. A departed incarnation must register again.
+    pub async fn poll(&mut self, release_limit: u32) -> Result<bool, Error> {
+        if !(1..=256).contains(&release_limit) {
+            return Err(Error::Invalid("invalid exclusive inbox release page size"));
+        }
+        self.cluster.heartbeat(&self.node).await?;
+        if let Some(lease) = &self.lease {
+            match self.cluster.renew(lease).await {
+                Ok(()) => {}
+                Err(ClusterError::StaleLease) => self.lease = None,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if self.lease.is_none() {
+            self.lease = self.cluster.acquire(&self.node, &self.agent).await?;
+        }
+        let Some(lease) = &self.lease else {
+            return Ok(false);
+        };
+        let assignment = Some((&self.cluster, lease));
+        let result = async {
+            self.inbox
+                .release_with_assignment(release_limit, assignment)
+                .await?;
+            self.inbox.run_with_assignment(assignment).await?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Err(Error::Cluster(ClusterError::StaleLease)) => {
+                self.lease = None;
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    /// Releases this service's assignment after its current poll has drained.
+    /// Membership is owned by the caller and is left in place.
+    pub async fn deactivate(&mut self) -> Result<(), Error> {
+        if let Some(lease) = &self.lease {
+            match self.cluster.release(lease).await {
+                Ok(()) | Err(ClusterError::StaleLease) => self.lease = None,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+}
