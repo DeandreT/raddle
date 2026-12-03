@@ -1,7 +1,8 @@
 # raddle-admin
 
-Payload-free PostgreSQL diagnostics for raddle. Supply `DATABASE_URL` through an
-authorized child-process environment; never put credentials in command arguments.
+Payload-free PostgreSQL diagnostics and maintenance for raddle. Supply connection
+URLs through an authorized child-process environment; never put credentials in
+command arguments.
 The CLI prints neither its connection string nor underlying database errors.
 
 ```sh
@@ -9,11 +10,27 @@ raddle-admin check
 raddle-admin stats <trusted-tenant>
 raddle-admin inspect <trusted-tenant> <job-uuid>
 raddle-admin replay <trusted-tenant> <job-uuid> <actor> '<reason>' --confirm-replay
+raddle-admin storage rebuild <database> <schema> --confirm-rebuild
 ```
 
-`check`, `stats` and `inspect` open server-enforced read-only connections. Replay
-is the only write operation; it requires the explicit confirmation flag, actor
+`check`, `stats`, `inspect`, and `replay` use `DATABASE_URL`. The first three
+open server-enforced read-only connections. Replay requires confirmation, actor
 and reason, uses the normal tenant-scoped replay rules, and records an audit row.
-There is no automatic migration, provisioning, payload dump or bulk replay.
 Database permissions and the process operator remain the authorization boundary.
 Each invocation has a 20-second overall budget and two-second pool acquisition.
+
+## Rebuild one PostgreSQL envelope store
+
+Stop producers, workers, and maintenance tasks for the selected store first.
+Set `RADDLE_REBUILD_DATABASE_URL` to a PostgreSQL URL with an explicit host (or
+percent-encoded Unix socket directory), port, user, and database in the URL
+itself. `storage rebuild` never uses `DATABASE_URL`. The confirmed database and
+existing schema must match the selected target.
+
+The command applies Raddle’s pending versioned PostgreSQL migrations, then clears
+envelope and associated delivery data for every tenant in that schema. It does
+not drop the schema, repair arbitrary drift, reset cluster membership, enumerate
+other stores, or purge external transport queues. Application tables are outside
+the operation. The migrations and clear commit separately: if the clear fails,
+successfully applied migrations remain. If the connection is lost at commit,
+inspect the store before rerunning.
