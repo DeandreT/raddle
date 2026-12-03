@@ -107,6 +107,9 @@ impl Publisher {
             return Err(Error::Configuration);
         }
         for route in routes.values() {
+            if route.fragment && route.queue.name().is_fifo() {
+                return Err(Error::Configuration);
+            }
             DeliveryOptions {
                 group: route.default_group.as_deref(),
                 ..Default::default()
@@ -344,7 +347,7 @@ fn prepare(
     let delay = (options.delay_seconds != 0).then_some(i32::from(options.delay_seconds));
     let messages = if oversized && route.fragment {
         fragments::split(message, envelope.id(), MESSAGE_BYTES)?
-    } else if oversized || fragments::has_header(&message) {
+    } else if oversized || (route.fragment && fragments::has_header(&message)) {
         return Err(Error::Mapping);
     } else {
         vec![message]

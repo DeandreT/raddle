@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -10,8 +13,9 @@ use crate::{Attribute, Error, Message};
 const ID: &str = "raddle-fragment-id";
 const INDEX: &str = "raddle-fragment-index";
 const COUNT: &str = "raddle-fragment-count";
-const KEYS: [&str; 3] = [ID, INDEX, COUNT];
-const MAX_FRAGMENTS: usize = 10;
+const BODY_HASH: &str = "raddle-fragment-sha256";
+const KEYS: [&str; 4] = [ID, INDEX, COUNT, BODY_HASH];
+pub(crate) const MAX_FRAGMENTS: usize = 10;
 const FRAGMENT_BYTES: usize = 200 * 1024;
 
 pub(crate) fn has_header(message: &Message) -> bool {
@@ -19,7 +23,7 @@ pub(crate) fn has_header(message: &Message) -> bool {
 }
 
 pub(crate) fn split(message: Message, id: Uuid, max_bytes: usize) -> Result<Vec<Message>, Error> {
-    if has_header(&message) || message.attributes.len() > 7 {
+    if has_header(&message) || message.attributes.len() > 10 - KEYS.len() {
         return Err(Error::Mapping);
     }
     let overhead = message.size()? - message.body.len();
@@ -42,6 +46,7 @@ pub(crate) fn split(message: Message, id: Uuid, max_bytes: usize) -> Result<Vec<
     if !(2..=MAX_FRAGMENTS).contains(&count) {
         return Err(Error::Mapping);
     }
+    let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(message.body.as_bytes()));
     Ok(parts
         .into_iter()
         .enumerate()
@@ -50,6 +55,7 @@ pub(crate) fn split(message: Message, id: Uuid, max_bytes: usize) -> Result<Vec<
             attributes.insert(ID.into(), Attribute::string(id.to_string()));
             attributes.insert(INDEX.into(), number(index));
             attributes.insert(COUNT.into(), number(count));
+            attributes.insert(BODY_HASH.into(), Attribute::string(hash.as_str()));
             Message { body, attributes }
         })
         .collect())
@@ -66,6 +72,7 @@ pub(crate) struct Header {
     id: Uuid,
     index: usize,
     count: usize,
+    hash: [u8; 32],
 }
 
 impl Header {
@@ -73,8 +80,8 @@ impl Header {
         if !has_header(message) {
             return Ok(None);
         }
-        let [id, index, count] = KEYS.map(|key| message.attributes.remove(key));
-        let parse = |attribute: Option<Attribute>| -> Result<usize, Error> {
+        let [id, index, count, hash] = KEYS.map(|key| message.attributes.get(key));
+        let parse = |attribute: Option<&Attribute>| -> Result<usize, Error> {
             attribute
                 .and_then(|attribute| attribute.text()?.parse().ok())
                 .ok_or(Error::Mapping)
@@ -84,16 +91,29 @@ impl Header {
             .ok_or(Error::Mapping)?;
         let index = parse(index)?;
         let count = parse(count)?;
+        let hash = hash
+            .and_then(Attribute::text)
+            .and_then(|encoded| URL_SAFE_NO_PAD.decode(encoded).ok())
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(Error::Mapping)?;
         if id.is_nil() || !(2..=MAX_FRAGMENTS).contains(&count) || index >= count {
             return Err(Error::Mapping);
         }
-        Ok(Some(Self { id, index, count }))
+        for key in KEYS {
+            message.attributes.remove(key);
+        }
+        Ok(Some(Self {
+            id,
+            index,
+            count,
+            hash,
+        }))
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Reassembler {
-    sets: HashMap<Uuid, Partial>,
+    sets: HashMap<(Uuid, [u8; 32]), Partial>,
 }
 
 struct Partial {
@@ -103,8 +123,7 @@ struct Partial {
 }
 
 pub(crate) struct Assembled {
-    pub id: Uuid,
-    pub message: Message,
+    pub message: Result<Message, Error>,
     pub receipts: Vec<Receipt>,
 }
 
@@ -129,7 +148,8 @@ impl Reassembler {
         timeout: Duration,
         max_bytes: usize,
     ) -> Option<Assembled> {
-        let set = self.sets.entry(header.id).or_insert_with(|| Partial {
+        let key = (header.id, header.hash);
+        let set = self.sets.entry(key).or_insert_with(|| Partial {
             expires: Instant::now() + timeout,
             parts: (0..header.count).map(|_| None).collect(),
             bytes: 0,
@@ -140,12 +160,12 @@ impl Reassembler {
                 part.attributes != message.attributes || existing.group != receipt.group
             })
         {
-            self.sets.remove(&header.id);
+            self.sets.remove(&key);
             return None;
         }
         if let Some((old, previous)) = &set.parts[header.index] {
             if old.body != message.body {
-                self.sets.remove(&header.id);
+                self.sets.remove(&key);
             } else if previous.message_id == receipt.message_id {
                 set.parts[header.index] = Some((message, receipt));
             }
@@ -153,14 +173,14 @@ impl Reassembler {
         }
         set.bytes += message.body.len();
         if set.bytes > max_bytes {
-            self.sets.remove(&header.id);
+            self.sets.remove(&key);
             return None;
         }
         set.parts[header.index] = Some((message, receipt));
         if set.parts.iter().any(Option::is_none) {
             return None;
         }
-        let set = self.sets.remove(&header.id)?;
+        let set = self.sets.remove(&key)?;
         let mut parts = set.parts.into_iter().flatten();
         let (mut message, first) = parts.next()?;
         let mut receipts = Vec::with_capacity(header.count);
@@ -169,10 +189,12 @@ impl Reassembler {
             message.body.push_str(&part.body);
             receipts.push(receipt);
         }
-        Some(Assembled {
-            id: header.id,
-            message,
-            receipts,
-        })
+        let digest: [u8; 32] = Sha256::digest(message.body.as_bytes()).into();
+        let message = if digest == header.hash {
+            Ok(message)
+        } else {
+            Err(Error::Mapping)
+        };
+        Some(Assembled { message, receipts })
     }
 }

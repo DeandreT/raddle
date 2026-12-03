@@ -40,9 +40,11 @@ redelivery and scoped to the originating broker/queue.
 Set the FIFO group explicitly in `DeliveryOptions` or as the route's default.
 FIFO deduplication uses the stable envelope ID unless explicitly overridden.
 A standard SQS route sends group IDs only if fair groups were enabled. It
-acquires neither FIFO ordering nor deduplication by doing so. Use serial inline
-processing for FIFO receives, finishing the batch before polling again.
-Native-ack parallel processing is refused for FIFO queues.
+acquires neither FIFO ordering nor deduplication by doing so. FIFO receivers
+use serial inline processing and acquire one receipt at a time even if the
+configured batch size is larger. This prevents a later same-group delivery
+from being handed out while the original is still held. Native-ack parallel
+processing is refused for FIFO queues.
 
 Standard SQS supports native per-message delay through 900 seconds.
 `Queue::schedule` separates immediate, representable native delay and durable
@@ -57,13 +59,16 @@ must never pass a failing predecessor, use serial, confirmed sends; AWS
 batches can accept a successor and refuse the predecessor. A timeout,
 cancellation, missing result, or failed confirmation is not proof of refusal.
 
-SQS can opt into fragmenting larger mapped bodies. Reassembly is bounded and
-in-memory in one receiver. All fragments must reach the same receiver while
-their visibility leases overlap. Use an exclusively consumed shard or queue;
-competing receivers can split a set, and a FIFO group cannot fetch more
-fragments while its head is invisible. Use an external claim check when that
-constraint cannot be met. Only a complete assembly can be acknowledged, and
-partial fragment sends/deletes can still require duplicate-safe recovery.
+Standard SQS can opt into fragmenting larger mapped bodies. Enable both
+`Route::fragment_oversized` and `ReceiveSettings::reassemble_fragments` on a
+dedicated queue with one reassembly owner. The receiver validates the complete
+body against the producer's advertised digest; the digest detects corruption or
+incompatible fragments but does not authenticate the producer. Other queues pass
+these native attributes to the configured mapper as ordinary metadata. All
+fragments must reach the same receiver while their leases overlap. FIFO does not
+support this profile. Use an external claim check where a single reassembly
+owner cannot be ensured. Only a complete valid assembly can enter the handler,
+and partial sends/deletes can still require duplicate-safe recovery.
 
 ## Receiving and custody
 
@@ -83,10 +88,13 @@ Returning `Leave`, dropping a delivery, or stopping the receiver leaves the
 message to SQS redelivery; `retry_after` explicitly changes visibility. The
 broker receive count is available for retry and redrive policy. Configure
 `Redrive` for broker dead-letter handling; listen to the DLQ separately to
-recover into a durable sink. `forward` can send an unfragmented message to a
-standard quarantine queue before deleting the original. A lost response can
-duplicate work. Do not assume a single observed AWS acceptance means exactly
-once delivery or business completion.
+recover into a durable sink. `forward_to_quarantine` copies one original native
+message to a dedicated standard quarantine queue before deleting the original.
+It is an opaque copy for inspection, not an identity-preserving replay path:
+the copy has a new queue and broker message ID, so a raw-JSON fallback ID
+changes. No untrusted attribute supplies a canonical identity or tenant. A
+lost response can duplicate the copy. A single observed AWS acceptance
+does not establish exactly-once delivery or business completion.
 
 ## Local verification
 

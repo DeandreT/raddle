@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_sdk_sqs::Client;
+use aws_sdk_sqs::operation::change_message_visibility_batch::ChangeMessageVisibilityBatchOutput;
 use aws_sdk_sqs::types::{
     ChangeMessageVisibilityBatchRequestEntry, DeleteMessageBatchRequestEntry,
     MessageSystemAttributeName,
@@ -37,9 +38,10 @@ pub struct ReceiveSettings {
     pub wait_seconds: u8,
     /// Initial visibility lease in seconds, 1–43200, greater than the poll wait.
     pub visibility_seconds: u32,
-    /// Maximum physical messages per receive, 1–10.
+    /// Maximum physical messages per receive, 1–10. FIFO receives one at a time.
     pub batch_size: u8,
     /// Maximum physical receipts held by this receiver, including partial fragments.
+    /// FIFO holds only one.
     pub max_in_flight: usize,
     /// Maximum physical receipts per delete request, 1–10.
     pub delete_batch_size: u8,
@@ -47,6 +49,9 @@ pub struct ReceiveSettings {
     pub extend_inline: bool,
     /// Maximum receipt age for automatic visibility renewal, in seconds.
     pub max_lease_seconds: u32,
+    /// Interpret reserved fragment attributes on this exclusively consumed
+    /// standard queue; disabled by default.
+    pub reassemble_fragments: bool,
     /// Stop collecting fragments for an incomplete message after this interval.
     pub reassembly_timeout: Duration,
     /// If present, decode SNS notification wrappers and require this topic ARN.
@@ -71,6 +76,7 @@ impl Default for ReceiveSettings {
             delete_batch_size: 10,
             extend_inline: false,
             max_lease_seconds: MAX_VISIBILITY,
+            reassemble_fragments: false,
             reassembly_timeout: Duration::from_secs(300),
             wrapped_sns_topic: None,
             identity_scope: None,
@@ -147,6 +153,7 @@ enum State {
     Deleted,
     Released,
     Lost,
+    VisibilityRejected,
     VisibilityUncertain,
 }
 
@@ -177,6 +184,7 @@ impl Receipt {
                 Ok(Some(was_uncertain))
             }
             State::VisibilityUncertain => Err(Error::Uncertain),
+            State::VisibilityRejected => Err(Error::Rejected),
             _ => Err(Error::LeaseLost),
         }
     }
@@ -223,6 +231,7 @@ impl Receiver {
     /// Binds an SQS client, queue and explicit receive settings.
     pub fn new(client: Client, queue: Queue, settings: ReceiveSettings) -> Result<Self, Error> {
         let max = usize::from(settings.batch_size);
+        let fifo = queue.name().is_fifo();
         if settings.wait_seconds > 20
             || !(1..=NATIVE_BATCH).contains(&max)
             || !(max..=4096).contains(&settings.max_in_flight)
@@ -232,7 +241,9 @@ impl Receiver {
             || !(1..=MAX_VISIBILITY).contains(&settings.max_lease_seconds)
             || settings.reassembly_timeout.is_zero()
             || settings.reassembly_timeout > Duration::from_secs(3600)
-            || (queue.name().is_fifo() && settings.mode == ListenMode::NativeAck)
+            || (fifo && settings.mode == ListenMode::NativeAck)
+            || (settings.reassemble_fragments
+                && (fifo || settings.max_in_flight < fragments::MAX_FRAGMENTS))
         {
             return Err(Error::Configuration);
         }
@@ -248,7 +259,11 @@ impl Receiver {
             mapper: Arc::new(Canonical),
             owner: Uuid::new_v4(),
             identity,
-            permits: Arc::new(Semaphore::new(settings.max_in_flight)),
+            permits: Arc::new(Semaphore::new(if fifo {
+                1
+            } else {
+                settings.max_in_flight
+            })),
             settings,
             partials: Default::default(),
         })
@@ -261,7 +276,8 @@ impl Receiver {
     }
 
     /// Bounded poll; expired incomplete fragments are released locally without deletion.
-    /// FIFO callers must handle each returned batch serially before polling again.
+    /// FIFO restricts each receive to one receipt, and does not poll while a
+    /// previously returned receipt is still locally held. SQS then owns group gating.
     pub async fn receive(&mut self) -> Result<Vec<Delivery>, Error> {
         self.partials.expire();
         let amount = self
@@ -331,7 +347,9 @@ impl Receiver {
 
     fn accept(&mut self, raw: Result<Message, Error>, receipt: Receipt) -> Option<Delivery> {
         let mut raw = raw;
-        if let Ok(message) = &mut raw {
+        if self.settings.reassemble_fragments
+            && let Ok(message) = &mut raw
+        {
             match fragments::Header::remove(message) {
                 Ok(Some(header)) => {
                     let assembled = self.partials.accept(
@@ -341,25 +359,16 @@ impl Receiver {
                         self.settings.reassembly_timeout,
                         self.settings.limits.max_bytes,
                     )?;
-                    return Some(self.delivery(
-                        Ok(assembled.message),
-                        assembled.receipts,
-                        Some(assembled.id),
-                    ));
+                    return Some(self.delivery(assembled.message, assembled.receipts));
                 }
                 Ok(None) => {}
                 Err(error) => raw = Err(error),
             }
         }
-        Some(self.delivery(raw, vec![receipt], None))
+        Some(self.delivery(raw, vec![receipt]))
     }
 
-    fn delivery(
-        &self,
-        raw: Result<Message, Error>,
-        receipts: Vec<Receipt>,
-        fragment: Option<Uuid>,
-    ) -> Delivery {
+    fn delivery(&self, raw: Result<Message, Error>, receipts: Vec<Receipt>) -> Delivery {
         let envelope = raw.as_ref().map_err(|error| *error).and_then(|message| {
             let first = receipts.first().ok_or(Error::Mapping)?;
             if let Some(topic) = &self.settings.wrapped_sns_topic {
@@ -374,10 +383,7 @@ impl Receiver {
                     self.settings.limits,
                 );
             }
-            let id = match fragment {
-                Some(id) => self.id("fragments", &id.to_string()),
-                None => self.id("sqs", first.message_id.as_deref().ok_or(Error::Mapping)?),
-            };
+            let id = self.id("sqs", first.message_id.as_deref().ok_or(Error::Mapping)?);
             self.mapper.decode(
                 message,
                 Inbound {
@@ -551,41 +557,24 @@ impl Receiver {
         seconds: u32,
         release: bool,
     ) -> Result<(), Error> {
-        let now = Instant::now();
-        let ceiling = Duration::from_secs(u64::from(if release {
-            MAX_VISIBILITY
-        } else {
-            self.settings.max_lease_seconds
-        }));
-        let mut entries = Vec::with_capacity(receipts.len());
-        let mut new_deadlines = Vec::with_capacity(receipts.len());
-        for (index, receipt) in receipts.iter().enumerate() {
-            if !receipt.valid_at(now) {
-                return Err(if receipt.state == State::VisibilityUncertain {
-                    Error::Uncertain
-                } else {
-                    Error::LeaseLost
-                });
-            }
-            let remaining = (receipt.since + ceiling)
-                .saturating_duration_since(now)
-                .as_secs();
-            let requested = u64::from(seconds).min(remaining);
-            if (seconds > 0 && requested == 0) || (release && requested != u64::from(seconds)) {
-                return Err(Error::LeaseLost);
-            }
-            new_deadlines.push(now + Duration::from_secs(requested));
-            entries.push(
-                ChangeMessageVisibilityBatchRequestEntry::builder()
-                    .id(index.to_string())
-                    .receipt_handle(&receipt.handle)
-                    .visibility_timeout(requested as i32)
-                    .build()
-                    .map_err(|_| Error::Configuration)?,
-            );
+        let VisibilityPlan {
+            entries,
+            attempts,
+            status,
+        } = visibility_plan(
+            receipts,
+            seconds,
+            release,
+            self.settings.max_lease_seconds,
+            Instant::now(),
+        )?;
+        if entries.is_empty() {
+            return status;
         }
-        for receipt in receipts.iter_mut() {
-            receipt.state = State::VisibilityUncertain;
+        if release {
+            for (index, _) in &attempts {
+                receipts[*index].state = State::VisibilityUncertain;
+            }
         }
         let response = self
             .settings
@@ -599,51 +588,7 @@ impl Receiver {
             )
             .await
             .and_then(|response| response.map_err(|error| classify(error, true)));
-        let mut result = Ok(());
-        for (index, (receipt, deadline)) in receipts.iter_mut().zip(new_deadlines).enumerate() {
-            let id = index.to_string();
-            let outcome = match &response {
-                Ok(response) => one_outcome(
-                    response
-                        .successful()
-                        .iter()
-                        .filter(|entry| entry.id() == id)
-                        .map(|_| Ok(())),
-                    response
-                        .failed()
-                        .iter()
-                        .filter(|entry| entry.id() == id)
-                        .map(|entry| Err(entry_error(entry.code(), entry.sender_fault(), true))),
-                ),
-                Err(error) => Err(*error),
-            };
-            match outcome {
-                Ok(())
-                    if Instant::now() < receipt.until && (release || Instant::now() < deadline) =>
-                {
-                    receipt.until = deadline;
-                    receipt.state = if release {
-                        receipt.permit = None;
-                        State::Released
-                    } else {
-                        State::Held
-                    };
-                }
-                Ok(()) => record_error(&mut result, Err(Error::Uncertain)),
-                Err(error) => {
-                    receipt.state = match error {
-                        Error::LeaseLost => {
-                            receipt.permit = None;
-                            State::Lost
-                        }
-                        Error::Uncertain => State::VisibilityUncertain,
-                        _ => State::Held,
-                    };
-                    record_error(&mut result, Err(error));
-                }
-            }
-        }
-        result
+        apply_visibility(receipts, attempts, release, status, response)
     }
 
     /// Runs an application callback and settles only its explicit disposition.
@@ -667,37 +612,47 @@ impl Receiver {
             }
             let run = handler(envelope);
             tokio::pin!(run);
-            if self.settings.extend_inline || self.settings.mode == ListenMode::NativeAck {
-                let period =
-                    Duration::from_millis(u64::from(self.settings.visibility_seconds) * 500);
-                loop {
-                    let now = Instant::now();
-                    let next = delivery
-                        .receipts
-                        .iter()
-                        .map(|receipt| receipt.until - period)
-                        .min()
-                        .unwrap_or(now);
+            let mut expiry = lease_expiry(&delivery.receipts)?;
+            let heartbeat =
+                self.settings.extend_inline || self.settings.mode == ListenMode::NativeAck;
+            let period = Duration::from_millis(u64::from(self.settings.visibility_seconds) * 500);
+            let mut next = heartbeat.then_some(expiry - period);
+            loop {
+                if let Some(next_heartbeat) = next {
                     tokio::select! {
                         biased;
+                        _ = tokio::time::sleep_until(expiry) => return Err(Error::LeaseLost),
                         disposition = &mut run => break disposition,
-                        _ = tokio::time::sleep_until(next.max(now)) => {
-                            self.change_visibility(&mut delivery.receipts, self.settings.visibility_seconds, false).await?;
-                            // A renewal clamped at the age limit may leave less than
-                            // half a period. Wait out the remaining lease without spinning.
-                            if let Some(deadline) = delivery.receipts.iter().map(|receipt| receipt.until).min()
-                                && deadline <= Instant::now() + period
-                            {
-                                break tokio::select! {
-                                    disposition = &mut run => disposition,
-                                    _ = tokio::time::sleep_until(deadline) => return Err(Error::LeaseLost),
-                                };
+                        _ = tokio::time::sleep_until(next_heartbeat) => {}
+                    }
+                    let renewal = self.change_visibility(
+                        &mut delivery.receipts,
+                        self.settings.visibility_seconds,
+                        false,
+                    );
+                    match race_renewal(run.as_mut(), renewal, expiry).await? {
+                        Heartbeat::Handled(disposition) => break disposition,
+                        Heartbeat::Renewed(result) => {
+                            // A connection failure says nothing about an extension,
+                            // but cannot shorten the last confirmed lease.
+                            if result == Err(Error::LeaseLost) {
+                                return Err(Error::LeaseLost);
                             }
+                            let updated = lease_expiry(&delivery.receipts)?;
+                            next = (result != Err(Error::Rejected)
+                                && (result.is_err() || updated > expiry))
+                                .then_some(Instant::now() + period)
+                                .filter(|next| *next < updated);
+                            expiry = updated;
                         }
                     }
+                } else {
+                    break tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(expiry) => return Err(Error::LeaseLost),
+                        disposition = &mut run => disposition,
+                    };
                 }
-            } else {
-                run.await
             }
         };
         match disposition {
@@ -707,12 +662,22 @@ impl Receiver {
         }
     }
 
-    /// Sends a copy to a distinct standard queue (typically a DLQ), then
-    /// deletes the original only after a confirmed copy. A lost send response
-    /// can duplicate the copy on retry; target consumers must be idempotent.
-    pub async fn forward(&self, delivery: &mut Delivery, destination: &Queue) -> Result<(), Error> {
+    /// Copies the native message opaquely to a distinct dedicated standard
+    /// quarantine queue, then deletes the original only after a confirmed copy.
+    /// This is not replay: a raw body gets a new broker identity at the target.
+    /// A lost send response can duplicate the copy. No identity or tenant
+    /// authority is inferred from preserved attributes. Assembled deliveries
+    /// cannot be copied as one original native message.
+    pub async fn forward_to_quarantine(
+        &self,
+        delivery: &mut Delivery,
+        destination: &Queue,
+    ) -> Result<(), Error> {
         self.check_owner(delivery)?;
-        if destination == &self.queue || destination.name().is_fifo() {
+        if destination == &self.queue
+            || destination.name().is_fifo()
+            || delivery.receipts.len() != 1
+        {
             return Err(Error::Configuration);
         }
         if let Some(forwarded) = &delivery.forwarded_to {
@@ -750,6 +715,169 @@ impl Receiver {
     }
 }
 
+struct VisibilityPlan {
+    entries: Vec<ChangeMessageVisibilityBatchRequestEntry>,
+    attempts: Vec<(usize, Instant)>,
+    status: Result<(), Error>,
+}
+
+fn visibility_plan(
+    receipts: &[Receipt],
+    seconds: u32,
+    release: bool,
+    max_lease_seconds: u32,
+    now: Instant,
+) -> Result<VisibilityPlan, Error> {
+    let ceiling = Duration::from_secs(u64::from(if release {
+        MAX_VISIBILITY
+    } else {
+        max_lease_seconds
+    }));
+    let mut entries = Vec::with_capacity(receipts.len());
+    let mut attempts = Vec::with_capacity(receipts.len());
+    let mut status = Ok(());
+    for (index, receipt) in receipts.iter().enumerate() {
+        if release && receipt.state == State::Released {
+            continue;
+        }
+        if !receipt.valid_at(now) {
+            record_error(
+                &mut status,
+                Err(match receipt.state {
+                    State::VisibilityUncertain | State::DeletePending => Error::Uncertain,
+                    State::VisibilityRejected => Error::Rejected,
+                    _ => Error::LeaseLost,
+                }),
+            );
+            continue;
+        }
+        // Renewal can be observed at any point before the previous lease expires.
+        // Use a duration that would not cross the cap even at that point.
+        let latest_start = if release { now } else { receipt.until };
+        let remaining = (receipt.since + ceiling)
+            .saturating_duration_since(latest_start)
+            .as_secs();
+        let requested = u64::from(seconds).min(remaining);
+        if release && requested != u64::from(seconds) {
+            record_error(&mut status, Err(Error::LeaseLost));
+            continue;
+        }
+        let deadline = now + Duration::from_secs(requested);
+        // A capped or early heartbeat must never shorten the existing lease.
+        if !release && deadline <= receipt.until {
+            continue;
+        }
+        attempts.push((index, deadline));
+        entries.push(
+            ChangeMessageVisibilityBatchRequestEntry::builder()
+                .id(index.to_string())
+                .receipt_handle(&receipt.handle)
+                .visibility_timeout(requested as i32)
+                .build()
+                .map_err(|_| Error::Configuration)?,
+        );
+    }
+    Ok(VisibilityPlan {
+        entries,
+        attempts,
+        status,
+    })
+}
+
+fn apply_visibility(
+    receipts: &mut [Receipt],
+    attempts: Vec<(usize, Instant)>,
+    release: bool,
+    mut result: Result<(), Error>,
+    response: Result<ChangeMessageVisibilityBatchOutput, Error>,
+) -> Result<(), Error> {
+    for (index, deadline) in attempts {
+        let id = index.to_string();
+        let outcome = match &response {
+            Ok(response) => one_outcome(
+                response
+                    .successful()
+                    .iter()
+                    .filter(|entry| entry.id() == id)
+                    .map(|_| Ok(())),
+                response
+                    .failed()
+                    .iter()
+                    .filter(|entry| entry.id() == id)
+                    .map(|entry| Err(entry_error(entry.code(), entry.sender_fault(), true))),
+            ),
+            Err(error) => Err(*error),
+        };
+        record_error(
+            &mut result,
+            visibility_outcome(&mut receipts[index], deadline, release, outcome),
+        );
+    }
+    result
+}
+
+fn visibility_outcome(
+    receipt: &mut Receipt,
+    deadline: Instant,
+    release: bool,
+    outcome: Result<(), Error>,
+) -> Result<(), Error> {
+    match outcome {
+        Ok(()) if Instant::now() < receipt.until && (release || Instant::now() < deadline) => {
+            receipt.until = deadline;
+            if release {
+                receipt.state = State::Released;
+                receipt.permit = None;
+            }
+            Ok(())
+        }
+        Ok(()) => Err(Error::Uncertain),
+        Err(error) => {
+            if error == Error::LeaseLost {
+                receipt.state = State::Lost;
+                receipt.permit = None;
+            } else if release {
+                receipt.state = match error {
+                    Error::Retryable => State::Held,
+                    Error::Uncertain => State::VisibilityUncertain,
+                    _ => State::VisibilityRejected,
+                };
+            }
+            Err(error)
+        }
+    }
+}
+
+fn lease_expiry(receipts: &[Receipt]) -> Result<Instant, Error> {
+    let now = Instant::now();
+    if receipts.iter().any(|receipt| !receipt.valid_at(now)) {
+        return Err(Error::LeaseLost);
+    }
+    receipts
+        .iter()
+        .map(|receipt| receipt.until)
+        .min()
+        .ok_or(Error::LeaseLost)
+}
+
+enum Heartbeat {
+    Handled(Disposition),
+    Renewed(Result<(), Error>),
+}
+
+async fn race_renewal(
+    handler: impl Future<Output = Disposition>,
+    renewal: impl Future<Output = Result<(), Error>>,
+    expires: Instant,
+) -> Result<Heartbeat, Error> {
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(expires) => Err(Error::LeaseLost),
+        renewal = renewal => Ok(Heartbeat::Renewed(renewal)),
+        disposition = handler => Ok(Heartbeat::Handled(disposition)),
+    }
+}
+
 fn record_error(result: &mut Result<(), Error>, next: Result<(), Error>) {
     if let Err(next) = next {
         *result = match *result {
@@ -762,21 +890,25 @@ fn record_error(result: &mut Result<(), Error>, next: Result<(), Error>) {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use aws_sdk_sqs::operation::change_message_visibility_batch::ChangeMessageVisibilityBatchOutput;
+    use aws_sdk_sqs::types::{BatchResultErrorEntry, ChangeMessageVisibilityBatchResultEntry};
     use tokio::sync::Semaphore;
     use tokio::time::Instant;
 
-    use super::{Error, Receipt, State};
+    use super::{
+        Disposition, Error, Heartbeat, Receipt, State, apply_visibility, race_renewal,
+        visibility_plan,
+    };
 
-    #[test]
-    fn a_late_refusal_does_not_resolve_an_uncertain_delete() -> Result<(), Error> {
-        let now = Instant::now();
-        let mut receipt = Receipt {
+    fn receipt(now: Instant) -> Result<Receipt, Error> {
+        Ok(Receipt {
             message_id: None,
             group: None,
-            handle: String::new(),
+            handle: "native-receipt".into(),
             count: None,
             sent: None,
             since: now,
@@ -787,7 +919,13 @@ mod tests {
                     .try_acquire_owned()
                     .map_err(|_| Error::Configuration)?,
             ),
-        };
+        })
+    }
+
+    #[test]
+    fn a_late_refusal_does_not_resolve_an_uncertain_delete() -> Result<(), Error> {
+        let now = Instant::now();
+        let mut receipt = receipt(now)?;
         let initial = receipt.start_delete(now)?;
         assert_eq!(initial, Some(false));
         assert_eq!(
@@ -804,6 +942,113 @@ mod tests {
             receipt.start_delete(now + Duration::from_secs(10)),
             Err(Error::Uncertain)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_release_retries_only_held_retryable_receipts() -> Result<(), Error> {
+        let now = Instant::now();
+        let mut receipts = (0..5)
+            .map(|_| receipt(now))
+            .collect::<Result<Vec<_>, _>>()?;
+        let plan = visibility_plan(&receipts, 0, true, 30, now)?;
+        for receipt in &mut receipts {
+            receipt.state = State::VisibilityUncertain;
+        }
+        let failed = [
+            ("1", "RequestThrottled", false),
+            ("2", "ReceiptHandleIsInvalid", true),
+            ("3", "InvalidParameterValue", true),
+        ];
+        let mut response = ChangeMessageVisibilityBatchOutput::builder().successful(
+            ChangeMessageVisibilityBatchResultEntry::builder()
+                .id("0")
+                .build()
+                .map_err(|_| Error::Configuration)?,
+        );
+        for (id, code, sender_fault) in failed {
+            response = response.failed(
+                BatchResultErrorEntry::builder()
+                    .id(id)
+                    .code(code)
+                    .sender_fault(sender_fault)
+                    .build()
+                    .map_err(|_| Error::Configuration)?,
+            );
+        }
+        // No outcome for entry 4: possible release, never reopen it as held.
+        let response = response.build().map_err(|_| Error::Configuration)?;
+        assert_eq!(
+            apply_visibility(
+                &mut receipts,
+                plan.attempts,
+                true,
+                plan.status,
+                Ok(response)
+            ),
+            Err(Error::Uncertain)
+        );
+        let states: Vec<_> = receipts.iter().map(|receipt| receipt.state).collect();
+        assert_eq!(
+            states,
+            [
+                State::Released,
+                State::Held,
+                State::Lost,
+                State::VisibilityRejected,
+                State::VisibilityUncertain
+            ]
+        );
+        let retry = visibility_plan(&receipts, 0, true, 30, now)?;
+        assert_eq!(retry.entries.len(), 1);
+        assert_eq!(retry.entries[0].id(), "1");
+        assert_eq!(retry.status, Err(Error::Uncertain));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_renewal_keeps_polling_the_handler_but_never_past_expiry() {
+        let expires = Instant::now() + Duration::from_secs(2);
+        let handled = race_renewal(
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Disposition::Complete
+            },
+            pending(),
+            expires,
+        )
+        .await;
+        assert!(matches!(
+            handled,
+            Ok(Heartbeat::Handled(Disposition::Complete))
+        ));
+        let expired = race_renewal(
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                panic!("handler advanced past its confirmed lease")
+            },
+            pending(),
+            expires,
+        )
+        .await;
+        assert!(matches!(expired, Err(Error::LeaseLost)));
+    }
+
+    #[test]
+    fn capped_renewal_does_not_shorten_live_lease() -> Result<(), Error> {
+        let start = Instant::now();
+        let receipt = receipt(start)?;
+        let plan = visibility_plan(
+            std::slice::from_ref(&receipt),
+            10,
+            false,
+            10,
+            start + Duration::from_secs(5),
+        )?;
+        assert!(plan.entries.is_empty());
+        assert_eq!(plan.status, Ok(()));
+        let plan = visibility_plan(&[receipt], 10, false, 16, start + Duration::from_secs(5))?;
+        assert_eq!(plan.entries[0].visibility_timeout(), Some(6));
         Ok(())
     }
 }
