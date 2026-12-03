@@ -18,6 +18,7 @@ use uuid::Uuid;
 pub mod inbox;
 pub mod native_queue;
 pub mod outbox;
+mod scheduled;
 mod scope;
 pub use scope::{Bind, QueryRow, Scope};
 
@@ -128,8 +129,10 @@ impl DeliveryKey {
 /// Persisted inbox disposition for a single delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxState {
-    /// Custody is committed and the handler has not committed.
+    /// Custody is committed and eligible for handling.
     Pending,
+    /// Waiting for a due-time promotion before handling.
+    Scheduled,
     /// The handler committed. The key still prevents duplicate processing.
     Handled,
 }
@@ -137,7 +140,7 @@ pub enum InboxState {
 /// Result of durable incoming admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
-    /// This call committed new pending custody.
+    /// This call committed new custody.
     Accepted,
     /// Identical bytes are already held at this key; inspect the disposition.
     Duplicate(InboxState),
@@ -150,6 +153,8 @@ pub enum Handling<T> {
     Missing,
     /// The delivery was already handled. The callback did not run.
     AlreadyHandled,
+    /// The delivery still needs scheduled promotion. The callback did not run.
+    Scheduled,
     /// Handler effects, outgoing custody and the handled marker committed.
     Applied(T),
 }
@@ -179,6 +184,7 @@ impl Lane {
 fn inbox_state(state: &str) -> Result<InboxState, Error> {
     match state {
         "P" => Ok(InboxState::Pending),
+        "S" => Ok(InboxState::Scheduled),
         "H" => Ok(InboxState::Handled),
         _ => Err(Error::Custody),
     }
@@ -283,11 +289,14 @@ impl Store {
                 let Some((state, bytes)) = fetch(connection, &key, Lane::Incoming, true)? else {
                     return Ok(Handling::Missing);
                 };
-                if inbox_state(&state)? == InboxState::Handled {
-                    return Ok(Handling::AlreadyHandled);
+                match inbox_state(&state)? {
+                    InboxState::Handled => Ok(Handling::AlreadyHandled),
+                    InboxState::Scheduled => Ok(Handling::Scheduled),
+                    InboxState::Pending => {
+                        let value = store.apply_pending(connection, &key, &bytes, handler)?;
+                        Ok(Handling::Applied(value))
+                    }
                 }
-                let value = store.apply_pending(connection, &key, &bytes, handler)?;
-                Ok(Handling::Applied(value))
             })
         })
         .await
@@ -440,8 +449,7 @@ fn insert(
     lane: Lane,
     bytes: &[u8],
 ) -> Result<Option<String>, Error> {
-    let mut body = Blob::new(connection)?;
-    body.write_all(bytes).map_err(|_| Error::BlobIo)?;
+    let body = envelope_blob(connection, bytes)?;
     let [tenant, destination, id] = key_bytes(key);
     let result = connection.execute(
         "INSERT INTO raddle_custody (tenant_key,destination_key,message_id,lane,state,envelope)
@@ -466,4 +474,10 @@ fn insert(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn envelope_blob(connection: &Connection, bytes: &[u8]) -> Result<Blob, Error> {
+    let mut body = Blob::new(connection)?;
+    body.write_all(bytes).map_err(|_| Error::BlobIo)?;
+    Ok(body)
 }

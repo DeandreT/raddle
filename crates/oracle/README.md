@@ -61,6 +61,35 @@ handler's transaction. Raddle's caller-polled worker takes the row lock and runs
 the synchronous handler in that same transaction; it needs neither a separate
 durable owner assignment nor a listener buffer.
 
+## Explicitly scheduled inbox delivery
+
+After `Store::initialize`, opt in with `Store::initialize_scheduled_incoming`.
+The setup adds a due timestamp and installs the replacement state check before
+removing the old check. Each DDL commits separately; this is one-time setup,
+not a migration manager. A setup error can leave earlier steps installed.
+
+`Store::schedule_incoming` books an ordinary message with an explicit UTC
+execution time and the same trusted tenant, destination and UUID as immediate
+admission. A scheduled row is not eligible for `handle` or `InboxWorker`.
+Call `Store::promote_due_incoming` for a configured binding to lock and move one
+due row to pending, using `scheduled_at <= SYSTIMESTAMP`. Its transaction does
+not invoke the handler. After that commit the normal inbox worker owns the
+row for its handling transaction. An identical retained booking does not
+change its due time, and a late repeat does not reopen a handled row.
+
+The Wolverine V6.62.0 path starts with
+[`IMessageBus.ScheduleAsync`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/IMessageBus.cs)
+and durable local inbox persistence. The shared
+[`RunScheduledMessagesOperation`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/Durability/RunScheduledMessagesOperation.cs)
+calls Oracle's
+[`PollForScheduledMessagesAsync`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleMessageStore.Scheduled.cs).
+Wolverine selects scheduled rows with execution time at or before UTC now,
+commits promotion and node ownership, then enqueues them. Raddle uses the
+Oracle clock and commits pending eligibility with no persistent node owner.
+The worker acquires ownership through its row lock in the next transaction.
+The caller runs both operations; there is no scheduler, retry, or management API
+in this path.
+
 ## Using both delivery modes
 
 `Store::initialize` creates only the original custody table. In a fresh schema

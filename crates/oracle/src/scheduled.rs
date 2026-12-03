@@ -1,0 +1,142 @@
+use chrono::{DateTime, FixedOffset, Utc};
+use oracle::{Connection, sql_type::Blob};
+use raddle::{SubscriptionName, wire::Envelope};
+use uuid::Uuid;
+
+use crate::{
+    Admission, DeliveryKey, Error, InboxState, Store, encode, envelope_blob, inbox_state,
+    key_bytes, optional, read_blob, transaction, valid_tenant,
+};
+
+impl Store {
+    /// Enables ordinary scheduled inbox custody in an initialized schema.
+    /// Run once outside business transactions, before accepting bookings.
+    ///
+    /// Oracle commits each DDL independently. If setup reports an error,
+    /// inspect the schema before proceeding; this method does not resume DDL.
+    pub async fn initialize_scheduled_incoming(&self) -> Result<(), Error> {
+        self.run(|connection| {
+            connection.execute(include_str!("../migrations/0004_scheduled_due_at.sql"), &[])?;
+            // Install the full replacement check before dropping the old one.
+            connection.execute(include_str!("../migrations/0005_scheduled_state.sql"), &[])?;
+            connection.execute(include_str!("../migrations/0006_allow_scheduled.sql"), &[])?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Books one ordinary incoming delivery at a supplied UTC instant. The row
+    /// is durable, but stays ineligible until [`Store::promote_due_incoming`].
+    ///
+    /// The key shares immediate inbox identity. An identical booking with the
+    /// same due time is a duplicate; a different due time while still scheduled
+    /// or different bytes at any stage is an identity conflict. A duplicate
+    /// already pending or handled remains in that state.
+    pub async fn schedule_incoming(
+        &self,
+        key: DeliveryKey,
+        envelope: Envelope,
+        due_at: DateTime<Utc>,
+    ) -> Result<Admission, Error> {
+        let bytes = encode(&key, &envelope)?;
+        self.run(move |connection| {
+            transaction(connection, || {
+                let body = envelope_blob(connection, &bytes)?;
+                let [tenant, destination, id] = key_bytes(&key);
+                let result = connection.execute(
+                    "INSERT INTO raddle_custody
+                        (tenant_key,destination_key,message_id,lane,state,envelope,scheduled_at)
+                     VALUES (:1,:2,:3,'I','S',:4,:5)",
+                    &[&tenant, &destination, &id, &body, &due_at],
+                );
+                match result {
+                    Ok(_) => Ok(Admission::Accepted),
+                    Err(error) if error.oci_code() == Some(1) => {
+                        scheduled_duplicate(connection, &key, &bytes, due_at)
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            })
+        })
+        .await
+    }
+
+    /// Promotes one due, unlocked booking for the authorized tenant and
+    /// destination, using Oracle's clock. Earliest due bookings are preferred.
+    ///
+    /// Success commits pending inbox custody. The ordinary inbox worker can
+    /// now find and lock it; this operation invokes no handler and assigns no
+    /// long-lived owner. `None` means there was no unlocked due booking.
+    pub async fn promote_due_incoming(
+        &self,
+        tenant: impl Into<String>,
+        destination: SubscriptionName,
+    ) -> Result<Option<DeliveryKey>, Error> {
+        let tenant = tenant.into();
+        if !valid_tenant(&tenant) {
+            return Err(Error::Invalid("tenant must be 1 through 128 bytes"));
+        }
+        self.run(move |connection| {
+            transaction(connection, || {
+                let mut statement = connection
+                    .statement(
+                        "SELECT message_id FROM raddle_custody
+                         WHERE tenant_key=:1 AND destination_key=:2 AND lane='I' AND state='S'
+                           AND scheduled_at<=SYSTIMESTAMP
+                         ORDER BY scheduled_at,message_id FOR UPDATE SKIP LOCKED",
+                    )
+                    .prefetch_rows(0)
+                    .fetch_array_size(1)
+                    .build()?;
+                let id = optional(statement.query_row_as::<Vec<u8>>(&[
+                    &tenant.as_bytes(),
+                    &destination.as_str().as_bytes(),
+                ]))?;
+                drop(statement);
+                let Some(id) = id else {
+                    return Ok(None);
+                };
+                let id = Uuid::from_slice(&id).map_err(|_| Error::Custody)?;
+                let key = DeliveryKey::new(tenant, destination, id).map_err(|_| Error::Custody)?;
+                let [tenant, destination, id] = key_bytes(&key);
+                let changed = connection.execute(
+                    "UPDATE raddle_custody SET state='P', scheduled_at=NULL
+                     WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I'
+                       AND state='S' AND scheduled_at<=SYSTIMESTAMP",
+                    &[&tenant, &destination, &id],
+                )?;
+                Ok((changed.row_count()? == 1).then_some(key))
+            })
+        })
+        .await
+    }
+}
+
+fn scheduled_duplicate(
+    connection: &Connection,
+    key: &DeliveryKey,
+    expected: &[u8],
+    due_at: DateTime<Utc>,
+) -> Result<Admission, Error> {
+    let [tenant, destination, id] = key_bytes(key);
+    let mut statement = connection
+        .statement(
+            "SELECT state,scheduled_at,envelope FROM raddle_custody
+             WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I'",
+        )
+        .lob_locator()
+        .build()?;
+    let (state, retained_due, body) = optional(statement.query_row_as::<(
+        String,
+        Option<DateTime<FixedOffset>>,
+        Blob,
+    )>(&[&tenant, &destination, &id]))?
+    .ok_or(Error::Custody)?;
+    let state = inbox_state(&state)?;
+    if (state == InboxState::Scheduled && retained_due.map(|at| at.to_utc()) != Some(due_at))
+        || read_blob(body)? != expected
+    {
+        return Err(Error::IdentityConflict);
+    }
+    Ok(Admission::Duplicate(state))
+}

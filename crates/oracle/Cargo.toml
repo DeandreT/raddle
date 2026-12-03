@@ -9,7 +9,8 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
-oracle = "=0.6.3"
+chrono.workspace = true
+oracle = { version = "=0.6.3", features = ["chrono"] }
 raddle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }

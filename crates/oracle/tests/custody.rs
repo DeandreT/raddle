@@ -20,6 +20,8 @@ mod mixed_transport;
 mod native_queue;
 #[path = "custody/outbox.rs"]
 mod outbox;
+#[path = "custody/scheduled_incoming.rs"]
+mod scheduled_incoming;
 
 #[derive(Serialize, Deserialize)]
 struct Message(String);
