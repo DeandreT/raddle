@@ -3929,18 +3929,22 @@ dependencies = [
 name = "raddle-claim-check"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
  "aws-sdk-s3",
  "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
  "chrono",
+ "futures-util",
  "hmac 0.12.1",
  "mime",
  "raddle",
+ "raddle-crypto",
  "raddle-tcp",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6157,6 +6161,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

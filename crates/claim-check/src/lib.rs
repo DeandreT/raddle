@@ -3,6 +3,10 @@
 mod filesystem;
 mod token;
 
+#[cfg(feature = "nats")]
+mod nats;
+#[cfg(feature = "postgres")]
+mod postgres;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "tcp")]
@@ -14,6 +18,10 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub use filesystem::{Filesystem, Sweep, SweepProgress};
+#[cfg(feature = "nats")]
+pub use nats::{Nats, NatsScan, NatsSweep};
+#[cfg(feature = "postgres")]
+pub use postgres::Postgres;
 #[cfg(feature = "s3")]
 pub use s3::{S3, S3Sweep};
 pub use token::{Authority, Tenant, Token};
