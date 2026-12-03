@@ -10,7 +10,7 @@ use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::grouping::{Dispatch, DispatchOptions, GroupId};
 use raddle::sequencing::SlotSet;
-use raddle::transport::{Transport, TransportError};
+use raddle::transport::Transport;
 use raddle::wire::{Envelope, EnvelopeLimits, WireMessage};
 use raddle_messaging::{
     BusBuilder, BusError, IngressError, JsonIngress, LocalQueue, QueueMode, QueueSettings,
@@ -826,7 +826,9 @@ async fn message_bus_preflights_dispatch_before_any_fanout() {
             }
         )
         .await,
-        Err(BusError::Transport(TransportError::Rejected))
+        Err(BusError::Invalid(
+            "native dispatch unsupported by destination"
+        ))
     ));
     assert!(matches!(
         bus.send_to_with_options(
@@ -839,7 +841,9 @@ async fn message_bus_preflights_dispatch_before_any_fanout() {
             }
         )
         .await,
-        Err(BusError::Transport(TransportError::Rejected))
+        Err(BusError::Invalid(
+            "native dispatch unsupported by destination"
+        ))
     ));
     bus.send_with_options(&event, origin.clone(), options.clone())
         .await
@@ -940,7 +944,9 @@ async fn message_bus_preflights_dispatch_before_any_fanout() {
     let mixed = mixed.build_routed(Default::default()).unwrap();
     assert!(matches!(
         mixed.send_with_options(&event, origin, options).await,
-        Err(BusError::Transport(TransportError::Rejected))
+        Err(BusError::Invalid(
+            "native dispatch unsupported by destination"
+        ))
     ));
     assert_eq!(local.snapshot().buffered, 0);
     assert!(untrusted.receive().await.unwrap().is_empty());

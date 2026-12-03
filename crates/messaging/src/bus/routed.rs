@@ -259,7 +259,11 @@ impl MessageBus {
                 Endpoint::Remote(transport)
                     if matches!(remote_dispatch, RemoteDispatch::ExplicitSend) =>
                 {
-                    transport.preflight_dispatch(destination, envelope)?;
+                    transport
+                        .preflight_dispatch(destination, envelope)
+                        .map_err(|_| {
+                            BusError::Invalid("native dispatch unsupported by destination")
+                        })?;
                 }
                 Endpoint::Local(queue) if queue.is_partitioned() => {}
                 _ => {
