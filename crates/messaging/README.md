@@ -27,6 +27,34 @@ session stops observation. The timeout covers the wait itself, and leaves the
 session and handlers running. Remote and durable execution, request/reply
 invocation, and queue drain or app-wide idle detection are outside this scope.
 
+For a test action followed by a wait for the observed local deliveries, use
+`session.execute_and_wait(timeout, async { /* ordinary bus sends */ }).await`.
+The operation counts only deliveries dispatched to ordinary local
+`BusBuilder::handle` registrations on this bus and its clones during the
+action and the subsequent wait. Counting starts before queue admission, so
+both deliveries waiting for capacity and buffered deliveries whose handler
+hasn't started can keep the wait pending. Downstream sends count when they
+reach these registrations. Unrelated traffic on the same bus can also extend
+the wait, even from another tenant or message chain. Work dispatched before
+the operation began, scoped transactional work, remote peers, and durable
+settlement are outside the wait's scope.
+
+The supplied duration applies separately to the action and the completion wait.
+After the action succeeds, all observed deliveries share one fresh wait budget
+of the full duration.
+For example, a 5-second timeout can spend almost 5 seconds running the action
+and another 5 seconds waiting for deliveries. Handler deadlines are separate.
+An action error returns immediately; a failed, cancelled, or dropped delivery
+fails an otherwise completed wait. Inspect the session's bounded history for
+dispatch and handler records. If history truncates, the operation reports
+`HistoryFull`.
+
+If either stage times out, already queued buffered work stays with the host
+and can still run; the timeout neither removes it from the queue nor cancels
+it. An action timeout drops the action future and any inline work it owns.
+A delivery-wait timeout stops only the wait. The session's history remains
+available after either timeout.
+
 ## Local streaming
 
 The application bus also supports caller-polled typed output streams and

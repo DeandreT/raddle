@@ -9,7 +9,7 @@ use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
-use raddle_messaging::tracking::{ActivityKind, WaitError};
+use raddle_messaging::tracking::{ActivityKind, ExecuteError, WaitError};
 use raddle_messaging::{
     BusBuilder, BusError, LocalQueue, MessageContext, QueueError, QueueMode, QueueSettings,
     TrustedOrigin,
@@ -211,4 +211,274 @@ async fn failure_matches_only_on_the_selected_bus_and_history_is_session_local()
     drop(session);
     let next = bus.track_activity().unwrap();
     assert!(next.history().records.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn execute_and_wait_includes_queued_and_running_children_after_action_returns() {
+    let (root_queue, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    let (child_queue, runner) = LocalQueue::new(queue(QueueMode::Buffered)).unwrap();
+    child_queue.pause().unwrap();
+    let mut host = Host::new(BUDGET).unwrap();
+    runner.attach(&mut host, "children").unwrap();
+    let shutdown = host.handle();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("root", root_queue).unwrap();
+    builder.local("children", child_queue.clone()).unwrap();
+    builder.route::<Start>("root").unwrap();
+    builder.route::<Child>("children").unwrap();
+    builder
+        .handle("root", |start: Start, context: MessageContext| async move {
+            let envelope = context
+                .outgoing(Envelope::encode(&Child(start.0)).unwrap(), &BTreeSet::new())
+                .unwrap();
+            context
+                .bus()
+                .unwrap()
+                .dispatch(
+                    MessageContext::new(context.origin().clone(), envelope, Utc::now()),
+                    true,
+                )
+                .await
+                .map_err(|_| QueueError::Handler)
+        })
+        .unwrap();
+    builder
+        .handle("children", {
+            let (entered, release) = (entered.clone(), release.clone());
+            move |child: Child, _| {
+                let (entered, release) = (entered.clone(), release.clone());
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    if child.0 == 2 {
+                        return Err(QueueError::Handler);
+                    }
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let bus = builder.build();
+    let host_task = tokio::spawn(host.run());
+    let session = bus.track_activity().unwrap();
+
+    let action_done = Notify::new();
+    let completion = session.execute_and_wait(BUDGET, async {
+        bus.send(&Start(1), origin("root-tenant")).await?;
+        // This independent envelope is on the same bus, with no root/tenant match.
+        bus.send(&Child(3), origin("other-tenant")).await?;
+        action_done.notify_one();
+        Ok::<_, BusError>("action value")
+    });
+    tokio::pin!(completion);
+    assert!(futures_util::poll!(&mut completion).is_pending());
+    tokio::time::timeout(BUDGET, action_done.notified())
+        .await
+        .unwrap();
+    let queued = session.history();
+    let children: Vec<_> = queued
+        .records
+        .iter()
+        .filter(|r| r.contract == Child::NAME)
+        .collect();
+    assert_eq!(children.len(), 2);
+    assert!(children.iter().all(|r| r.kind == ActivityKind::Dispatched));
+    assert!(children[0].causation_id.is_some());
+    assert_eq!(children[1].causation_id, None);
+    println!("action returned with two tracked children queued; neither handler had entered");
+
+    child_queue.resume();
+    tokio::time::timeout(BUDGET, entered.notified())
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut completion).is_pending());
+    release.notify_one();
+    tokio::time::timeout(BUDGET, entered.notified())
+        .await
+        .unwrap();
+    assert!(futures_util::poll!(&mut completion).is_pending());
+    release.notify_one();
+    assert_eq!(completion.await.unwrap(), "action value");
+    let finished = session.history();
+    for child in children {
+        assert!(
+            finished
+                .records
+                .iter()
+                .any(|r| { r.message_id == child.message_id && r.kind == ActivityKind::Succeeded })
+        );
+    }
+    assert_eq!(
+        session
+            .wait_for_message::<Child>(BUDGET)
+            .await
+            .unwrap()
+            .kind,
+        ActivityKind::Succeeded
+    );
+    println!("completion waited for both handler outcomes, including the independent tenant");
+
+    let short = Duration::from_millis(25);
+    let action_delay = Duration::from_millis(20);
+    let started = tokio::time::Instant::now();
+    assert!(matches!(
+        session
+            .execute_and_wait(short, async {
+                tokio::time::sleep(action_delay).await;
+                bus.send(&Start(2), origin("root-tenant")).await
+            })
+            .await,
+        Err(ExecuteError::ActivityTimedOut)
+    ));
+    assert!(started.elapsed() >= action_delay + short);
+    let timed_out = session.history();
+    let waiting = timed_out.records.last().unwrap();
+    assert_eq!(
+        (waiting.contract.as_str(), waiting.kind),
+        (Child::NAME, ActivityKind::Received)
+    );
+    // Start a new operation while the old child is still active. Its late
+    // failure must not be attributed to the new operation.
+    tokio::time::timeout(BUDGET, entered.notified())
+        .await
+        .unwrap();
+    let fresh = session.execute_and_wait(BUDGET, async {
+        bus.send(&Start(4), origin("root-tenant")).await?;
+        release.notify_one();
+        tokio::time::timeout(BUDGET, entered.notified())
+            .await
+            .unwrap();
+        release.notify_one();
+        Ok::<_, BusError>(())
+    });
+    fresh.await.unwrap();
+    assert!(
+        session
+            .history()
+            .records
+            .iter()
+            .any(|r| r.message_id == waiting.message_id && r.kind == ActivityKind::Failed)
+    );
+    println!(
+        "separate action and activity budgets; timeout retained history and late failure did not leak into the next operation"
+    );
+
+    let failed = session.execute_and_wait(BUDGET, async {
+        bus.send(&Start(2), origin("root-tenant")).await?;
+        release.notify_one();
+        Ok::<_, BusError>(())
+    });
+    assert!(matches!(failed.await, Err(ExecuteError::DeliveryFailed)));
+    assert!(matches!(
+        session
+            .execute_and_wait(short, std::future::pending::<Result<(), BusError>>())
+            .await,
+        Err(ExecuteError::ActionTimedOut)
+    ));
+    assert!(matches!(
+        session
+            .execute_and_wait(BUDGET, async { Err::<(), _>("fixture error") })
+            .await,
+        Err(ExecuteError::Action("fixture error"))
+    ));
+    shutdown.shutdown();
+    tokio::time::timeout(BUDGET, host_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn execute_and_wait_reports_deliveries_lost_before_handler_entry() {
+    #[derive(Serialize, Deserialize)]
+    struct InvalidChild(String);
+
+    impl WireMessage for InvalidChild {
+        const NAME: &'static str = Child::NAME;
+        const VERSION: u32 = Child::VERSION;
+    }
+
+    let (closed, runner) = LocalQueue::new(queue(QueueMode::Buffered)).unwrap();
+    drop(runner);
+    let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("closed", closed).unwrap();
+    builder.local("inline", inline).unwrap();
+    for endpoint in ["closed", "inline"] {
+        builder
+            .handle(endpoint, |_: Child, _| async { Ok(()) })
+            .unwrap();
+    }
+    let bus = builder.build();
+    let session = bus.track_activity().unwrap();
+
+    assert!(matches!(
+        session
+            .execute_and_wait(BUDGET, async {
+                assert!(matches!(
+                    bus.send_to("closed", &Child(1), origin("tenant")).await,
+                    Err(BusError::Queue(QueueError::Closed))
+                ));
+                assert!(matches!(
+                    bus.send_to("inline", &InvalidChild("invalid".into()), origin("tenant"))
+                        .await,
+                    Err(BusError::Queue(QueueError::Handler))
+                ));
+                Ok::<_, BusError>(())
+            })
+            .await,
+        Err(ExecuteError::DeliveryFailed)
+    ));
+    let history = session.history();
+    let [queued, unqueued, undecoded, rejected] = history.records.as_slice() else {
+        panic!("expected two dispatches and two abandoned deliveries");
+    };
+    for (dispatch, abandoned) in [(queued, unqueued), (undecoded, rejected)] {
+        assert_eq!(dispatch.kind, ActivityKind::Dispatched);
+        assert_eq!(abandoned.kind, ActivityKind::Abandoned);
+        assert_eq!(dispatch.message_id, abandoned.message_id);
+    }
+    assert!(matches!(
+        session.wait_for_message::<Child>(Duration::ZERO).await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    println!("closed admission and decode rejection both settled without a typed outcome");
+}
+
+#[tokio::test(start_paused = true)]
+async fn execute_and_wait_reports_truncation_and_preserves_retained_typed_outcomes() {
+    let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("child", inline).unwrap();
+    builder.route::<Child>("child").unwrap();
+    builder
+        .handle("child", |_: Child, _| async { Ok(()) })
+        .unwrap();
+    let bus = builder.build();
+    let session = bus.track_activity().unwrap();
+
+    assert!(matches!(
+        session
+            .execute_and_wait(BUDGET, async {
+                // Each inline delivery contributes dispatch, receipt, and success.
+                for _ in 0..342 {
+                    bus.send(&Child(1), origin("tenant")).await?;
+                }
+                Ok::<_, BusError>(())
+            })
+            .await,
+        Err(ExecuteError::HistoryFull)
+    ));
+    let history = session.history();
+    assert!(history.truncated);
+    assert_eq!(history.records.len(), 1024);
+    assert_eq!(history.records[1023].kind, ActivityKind::Dispatched);
+    assert_eq!(
+        session.wait_for_message::<Child>(BUDGET).await.unwrap(),
+        history.records[2]
+    );
+    println!("history retained the first 1024 records and existing typed outcomes");
 }
