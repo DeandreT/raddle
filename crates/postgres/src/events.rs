@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use crate::{Error, Scope, Store};
 
+mod relay;
+pub use relay::EventRelay;
+
 /// Event persistence, optimistic concurrency, or deterministic application failure.
 /// Error text never includes event bodies.
 #[derive(Debug, thiserror::Error)]
