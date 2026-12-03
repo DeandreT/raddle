@@ -61,7 +61,7 @@ impl ReplayRequest {
 
     /// Uses an authorized replay group ID verbatim, without joining that group
     /// or consulting its committed offsets. The default derives a unique ID
-    /// from the supplied live subscription's group.
+    /// from the configured replay group prefix; see [`TopicReplayRequest::native_config`].
     pub fn with_group_id(mut self, group: impl Into<String>) -> Result<Self, Error> {
         self.options.set_group_id(group.into())?;
         Ok(self)
@@ -127,6 +127,22 @@ impl TopicReplayRequest {
         self.options.set_group_id(group.into())?;
         Ok(self)
     }
+
+    /// Resolves the provider configuration used at replay startup, without I/O.
+    /// It may contain credentials. A generated ID is fresh on each resolution;
+    /// use `with_group_id` for a literal ID.
+    ///
+    /// The generated prefix comes from the application-supplied subscription,
+    /// whether it listens to one topic or several. For a live-tail subscription,
+    /// replay skips its ephemeral ID and uses the client's `group.id` if
+    /// configured, otherwise the service name used to configure live tail.
+    pub fn native_config(
+        &self,
+        settings: &ClientSettings,
+        live: &ConsumerSettings,
+    ) -> Result<ClientConfig, Error> {
+        self.options.consumer_config(settings, live, &self.topic)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -181,13 +197,29 @@ impl ReplayOptions {
         Ok(())
     }
 
-    fn consumer_config(&self, settings: &ClientSettings, live: &ConsumerSettings) -> ClientConfig {
+    fn consumer_config(
+        &self,
+        settings: &ClientSettings,
+        live: &ConsumerSettings,
+        topic: &Topic,
+    ) -> Result<ClientConfig, Error> {
+        if !live.topics.contains(topic) {
+            return Err(Error::Configuration);
+        }
         let generated;
         let group = match self.group.as_deref() {
             Some(group) => group,
             None => {
                 let suffix = format!("-replay-{}", Uuid::new_v4().simple());
-                let prefix = &live.group[..live.group.floor_char_boundary(249 - suffix.len())];
+                let prefix = match live.tail_service.as_deref() {
+                    Some(service) => settings
+                        .native
+                        .get("group.id")
+                        .filter(|group| !group.is_empty())
+                        .unwrap_or(service),
+                    None => &live.group,
+                };
+                let prefix = &prefix[..prefix.floor_char_boundary(249 - suffix.len())];
                 generated = format!("{prefix}{suffix}");
                 &generated
             }
@@ -203,7 +235,7 @@ impl ReplayOptions {
             .set("auto.offset.reset", "error")
             .set("enable.partition.eof", "true");
         configure_fetch(&mut native, settings);
-        native
+        Ok(native)
     }
 }
 
@@ -278,8 +310,9 @@ pub enum ReplayError {
 
 /// Replays a fixed offset window through a configured receiving endpoint.
 ///
-/// `live` must subscribe to the selected topic and supplies the default replay
-/// group prefix. A separate consumer uses explicit assignment and neither stores
+/// `live` must subscribe to the selected topic. See
+/// [`TopicReplayRequest::native_config`] for replay group selection.
+/// A separate consumer uses explicit assignment and neither stores
 /// nor commits offsets. No live receiver is stopped or repositioned. Calls are
 /// sequential within the window and stop on the first read or admission failure.
 ///
@@ -407,10 +440,7 @@ async fn replay_partitions(
     selection: Selection,
     endpoint: &ReceivingEndpoint,
 ) -> Result<Vec<ReplayReport>, ReplayError> {
-    if !live.topics.contains(topic) {
-        return Err(Error::Configuration.into());
-    }
-    let config = options.consumer_config(settings, live);
+    let config = options.consumer_config(settings, live, topic)?;
     let limits = settings.limits;
     let deadline = Instant::now() + limits.deadline;
     let plan = ReplayPlan {
@@ -708,8 +738,14 @@ mod tests {
             .set("enable.auto.offset.store", "true");
         let settings = ClientSettings::try_new(config, Limits::default()).unwrap();
         let request = ReplayRequest::new(topic, 0).unwrap();
-        let first = request.options.consumer_config(&settings, &live);
-        let second = request.options.consumer_config(&settings, &live);
+        let first = request
+            .options
+            .consumer_config(&settings, &live, &request.topic)
+            .unwrap();
+        let second = request
+            .options
+            .consumer_config(&settings, &live, &request.topic)
+            .unwrap();
         assert!(
             first
                 .get("group.id")
@@ -726,7 +762,8 @@ mod tests {
         assert_eq!(
             explicit
                 .options
-                .consumer_config(&settings, &live)
+                .consumer_config(&settings, &live, &explicit.topic)
+                .unwrap()
                 .get("group.id"),
             Some("exact-replay-id")
         );
