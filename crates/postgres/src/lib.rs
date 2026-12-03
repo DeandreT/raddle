@@ -7,6 +7,7 @@ pub mod endpoint_policies;
 mod error;
 pub mod events;
 pub mod external_tables;
+mod fault;
 pub mod http_responses;
 mod job;
 pub mod operations;
@@ -22,6 +23,7 @@ pub use conversation::{
 };
 pub use dead_letters::{DeadLetter, DeadLetterQuery, DeadLetterScan, UnavailableDeadLetter};
 pub use error::Error;
+pub use fault::{AUTO_PUBLISHED, FaultFailure, HandlerFault};
 pub use job::{Claim, Delivery, DeliveryKind, FailureDisposition, Job, JobStatus, RetryPolicy};
 pub use recurring::{
     MissedTickPolicy, RecurringSchedule, RecurringScheduler, ScheduleFailure, ScheduleKey,
@@ -31,4 +33,4 @@ pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
 pub use scope::Scope;
 pub use store::Store;
-pub use worker::{HandlerFailure, HandlerFuture, OutboxWorker, Worker};
+pub use worker::{FaultHandlerFuture, HandlerFailure, HandlerFuture, OutboxWorker, Worker};

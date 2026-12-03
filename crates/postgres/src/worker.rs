@@ -1,13 +1,17 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, WireMessage};
 
-use crate::{DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
+use crate::{
+    DeliveryKind, Error, FailureDisposition, FaultFailure, HandlerFault, RetryPolicy, Scope, Store,
+    fault,
+};
 
 /// Handler retry disposition. Domain error messages are not persisted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,11 +26,40 @@ pub enum HandlerFailure {
 /// A borrowed transaction handler future, boxed only at the registry boundary.
 pub type HandlerFuture<'scope> =
     Pin<Box<dyn Future<Output = Result<(), HandlerFailure>> + Send + 'scope>>;
+/// A transactional typed handler future with an explicit fault disposition.
+pub type FaultHandlerFuture<'scope, E> =
+    Pin<Box<dyn Future<Output = Result<(), FaultFailure<E>>> + Send + 'scope>>;
+
+type FaultBody = Box<dyn FnOnce() -> Result<serde_json::Value, serde_json::Error> + Send>;
+
+enum AttemptFailure {
+    Reject,
+    Retry,
+    Typed {
+        disposition: FailureDisposition,
+        destination: String,
+        error_type: &'static str,
+        message: FaultBody,
+    },
+}
+
+impl AttemptFailure {
+    fn disposition(&self) -> FailureDisposition {
+        match self {
+            Self::Reject => FailureDisposition::Reject,
+            Self::Retry => FailureDisposition::Retry,
+            Self::Typed { disposition, .. } => *disposition,
+        }
+    }
+}
+
+type AttemptFuture<'scope> =
+    Pin<Box<dyn Future<Output = Result<(), AttemptFailure>> + Send + 'scope>>;
 type Handler = Box<
     dyn for<'scope> Fn(
             &'scope raddle::wire::Envelope,
             &'scope mut Scope<'static>,
-        ) -> HandlerFuture<'scope>
+        ) -> AttemptFuture<'scope>
         + Send
         + Sync,
 >;
@@ -62,19 +95,90 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.register::<M>(
+            subscription,
+            Box::new(move |envelope, scope| {
+                let Ok(message) = codecs.decode::<M>(envelope) else {
+                    return Box::pin(async { Err(AttemptFailure::Reject) });
+                };
+                let run = handler(message, scope);
+                Box::pin(async move {
+                    run.await.map_err(|error| match error {
+                        HandlerFailure::Reject => AttemptFailure::Reject,
+                        HandlerFailure::Retry => AttemptFailure::Retry,
+                    })
+                })
+            }),
+        )
+    }
+
+    /// Registers an ordinary local handler with terminal fault notification.
+    ///
+    /// After a typed terminal failure is dead-lettered, a separate best-effort
+    /// transaction stages `HandlerFault` for the configured remote outbox
+    /// alias. The application owns the outbox transport and must authorize
+    /// this route to receive original message bodies. Nonterminal retries,
+    /// decode failures and execution timeouts do not generate a notification.
+    /// Fault messages cannot opt into generating another fault.
+    pub fn handle_with_faults<M, E, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        fault_destination: &str,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        E: std::error::Error + Send + 'static,
+        F: for<'scope> Fn(&'scope M, &'scope mut Scope<'static>) -> FaultHandlerFuture<'scope, E>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if M::NAME == HandlerFault::NAME {
+            return Err(Error::Invalid("recursive fault notification"));
+        }
+        let destination = raddle::SubscriptionName::try_new(fault_destination)
+            .map_err(|_| Error::Invalid("invalid fault destination"))?;
+        let handler = Arc::new(handler);
+        self.register::<M>(
+            subscription,
+            Box::new(move |envelope, scope| {
+                let Ok(message) = codecs.decode::<M>(envelope) else {
+                    return Box::pin(async { Err(AttemptFailure::Reject) });
+                };
+                let handler = Arc::clone(&handler);
+                let destination = destination.clone();
+                Box::pin(async move {
+                    match handler(&message, scope).await {
+                        Ok(()) => Ok(()),
+                        Err(failure) => {
+                            let (disposition, _error) = failure.parts();
+                            Err(AttemptFailure::Typed {
+                                disposition,
+                                destination: destination.to_string(),
+                                error_type: std::any::type_name::<E>(),
+                                message: Box::new(move || serde_json::to_value(message)),
+                            })
+                        }
+                    }
+                })
+            }),
+        )
+    }
+
+    fn register<M: WireMessage>(
+        &mut self,
+        subscription: &str,
+        handler: Handler,
+    ) -> Result<(), Error> {
         raddle::SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription"))?;
         let key = (subscription.to_owned(), M::NAME.to_owned());
         if self.handlers.contains_key(&key) {
             return Err(Error::Invalid("duplicate transactional handler"));
         }
-        self.handlers.insert(
-            key,
-            Box::new(move |envelope, scope| match codecs.decode::<M>(envelope) {
-                Ok(message) => handler(message, scope),
-                Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
-            }),
-        );
+        self.handlers.insert(key, handler);
         Ok(())
     }
 
@@ -147,20 +251,34 @@ impl Worker {
                     Ok(Ok(())) => scope.commit(Utc::now()).await,
                     outcome => {
                         scope.rollback().await?;
-                        let permanent = matches!(outcome, Ok(Err(HandlerFailure::Reject)));
+                        let failure = match outcome {
+                            Ok(Err(failure)) => failure,
+                            _ => AttemptFailure::Retry,
+                        };
+                        let disposition = failure.disposition();
+                        let now = Utc::now();
                         self.store
                             .fail(
                                 &claim,
-                                if permanent {
-                                    FailureDisposition::Reject
-                                } else {
-                                    FailureDisposition::Retry
-                                },
+                                disposition,
                                 self.policy,
-                                if permanent { "rejected" } else { "retry" },
-                                Utc::now(),
+                                if disposition == FailureDisposition::Reject { "rejected" } else { "retry" },
+                                now,
                             )
-                            .await
+                            .await?;
+                        if claim.terminal(disposition)
+                            && let AttemptFailure::Typed { destination, error_type, message, .. } = failure
+                            && !matches!(
+                                tokio::time::timeout(
+                                    self.policy.timeout(),
+                                    fault::enqueue(&self.store, &destination, &claim, &envelope, error_type, message, now)
+                                ).await,
+                                Ok(Ok(()))
+                            )
+                        {
+                            tracing::error!(job_id = %claim.id(), "terminal handler fault was not confirmed in the outbox");
+                        }
+                        Ok(())
                     }
                 }
             })
