@@ -14,6 +14,9 @@ pub enum DeliveryKind {
     Local,
     /// An outbox destination alias.
     Remote,
+    /// An outbox delivery to a durable local subscription in this same store.
+    /// The outbox worker transfers it to the inbox without invoking a transport.
+    SameStoreQueue,
 }
 
 /// Whether a failed attempt can run again.
@@ -31,6 +34,7 @@ impl DeliveryKind {
         match self {
             Self::Local => "local",
             Self::Remote => "remote",
+            Self::SameStoreQueue => "same-store-queue",
         }
     }
 }
@@ -123,6 +127,7 @@ pub struct Claim {
     pub(crate) tenant: String,
     pub(crate) source: String,
     pub(crate) destination: String,
+    pub(crate) same_store_queue: bool,
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
 }

@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use raddle::transport::{Transport, TransportError};
-use raddle::wire::{Codecs, WireMessage};
+use raddle::wire::{Codecs, Envelope, WireMessage};
 
-use crate::{DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
+use crate::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
 
 /// Handler retry disposition. Domain error messages are not persisted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -216,7 +216,8 @@ impl<T: Transport> OutboxWorker<T> {
         self.transport
     }
 
-    /// Publishes a bounded batch outside database transactions.
+    /// Drains a bounded outbox batch. Same-store queue transfers commit inside
+    /// PostgreSQL; external publications run outside database transactions.
     /// Returns observed claims, not confirmed completions. Lost claims are left
     /// to their current owner; other errors propagate after the batch joins.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
@@ -233,18 +234,10 @@ impl<T: Transport> OutboxWorker<T> {
         use futures_util::stream::StreamExt;
 
         let lease = self.policy.timeout() + Duration::from_secs(5);
-        let claims = match destination {
-            Some(destination) => {
-                self.store
-                    .claim_for(DeliveryKind::Remote, destination, limit, lease, Utc::now())
-                    .await?
-            }
-            None => {
-                self.store
-                    .claim(DeliveryKind::Remote, limit, lease, Utc::now())
-                    .await?
-            }
-        };
+        let claims = self
+            .store
+            .claim_outbox(destination, limit, lease, Utc::now())
+            .await?;
         let count = claims.len();
         let results = futures_util::stream::iter(claims)
             .map(|claim| async move {
@@ -263,6 +256,9 @@ impl<T: Transport> OutboxWorker<T> {
                             .await;
                     }
                 };
+                if claim.same_store_queue {
+                    return self.transfer_to_same_store(&claim, &envelope).await;
+                }
                 match tokio::time::timeout(
                     self.policy.timeout(),
                     self.transport.publish(claim.destination(), &envelope),
@@ -291,6 +287,50 @@ impl<T: Transport> OutboxWorker<T> {
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
+    }
+
+    async fn transfer_to_same_store(
+        &self,
+        claim: &Claim,
+        envelope: &Envelope,
+    ) -> Result<(), Error> {
+        let transfer = async {
+            let now = Utc::now();
+            let mut scope = self.store.execution(claim, now).await?;
+            sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                .bind(self.policy.timeout().as_millis().to_string())
+                .execute(scope.connection())
+                .await?;
+            let (expires_at, partition_key) =
+                sqlx::query_as("SELECT expires_at,partition_key FROM raddle_jobs WHERE id=$1")
+                    .bind(claim.id())
+                    .fetch_one(scope.connection())
+                    .await?;
+            let mut delivery = Delivery::new(DeliveryKind::Local, claim.destination(), now);
+            delivery.expires_at = expires_at;
+            delivery.partition_key = partition_key;
+            delivery.max_attempts = claim.max_attempts as u32;
+            // The outgoing claim occupies the slot being transferred. Scope
+            // accounts for that slot and commits its completion with admission.
+            scope
+                .stage_received(claim.source(), claim.tenant(), envelope, &[delivery])
+                .await?;
+            scope.commit(Utc::now()).await
+        };
+        let (disposition, code) = match tokio::time::timeout(self.policy.timeout(), transfer).await
+        {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(Error::StaleClaim)) => return Err(Error::StaleClaim),
+            Ok(Err(Error::IdentityConflict)) => {
+                (FailureDisposition::Reject, "queue-identity-conflict")
+            }
+            _ => (FailureDisposition::Retry, "queue-transfer-failed"),
+        };
+        // Fenced even when the COMMIT result was uncertain: a committed
+        // transfer has already settled this claim and cannot be rescheduled.
+        self.store
+            .fail(claim, disposition, self.policy, code, Utc::now())
+            .await
     }
 }
 
