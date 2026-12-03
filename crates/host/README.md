@@ -33,3 +33,20 @@ Resume only after the prior task has stopped. `Cluster::resume_agent` permits
 an eligible node to acquire the named agent at a higher epoch. Running it
 requires a fresh service registration for that lease; the old handle neither
 restarts the previous task nor controls the new one.
+
+### Reconciling a surplus local copy
+
+Create a reconciler with `PostgresAgentHandle::reconciler` and retain it across
+application-scheduled ticks. It compares one actual local task against its
+namespace's assignment. Three consecutive observations of the same live peer
+epoch newer than the local lease request cooperative stop of the old local
+copy. A different peer epoch starts a new streak at one. A missing or
+nonmatching assignment, a failed read, or an inactive local task clears the
+streak. The tick confirms the stop only after the host joins the task. If
+confirmation times out, tick again to wait for the same stop.
+
+The peer already owns the lease, so reconciliation stops only the old task
+and leaves the peer's assignment intact. It needs no leadership lease and
+does not persist an operator hold. The reconciler does not start missing tasks
+or inspect or signal a remote supervisor. `is_running` samples the local
+application future, independently of readiness and database ownership.
