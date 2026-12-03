@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use raddle::KafkaRecordCoordinates;
 use raddle::wire::{Envelope, EnvelopeLimits, WireError};
 use raddle_messaging::{BusError, ReceivingEndpoint};
 use rdkafka::config::ClientConfig;
@@ -639,12 +640,15 @@ async fn read_partition(
             },
         )
         .map_err(|source| ReplayError::Decode { offset, source })?;
+        let coordinates =
+            KafkaRecordCoordinates::try_new(message.topic(), message.partition(), offset)
+                .map_err(|_| ReplayError::Record { offset })?;
         drop(message);
         remaining(deadline, cancellation)?;
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(ReplayError::TimedOut),
-            result = endpoint.dispatch(envelope) => {
+            result = endpoint.dispatch_kafka(envelope, coordinates) => {
                 result.map_err(|source| ReplayError::Dispatch { offset, source })?;
             }
         }

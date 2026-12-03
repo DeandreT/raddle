@@ -180,6 +180,7 @@ impl DurableEndpoint {
                 }
             };
             let mut context = MessageContext::new(origin.clone(), envelope.clone(), Utc::now())
+                .with_kafka_coordinates(claim.kafka_coordinates().cloned())
                 .with_cancellation(shutdown.child());
             if let Some(bus) = &self.bus {
                 context = context.with_bus(bus.clone());

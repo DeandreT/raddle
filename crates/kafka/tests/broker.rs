@@ -24,6 +24,9 @@ mod membership;
 #[path = "broker/replay.rs"]
 mod replay;
 #[cfg(feature = "replay")]
+#[path = "broker/replay_durable.rs"]
+mod replay_durable;
+#[cfg(feature = "replay")]
 #[path = "broker/replay_topic.rs"]
 mod replay_topic;
 #[path = "broker/transactions.rs"]
