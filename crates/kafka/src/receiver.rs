@@ -216,7 +216,7 @@ impl Receiver {
                 commit: None,
                 incidental: None,
                 strategy: subscription.strategy,
-                live_tail: subscription.live_tail,
+                live_tail: subscription.tail_service.is_some(),
                 last_flush: Instant::now(),
                 warnings: resolved.warnings,
                 failure_publisher: None,

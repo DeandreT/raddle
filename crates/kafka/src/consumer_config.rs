@@ -67,7 +67,7 @@ pub struct ConsumerSettings {
     pub(crate) instance: Option<String>,
     pub(crate) strategy: CommitStrategy,
     pub(crate) from_beginning: bool,
-    pub(crate) live_tail: bool,
+    pub(crate) tail_service: Option<String>,
 }
 
 impl ConsumerSettings {
@@ -108,7 +108,7 @@ impl ConsumerSettings {
             instance,
             strategy,
             from_beginning: false,
-            live_tail: false,
+            tail_service: None,
         })
     }
 
@@ -136,7 +136,7 @@ impl ConsumerSettings {
             None,
             CommitStrategy::StoreThenAutoFlush(Duration::from_secs(5)),
         )?;
-        subscription.live_tail = true;
+        subscription.tail_service = Some(service_name.to_owned());
         Ok(subscription)
     }
 
@@ -160,7 +160,7 @@ impl ConsumerSettings {
     pub fn resolve(&self, settings: &ClientSettings) -> Result<ResolvedConsumerConfig, Error> {
         let mut native = settings.native.clone();
         let mut warnings = Vec::new();
-        if self.live_tail {
+        if self.tail_service.is_some() {
             if self.from_beginning {
                 return Err(Error::Configuration);
             }
