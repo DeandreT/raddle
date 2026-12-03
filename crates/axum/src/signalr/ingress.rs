@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::caller::Caller;
 use super::{SEPARATOR, Utf8Bytes};
 
 #[derive(Clone)]
@@ -67,7 +68,11 @@ impl Receiver {
         }
     }
 
-    pub(super) async fn receive(&self, invocation: &Value) -> Result<Option<Utf8Bytes>, ()> {
+    pub(super) async fn receive(
+        &self,
+        invocation: &Value,
+        caller: &Caller,
+    ) -> Result<Option<Utf8Bytes>, ()> {
         let id = invocation
             .get("invocationId")
             .map(|id| id.as_str().filter(|id| !id.is_empty()).ok_or(()))
@@ -78,7 +83,7 @@ impl Receiver {
         {
             match invocation["arguments"].as_array().map(Vec::as_slice) {
                 Some([Value::String(payload)]) => {
-                    self.dispatch(payload).await;
+                    self.dispatch(payload, Some(caller)).await;
                     None
                 }
                 _ => Some("ReceiveMessage requires one JSON string argument"),
@@ -98,13 +103,17 @@ impl Receiver {
     }
 
     /// Returns whether the configured bus accepted the envelope.
-    pub(super) async fn dispatch(&self, payload: &str) -> bool {
+    pub(super) async fn dispatch(&self, payload: &str, caller: Option<&Caller>) -> bool {
         let now = Utc::now();
         let Some(envelope) = self.envelope(payload, now) else {
             tracing::debug!("SignalR ReceiveMessage could not map the application message");
             return false;
         };
         let context = MessageContext::new(self.origin.clone(), envelope, now);
+        let context = match caller {
+            Some(caller) => context.with_local_data(caller.clone()),
+            None => context,
+        };
         // As with the pinned hub, receiving failures do not become a hub-method
         // result or a delivery acknowledgment.
         if self.registration.bus.dispatch(context, true).await.is_err() {

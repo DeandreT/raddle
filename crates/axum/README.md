@@ -56,8 +56,27 @@ again at upgrade. The adapter dispatches to the application's bus; client
 supplied UUID `id` is retained, and a missing ID is assigned on receipt. An
 identified invocation gets a void SignalR completion even if application
 dispatch fails. A send without an invocation ID gets no completion.
-There is no application reply, negotiation v0, fallback transport, group
-membership or reconnect replay.
+
+### Reply to the calling connection
+
+In a bus handler registered for `router_with_ingress`, call
+`signalr::respond_to_caller(&context, &reply)` to queue a typed publication
+for the connection that supplied the original message. The server binds the
+connection before dispatch. The handler supplies the reply; the client cannot
+choose its recipient through headers, payload fields, or user identity.
+Authorization and the trusted origin still come from the host.
+
+The reply is a new, correlated `ReceiveMessage` publication, separate from the
+client invocation's optional void completion. A successful call means the
+connection's bounded queue accepted the publication. It does not confirm
+socket receipt or client handling. A full queue, a closed connection or a
+context without a live hub caller returns an error. The caller binding is
+process-local and does not survive a reconnect or travel with outgoing
+envelopes. Ordinary `Hub::publish` still broadcasts to the configured audience.
+Caller replies and broadcasts use separate queues, with no ordering guarantee
+between the two.
+Group membership, user addressing, negotiation v0, fallback transport and
+reconnect replay are outside this profile.
 
 ### Publish through a remote hub
 
