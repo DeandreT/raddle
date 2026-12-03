@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 
+mod control;
+pub use control::ScheduleState;
+
 /// Tenant/source/name identity; no part is taken from message headers.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ScheduleKey {
@@ -79,6 +82,7 @@ pub struct RecurringSchedule {
     envelope: Vec<u8>,
     deliveries: serde_json::Value,
     hash: Vec<u8>,
+    preschedule: bool,
 }
 
 impl RecurringSchedule {
@@ -146,7 +150,25 @@ impl RecurringSchedule {
             envelope,
             deliveries,
             hash,
+            preschedule: false,
         })
+    }
+
+    /// Opts a skip-missed definition into keeping one future occurrence in
+    /// canonical delivery custody. The scheduler adopts or repairs those jobs
+    /// after restart. Existing interval definitions remain due-only.
+    pub fn prescheduled(mut self) -> Result<Self, Error> {
+        if self.catch_up != 0 {
+            return Err(Error::Invalid("prescheduling requires skip-missed cadence"));
+        }
+        if !self.preschedule {
+            let mut digest = Sha256::new();
+            digest.update(b"raddle.recurring.prescheduled.v1\0");
+            digest.update(&self.hash);
+            self.hash = digest.finalize().to_vec();
+            self.preschedule = true;
+        }
+        Ok(self)
     }
 }
 
@@ -156,10 +178,10 @@ impl Scope<'_> {
     pub async fn register_recurring(&mut self, schedule: &RecurringSchedule) -> Result<(), Error> {
         let mut operation = RecurringOperation::new(self);
         let result = async {
-            sqlx::query("INSERT INTO raddle_recurring(tenant,source,name,incarnation,definition_hash,next_due,interval_us,catch_up,envelope,deliveries) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO raddle_recurring(tenant,source,name,incarnation,definition_hash,next_due,interval_us,catch_up,envelope,deliveries,preschedule) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
                 .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
                 .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
-                .execute(operation.scope.connection()).await?;
+                .bind(schedule.preschedule).execute(operation.scope.connection()).await?;
             let hash: Vec<u8> = sqlx::query_scalar("SELECT definition_hash FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE")
                 .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).fetch_one(operation.scope.connection()).await?;
             if hash != schedule.hash { return Err(Error::IdentityConflict); }
@@ -172,29 +194,42 @@ impl Scope<'_> {
     }
 
     /// Explicitly replaces/restarts an existing definition under the same row lock
-    /// as dispatch. Already staged occurrences remain; replacement gets a new incarnation.
+    /// as dispatch. Withdraws never-started tracked jobs and starts a new incarnation.
     pub async fn update_recurring(&mut self, schedule: &RecurringSchedule) -> Result<bool, Error> {
-        let mut operation = RecurringOperation::new(self);
-        let result = sqlx::query("UPDATE raddle_recurring SET incarnation=$4,definition_hash=$5,next_due=$6,interval_us=$7,catch_up=$8,envelope=$9,deliveries=$10,cancelled=false,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
+        let operation = RecurringOperation::new(self);
+        let result = async {
+            let Some(row) = control::lock_optional(operation.scope, &schedule.key).await? else {
+                return Ok(false);
+            };
+            let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
+            control::cancel_pending(operation.scope, &pending).await?;
+            sqlx::query("UPDATE raddle_recurring SET incarnation=$4,definition_hash=$5,next_due=$6,interval_us=$7,catch_up=$8,envelope=$9,deliveries=$10,cancelled=false,retry_after=NULL,last_error=NULL,preschedule=$11,pending_jobs='{}',pending_needs_repair=false,trigger_requested_at=NULL,trigger_id=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
             .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
             .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
-            .execute(operation.scope.connection()).await.map(|result| result.rows_affected() == 1).map_err(Error::from);
-        if result.is_ok() {
-            operation.armed = false;
-        }
-        result
+            .bind(schedule.preschedule).execute(operation.scope.connection()).await?;
+            Ok(true)
+        }.await;
+        operation.finish(result)
     }
 
-    /// Cancels future scheduling, not occurrences already committed to custody.
+    /// Cancels future scheduling and withdraws any never-started tracked jobs.
+    /// Already released or executing occurrences remain in custody.
     pub async fn cancel_recurring(&mut self, key: &ScheduleKey) -> Result<bool, Error> {
-        let mut operation = RecurringOperation::new(self);
-        let result = sqlx::query("UPDATE raddle_recurring SET cancelled=true WHERE tenant=$1 AND source=$2 AND name=$3 AND NOT cancelled")
-            .bind(&key.tenant).bind(&key.source).bind(&key.name).execute(operation.scope.connection()).await
-            .map(|result| result.rows_affected() == 1).map_err(Error::from);
-        if result.is_ok() {
-            operation.armed = false;
-        }
-        result
+        let operation = RecurringOperation::new(self);
+        let result = async {
+            let Some(row) = control::lock_optional(operation.scope, key).await? else {
+                return Ok(false);
+            };
+            if row.try_get::<bool, _>("cancelled")? {
+                return Ok(false);
+            }
+            let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
+            control::cancel_pending(operation.scope, &pending).await?;
+            sqlx::query("UPDATE raddle_recurring SET cancelled=true,trigger_requested_at=NULL,trigger_id=NULL,pending_jobs='{}',pending_needs_repair=false WHERE tenant=$1 AND source=$2 AND name=$3")
+                .bind(&key.tenant).bind(&key.source).bind(&key.name).execute(operation.scope.connection()).await?;
+            Ok(true)
+        }.await;
+        operation.finish(result)
     }
 }
 
@@ -208,6 +243,11 @@ struct RecurringOperation<'borrow, 'connection> {
 impl<'borrow, 'connection> RecurringOperation<'borrow, 'connection> {
     fn new(scope: &'borrow mut Scope<'connection>) -> Self {
         Self { scope, armed: true }
+    }
+
+    fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
+        self.armed = result.is_err();
+        result
     }
 }
 
@@ -283,7 +323,17 @@ impl RecurringScheduler {
             }
             let mut scope = self.store.begin().await?;
             let seen = serde_json::to_value(&visited).map_err(raddle::wire::WireError::from)?;
-            let row = sqlx::query("SELECT tenant,source,name,incarnation,next_due,interval_us,catch_up,envelope,deliveries FROM raddle_recurring WHERE NOT cancelled AND next_due <= $1 AND (retry_after IS NULL OR retry_after <= $1) AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2) AS seen(tenant text,source text,name text) WHERE seen.tenant=raddle_recurring.tenant AND seen.source=raddle_recurring.source AND seen.name=raddle_recurring.name) ORDER BY next_due,tenant,source,name LIMIT 1 FOR UPDATE SKIP LOCKED")
+            let row = sqlx::query("SELECT tenant,source,name,incarnation,next_due,interval_us,catch_up,envelope,deliveries,\
+                trigger_requested_at,trigger_id,preschedule,pending_jobs,pending_needs_repair FROM raddle_recurring r
+                WHERE NOT cancelled AND paused_at IS NULL
+                 AND (next_due <= $1 OR trigger_requested_at <= $1 OR (preschedule AND (
+                       cardinality(pending_jobs)=0 OR pending_needs_repair OR EXISTS (
+                       SELECT 1 FROM unnest(pending_jobs) AS pending(job_id)
+                        WHERE NOT EXISTS (SELECT 1 FROM raddle_jobs j WHERE j.id=pending.job_id)))))
+                 AND (retry_after IS NULL OR retry_after <= $1)
+                 AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2) AS seen(tenant text,source text,name text)
+                    WHERE seen.tenant=r.tenant AND seen.source=r.source AND seen.name=r.name)
+                 ORDER BY LEAST(next_due,trigger_requested_at),tenant,source,name LIMIT 1 FOR UPDATE SKIP LOCKED")
                 .bind(now).bind(seen).fetch_optional(scope.connection()).await?;
             let Some(row) = row else {
                 scope.rollback().await?;
@@ -296,6 +346,8 @@ impl RecurringScheduler {
                 name: row.try_get("name")?,
             };
             let due: DateTime<Utc> = row.try_get("next_due")?;
+            let trigger: Option<Uuid> = row.try_get("trigger_id")?;
+            let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
             visited.push(key.clone());
             page.schedules += 1;
             let result = dispatch(
@@ -323,8 +375,8 @@ impl RecurringScheduler {
                     // New incarnation and due comparison fence concurrent updates
                     // and successful dispatches between rollback and diagnostics.
                     let mut diagnostic = self.store.begin().await?;
-                    sqlx::query("WITH failed AS (SELECT tenant,source,name FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 AND incarnation=$4 AND next_due=$5 AND NOT cancelled FOR UPDATE SKIP LOCKED) UPDATE raddle_recurring r SET retry_after=$6,last_error=$7 FROM failed f WHERE r.tenant=f.tenant AND r.source=f.source AND r.name=f.name")
-                        .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(incarnation).bind(due).bind(retry_at).bind(classification)
+                    sqlx::query("WITH failed AS (SELECT tenant,source,name FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 AND incarnation=$4 AND next_due=$5 AND NOT cancelled AND paused_at IS NULL AND trigger_id IS NOT DISTINCT FROM $8 AND pending_jobs=$9 FOR UPDATE SKIP LOCKED) UPDATE raddle_recurring r SET retry_after=$6,last_error=$7 FROM failed f WHERE r.tenant=f.tenant AND r.source=f.source AND r.name=f.name")
+                        .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(incarnation).bind(due).bind(retry_at).bind(classification).bind(trigger).bind(pending)
                         .execute(diagnostic.connection()).await?;
                     diagnostic.commit(now).await?;
                     page.failures.push(ScheduleFailure {
@@ -373,23 +425,36 @@ async fn dispatch(
     Envelope::from_slice(&bytes, Default::default())?;
     let mut template: OccurrenceEnvelope =
         serde_json::from_slice(&bytes).map_err(raddle::wire::WireError::from)?;
-    let skip_next = if catch_up == 0 {
-        let elapsed = now
-            .signed_duration_since(due)
-            .num_microseconds()
-            .ok_or(Error::Invalid("recurring elapsed overflow"))?;
-        let skipped = (elapsed / interval)
-            .checked_add(1)
-            .ok_or(Error::Invalid("recurring skip overflow"))?
-            .checked_mul(interval)
-            .ok_or(Error::Invalid("recurring skip overflow"))?;
-        Some(
-            due.checked_add_signed(TimeDelta::microseconds(skipped))
-                .ok_or(Error::Invalid("recurring timestamp overflow"))?,
+    let trigger: Option<DateTime<Utc>> = row.try_get("trigger_requested_at")?;
+    if let Some(requested) = trigger.filter(|requested| *requested <= now) {
+        let id: Uuid = row.try_get("trigger_id")?;
+        dispatch_occurrence(scope, key, &mut template, &routes, requested, id).await?;
+        sqlx::query("UPDATE raddle_recurring SET trigger_requested_at=NULL,trigger_id=NULL,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
+            .bind(&key.tenant).bind(&key.source).bind(&key.name).execute(scope.connection()).await?;
+        return Ok(1);
+    }
+    if row.try_get::<bool, _>("preschedule")? {
+        let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
+        let repair: bool = row.try_get("pending_needs_repair")?;
+        // A due, already materialized occurrence can be picked up by ordinary
+        // workers. The next poll tracks its successor, not its terminal tombstone.
+        if due <= now && !pending.is_empty() && !repair {
+            due = next_interval_after(due, interval, now)?;
+        }
+        let ids = dispatch_occurrence(
+            scope,
+            key,
+            &mut template,
+            &routes,
+            due,
+            occurrence_id(incarnation, due),
         )
-    } else {
-        None
-    };
+        .await?;
+        sqlx::query("UPDATE raddle_recurring SET next_due=$4,pending_jobs=$5,pending_needs_repair=false,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
+            .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).bind(ids)
+            .execute(scope.connection()).await?;
+        return Ok(1);
+    }
     let limit = if catch_up == 0 {
         1
     } else {
@@ -397,52 +462,98 @@ async fn dispatch(
     };
     let mut count = 0;
     while due <= now && count < limit {
-        let next = match skip_next {
-            Some(next) => next,
-            None => due
-                .checked_add_signed(TimeDelta::microseconds(interval))
-                .ok_or(Error::Invalid("recurring timestamp overflow"))?,
+        let next = if catch_up == 0 {
+            next_interval_after(due, interval, now)?
+        } else {
+            due.checked_add_signed(TimeDelta::microseconds(interval))
+                .ok_or(Error::Invalid("recurring timestamp overflow"))?
         };
-        let mut digest = Sha256::new();
-        digest.update(incarnation.as_bytes());
-        digest.update(due.timestamp_micros().to_be_bytes());
-        let digest = digest.finalize();
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        // RFC 9562 custom version, derived from the original scheduled time.
-        id[6] = (id[6] & 0x0f) | 0x80;
-        id[8] = (id[8] & 0x3f) | 0x80;
-        template.id = Uuid::from_bytes(id);
-        template.created_at = due;
-        let envelope = Envelope::from_slice(
-            &serde_json::to_vec(&template).map_err(raddle::wire::WireError::from)?,
-            Default::default(),
-        )?;
-        let deliveries = routes
-            .iter()
-            .map(|route| {
-                let kind = match route.kind.as_str() {
-                    "local" => DeliveryKind::Local,
-                    "remote" => DeliveryKind::Remote,
-                    _ => return Err(Error::Invalid("invalid recurring delivery kind")),
-                };
-                Ok(Delivery {
-                    kind,
-                    destination: route.destination.clone(),
-                    available_at: due,
-                    expires_at: route.expires_at,
-                    partition_key: route.partition_key.clone(),
-                    max_attempts: route.max_attempts,
-                })
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        scope
-            .stage(&key.source, &key.tenant, &envelope, &deliveries)
-            .await?;
+        dispatch_occurrence(
+            scope,
+            key,
+            &mut template,
+            &routes,
+            due,
+            occurrence_id(incarnation, due),
+        )
+        .await?;
         count += 1;
         due = next;
     }
     sqlx::query("UPDATE raddle_recurring SET next_due=$4,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
         .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).execute(scope.connection()).await?;
     Ok(count)
+}
+
+fn next_interval_after(
+    due: DateTime<Utc>,
+    interval: i64,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, Error> {
+    if !(1000..=31_536_000_000_000).contains(&interval) {
+        return Err(Error::Invalid("invalid persisted recurring bounds"));
+    }
+    if due > now {
+        return Ok(due);
+    }
+    let elapsed = now
+        .signed_duration_since(due)
+        .num_microseconds()
+        .ok_or(Error::Invalid("recurring elapsed overflow"))?;
+    let skipped = (elapsed / interval)
+        .checked_add(1)
+        .and_then(|count| count.checked_mul(interval))
+        .ok_or(Error::Invalid("recurring skip overflow"))?;
+    due.checked_add_signed(TimeDelta::microseconds(skipped))
+        .ok_or(Error::Invalid("recurring timestamp overflow"))
+}
+
+fn occurrence_id(incarnation: Uuid, due: DateTime<Utc>) -> Uuid {
+    let mut digest = Sha256::new();
+    digest.update(incarnation.as_bytes());
+    digest.update(due.timestamp_micros().to_be_bytes());
+    let digest = digest.finalize();
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    // RFC 9562 custom version, derived from the original scheduled time.
+    id[6] = (id[6] & 0x0f) | 0x80;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(id)
+}
+
+async fn dispatch_occurrence(
+    scope: &mut Scope<'_>,
+    key: &ScheduleKey,
+    template: &mut OccurrenceEnvelope,
+    routes: &[Route],
+    due: DateTime<Utc>,
+    id: Uuid,
+) -> Result<Vec<Uuid>, Error> {
+    template.id = id;
+    template.created_at = due;
+    let envelope = Envelope::from_slice(
+        &serde_json::to_vec(&template).map_err(raddle::wire::WireError::from)?,
+        Default::default(),
+    )?;
+    let deliveries = routes
+        .iter()
+        .map(|route| {
+            let kind = match route.kind.as_str() {
+                "local" => DeliveryKind::Local,
+                "remote" => DeliveryKind::Remote,
+                _ => return Err(Error::Invalid("invalid recurring delivery kind")),
+            };
+            Ok(Delivery {
+                kind,
+                destination: route.destination.clone(),
+                available_at: due,
+                expires_at: route.expires_at,
+                partition_key: route.partition_key.clone(),
+                max_attempts: route.max_attempts,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    scope
+        .stage(&key.source, &key.tenant, &envelope, &deliveries)
+        .await
 }

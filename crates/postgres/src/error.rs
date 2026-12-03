@@ -26,4 +26,13 @@ pub enum Error {
     /// Accepting more pending work would exceed the configured tenant budget.
     #[error("durable queue capacity reached")]
     Capacity,
+    /// No configured recurring schedule owns this key.
+    #[error("unknown recurring schedule")]
+    UnknownSchedule,
+    /// A paused schedule does not accept manual triggers.
+    #[error("recurring schedule is paused")]
+    SchedulePaused,
+    /// A cancelled schedule must be explicitly replaced before new triggers.
+    #[error("recurring schedule is cancelled")]
+    ScheduleCancelled,
 }
