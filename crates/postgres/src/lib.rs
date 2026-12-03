@@ -31,4 +31,4 @@ pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
 pub use scope::Scope;
 pub use store::Store;
-pub use worker::{HandlerFailure, HandlerFuture, OutboxWorker, Worker};
+pub use worker::{HandlerFailure, HandlerFuture, OutboxRecoveryReport, OutboxWorker, Worker};

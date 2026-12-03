@@ -7,7 +7,10 @@ use chrono::Utc;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, WireMessage};
 
-use crate::{DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
+use crate::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
+
+mod outbox_recovery;
+pub use outbox_recovery::OutboxRecoveryReport;
 
 /// Handler retry disposition. Domain error messages are not persisted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -230,8 +233,6 @@ impl<T: Transport> OutboxWorker<T> {
     }
 
     async fn run_once_inner(&self, destination: Option<&str>, limit: u32) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
-
         let lease = self.policy.timeout() + Duration::from_secs(5);
         let claims = match destination {
             Some(destination) => {
@@ -245,52 +246,58 @@ impl<T: Transport> OutboxWorker<T> {
                     .await?
             }
         };
+        self.publish_claims(claims, false).await
+    }
+
+    async fn publish_claims(
+        &self,
+        claims: Vec<Claim>,
+        database_clock: bool,
+    ) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let count = claims.len();
+        if count == 0 {
+            return Ok(0);
+        }
         let results = futures_util::stream::iter(claims)
-            .map(|claim| async move {
-                let envelope = match claim.envelope() {
-                    Ok(envelope) => envelope,
-                    Err(_) => {
-                        return self
-                            .store
-                            .fail(
-                                &claim,
-                                FailureDisposition::Reject,
-                                self.policy,
-                                "invalid-envelope",
-                                Utc::now(),
-                            )
-                            .await;
-                    }
-                };
-                match tokio::time::timeout(
-                    self.policy.timeout(),
-                    self.transport.publish(claim.destination(), &envelope),
-                )
-                .await
-                {
-                    Ok(Ok(())) => self.store.complete(&claim, Utc::now()).await,
-                    outcome => {
-                        self.store
-                            .fail(
-                                &claim,
-                                if matches!(outcome, Ok(Err(TransportError::Rejected))) {
-                                    FailureDisposition::Reject
-                                } else {
-                                    FailureDisposition::Retry
-                                },
-                                self.policy,
-                                "publish-failed",
-                                Utc::now(),
-                            )
-                            .await
-                    }
-                }
-            })
-            .buffer_unordered(limit as usize)
+            .map(|claim| self.publish_claim(claim, database_clock))
+            .buffer_unordered(count)
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
+    }
+
+    async fn publish_claim(&self, claim: Claim, database_clock: bool) -> Result<(), Error> {
+        let envelope = claim.envelope();
+        let outcome = match &envelope {
+            Ok(envelope) => Some(
+                tokio::time::timeout(
+                    self.policy.timeout(),
+                    self.transport.publish(claim.destination(), envelope),
+                )
+                .await,
+            ),
+            Err(_) => None,
+        };
+        let now = if database_clock {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.store.pool)
+                .await?
+        } else {
+            Utc::now()
+        };
+        let (disposition, code) = match outcome {
+            Some(Ok(Ok(()))) => return self.store.complete(&claim, now).await,
+            Some(Ok(Err(TransportError::Rejected))) => {
+                (FailureDisposition::Reject, "publish-failed")
+            }
+            Some(_) => (FailureDisposition::Retry, "publish-failed"),
+            None => (FailureDisposition::Reject, "invalid-envelope"),
+        };
+        self.store
+            .fail(&claim, disposition, self.policy, code, now)
+            .await
     }
 }
 
