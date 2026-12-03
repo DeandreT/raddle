@@ -563,7 +563,10 @@ async fn changed_grouped_root_plan_does_not_commit_a_sibling_in_another_store(po
         .connect_with((*pool.connect_options()).clone())
         .await
         .unwrap();
-    let primary = Store::new(pool.clone());
+    let primary_pool = PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let primary = Store::new(primary_pool.clone());
     let other = Store::new(alternate.clone());
     other.migrate().await.unwrap();
     let group = Grouping::new("orders", 1, Mode::Batch).unwrap();
@@ -624,6 +627,25 @@ async fn changed_grouped_root_plan_does_not_commit_a_sibling_in_another_store(po
             raddle_messaging::BusError::Storage(raddle_postgres::Error::IdentityConflict,)
         ))
     ));
+    primary_pool.close().await;
+    assert!(matches!(
+        receive(make_bus(Some(false))).await,
+        Err(raddle_messaging::IngressError::Admission(
+            raddle_messaging::BusError::Storage(raddle_postgres::Error::Database(
+                sqlx::Error::PoolClosed,
+            ))
+        ))
+    ));
+    let restored = PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let restored_store = Store::new(restored.clone());
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder
+        .partitioned_batch::<Item>("original", restored_store, group.clone())
+        .unwrap();
+    builder.route::<Item>("original").unwrap();
+    ingress(&builder.build(), &root).await;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_jobs")
             .fetch_one(&pool)
@@ -639,6 +661,7 @@ async fn changed_grouped_root_plan_does_not_commit_a_sibling_in_another_store(po
         0
     );
     alternate.close().await;
+    restored.close().await;
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]
@@ -664,19 +687,28 @@ async fn grouped_batch_claim_takeover_and_execution_ignore_skewed_caller_clock(p
         )
         .await
         .unwrap();
+    let earlier = Utc::now() - TimeDelta::days(7);
+    let later = Utc::now() + TimeDelta::days(7);
+    sqlx::query("UPDATE raddle_jobs SET expires_at=clock_timestamp()+interval '1 day'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let batch_id = batch
         .assemble_grouped(
             "batch",
             &grouping,
             Options::new(1, Duration::from_millis(10), 1).unwrap(),
-            Utc::now(),
+            later,
             |_| Ok(None),
         )
         .await
         .unwrap()
         .unwrap();
-    let earlier = Utc::now() - TimeDelta::days(7);
-    let later = Utc::now() + TimeDelta::days(7);
+    let assembled: (String, i32) = sqlx::query_as("SELECT status,attempts FROM raddle_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(assembled, ("active".into(), 0));
     let claim = batch
         .claim_grouped("batch", &grouping, earlier, TIMEOUT)
         .await
@@ -711,6 +743,55 @@ async fn grouped_batch_claim_takeover_and_execution_ignore_skewed_caller_clock(p
         .unwrap();
     assert_eq!(successor.id(), batch_id);
     assert_eq!(successor.attempts(), 2);
+
+    let expired = Envelope::encode(&Item {
+        id: 2,
+        group: "expired".into(),
+        coalesce: "b".into(),
+    })
+    .unwrap()
+    .with_dispatch(raddle::grouping::Dispatch::resolved(
+        Some(GroupId::new("expired")),
+        None,
+    ))
+    .unwrap();
+    let expiry_id = expired.id();
+    let store = Store::new(pool.clone());
+    let mut scope = store.begin().await.unwrap();
+    let mut delivery = raddle_postgres::Delivery::new(DeliveryKind::Local, "batch", earlier);
+    delivery.expires_at = Some(earlier + TimeDelta::days(1));
+    scope
+        .stage_grouped(
+            "fixture",
+            &expired,
+            &[],
+            grouping
+                .prepare("trusted", &expired, &delivery, false)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+    assert!(
+        batch
+            .assemble_grouped(
+                "batch",
+                &grouping,
+                Options::new(1, Duration::from_millis(10), 1).unwrap(),
+                earlier,
+                |_| panic!("expired original was exposed to preparation"),
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let expired: (String, i32, String) =
+        sqlx::query_as("SELECT status,attempts,last_error FROM raddle_jobs WHERE message_id=$1")
+            .bind(expiry_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(expired, ("dead".into(), 0, "expired".into()));
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]

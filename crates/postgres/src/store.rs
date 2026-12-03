@@ -166,7 +166,7 @@ impl Store {
             slot.fence_transaction(&mut transaction).await?;
         }
         let held = if claim.grouping_mode.is_some() {
-            let lease: Option<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> = sqlx::query_as(
+            let row = sqlx::query(
                 "SELECT lease_until,expires_at FROM raddle_jobs \
                  WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' \
                  FOR NO KEY UPDATE",
@@ -176,9 +176,13 @@ impl Store {
             .bind(claim.generation)
             .fetch_optional(&mut *transaction)
             .await?;
-            let Some((Some(until), expiry)) = lease else {
+            let Some(row) = row else {
                 return Err(Error::StaleClaim);
             };
+            let Some(until) = row.try_get::<Option<DateTime<Utc>>, _>("lease_until")? else {
+                return Err(Error::StaleClaim);
+            };
+            let expiry: Option<DateTime<Utc>> = row.try_get("expires_at")?;
             // Take the database clock sample after obtaining the row lock: a
             // previous executor or operator wait can consume the lease.
             let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")

@@ -83,13 +83,14 @@ impl BatchStore {
     /// Finds due tenant/group lanes for an enrolled grouped subscription, then
     /// fixes original membership without claiming an execution slot or attempt.
     /// The canonical group bytes distinguish absent and empty; slot collisions
-    /// serialize execution but never combine those groups' originals.
+    /// serialize execution but never combine those groups' originals. The
+    /// database clock is authoritative for grouped availability and expiry.
     pub async fn assemble_grouped<F>(
         &self,
         destination: &str,
         grouping: &Grouping,
         options: Options,
-        now: DateTime<Utc>,
+        _now: DateTime<Utc>,
         coalesce: F,
     ) -> Result<Option<Uuid>, Error>
     where
@@ -102,6 +103,9 @@ impl BatchStore {
         if !store.validate_grouping(destination, grouping).await? {
             return Ok(None);
         }
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?;
         let wait = options.wait().as_millis() as i64;
         let lanes = sqlx::query(
             "SELECT j.tenant,j.grouping_group,j.grouping_slot
@@ -134,6 +138,9 @@ impl BatchStore {
             // lane/row fences before any callback result is allowed to settle.
             let candidates = {
                 let mut connection = self.pool.acquire().await?;
+                let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                    .fetch_one(&mut *connection)
+                    .await?;
                 lane_candidates(&mut connection, lane, options, now, false).await?
             };
             let prepared = candidates
@@ -186,6 +193,13 @@ impl BatchStore {
         if live {
             return Ok(None);
         }
+        let now = if grouping.is_some() {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?
+        } else {
+            now
+        };
         // Canonical audited replay changes a dead original back to ready. Detach
         // only after its old batch is terminal, preserving failed-only replay.
         sqlx::query("DELETE FROM raddle_batch_members m USING raddle_jobs j,raddle_batches b WHERE m.job_id=j.id AND m.batch_id=b.id AND b.status='completed' AND j.status='ready' AND j.tenant=$1 AND j.destination=$2 AND j.grouping_domain IS NOT DISTINCT FROM $3")

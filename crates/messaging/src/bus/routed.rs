@@ -237,7 +237,7 @@ impl MessageBus {
             if self.0.grouped_durable.contains_key(&route.destination)
                 && let Endpoint::Durable(store) = &self.0.endpoints[&route.destination]
             {
-                match store
+                skip_branch = store
                     .grouped_receipt(
                         context.origin().source(),
                         context.origin().tenant(),
@@ -248,18 +248,8 @@ impl MessageBus {
                             .as_ref()
                             .ok_or(BusError::Invalid("grouped route plan missing"))?,
                     )
-                    .await
-                {
-                    Ok(Some(_)) => skip_branch = true,
-                    Ok(None) => {}
-                    Err(raddle_postgres::Error::IdentityConflict) => {
-                        return Err(BusError::Storage(raddle_postgres::Error::IdentityConflict));
-                    }
-                    Err(error) => {
-                        failure.get_or_insert(BusError::Storage(error));
-                        skip_branch = true;
-                    }
-                }
+                    .await?
+                    .is_some();
             }
             skip.push((path, skip_branch));
         }
