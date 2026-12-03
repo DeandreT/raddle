@@ -71,9 +71,9 @@ values are validation bounds, not a real-time performance guarantee.
 
 `members(limit)`, `assignments(limit)` and `expire_dead(limit)` are bounded reads
 or maintenance calls, not an unbounded cluster scan. Membership pages allow at
-most 1024 rows, assignment pages at most 256. Registration removes expired
-membership rows before checking capacity; assignment rows are bounded by the
-configured set and are never pruned or recreated by this API.
+most 1024 rows, assignment pages at most 256. By default, registration removes
+expired membership rows before checking capacity. Assignment rows are bounded
+by the configured set and are never pruned or recreated by this API.
 
 ## Database clock, heartbeats and recovery
 
@@ -82,8 +82,7 @@ waiting for locks. No method accepts a caller wall clock for cluster validity.
 Heartbeat updates only an unexpired member; an expired incarnation must register
 again. A paused process cannot revive its old node or lease after the deadline.
 Either an expired lease or an expired/missing owning member makes an agent
-eligible for takeover. `expire_dead` is optional bounded housekeeping, not a
-prerequisite for recovery.
+eligible for takeover. Membership cleanup is not a prerequisite for takeover.
 
 Every acquisition increments a persisted `bigint` epoch. Release and graceful
 leave clear ownership without deleting the agent row or resetting its epoch.
@@ -96,6 +95,71 @@ even to its current owner: retain the lease handle and renew it instead.
 `acquire_leadership` acquires the reserved `_leader` named agent defined by
 `AgentSpec::leader`. This is database-backed singleton leadership, not a separate
 consensus election or a claim of availability without the database.
+
+## Opt-in stale-node health checks
+
+For a new namespace, add `with_stale_node_policy(stale_after)` to its options.
+Every participant must agree on the persisted setting. `stale_after` must be
+shorter than the membership TTL, so a slow but still live member can renew.
+Create one `cluster.stale_node_observer(&node)?` for each observing node and
+retain it across scheduled `observer.tick().await?` calls. The application
+schedules those calls and keeps its heartbeat and leadership renewal/acquisition
+on their own cadence. The observer must have live membership; it can be a
+follower. Drop or restart loses its observations.
+
+A tick uses the PostgreSQL clock to sample up to 1024 stale peers, earliest
+membership expiry first. One observation never removes a row. A peer is
+eligible for removal only when it is also past its membership deadline and the
+same observer saw the same stale heartbeat on its preceding successful tick.
+A live observation or changed heartbeat breaks the streak. A peer omitted from
+the sample starts over when next observed. Registration still counts only live
+members against the capacity budget, but leaves expired rows alone, so a new
+process can register even when cleanup is behind. `expire_dead` is unavailable
+in these namespaces. Voluntary `leave` continues to remove only its own member.
+
+The namespace transaction that samples and deletes peers also fences
+heartbeats, releases, and takeovers. An expired row still recorded as `_leader`
+is protected from cleanup, even if its lease is no longer live. Only normal
+leadership acquisition by a live, role-eligible node can replace that owner
+after failure; ordinary voluntary release or leave may clear a live owner.
+Once takeover is committed, the old owner is an ordinary peer, and the existing
+streak can qualify it on a later tick. `release` clears the recorded owner and
+deadline in the same transaction and retains its epoch. It leaves membership
+intact; once that member expires, the observer can remove it without a new
+election. Cleanup never rewrites an assignment or its epoch. Leadership
+eligibility and takeover timing are unchanged.
+
+### Reference behavior and provider boundary
+
+In Wolverine V6.62.0, the [shared node controller][stale-controller] filters
+stale peers out of the assignment grid immediately and applies consecutive
+observations (default two) before deleting their rows. A live observation clears
+the streak. For a stale peer marked as leader in the snapshot, the controller
+checks whether the **observer** holds the provider's leadership lock. Losing or
+releasing that lock does not by itself clear the recorded assignment, so a
+follower still cannot delete the recorded leader in the gap before election.
+On the normal [takeover path][leader-transition], the lock is acquired first
+and the recorded assignment is then moved to the new holder. The runtime
+schedules health checks and heartbeats separately. [Oracle node
+persistence][oracle-nodes] supplies the heartbeat, lock and deletion
+primitives and attempts to release the deleted node's inbox and outbox
+ownership.
+
+Raddle uses the actual PostgreSQL `_leader` assignment as its deletion guard.
+The same assignment row holds the recorded owner, epoch and lease deadline.
+Application fencing requires both live membership and an unexpired lease;
+cleanup protects the recorded owner even when that fence has lapsed. Raddle
+has no separate advisory lock and assignment to reconcile: acquisition moves
+the recorded owner and advances the fence in one transaction, and explicit
+release clears the owner in one transaction. An early stale observation has
+no routing effect. The observer only deletes membership rows. It does not
+recover inbox messages, and its PostgreSQL identities are not bound to Oracle
+inbox members. Oracle's caller-driven expiry scan and later binding recovery
+remain separate.
+
+[stale-controller]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs#L583-L648
+[leader-transition]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs#L274-L437
+[oracle-nodes]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleNodePersistence.cs
 
 ## Transaction-held fences
 
@@ -172,6 +236,10 @@ cargo test -p raddle-postgres --test cluster -- --include-ignored
 The tests exercise independent connection pools, concurrent singleton and leader
 claims, database-clock heartbeat/expiry, takeover, retained epochs, stale-owner
 rejection, transaction commit/rollback, snapshot fencing and bounded contention.
+The opt-in stale-node checks cover independent observation streaks and renewal.
+The leadership lifecycle cases wait on real database-clock deadlines and use
+the public APIs to distinguish a held fence, a lapsed but still-recorded owner,
+and an owner cleared by explicit release.
 An abrupt subprocess-exit check verifies rollback of fenced business work and
 restart with a fresh incarnation and higher retained epoch.
 Controlled test-only SQL expires rows in each test's own isolated database;
