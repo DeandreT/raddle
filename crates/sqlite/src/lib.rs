@@ -5,6 +5,7 @@
 
 mod clock;
 mod execution;
+mod logical_deduplication;
 mod model;
 mod scope;
 mod store;

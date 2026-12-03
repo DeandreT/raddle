@@ -3,10 +3,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 
+use crate::logical_deduplication;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Scope, Store};
 
 /// A borrowed transactional handler, boxed at registration only.
@@ -18,10 +19,38 @@ type Handler = Box<
         + Sync,
 >;
 
+struct Registration {
+    handler: Handler,
+    logical_window: Option<TimeDelta>,
+}
+
+impl Registration {
+    async fn run(
+        &self,
+        envelope: &Envelope,
+        scope: &mut Scope<'static>,
+    ) -> Result<Result<(), FailureDisposition>, Error> {
+        if let Some(window) = self.logical_window {
+            let Some(id) = envelope
+                .headers()
+                .get("deduplication-id")
+                .filter(|id| !id.trim().is_empty())
+            else {
+                return Ok(Err(FailureDisposition::Reject));
+            };
+            if !logical_deduplication::try_claim(scope.connection(), id, window).await? {
+                // Consume this inbox delivery without executing business work.
+                return Ok(Ok(()));
+            }
+        }
+        Ok((self.handler)(envelope, scope).await)
+    }
+}
+
 /// Single-writer local dispatcher with bounded execution time.
 pub struct Worker {
     store: Store,
-    handlers: HashMap<(String, String), Handler>,
+    handlers: HashMap<(String, String), Registration>,
     timeout: Duration,
 }
 impl Worker {
@@ -52,6 +81,56 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.register(subscription, codecs, None, handler)
+    }
+
+    /// Registers an ordinary typed handler with a required `deduplication-id`
+    /// envelope header. Enable logical storage first with
+    /// [`Store::enable_logical_deduplication`]. Blank or missing keys reject.
+    ///
+    /// This is the single-chain contract: the exact key is shared across the
+    /// file, with no automatic tenant, destination or handler namespace. Include
+    /// any needed namespace in the application key. There is no automatic
+    /// separated-handler scoping.
+    ///
+    /// The claim commits with this SQLite execution; failure rolls it back.
+    /// A duplicate completes its inbox job without invoking the handler.
+    /// An expired claim still refuses repeats until explicitly reaped.
+    pub fn handle_deduplicated<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        window: Duration,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let window = TimeDelta::from_std(window)
+            .ok()
+            .filter(|window| *window > TimeDelta::zero())
+            .ok_or(Error::Invalid("invalid logical deduplication window"))?;
+        self.register(subscription, codecs, Some(window), handler)
+    }
+
+    fn register<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        logical_window: Option<TimeDelta>,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
         raddle::SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription"))?;
         let key = (subscription.to_owned(), M::NAME.to_owned());
@@ -60,10 +139,13 @@ impl Worker {
         }
         self.handlers.insert(
             key,
-            Box::new(move |envelope, scope| match codecs.decode::<M>(envelope) {
-                Ok(message) => handler(message, scope),
-                Err(_) => Box::pin(async { Err(FailureDisposition::Reject) }),
-            }),
+            Registration {
+                handler: Box::new(move |envelope, scope| match codecs.decode::<M>(envelope) {
+                    Ok(message) => handler(message, scope),
+                    Err(_) => Box::pin(async { Err(FailureDisposition::Reject) }),
+                }),
+                logical_window,
+            },
         );
         Ok(())
     }
@@ -121,10 +203,19 @@ impl Worker {
             .store
             .worker_execution(&claim, Utc::now(), self.timeout)
             .await?;
-        let result = tokio::time::timeout(self.timeout, handler(&envelope, &mut scope)).await;
+        let result = tokio::time::timeout(self.timeout, handler.run(&envelope, &mut scope)).await;
         let expired = scope.stop_deadline().await?;
-        match (result, expired) {
-            (Ok(Ok(())), false) => match scope.commit(Utc::now()).await {
+        let outcome = match result {
+            _ if expired => Err(FailureDisposition::Retry),
+            Err(_) => Err(FailureDisposition::Retry),
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
+                scope.rollback().await?;
+                return Err(error);
+            }
+        };
+        match outcome {
+            Ok(()) => match scope.commit(Utc::now()).await {
                 Ok(()) => {}
                 // RollbackOnly is returned only after a successful rollback.
                 // The failed input is retryable; unknown database outcomes are
@@ -136,22 +227,9 @@ impl Worker {
                 }
                 Err(error) => return Err(error),
             },
-            (result, expired) => {
+            Err(disposition) => {
                 scope.rollback().await?;
-                self.store
-                    .fail(
-                        &claim,
-                        if expired {
-                            FailureDisposition::Retry
-                        } else {
-                            result
-                                .ok()
-                                .and_then(Result::err)
-                                .unwrap_or(FailureDisposition::Retry)
-                        },
-                        Utc::now(),
-                    )
-                    .await?;
+                self.store.fail(&claim, disposition, Utc::now()).await?;
             }
         }
         Ok(())

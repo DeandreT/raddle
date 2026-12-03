@@ -41,6 +41,20 @@ impl Store {
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
     }
+    /// Provisions logical deduplication by binary SHA-256 for this file.
+    /// Normal opens and messaging migrations do not create this table.
+    pub async fn enable_logical_deduplication(&self) -> Result<(), Error> {
+        crate::logical_deduplication::enable(&self.pool).await
+    }
+    /// Removes expired logical claims (expiry at or before `now`) in committed
+    /// batches of 1–1000 rows. There is no background reaper.
+    pub async fn delete_expired_logical_claims(
+        &self,
+        now: DateTime<Utc>,
+        batch_size: u32,
+    ) -> Result<u64, Error> {
+        crate::logical_deduplication::delete_expired(&self.pool, now, batch_size).await
+    }
     /// Starts an immediate write transaction, preventing deferred upgrade races.
     pub async fn begin(&self) -> Result<Scope<'static>, Error> {
         Ok(Scope::enroll(
