@@ -1,5 +1,8 @@
 //! Starter-owned topology through the separate Atom HTTPS interface.
 
+#[path = "support/host_topology_deduplication.rs"]
+mod deduplication;
+
 use std::error::Error;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,10 +28,33 @@ impl WireMessage for Order {
     const VERSION: u32 = 1;
 }
 
-struct Application {
+struct Fixture {
     admin: AtomAdministration,
     bearer: String,
     amqp: SocketAddr,
+}
+
+impl Fixture {
+    fn from_environment() -> TestResult<Arc<Self>> {
+        let origin: url::Url = std::env::var("RADDLE_TOPOLOGY_ATOM_URL")?.parse()?;
+        let amqp: SocketAddr = std::env::var("RADDLE_TOPOLOGY_AMQP")?.parse()?;
+        if origin.host_str() != Some("localhost") || !amqp.ip().is_loopback() {
+            return Err("conformance requires explicit loopback endpoints".into());
+        }
+        let root =
+            std::fs::read(std::env::var_os("RADDLE_TOPOLOGY_CA_FILE").ok_or("missing CA file")?)?;
+        let bearer = std::fs::read_to_string(
+            std::env::var_os("RADDLE_TOPOLOGY_BEARER_FILE").ok_or("missing bearer file")?,
+        )?;
+        Ok(Arc::new(Self {
+            admin: AtomAdministration::new(origin, Some(&root))?,
+            bearer: bearer.trim().to_owned(),
+            amqp,
+        }))
+    }
+}
+
+struct Application {
     queue: String,
     topic: String,
 }
@@ -88,21 +114,22 @@ impl Application {
     }
 }
 
-async fn run_startup(application: Arc<Application>) -> TestResult {
+async fn run_startup(fixture: &Arc<Fixture>, topology: Topology) -> TestResult {
     let mut host = Host::new(Duration::from_secs(5))?;
+    let fixture = fixture.clone();
+    let topology = Arc::new(topology);
     host.service("orders", RestartPolicy::NEVER, move |context| {
-        let application = application.clone();
+        let fixture = fixture.clone();
+        let topology = topology.clone();
         async move {
-            let invalid = |error| {
-                eprintln!("orders startup failed: {error}");
-                ServiceFailure::Permanent
-            };
-            let topology = application.topology(60).map_err(invalid)?;
-            application
+            fixture
                 .admin
-                .ensure(&topology, &application.bearer)
+                .ensure(&topology, &fixture.bearer)
                 .await
-                .map_err(invalid)?;
+                .map_err(|error| {
+                    eprintln!("orders startup failed: {error}");
+                    ServiceFailure::Permanent
+                })?;
             context.set_ready(true);
             Ok(())
         }
@@ -114,34 +141,22 @@ async fn run_startup(application: Arc<Application>) -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an empty local Switchyard with documented Atom HTTPS and a separate AMQP SAS listener"]
 async fn explicitly_configured_host_provisions_then_reuses_ordinary_topology() -> TestResult {
-    let origin: url::Url = std::env::var("RADDLE_TOPOLOGY_ATOM_URL")?.parse()?;
-    let amqp: SocketAddr = std::env::var("RADDLE_TOPOLOGY_AMQP")?.parse()?;
-    if origin.host_str() != Some("localhost") || !amqp.ip().is_loopback() {
-        return Err("conformance requires explicit loopback endpoints".into());
-    }
-    let root =
-        std::fs::read(std::env::var_os("RADDLE_TOPOLOGY_CA_FILE").ok_or("missing CA file")?)?;
-    let bearer = std::fs::read_to_string(
-        std::env::var_os("RADDLE_TOPOLOGY_BEARER_FILE").ok_or("missing bearer file")?,
-    )?;
+    let fixture = Fixture::from_environment()?;
     let suffix = Uuid::new_v4().simple();
-    let application = Arc::new(Application {
-        admin: AtomAdministration::new(origin, Some(&root))?,
-        bearer: bearer.trim().to_owned(),
-        amqp,
+    let application = Application {
         queue: format!("orders-{suffix}"),
         topic: format!("events-{suffix}"),
-    });
+    };
     let envelope = Envelope::encode(&Order)?;
 
     tokio::time::timeout(Duration::from_secs(45), async {
         let topology = application.topology(60)?;
         assert!(matches!(
-            application.admin.ensure(&topology, "invalid").await,
+            fixture.admin.ensure(&topology, "invalid").await,
             Err(TopologyError::Status(401))
         ));
-        run_startup(application.clone()).await?;
-        let connection = Connection::emulator(CONNECTION, application.amqp).await?;
+        run_startup(&fixture, topology).await?;
+        let connection = Connection::emulator(CONNECTION, fixture.amqp).await?;
         application.publish(&connection, &envelope).await?;
         connection.close().await?;
         eprintln!(
@@ -150,12 +165,12 @@ async fn explicitly_configured_host_provisions_then_reuses_ordinary_topology() -
         );
         let conflicting = application.topology(120)?;
         assert!(matches!(
-            application.admin.ensure(&conflicting, &application.bearer).await,
+            fixture.admin.ensure(&conflicting, &fixture.bearer).await,
             Err(TopologyError::DefinitionMismatch)
         ));
         eprintln!("invalid management credential refused; conflicting repeat refused without reconciliation");
-        run_startup(application.clone()).await?;
-        let connection = Connection::emulator(CONNECTION, application.amqp).await?;
+        run_startup(&fixture, application.topology(60)?).await?;
+        let connection = Connection::emulator(CONNECTION, fixture.amqp).await?;
         application.receive(&connection, &envelope).await?;
         connection.close().await?;
         eprintln!(
