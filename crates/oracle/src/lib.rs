@@ -15,9 +15,14 @@ use raddle::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+mod dead_letters;
+pub mod inbox;
+pub mod native_queue;
+pub mod outbox;
+mod scheduled;
 mod scope;
-pub use oracle::{RowValue, sql_type::ToSql};
-pub use scope::Scope;
+pub use dead_letters::{DeadLetter, DeadLetterRecord};
+pub use scope::{Bind, QueryRow, Scope};
 
 /// An Oracle store operation failure. Driver failures omit SQL and credentials.
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +43,21 @@ pub enum Error {
     /// Another transaction owns the requested inbox row.
     #[error("oracle inbox delivery is locked")]
     Locked,
+    /// The failed attempt no longer owns the same pending intake for settlement.
+    #[error("oracle inbox delivery changed before dead-letter settlement")]
+    StaleInboxDelivery,
+    /// A rolled-back handler's separate dead-letter settlement did not report success.
+    #[error("oracle inbox dead-letter move failed: {source}")]
+    DeadLetterMove {
+        /// The discovered key to reconcile after a failed or uncertain move.
+        key: DeliveryKey,
+        /// The settlement error, independent of the handler's refusal.
+        #[source]
+        source: Box<Error>,
+    },
+    /// An outgoing claim no longer authorizes publication or settlement.
+    #[error("oracle outgoing claim is no longer current")]
+    StaleOutgoingClaim,
     /// The application refused handling; its transaction was rolled back.
     #[error("oracle inbox handler refused the delivery")]
     Rejected,
@@ -94,7 +114,7 @@ impl DeliveryKey {
         message_id: Uuid,
     ) -> Result<Self, Error> {
         let tenant = tenant.into();
-        if tenant.is_empty() || tenant.len() > 128 || message_id.is_nil() {
+        if !valid_tenant(&tenant) || message_id.is_nil() {
             return Err(Error::Invalid("tenant length or message ID"));
         }
         Ok(Self {
@@ -123,8 +143,10 @@ impl DeliveryKey {
 /// Persisted inbox disposition for a single delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxState {
-    /// Custody is committed and the handler has not committed.
+    /// Custody is committed and eligible for handling.
     Pending,
+    /// Waiting for a due-time promotion before handling.
+    Scheduled,
     /// The handler committed. The key still prevents duplicate processing.
     Handled,
 }
@@ -132,7 +154,7 @@ pub enum InboxState {
 /// Result of durable incoming admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
-    /// This call committed new pending custody.
+    /// This call committed new custody.
     Accepted,
     /// Identical bytes are already held at this key; inspect the disposition.
     Duplicate(InboxState),
@@ -145,6 +167,8 @@ pub enum Handling<T> {
     Missing,
     /// The delivery was already handled. The callback did not run.
     AlreadyHandled,
+    /// The delivery still needs scheduled promotion. The callback did not run.
+    Scheduled,
     /// Handler effects, outgoing custody and the handled marker committed.
     Applied(T),
 }
@@ -174,6 +198,7 @@ impl Lane {
 fn inbox_state(state: &str) -> Result<InboxState, Error> {
     match state {
         "P" => Ok(InboxState::Pending),
+        "S" => Ok(InboxState::Scheduled),
         "H" => Ok(InboxState::Handled),
         _ => Err(Error::Custody),
     }
@@ -272,27 +297,50 @@ impl Store {
         T: Send + 'static,
         F: FnOnce(&Envelope, &mut Scope<'_>) -> Result<T, Error> + Send + 'static,
     {
-        self.run(move |connection| transaction(connection, || {
-            let Some((state, bytes)) = fetch(connection, &key, Lane::Incoming, true)? else {
-                return Ok(Handling::Missing);
-            };
-            if inbox_state(&state)? == InboxState::Handled {
-                return Ok(Handling::AlreadyHandled);
-            }
-            let envelope = decode(&key, &bytes)?;
-            let mut scope = Scope::new(connection, &key);
-            let value = handler(&envelope, &mut scope)?;
-            if scope.is_rollback_only() {
-                return Err(Error::RollbackOnly);
-            }
-            let sql = "UPDATE raddle_custody SET state='H', handled_at=SYSTIMESTAMP
-                       WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I' AND state='P'";
-            let [tenant, destination, id] = key_bytes(&key);
-            if connection.execute(sql, &[&tenant, &destination, &id])?.row_count()? != 1 {
-                return Err(Error::Custody);
-            }
-            Ok(Handling::Applied(value))
-        })).await
+        let store = self.clone();
+        self.run(move |connection| {
+            transaction(connection, || {
+                let Some((state, bytes)) = fetch(connection, &key, Lane::Incoming, true)? else {
+                    return Ok(Handling::Missing);
+                };
+                match inbox_state(&state)? {
+                    InboxState::Handled => Ok(Handling::AlreadyHandled),
+                    InboxState::Scheduled => Ok(Handling::Scheduled),
+                    InboxState::Pending => {
+                        let value = store.apply_pending(connection, &key, &bytes, handler)?;
+                        Ok(Handling::Applied(value))
+                    }
+                }
+            })
+        })
+        .await
+    }
+
+    // The caller owns the transaction and has locked this pending inbox row.
+    fn apply_pending<T>(
+        &self,
+        connection: &Connection,
+        key: &DeliveryKey,
+        bytes: &[u8],
+        handler: impl FnOnce(&Envelope, &mut Scope<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let envelope = decode(key, bytes)?;
+        let mut scope = Scope::new(connection, key, self);
+        let value = handler(&envelope, &mut scope)?;
+        if scope.is_rollback_only() {
+            return Err(Error::RollbackOnly);
+        }
+        let sql = "UPDATE raddle_custody SET state='H', handled_at=SYSTIMESTAMP
+                   WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I' AND state='P'";
+        let [tenant, destination, id] = key_bytes(key);
+        if connection
+            .execute(sql, &[&tenant, &destination, &id])?
+            .row_count()?
+            != 1
+        {
+            return Err(Error::Custody);
+        }
+        Ok(value)
     }
 
     async fn run<T: Send + 'static>(
@@ -337,6 +385,10 @@ fn key_bytes(key: &DeliveryKey) -> [&[u8]; 3] {
         key.destination.as_str().as_bytes(),
         key.message_id.as_bytes(),
     ]
+}
+
+fn valid_tenant(tenant: &str) -> bool {
+    (1..=128).contains(&tenant.len())
 }
 
 fn encode(key: &DeliveryKey, envelope: &Envelope) -> Result<Vec<u8>, Error> {
@@ -389,6 +441,10 @@ fn fetch(
     let Some((state, blob)) = optional(result)? else {
         return Ok(None);
     };
+    Ok(Some((state, read_blob(blob)?)))
+}
+
+fn read_blob(blob: Blob) -> Result<Vec<u8>, Error> {
     let maximum = EnvelopeLimits::default().max_bytes;
     let mut bytes = Vec::new();
     blob.take(maximum as u64 + 1)
@@ -397,7 +453,7 @@ fn fetch(
     if bytes.len() > maximum {
         return Err(Error::Custody);
     }
-    Ok(Some((state, bytes)))
+    Ok(bytes)
 }
 
 /// `None` is insertion; `Some` is retained state for byte-identical custody.
@@ -407,8 +463,7 @@ fn insert(
     lane: Lane,
     bytes: &[u8],
 ) -> Result<Option<String>, Error> {
-    let mut body = Blob::new(connection)?;
-    body.write_all(bytes).map_err(|_| Error::BlobIo)?;
+    let body = envelope_blob(connection, bytes)?;
     let [tenant, destination, id] = key_bytes(key);
     let result = connection.execute(
         "INSERT INTO raddle_custody (tenant_key,destination_key,message_id,lane,state,envelope)
@@ -433,4 +488,10 @@ fn insert(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn envelope_blob(connection: &Connection, bytes: &[u8]) -> Result<Blob, Error> {
+    let mut body = Blob::new(connection)?;
+    body.write_all(bytes).map_err(|_| Error::BlobIo)?;
+    Ok(body)
 }

@@ -1,0 +1,1 @@
+ALTER TABLE raddle_custody DROP CONSTRAINT raddle_custody_state
