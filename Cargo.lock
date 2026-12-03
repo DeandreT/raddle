@@ -3523,9 +3523,12 @@ version = "0.1.0"
 dependencies = [
  "azservicebus",
  "azure_core",
+ "chrono",
+ "fe2o3-amqp-types",
  "futures-util",
  "raddle",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "url",

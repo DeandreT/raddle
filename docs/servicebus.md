@@ -47,6 +47,20 @@ receiver until a successful complete, abandon or dead-letter operation. Decode
 errors retain the lock so poison messages can be deliberately dead-lettered.
 Commit database custody before calling `complete`; if commit or completion is
 uncertain, retain the stable message identity and rely on inbox deduplication.
+
+For a queue configured to receive native JSON, use
+`HeldMessage::decode_native_json::<YourMessage>()`. The receiver chooses the
+contract. A UUID-valued native AMQP message ID supplies the physical envelope
+ID; opaque IDs remain available as native metadata and do not yield stable
+envelope IDs. A string `deduplication-id` property supplies a separate logical
+key. Ordinary `decode()` keeps the UUID and headers in the Raddle envelope.
+
+Native JSON uses the broker enqueue time for `created_at`, rather than the
+sender's timestamp or the local receive clock. For SQLite custody, keep the
+same configured source, tenant, destination, and delivery policy on redelivery;
+using `envelope.created_at()` for the delivery's due time keeps it stable.
+Complete the AMQP delivery only after custody commits.
+
 `dead_letter_with_diagnostics` records the failure class and description as
 broker properties alongside the standard exception, time and source metadata.
 Read them from `HeldMessage::dead_letter_metadata` even when the envelope does
