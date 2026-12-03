@@ -238,6 +238,11 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// The configured namespace for membership and assignments.
+    pub fn namespace(&self) -> &str {
+        &self.options.namespace
+    }
+
     /// Initializes a namespace after the application's explicit migrations.
     /// Conflicting role, agent, budget or TTL policy is rejected, not overwritten.
     pub async fn connect(pool: PgPool, options: ClusterOptions) -> Result<Self, ClusterError> {
@@ -353,7 +358,21 @@ impl Cluster {
         owner: &Lease,
     ) -> Result<(), ClusterError> {
         self.lease_namespace(owner)?;
-        self.set_agent_paused(leadership, &owner.agent, true, Some(owner))
+        self.pause_agent_at(leadership, &owner.agent, owner.owner, owner.epoch)
+            .await
+    }
+
+    /// Uses current leadership to pause one observed agent assignment. The
+    /// owner and epoch select the assignment; neither conveys authority.
+    /// Retrying a hold in the same epoch is allowed. A later epoch is refused.
+    pub async fn pause_agent_at(
+        &self,
+        leadership: &Lease,
+        agent: &str,
+        owner: Uuid,
+        epoch: i64,
+    ) -> Result<(), ClusterError> {
+        self.set_agent_paused(leadership, agent, true, Some((owner, epoch)))
             .await
     }
 
@@ -366,12 +385,19 @@ impl Cluster {
     /// Reads the persisted pause state of a configured ordinary agent.
     /// This diagnostic snapshot does not confer ownership.
     pub async fn is_agent_paused(&self, agent: &str) -> Result<bool, ClusterError> {
+        Ok(self.paused_agent_epoch(agent).await?.is_some())
+    }
+
+    /// Reads the retained epoch of a paused ordinary agent, or `None` if unpaused.
+    /// A hold confirms database state only, never application task exit.
+    pub async fn paused_agent_epoch(&self, agent: &str) -> Result<Option<i64>, ClusterError> {
         self.pausable_agent(agent)?;
         self.bounded(async {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
             let paused = sqlx::query_scalar(
-                "SELECT paused FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2",
+                "SELECT CASE WHEN paused THEN epoch END
+                 FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2",
             )
             .bind(&self.options.namespace)
             .bind(agent)
@@ -388,7 +414,7 @@ impl Cluster {
         leadership: &Lease,
         agent: &str,
         paused: bool,
-        expected: Option<&Lease>,
+        expected: Option<(Uuid, i64)>,
     ) -> Result<(), ClusterError> {
         self.pausable_agent(agent)?;
         self.lease_namespace(leadership)?;
@@ -426,8 +452,8 @@ impl Cluster {
             .bind(leadership.epoch)
             .bind(agent)
             .bind(paused)
-            .bind(expected.map(Lease::owner))
-            .bind(expected.map(Lease::epoch))
+            .bind(expected.map(|(owner, _)| owner))
+            .bind(expected.map(|(_, epoch)| epoch))
             .execute(&mut *tx)
             .await?;
             if changed.rows_affected() != 1 {
