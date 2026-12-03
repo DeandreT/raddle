@@ -176,9 +176,12 @@ neither joins the live subscription nor reads, stores or commits group offsets.
 The default replay group ID is unique under the configured live subscription's
 prefix (shortened only if needed for the ID limit); use `with_group_id` for a
 literal authorized ID. The call uses the broker in `ClientSettings`.
-Wolverine V6.62.0 offers both default and named-broker overloads; this native
-slice uses the configured client for one broker. It neither follows the tail
-nor implements hot-tail broadcast.
+For multiple Kafka clusters, keep separate `ClientSettings` configurations
+and pass the selected one with its matching subscription and receiving
+endpoint. This is the explicit native equivalent of Wolverine's default and
+named-broker replay overloads; one call targets one cluster. Wolverine's
+`TailFromLatest()` is a separate live broadcast listener. Bounded replay does
+not implement that listener or extend its captured end to follow new writes.
 
 Replay stops on a read, validation or admission failure or when its deadline
 expires. An EOF can come from a lagging fetch replica or reflect a lower last
