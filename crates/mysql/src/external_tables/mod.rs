@@ -5,6 +5,7 @@ mod poll;
 mod recovery;
 mod source;
 
+pub(crate) use config::bounded;
 pub use config::{Aliases, Config, Options};
 pub use poll::PollReport;
 pub use recovery::{Correction, QuarantinedInput, ReplayOutcome};

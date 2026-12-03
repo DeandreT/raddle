@@ -1,6 +1,9 @@
 //! Native MariaDB qualification over an explicitly admitted Unix socket.
 #![allow(clippy::unwrap_used)]
 
+#[path = "external_tables/durable.rs"]
+mod durable;
+
 use chrono::{Duration, Utc};
 use raddle::wire::WireMessage;
 use raddle_mysql::{
@@ -32,6 +35,12 @@ impl WireMessage for Note {
 }
 
 async fn fixture() -> (MySqlPool, Config) {
+    let (pool, config) = empty_fixture().await;
+    Store::new(pool.clone()).migrate().await.unwrap();
+    (pool, config)
+}
+
+async fn empty_fixture() -> (MySqlPool, Config) {
     let socket = std::env::var("RADDLE_MARIADB_SOCKET").unwrap();
     let user = std::env::var("USER").unwrap();
     let connect = MySqlConnectOptions::new().socket(socket).username(&user);
@@ -61,7 +70,6 @@ async fn fixture() -> (MySqlPool, Config) {
     let pool = MySqlPool::connect_with(connect.database(&store))
         .await
         .unwrap();
-    Store::new(pool.clone()).migrate().await.unwrap();
     let mut c = Config::new("tenant", "producer", &external, "incoming", "orders");
     c.default_alias = Some("order".into());
     (pool, c)

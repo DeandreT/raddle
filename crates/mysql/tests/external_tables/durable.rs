@@ -1,0 +1,472 @@
+use std::{borrow::Cow, future, sync::Arc, time::Duration};
+
+use chrono::Utc;
+use raddle::wire::Codecs;
+use raddle_mysql::{
+    Store,
+    durable::{Error, HandlerFailure, Outcome, Scope, Worker},
+    external_tables::Config,
+};
+use sqlx::{MySqlPool, migrate::Migrator, mysql::MySqlDatabaseError};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use super::{Order, controlled, empty_fixture, fixture, insert, listener};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+async fn create_effects(pool: &MySqlPool) {
+    sqlx::query(
+        "CREATE TABLE inbox_effects (
+             tenant VARBINARY(128) NOT NULL, message_id BINARY(16) NOT NULL, quantity INT UNSIGNED,
+             PRIMARY KEY (tenant, message_id)
+         ) ENGINE=InnoDB",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn effect(mut scope: Scope<'_>, order: Order) -> Result<(), HandlerFailure> {
+    let tenant = scope.tenant().as_bytes().to_vec();
+    let id = scope.envelope().id();
+    sqlx::query("INSERT INTO inbox_effects (tenant, message_id, quantity) VALUES (?,?,?)")
+        .bind(tenant)
+        .bind(id.as_bytes().as_slice())
+        .bind(order.quantity)
+        .execute(scope.connection())
+        .await?;
+    Ok(())
+}
+
+async fn quantity(pool: &MySqlPool, tenant: &str, id: Uuid) -> Option<u32> {
+    sqlx::query_scalar("SELECT quantity FROM inbox_effects WHERE tenant=? AND message_id=?")
+        .bind(tenant.as_bytes())
+        .bind(id.as_bytes().as_slice())
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+fn worker(pool: &MySqlPool, config: &Config, reject: bool) -> Worker {
+    let mut worker = Worker::try_new(
+        Store::new(pool.clone()),
+        &config.tenant,
+        &config.source,
+        WAIT,
+    )
+    .unwrap();
+    worker
+        .handle::<Order, _>(Codecs::default(), move |order, scope| {
+            Box::pin(async move {
+                let reject = reject && order.quantity == 7;
+                effect(scope, order).await?;
+                if reject {
+                    return Err(HandlerFailure::Reject);
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    worker
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn terminal_failure_and_audited_replay_keep_tenants_and_episodes_independent() {
+    let (pool, a) = fixture().await;
+    let mut b = a.clone();
+    b.tenant = "second-tenant".into();
+    b.table = "other_incoming".into();
+    let store = Store::new(pool.clone());
+    let a_source = listener(&pool, a.clone(), controlled());
+    let b_source = listener(&pool, b.clone(), controlled());
+    a_source.provision_source().await.unwrap();
+    b_source.provision_source().await.unwrap();
+    create_effects(&pool).await;
+    let id = Uuid::from_u128(1);
+    let neighbor = Uuid::from_u128(2);
+    let body = br#"{"quantity":7,"tenant":"forged"}"#;
+    insert(&pool, &a, id, body, None).await;
+    insert(&pool, &a, neighbor, br#"{"quantity":9}"#, None).await;
+    insert(&pool, &b, id, body, None).await;
+    assert_eq!(a_source.poll_once(Utc::now()).await.unwrap().accepted, 2);
+    assert_eq!(b_source.poll_once(Utc::now()).await.unwrap().accepted, 1);
+    let canonical = a_source
+        .admitted(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .to_vec()
+        .unwrap();
+
+    let a_rejects = worker(&pool, &a, true);
+    assert_eq!(
+        a_rejects.run_once().await.unwrap(),
+        Outcome::DeadLettered(id)
+    );
+    assert_eq!(quantity(&pool, &a.tenant, id).await, None);
+    assert_eq!(
+        a_rejects.run_once().await.unwrap(),
+        Outcome::Completed(neighbor)
+    );
+    assert_eq!(quantity(&pool, &a.tenant, neighbor).await, Some(9));
+    assert_eq!(a_rejects.run_once().await.unwrap(), Outcome::Idle);
+    assert_eq!(
+        worker(&pool, &b, true).run_once().await.unwrap(),
+        Outcome::DeadLettered(id)
+    );
+    let failed = store
+        .dead_letter(&a.tenant, &a.source, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let other = store
+        .dead_letter(&b.tenant, &b.source, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.code(), "handler-rejected");
+    assert_eq!((failed.id(), failed.episode(), other.episode()), (id, 1, 1));
+    assert!(
+        !store
+            .replay_dead_letter(&b.tenant, &failed, "operator", "wrong tenant")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        worker(&pool, &b, false).run_once().await.unwrap(),
+        Outcome::Idle
+    );
+    assert!(
+        store
+            .replay_dead_letter(&b.tenant, &other, "operator-b", "resume b")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        worker(&pool, &b, false).run_once().await.unwrap(),
+        Outcome::Completed(id)
+    );
+    assert_eq!(quantity(&pool, &b.tenant, id).await, Some(7));
+    assert_eq!(quantity(&pool, &a.tenant, id).await, None);
+
+    sqlx::query(
+        "CREATE TRIGGER refuse_handler_audit BEFORE INSERT ON raddle_mysql_inbox_replay_audit
+         FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture refusal'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store
+            .replay_dead_letter(&a.tenant, &failed, "operator-a", "resume a")
+            .await,
+        Err(Error::Database(_))
+    ));
+    assert_eq!(
+        worker(&pool, &a, false).run_once().await.unwrap(),
+        Outcome::Idle
+    );
+    assert_eq!(
+        store
+            .dead_letter(&a.tenant, &a.source, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .episode(),
+        1
+    );
+    sqlx::query("DROP TRIGGER refuse_handler_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .replay_dead_letter(&a.tenant, &failed, "operator-a", "resume a")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .replay_dead_letter(&a.tenant, &failed, "operator-a", "duplicate")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        a_rejects.run_once().await.unwrap(),
+        Outcome::DeadLettered(id)
+    );
+    let next = store
+        .dead_letter(&a.tenant, &a.source, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.episode(), 2);
+    assert!(
+        !store
+            .replay_dead_letter(&a.tenant, &failed, "operator-a", "stale")
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .replay_dead_letter(&a.tenant, &next, "operator-a", "fixed handler")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        worker(&pool, &a, false).run_once().await.unwrap(),
+        Outcome::Completed(id)
+    );
+    assert_eq!(quantity(&pool, &a.tenant, id).await, Some(7));
+    assert!(
+        store
+            .dead_letter(&a.tenant, &a.source, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        a_source
+            .admitted(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+        canonical
+    );
+    assert!(a_source.search_quarantine(0, 10).await.unwrap().is_empty());
+    insert(&pool, &a, id, body, None).await;
+    assert_eq!(a_source.poll_once(Utc::now()).await.unwrap().duplicates, 1);
+    assert_eq!(
+        worker(&pool, &a, false).run_once().await.unwrap(),
+        Outcome::Idle
+    );
+    let audits: Vec<(Vec<u8>, u64, Vec<u8>)> = sqlx::query_as(
+        "SELECT actor, failure_episode, reason FROM raddle_mysql_inbox_replay_audit
+         ORDER BY actor, failure_episode",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audits,
+        [
+            (b"operator-a".to_vec(), 1, b"resume a".to_vec()),
+            (b"operator-a".to_vec(), 2, b"fixed handler".to_vec()),
+            (b"operator-b".to_vec(), 1, b"resume b".to_vec()),
+        ],
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn cancelled_handler_releases_its_claim_for_a_restarted_worker() {
+    let (pool, config) = fixture().await;
+    create_effects(&pool).await;
+    let source = listener(&pool, config.clone(), controlled());
+    source.provision_source().await.unwrap();
+    let first = Uuid::from_u128(1);
+    let sibling = Uuid::from_u128(2);
+    insert(&pool, &config, first, br#"{"quantity":11}"#, None).await;
+    insert(&pool, &config, sibling, br#"{"quantity":12}"#, None).await;
+    assert_eq!(source.poll_once(Utc::now()).await.unwrap().accepted, 2);
+
+    let started = Arc::new(Notify::new());
+    let signal = Arc::clone(&started);
+    let mut holding = Worker::try_new(
+        Store::new(pool.clone()),
+        &config.tenant,
+        &config.source,
+        WAIT,
+    )
+    .unwrap();
+    holding
+        .handle::<Order, _>(Codecs::default(), move |order, scope| {
+            let signal = Arc::clone(&signal);
+            Box::pin(async move {
+                assert_eq!(scope.envelope().id(), first);
+                effect(scope, order).await?;
+                signal.notify_one();
+                future::pending().await
+            })
+        })
+        .unwrap();
+    let mut pending = Box::pin(holding.run_once());
+    tokio::select! {
+        () = started.notified() => {},
+        outcome = &mut pending => panic!("handler finished before cancellation: {outcome:?}"),
+    }
+    assert_eq!(quantity(&pool, &config.tenant, first).await, None);
+    assert_eq!(
+        worker(&pool, &config, false).run_once().await.unwrap(),
+        Outcome::Completed(sibling)
+    );
+    drop(pending);
+    let connection = pool.connect_options().as_ref().clone();
+    pool.close().await;
+    let restarted = MySqlPool::connect_with(connection).await.unwrap();
+    let reopened = worker(&restarted, &config, false);
+    assert_eq!(
+        reopened.run_once().await.unwrap(),
+        Outcome::Completed(first)
+    );
+    assert_eq!(quantity(&restarted, &config.tenant, first).await, Some(11));
+    assert_eq!(
+        quantity(&restarted, &config.tenant, sibling).await,
+        Some(12)
+    );
+    assert_eq!(reopened.run_once().await.unwrap(), Outcome::Idle);
+    restarted.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn upgraded_inbox_confirms_completion_only_with_committed_business_writes() {
+    static MIGRATIONS: Migrator = sqlx::migrate!();
+    let (pool, config) = empty_fixture().await;
+    Migrator {
+        migrations: Cow::Borrowed(&MIGRATIONS.migrations[..1]),
+        ..Migrator::DEFAULT
+    }
+    .run(&pool)
+    .await
+    .unwrap();
+    let source = listener(&pool, config.clone(), controlled());
+    source.provision_source().await.unwrap();
+    let id = Uuid::new_v4();
+    insert(&pool, &config, id, br#"{"quantity":17}"#, None).await;
+    assert_eq!(source.poll_once(Utc::now()).await.unwrap().accepted, 1);
+    Store::new(pool.clone()).migrate().await.unwrap();
+    create_effects(&pool).await;
+    sqlx::query(
+        "CREATE TRIGGER refuse_completion BEFORE UPDATE ON raddle_mysql_external_inbox
+         FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture refusal'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let worker = worker(&pool, &config, false);
+    assert!(matches!(worker.run_once().await, Err(Error::Database(_))));
+    assert_eq!(quantity(&pool, &config.tenant, id).await, None);
+    sqlx::query("DROP TRIGGER refuse_completion")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), Outcome::Completed(id));
+    assert_eq!(quantity(&pool, &config.tenant, id).await, Some(17));
+    assert_eq!(worker.run_once().await.unwrap(), Outcome::Idle);
+    pool.close().await;
+}
+
+fn database_number(error: &sqlx::Error) -> Option<u16> {
+    error
+        .as_database_error()?
+        .try_downcast_ref::<MySqlDatabaseError>()
+        .map(MySqlDatabaseError::number)
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn a_deadlock_victim_cannot_commit_follow_up_handler_writes() {
+    let (pool, config) = fixture().await;
+    create_effects(&pool).await;
+    let source = listener(&pool, config.clone(), controlled());
+    source.provision_source().await.unwrap();
+    let id = Uuid::new_v4();
+    insert(&pool, &config, id, br#"{"quantity":21}"#, None).await;
+    assert_eq!(source.poll_once(Utc::now()).await.unwrap().accepted, 1);
+
+    sqlx::query(
+        "CREATE TABLE deadlock_fixture (id INT PRIMARY KEY, value INT NOT NULL) ENGINE=InnoDB",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut rows = sqlx::QueryBuilder::<sqlx::MySql>::new("INSERT INTO deadlock_fixture ");
+    rows.push_values(1..=65, |mut row, id| {
+        row.push_bind(id).push_bind(0);
+    });
+    rows.build().execute(&pool).await.unwrap();
+    let mut heavier = pool.begin().await.unwrap();
+    // The heavier participant changes many more rows, so InnoDB chooses the
+    // callback's transaction as the victim when the lock cycle is formed.
+    sqlx::query("UPDATE deadlock_fixture SET value=1 WHERE id BETWEEN 2 AND 65")
+        .execute(&mut *heavier)
+        .await
+        .unwrap();
+    let locked = Arc::new(Notify::new());
+    let signal = Arc::clone(&locked);
+    let mut victim = Worker::try_new(
+        Store::new(pool.clone()),
+        &config.tenant,
+        &config.source,
+        WAIT,
+    )
+    .unwrap();
+    victim
+        .handle::<Order, _>(Codecs::default(), move |order, mut scope| {
+            let signal = Arc::clone(&signal);
+            Box::pin(async move {
+                // Establish the safe session setting before creating the
+                // deadlock or attempting any follow-up business work.
+                let autocommit: i32 = sqlx::query_scalar("SELECT @@session.autocommit")
+                    .fetch_one(scope.connection())
+                    .await?;
+                assert_eq!(autocommit, 0);
+                sqlx::query("UPDATE deadlock_fixture SET value=2 WHERE id=1")
+                    .execute(scope.connection())
+                    .await?;
+                signal.notify_one();
+                let deadlock = sqlx::query("UPDATE deadlock_fixture SET value=2 WHERE id=2")
+                    .execute(scope.connection())
+                    .await
+                    .unwrap_err();
+                assert_eq!(database_number(&deadlock), Some(1213));
+                let in_transaction: i32 = sqlx::query_scalar("SELECT @@session.in_transaction")
+                    .fetch_one(scope.connection())
+                    .await?;
+                assert_eq!(in_transaction, 0, "InnoDB rolled back the entire claim");
+
+                effect(scope, order).await?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let mut failed = Box::pin(victim.run_once());
+    tokio::select! {
+        () = locked.notified() => {},
+        result = &mut failed => panic!("worker finished before forming the lock cycle: {result:?}"),
+    }
+    let (result, ()) = tokio::join!(failed, async {
+        sqlx::query("UPDATE deadlock_fixture SET value=3 WHERE id=1")
+            .execute(&mut *heavier)
+            .await
+            .unwrap();
+        heavier.commit().await.unwrap();
+    });
+    let Err(Error::Database(error)) = result else {
+        panic!("lost savepoint must fail settlement: {result:?}");
+    };
+    assert_eq!(database_number(&error), Some(1305));
+
+    // Close the old pool so the worker session is gone before observing any
+    // effect or reclaiming the original job from a fresh connection.
+    let connection = pool.connect_options().as_ref().clone();
+    pool.close().await;
+    let fresh = MySqlPool::connect_with(connection).await.unwrap();
+    assert_eq!(quantity(&fresh, &config.tenant, id).await, None);
+    let autocommit: i32 = sqlx::query_scalar("SELECT @@session.autocommit")
+        .fetch_one(&fresh)
+        .await
+        .unwrap();
+    assert_eq!(autocommit, 1, "the server default did not change");
+    let healthy = worker(&fresh, &config, false);
+    assert_eq!(healthy.run_once().await.unwrap(), Outcome::Completed(id));
+    assert_eq!(quantity(&fresh, &config.tenant, id).await, Some(21));
+    assert_eq!(healthy.run_once().await.unwrap(), Outcome::Idle);
+    fresh.close().await;
+}

@@ -8,9 +8,9 @@ use super::{Error, validate_destination, validate_tenant};
 /// One trusted, durable native queue in the same database as its outbox.
 /// This handle starts no worker and does not provision storage on use.
 pub struct NativeQueue {
-    store: Store,
-    tenant: String,
-    destination: String,
+    pub(crate) store: Store,
+    pub(crate) tenant: String,
+    pub(crate) destination: String,
 }
 
 impl Store {
@@ -93,7 +93,8 @@ impl NativeQueue {
         Ok(Some(id))
     }
 
-    /// Reads committed receiver custody in this queue without consuming it.
+    /// Reads the original envelope in queue or inbox custody, including after settlement.
+    /// Use [`Self::delivery_state`] to distinguish these phases.
     pub async fn received(&self, id: Uuid) -> Result<Option<Envelope>, Error> {
         let bytes: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT envelope FROM raddle_mysql_native_queue_items
