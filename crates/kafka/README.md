@@ -137,8 +137,18 @@ live `ConsumerSettings`, a `ReplayRequest`, and the normal listener's
 `MessageBus::receiving_endpoint` binding to `raddle_kafka::replay`. The binding
 supplies trusted origin and destination. Envelope metadata cannot select
 either one. The replay decodes the original Raddle envelope without changing its
-ID, payload, or headers. Inline handlers finish before the next admission;
-buffered and durable endpoints report their normal admission/custody outcomes.
+ID, payload, or headers. `MessageContext::kafka_coordinates()` gives the topic,
+partition and offset from the native record. Neither these coordinates nor
+envelope headers select a tenant or endpoint. The PostgreSQL durable endpoint
+stores coordinates separately from the envelope and restores them when its
+registered handler runs. Equivalent duplicate admissions retain the first
+job and its coordinates.
+
+Inline handlers finish before the next admission; buffered endpoints report
+queue admission. A PostgreSQL durable admission counts only after the inbox
+transaction commits, including equivalent duplicates, and does not wait for
+handler execution. A rejected admission stops replay with its record offset;
+earlier commits remain in custody.
 
 An explicit request selects one partition and can set an inclusive start and
 exclusive end. The default start is earliest retained and the default end is the

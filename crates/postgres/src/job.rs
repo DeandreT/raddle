@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use raddle::KafkaRecordCoordinates;
 use raddle::wire::Envelope;
+use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::Error;
@@ -125,6 +127,7 @@ pub struct Claim {
     pub(crate) destination: String,
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
+    kafka_coordinates: Option<KafkaRecordCoordinates>,
 }
 
 impl std::fmt::Debug for Claim {
@@ -138,6 +141,29 @@ impl std::fmt::Debug for Claim {
 }
 
 impl Claim {
+    pub(crate) fn from_row(row: PgRow) -> Result<Self, Error> {
+        let kafka_coordinates = match row.try_get::<Option<String>, _>("kafka_topic")? {
+            Some(topic) => Some(KafkaRecordCoordinates::try_new(
+                topic,
+                row.try_get::<i32, _>("kafka_partition")?,
+                row.try_get::<i64, _>("kafka_offset")?,
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            id: row.try_get("id")?,
+            owner: row.try_get("owner")?,
+            generation: row.try_get("generation")?,
+            envelope: row.try_get("envelope")?,
+            tenant: row.try_get("tenant")?,
+            source: row.try_get("source")?,
+            destination: row.try_get("destination")?,
+            attempts: row.try_get("attempts")?,
+            max_attempts: row.try_get("max_attempts")?,
+            kafka_coordinates,
+        })
+    }
+
     /// Delivery identity, distinct from message identity during fan-out.
     pub fn id(&self) -> Uuid {
         self.id
@@ -153,6 +179,10 @@ impl Claim {
     /// Resolved destination alias.
     pub fn destination(&self) -> &str {
         &self.destination
+    }
+    /// Kafka record coordinates stored at initial custody, if available.
+    pub fn kafka_coordinates(&self) -> Option<&KafkaRecordCoordinates> {
+        self.kafka_coordinates.as_ref()
     }
     /// Validates stored framing before dispatch.
     pub fn envelope(&self) -> Result<Envelope, Error> {
