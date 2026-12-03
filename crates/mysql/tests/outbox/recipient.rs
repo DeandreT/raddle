@@ -279,3 +279,233 @@ async fn interrupted_native_handler_retries_same_inbox_identity_without_blocking
     assert_eq!(restarted.run_once().await.unwrap(), Outcome::Idle);
     fresh.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn an_existing_terminal_recipient_row_is_replayable_after_upgrade() {
+    let pool = database().await;
+    let mut legacy = sqlx::migrate!();
+    legacy
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version < 202612030006);
+    legacy.run(&pool).await.unwrap();
+    let store = Store::new(pool.clone());
+    let queue = store.native_queue("tenant-a", "orders").unwrap();
+    queue.provision().await.unwrap();
+    let envelope = misleading(Uuid::new_v4(), 19);
+    let id = send(&store, "tenant-a", "orders", envelope.clone()).await;
+    assert_eq!(queue.admit_once().await.unwrap(), Some(id));
+    // This is the terminal state written by the preceding recipient revision.
+    let changed = sqlx::query(
+        "UPDATE raddle_mysql_native_queue_items
+         SET work_state='dead', failed_at=UTC_TIMESTAMP(6), failure_code='handler-rejected'
+         WHERE tenant='tenant-a' AND destination='orders' AND envelope_id=? AND work_state='ready'",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+
+    store.migrate().await.unwrap();
+    let selected = queue.dead_letter(id).await.unwrap().unwrap();
+    assert_eq!((selected.id(), selected.episode()), (id, 1));
+    assert!(
+        store
+            .replay_dead_letter(
+                "tenant-a",
+                &selected,
+                "operator",
+                "replay legacy terminal job"
+            )
+            .await
+            .unwrap()
+    );
+    create_effects(&pool).await;
+    let handler = worker(&queue, "tenant-a", "orders", envelope, false);
+    assert_eq!(handler.run_once().await.unwrap(), Outcome::Completed(id));
+    assert_eq!(quantity(&pool, "tenant-a", "orders", id).await, Some(19));
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn replay_returns_selected_native_dead_letter_to_its_configured_handler() {
+    let pool = database().await;
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    create_effects(&pool).await;
+    let id = Uuid::new_v4();
+    let original = misleading(id, 31);
+    let neighbor = misleading(id, 47);
+    for (tenant, envelope) in [("tenant-a", &original), ("tenant-b", &neighbor)] {
+        let queue = store.native_queue(tenant, "orders").unwrap();
+        queue.provision().await.unwrap();
+        assert_eq!(send(&store, tenant, "orders", envelope.clone()).await, id);
+        assert_eq!(queue.admit_once().await.unwrap(), Some(id));
+        let handler = worker(&queue, tenant, "orders", envelope.clone(), true);
+        assert_eq!(handler.run_once().await.unwrap(), Outcome::DeadLettered(id));
+        assert_eq!(quantity(&pool, tenant, "orders", id).await, None);
+    }
+
+    let options = pool.connect_options().as_ref().clone();
+    pool.close().await;
+    let pool = MySqlPool::connect_with(options).await.unwrap();
+    let store = Store::new(pool.clone());
+    let queue = store.native_queue("tenant-a", "orders").unwrap();
+    let other = store.native_queue("tenant-b", "orders").unwrap();
+    let failure = queue.dead_letter(id).await.unwrap().unwrap();
+    let unselected = other.dead_letter(id).await.unwrap().unwrap();
+    assert_eq!(
+        (failure.id(), failure.episode(), failure.code()),
+        (id, 1, "handler-rejected")
+    );
+    assert_eq!(unselected.episode(), 1);
+    let healthy = worker(&queue, "tenant-a", "orders", original.clone(), false);
+    assert_eq!(healthy.run_once().await.unwrap(), Outcome::Idle);
+    assert!(
+        !store
+            .replay_dead_letter("tenant-b", &failure, "operator", "wrong tenant")
+            .await
+            .unwrap()
+    );
+
+    // Keep the selected key, episode and code, but make its timestamp stale.
+    let changed = sqlx::query(
+        "UPDATE raddle_mysql_native_queue_items
+         SET failed_at=TIMESTAMPADD(MICROSECOND, 1, failed_at)
+         WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'",
+    )
+    .bind(b"tenant-a".as_slice())
+    .bind(b"orders".as_slice())
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    let current = queue.dead_letter(id).await.unwrap().unwrap();
+    assert_eq!(
+        current.failed_at(),
+        failure.failed_at() + chrono::TimeDelta::microseconds(1)
+    );
+    assert_eq!(current.episode(), failure.episode());
+    assert_eq!(current.code(), failure.code());
+    assert!(
+        !store
+            .replay_dead_letter("tenant-a", &failure, "operator", "stale selection")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        queue.delivery_state(id).await.unwrap(),
+        Some(State::DeadLettered)
+    );
+    let retained = queue.dead_letter(id).await.unwrap().unwrap();
+    assert_eq!(retained.failed_at(), current.failed_at());
+    assert_eq!(retained.episode(), current.episode());
+    assert_eq!(retained.code(), current.code());
+    assert_eq!(
+        queue.received(id).await.unwrap().unwrap().to_vec().unwrap(),
+        original.to_vec().unwrap()
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM raddle_mysql_native_replay_audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // A refusal to persist audit must not make this delivery available again.
+    sqlx::query(
+        "CREATE TRIGGER refuse_native_replay_audit BEFORE INSERT ON raddle_mysql_native_replay_audit
+         FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture refuses replay audit'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replay = || store.replay_dead_letter("tenant-a", &current, "operator", "handler corrected");
+    let Err(Error::Database(sqlx::Error::Database(refusal))) = replay().await else {
+        panic!("replay must fail when the audit insert is refused");
+    };
+    assert_eq!(refusal.code().as_deref(), Some("45000"));
+    assert_eq!(
+        queue.delivery_state(id).await.unwrap(),
+        Some(State::DeadLettered)
+    );
+    assert_eq!(
+        queue.dead_letter(id).await.unwrap().unwrap().failed_at(),
+        current.failed_at()
+    );
+    assert_eq!(healthy.run_once().await.unwrap(), Outcome::Idle);
+    sqlx::query("DROP TRIGGER refuse_native_replay_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert!(replay().await.unwrap());
+    assert_eq!(queue.delivery_state(id).await.unwrap(), Some(State::Ready));
+    assert!(queue.dead_letter(id).await.unwrap().is_none());
+    assert!(!replay().await.unwrap());
+    assert_eq!(queue.admit_once().await.unwrap(), None);
+    eprintln!(
+        "authorized replay removed the selected active dead letter and committed its original identity directly to the native inbox"
+    );
+
+    assert_eq!(healthy.run_once().await.unwrap(), Outcome::Completed(id));
+    assert_eq!(healthy.run_once().await.unwrap(), Outcome::Idle);
+    assert_eq!(
+        queue.delivery_state(id).await.unwrap(),
+        Some(State::Completed)
+    );
+    assert_eq!(quantity(&pool, "tenant-a", "orders", id).await, Some(31));
+    assert_eq!(quantity(&pool, "tenant-b", "orders", id).await, None);
+    assert_eq!(
+        other.delivery_state(id).await.unwrap(),
+        Some(State::DeadLettered)
+    );
+    assert_eq!(
+        other.dead_letter(id).await.unwrap().unwrap().failed_at(),
+        unselected.failed_at()
+    );
+    assert_eq!(
+        other.received(id).await.unwrap().unwrap().to_vec().unwrap(),
+        neighbor.to_vec().unwrap()
+    );
+    type ReplayAudit = (
+        Vec<u8>,
+        Vec<u8>,
+        Uuid,
+        u64,
+        chrono::NaiveDateTime,
+        Vec<u8>,
+        Vec<u8>,
+    );
+    let audit: ReplayAudit = sqlx::query_as(
+        "SELECT tenant,destination,envelope_id,failure_episode,failed_at,actor,reason
+             FROM raddle_mysql_native_replay_audit",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit,
+        (
+            b"tenant-a".to_vec(),
+            b"orders".to_vec(),
+            id,
+            1,
+            current.failed_at().naive_utc(),
+            b"operator".to_vec(),
+            b"handler corrected".to_vec(),
+        ),
+    );
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM raddle_mysql_native_replay_audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    eprintln!(
+        "native handler committed the original UUID and bytes for tenant-a/orders; the same-ID tenant-b dead letter was unchanged"
+    );
+    pool.close().await;
+}
