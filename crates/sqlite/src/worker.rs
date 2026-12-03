@@ -43,7 +43,7 @@ impl Registration {
         if let Some(logical) = &self.logical {
             let Some(id) = envelope
                 .headers()
-                .get("deduplication-id")
+                .get(logical_deduplication::ID_HEADER)
                 .filter(|id| !id.trim().is_empty())
             else {
                 return Ok(Err(FailureDisposition::Reject));

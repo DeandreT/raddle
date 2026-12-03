@@ -6,6 +6,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::Error;
 
+pub(crate) const ID_HEADER: &str = "deduplication-id";
+
 /// Logical key scope and retention for a worker registration.
 pub struct LogicalDeduplication {
     pub(crate) window: Duration,
