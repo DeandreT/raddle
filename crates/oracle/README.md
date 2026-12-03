@@ -78,8 +78,7 @@ already settled the row takes precedence. Inspect `incoming_state` and
 `dead_letter` by the original key after an uncertain outcome.
 
 The move leaves no handled marker. A later admission can create a new inbox
-row at that key; `dead_letter` reads the latest terminal failure. There is no
-replay operation or fault notification.
+row at that key; `dead_letter` reads the latest terminal failure.
 
 Wolverine V6.62.0's
 [`MoveToErrorQueue`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/ErrorHandling/MoveToErrorQueue.cs)
@@ -91,6 +90,35 @@ uses Oracle's
 which deletes incoming custody and inserts the failure record in its own
 transaction. Raddle guards the move by the full original binding and leaves
 failure metadata outside the native envelope bytes.
+
+### Replaying one dead letter
+
+After `initialize_dead_letters`, use `initialize_dead_letter_replay` to create
+the replay history table. Select the latest terminal record at the exact
+tenant/destination/UUID with `dead_letter_record`, and separately authorize
+`replay_dead_letter` for that record. The store locks and reads that stored
+record, inserts its original bytes into the pending inbox, updates replay
+history for that binding, and removes only the selected dead letter in one
+transaction. A missing record or an identical inbox row returns `false`;
+different bytes under an occupied inbox key return an identity conflict. None
+of these cases consumes a dead letter. After a successful replay, run the
+normal inbox worker in a separate transaction. Inspect the inbox and dead
+letters by key after an uncertain commit.
+
+At V6.62.0, Wolverine's public
+[`IDeadLetters.ReplayAsync`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Persistence/Durability/IDeadLetters.cs#L74)
+marks matching unarchived rows via the
+[Oracle store](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleMessageStore.DeadLetters.cs#L283).
+The shared
+[`MoveReplayableErrorMessagesToIncomingOperation`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/Durability/MoveReplayableErrorMessagesToIncomingOperation.cs)
+runs later in a durability batch transaction. It copies the stored body, UUID,
+message type, and receiving address into a new incoming row, writes replay
+count and first-failure/last-replay times to history, and deletes the moved
+dead letters. History is part of that transaction; archiving and operator
+actor/reason audit are not prerequisites. Raddle performs the exact move on
+the caller's request instead of marking rows for a background pass. It scopes
+history by the full binding rather than grouping by UUID and does not add
+archive, filtered/bulk replay, or operator-audit operations.
 
 ## Explicitly scheduled inbox delivery
 

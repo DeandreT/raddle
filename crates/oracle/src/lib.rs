@@ -21,7 +21,7 @@ pub mod native_queue;
 pub mod outbox;
 mod scheduled;
 mod scope;
-pub use dead_letters::DeadLetter;
+pub use dead_letters::{DeadLetter, DeadLetterRecord};
 pub use scope::{Bind, QueryRow, Scope};
 
 /// An Oracle store operation failure. Driver failures omit SQL and credentials.

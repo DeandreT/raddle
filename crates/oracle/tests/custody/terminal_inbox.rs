@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{Message, effect, effects, key, session_args};
 
-fn database_utc(observer: &Connection) -> NaiveDateTime {
+pub(super) fn database_utc(observer: &Connection) -> NaiveDateTime {
     observer
         .query_row_as(
             "SELECT CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS TIMESTAMP(9)) FROM dual",
@@ -21,7 +21,7 @@ fn database_utc(observer: &Connection) -> NaiveDateTime {
         .unwrap()
 }
 
-fn scoped_observer(
+pub(super) fn scoped_observer(
     user: &str,
     password: &str,
     descriptor: &str,
