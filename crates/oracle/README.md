@@ -45,17 +45,25 @@ and match the incoming tenant. Header values cannot route a delivery.
    to ready queue custody. `NativeQueue::receive_once` cannot take a staged row.
 2. `NativeQueue::receive_once` removes a ready row and durably admits the exact
    UUID and wire bytes to the receiver's inbox in one transaction. An identical
-   existing inbox row satisfies delivery; a byte conflict rolls back the
-   removal and leaves the inbox unchanged.
-3. The caller uses the returned key with `Store::handle` in a separate
-   transaction. If a move's commit outcome is unknown, inspect native queue
-   and inbox custody by the original identity.
+   existing inbox row satisfies delivery. A byte conflict retains both records,
+   parks the queue row, and returns `ReceiveOutcome::Conflicted` with the exact
+   key. Subsequent polls skip the parked row so later work in that binding can
+   proceed. `NativeQueue::state` reports `Conflicted` and
+   `NativeQueue::conflicted` reads the retained envelope for application
+   reconciliation. There is no automatic redrive or overwrite.
+3. The caller uses the key from `ReceiveOutcome::Admitted` with `Store::handle`
+   in a separate transaction. If a move's commit outcome is unknown, inspect
+   native queue and inbox custody by the original identity.
 
 The two moves use Oracle `FOR UPDATE SKIP LOCKED` and process one row per call,
 oldest unlocked first within the configured binding. Neither calls a remote
 transport. The staged and ready phases share a native table; existing remote
 outbox rows are never auto-adopted. The inbox is still Raddle's ordinary
 durable inbox.
+
+Oracle rolls back a uniqueness violation at the statement level. If a native
+stager sees a duplicate but the ready row moves before the follow-up read, the
+stager checks the exact inbox key and accepts only byte-identical custody.
 
 This models the **ordinary durable Oracle queue** in Wolverine V6.62.0.
 [`ToOracleQueue`/`ListenToOracleQueue`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleConfigurationExtensions.cs)
@@ -64,6 +72,8 @@ register the Oracle transport, which requires an Oracle message store.
 commits outgoing-to-queue together, and
 [`OracleQueueListener.TryPopDurablyAsync`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/Transport/OracleQueueListener.cs)
 has a second commit for queue-to-incoming. There is no single transaction
-from original outbox to receiver inbox. This implementation covers immediate
+from original outbox to receiver inbox. The pinned listener deduplicates by
+message ID and receiving address; the native queue also compares bytes and
+parks conflicts so both records survive. This implementation covers immediate
 staged delivery within one schema; scheduled queues, direct sends without
 staging, buffered endpoints, and cross-database routing are separate paths.

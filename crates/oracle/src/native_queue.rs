@@ -18,6 +18,9 @@ pub enum QueueState {
     Staged,
     /// The sender has given up custody to the durable queue.
     Ready,
+    /// The queue retained this row because the inbox holds different bytes
+    /// under the same identity. Polls skip it.
+    Conflicted,
 }
 
 impl QueueState {
@@ -25,8 +28,21 @@ impl QueueState {
         match self {
             Self::Staged => "S",
             Self::Ready => "Q",
+            Self::Conflicted => "C",
         }
     }
+}
+
+/// The result of one ready-to-inbox poll.
+#[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ReceiveOutcome {
+    /// No unlocked ready message in this binding.
+    Idle,
+    /// Inbox custody was confirmed and the ready row removed in one commit.
+    Admitted(DeliveryKey),
+    /// Both records were retained and the queue row was parked in a commit.
+    Conflicted(DeliveryKey),
 }
 
 /// A configured native queue for one trusted tenant and destination.
@@ -101,19 +117,38 @@ impl NativeQueue {
     /// Moves one unlocked ready delivery from the queue into durable inbox
     /// custody. The handler is invoked separately with [`Store::handle`].
     ///
-    /// An exact pending or handled inbox duplicate satisfies delivery. A content
-    /// conflict rolls back queue removal and leaves the existing inbox intact.
-    pub async fn receive_once(&self) -> Result<Option<DeliveryKey>, Error> {
+    /// An exact pending or handled inbox duplicate satisfies delivery. On a
+    /// content conflict the queue row is parked without changing either
+    /// envelope. The returned key identifies it, and later polls skip it.
+    pub async fn receive_once(&self) -> Result<ReceiveOutcome, Error> {
         let queue = self.clone();
         self.store
             .run(move |connection| {
                 transaction(connection, || {
                     let Some(key) = queue.lock_next(connection, QueueState::Ready)? else {
-                        return Ok(None);
+                        return Ok(ReceiveOutcome::Idle);
                     };
-                    let bytes = fetch(connection, &key)?.ok_or(Error::Custody)?;
+                    let bytes = fetch(connection, &key, Some(QueueState::Ready))?
+                        .ok_or(Error::Custody)?;
                     decode(&key, &bytes)?;
                     let [tenant, destination, id] = key_bytes(&key);
+                    // A duplicate INSERT rolls back its own statement on Oracle.
+                    // Keep the ready row locked and park it before releasing custody.
+                    match insert(connection, &key, Lane::Incoming, &bytes) {
+                        Ok(_) => {}
+                        Err(Error::IdentityConflict) => {
+                            let changed = connection.execute(
+                                "UPDATE raddle_native_queue SET queue_phase='C'
+                                 WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND queue_phase='Q'",
+                                &[&tenant, &destination, &id],
+                            )?;
+                            if changed.row_count()? != 1 {
+                                return Err(Error::Custody);
+                            }
+                            return Ok(ReceiveOutcome::Conflicted(key));
+                        }
+                        Err(error) => return Err(error),
+                    }
                     let removed = connection.execute(
                         "DELETE FROM raddle_native_queue
                          WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND queue_phase='Q'",
@@ -122,8 +157,7 @@ impl NativeQueue {
                     if removed.row_count()? != 1 {
                         return Err(Error::Custody);
                     }
-                    insert(connection, &key, Lane::Incoming, &bytes)?;
-                    Ok(Some(key))
+                    Ok(ReceiveOutcome::Admitted(key))
                 })
             })
             .await
@@ -145,8 +179,22 @@ impl NativeQueue {
                     None => Ok(None),
                     Some("S") => Ok(Some(QueueState::Staged)),
                     Some("Q") => Ok(Some(QueueState::Ready)),
+                    Some("C") => Ok(Some(QueueState::Conflicted)),
                     _ => Err(Error::Custody),
                 }
+            })
+            .await
+    }
+
+    /// Reads the retained envelope of a parked conflict for reconciliation.
+    /// Ordinary polls will not redrive it, and this read changes no custody.
+    pub async fn conflicted(&self, id: Uuid) -> Result<Option<Envelope>, Error> {
+        let key = DeliveryKey::new(&self.tenant, self.destination.clone(), id)?;
+        self.store
+            .run(move |connection| {
+                fetch(connection, &key, Some(QueueState::Conflicted))?
+                    .map(|bytes| decode(&key, &bytes))
+                    .transpose()
             })
             .await
     }
@@ -176,9 +224,12 @@ impl NativeQueue {
         match result {
             Ok(_) => Ok(key),
             Err(error) if error.oci_code() == Some(1) => {
-                if fetch(connection, &key)?.ok_or(Error::Custody)? != bytes {
-                    return Err(Error::IdentityConflict);
-                }
+                reconcile_duplicate(&bytes, fetch(connection, &key, None)?, || {
+                    Ok(
+                        crate::fetch(connection, &key, Lane::Incoming, false)?
+                            .map(|(_, body)| body),
+                    )
+                })?;
                 Ok(key)
             }
             Err(error) => Err(error.into()),
@@ -214,16 +265,68 @@ impl NativeQueue {
     }
 }
 
-fn fetch(connection: &Connection, key: &DeliveryKey) -> Result<Option<Vec<u8>>, Error> {
+fn reconcile_duplicate(
+    expected: &[u8],
+    queued: Option<Vec<u8>>,
+    read_inbox: impl FnOnce() -> Result<Option<Vec<u8>>, Error>,
+) -> Result<(), Error> {
+    // The queue row can disappear between the failed insert and the read.
+    // Its atomic removal publishes the replacement custody at this exact key.
+    let retained = match queued {
+        Some(bytes) => bytes,
+        None => read_inbox()?.ok_or(Error::Custody)?,
+    };
+    if retained != expected {
+        return Err(Error::IdentityConflict);
+    }
+    Ok(())
+}
+
+fn fetch(
+    connection: &Connection,
+    key: &DeliveryKey,
+    phase: Option<QueueState>,
+) -> Result<Option<Vec<u8>>, Error> {
     let [tenant, destination, id] = key_bytes(key);
+    let phase = phase.map(QueueState::bind);
     let mut statement = connection
         .statement(
             "SELECT envelope FROM raddle_native_queue
-             WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3",
+             WHERE tenant_key=:tenant AND destination_key=:destination AND message_id=:message_id
+               AND (:phase IS NULL OR queue_phase=:phase)",
         )
         .lob_locator()
         .build()?;
-    optional(statement.query_row_as::<Blob>(&[&tenant, &destination, &id]))?
-        .map(read_blob)
-        .transpose()
+    optional(statement.query_row_as_named::<Blob>(&[
+        ("tenant", &tenant),
+        ("destination", &destination),
+        ("message_id", &id),
+        ("phase", &phase),
+    ]))?
+    .map(read_blob)
+    .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_whose_queue_row_moved_requires_exact_inbox_bytes() {
+        assert!(reconcile_duplicate(b"wire", None, || Ok(Some(b"wire".to_vec()))).is_ok());
+        assert!(matches!(
+            reconcile_duplicate(b"wire", None, || Ok(Some(b"other".to_vec()))),
+            Err(Error::IdentityConflict)
+        ));
+        assert!(matches!(
+            reconcile_duplicate(b"wire", None, || Ok(None)),
+            Err(Error::Custody)
+        ));
+        assert!(matches!(
+            reconcile_duplicate(b"wire", Some(b"queued".to_vec()), || panic!(
+                "unexpected inbox read"
+            )),
+            Err(Error::IdentityConflict)
+        ));
+    }
 }

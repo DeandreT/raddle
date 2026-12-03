@@ -4,7 +4,7 @@ use oracle::{Connection, Version};
 use raddle::{SubscriptionName, wire::Envelope};
 use raddle_oracle::{
     Admission, DeliveryKey, Error, Handling, InboxState, Store,
-    native_queue::{NativeQueue, QueueState},
+    native_queue::{NativeQueue, QueueState, ReceiveOutcome},
 };
 use uuid::Uuid;
 
@@ -132,7 +132,7 @@ async fn native_queue_moves_sender_and_receiver_custody_in_separate_commits() {
     let neighbor_key = stage(&store, "neighbor", &neighbor, &body).await;
     assert_eq!(subject.state(id).await.unwrap(), Some(QueueState::Staged));
     assert!(store.outgoing(subject_key.clone()).await.unwrap().is_none());
-    assert_eq!(subject.receive_once().await.unwrap(), None);
+    assert_eq!(subject.receive_once().await.unwrap(), ReceiveOutcome::Idle);
 
     // A competing database transaction holds this exact row. The sender skips
     // it without taking custody of a same-ID row in another binding.
@@ -173,14 +173,14 @@ async fn native_queue_moves_sender_and_receiver_custody_in_separate_commits() {
 
     assert_eq!(
         subject.receive_once().await.unwrap(),
-        Some(subject_key.clone())
+        ReceiveOutcome::Admitted(subject_key.clone())
     );
     assert_eq!(subject.state(id).await.unwrap(), None);
     assert_eq!(
         store.incoming_state(subject_key.clone()).await.unwrap(),
         Some(InboxState::Pending)
     );
-    assert_eq!(subject.receive_once().await.unwrap(), None);
+    assert_eq!(subject.receive_once().await.unwrap(), ReceiveOutcome::Idle);
     let expected = body.to_vec().unwrap();
     assert_eq!(
         store
@@ -204,15 +204,48 @@ async fn native_queue_moves_sender_and_receiver_custody_in_separate_commits() {
     );
     assert_eq!(
         subject.receive_once().await.unwrap(),
-        Some(subject_key.clone())
+        ReceiveOutcome::Admitted(subject_key.clone())
     );
     assert_eq!(
         store.incoming_state(subject_key).await.unwrap(),
         Some(InboxState::Handled)
     );
 
-    // Receiver removes the ready row before attempting inbox admission; a real
-    // identity conflict must roll that deletion back and preserve both rows.
+    // Both legitimate orderings of a same-key stage and receive succeed. A
+    // stage that begins after the transfer may leave a new identical copy;
+    // one more pair of polls settles it against the already pending inbox.
+    let overlap = Envelope::encode(&Message("overlapping stage and receive".into())).unwrap();
+    let overlap_id = overlap.id();
+    let overlap_key = stage(&store, "shop", &subject, &overlap).await;
+    assert_eq!(
+        subject.handoff_once().await.unwrap(),
+        Some(overlap_key.clone())
+    );
+    let (staged_again, received) = tokio::join!(
+        stage(&store, "shop", &subject, &overlap),
+        subject.receive_once()
+    );
+    assert_eq!(staged_again, overlap_key);
+    let received = match received.unwrap() {
+        ReceiveOutcome::Idle => subject.receive_once().await.unwrap(),
+        result => result,
+    };
+    assert_eq!(received, ReceiveOutcome::Admitted(overlap_key.clone()));
+    if let Some(repeat) = subject.handoff_once().await.unwrap() {
+        assert_eq!(repeat, overlap_key);
+        assert_eq!(
+            subject.receive_once().await.unwrap(),
+            ReceiveOutcome::Admitted(overlap_key.clone())
+        );
+    }
+    assert_eq!(subject.state(overlap_id).await.unwrap(), None);
+    assert_eq!(
+        store.incoming_state(overlap_key).await.unwrap(),
+        Some(InboxState::Pending)
+    );
+
+    // Retain a real identity conflict, with another ready row already behind
+    // it in the same binding. Use a higher UUID to break any timestamp tie.
     let different = Envelope::with_identity(id, created, &Message("conflict".into())).unwrap();
     assert_eq!(
         store
@@ -221,14 +254,68 @@ async fn native_queue_moves_sender_and_receiver_custody_in_separate_commits() {
             .unwrap(),
         Admission::Accepted
     );
+    let later = Envelope::with_identity(
+        Uuid::from_u128(u128::MAX),
+        created,
+        &Message("healthy same binding".into()),
+    )
+    .unwrap();
+    let later_key = stage(&store, "neighbor", &neighbor, &later).await;
+    assert_eq!(
+        neighbor.handoff_once().await.unwrap(),
+        Some(later_key.clone())
+    );
+    assert_eq!(
+        neighbor.receive_once().await.unwrap(),
+        ReceiveOutcome::Conflicted(neighbor_key.clone())
+    );
+    assert_eq!(
+        neighbor.state(id).await.unwrap(),
+        Some(QueueState::Conflicted)
+    );
+    assert_eq!(
+        stage(&store, "neighbor", &neighbor, &body).await,
+        neighbor_key
+    );
+    let wrong_source = admit_source(&store, "neighbor").await;
+    let (parked_queue, staged_different) = (neighbor.clone(), different.clone());
     assert!(matches!(
-        neighbor.receive_once().await,
+        store
+            .handle(wrong_source.clone(), move |_, scope| scope
+                .stage_native_outgoing(&parked_queue, &staged_different))
+            .await,
         Err(Error::IdentityConflict)
     ));
-    assert_eq!(neighbor.state(id).await.unwrap(), Some(QueueState::Ready));
+    assert_eq!(
+        store.incoming_state(wrong_source).await.unwrap(),
+        Some(InboxState::Pending)
+    );
+    assert_eq!(
+        neighbor
+            .conflicted(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_vec()
+            .unwrap(),
+        body.to_vec().unwrap()
+    );
     assert_eq!(
         store.admit(neighbor_key, different).await.unwrap(),
         Admission::Duplicate(InboxState::Pending)
+    );
+    assert_eq!(
+        neighbor.receive_once().await.unwrap(),
+        ReceiveOutcome::Admitted(later_key.clone())
+    );
+    assert_eq!(
+        store.incoming_state(later_key).await.unwrap(),
+        Some(InboxState::Pending)
+    );
+    assert_eq!(neighbor.receive_once().await.unwrap(), ReceiveOutcome::Idle);
+    assert_eq!(
+        neighbor.state(id).await.unwrap(),
+        Some(QueueState::Conflicted)
     );
     assert_eq!(
         sibling.handoff_once().await.unwrap(),
@@ -236,11 +323,11 @@ async fn native_queue_moves_sender_and_receiver_custody_in_separate_commits() {
     );
     assert_eq!(
         sibling.receive_once().await.unwrap(),
-        Some(sibling_key.clone())
+        ReceiveOutcome::Admitted(sibling_key.clone())
     );
     assert_eq!(
         store.incoming_state(sibling_key).await.unwrap(),
         Some(InboxState::Pending)
     );
-    println!("oracle_native_queue_receiver_move_and_rollback_verified");
+    println!("oracle_native_queue_receiver_move_conflict_and_same_binding_progress_verified");
 }
