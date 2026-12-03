@@ -14,11 +14,13 @@ use tonic::body::Body;
 use tonic::server::NamedService;
 use tonic::{Code, Response, Status, Streaming};
 use tower_service::Service;
+use tracing::Instrument as _;
 
 use crate::completion::Completion;
 #[cfg(feature = "messaging")]
 use crate::logical::{LogicalCall, LogicalPolicy};
 use crate::server::{Ingress, ResponseFuture, authenticate, canonical, deadline_status, immediate};
+use crate::telemetry::{Observation, TraceContext, grpc_code};
 use crate::{
     Authenticated, Authenticator, ConfigurationError, ErrorPolicy, MAX_MESSAGE_BYTES, Principal,
     Rejection, RpcContext,
@@ -229,9 +231,15 @@ impl TypedGrpc {
             .invoke(request)
             .await
             .map_err(|error| errors.execution(error, &principal, &context))?;
-        Ok(source
-            .map_err(move |error| errors.domain(&error, &principal, &context))
-            .and_then(|item| std::future::ready(bounded_message(item))))
+        let output = tracing::info_span!("grpc.output");
+        let mut source = Box::pin(
+            source
+                .map_err(move |error| errors.domain(&error, &principal, &context))
+                .and_then(|item| std::future::ready(bounded_message(item))),
+        );
+        Ok(stream::poll_fn(move |cx| {
+            output.in_scope(|| source.as_mut().poll_next(cx))
+        }))
     }
 }
 
@@ -362,10 +370,14 @@ where
         };
         #[cfg(feature = "messaging")]
         let logical = self.logical.get(request.uri().path()).cloned();
-        let (request, mut call) = match self.grpc.ingress.begin(request, true) {
+        let (mut request, mut call) = match self.grpc.ingress.begin(request, true) {
             Ok(admitted) => admitted,
             Err(status) => return immediate(status),
         };
+        let trace = TraceContext::server(request.headers());
+        call.context.trace = Some(trace);
+        request.extensions_mut().insert(call.context.clone());
+        let observation = Observation::start(request.uri().path(), &call.context, trace);
         let permission = permission.clone();
         let auth = Arc::clone(&self.grpc.auth);
         // Preserve the ready instance across asynchronous credential validation.
@@ -373,7 +385,8 @@ where
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let deadline = call.context.deadline();
         Box::pin(async move {
-            let response = timeout_at(deadline, async {
+            let span = &observation.span;
+            let work = async {
                 let mut request = request.map(Body::new);
                 let principal = authenticate(
                     auth.as_ref(),
@@ -386,6 +399,7 @@ where
                 if !principal.allows(&permission) {
                     return Err(Status::permission_denied("RPC permission required"));
                 }
+                span.record("tenant", principal.tenant());
                 #[cfg(feature = "messaging")]
                 let claim = if let Some(policy) = logical {
                     let claim = policy
@@ -423,22 +437,30 @@ where
                     claim.release().await?;
                 }
                 Ok(response)
-            })
-            .await;
+            };
+            let response = timeout_at(deadline, work.instrument(span.clone())).await;
 
             if Instant::now() >= deadline {
+                observation.finish(Code::DeadlineExceeded);
                 return Ok(deadline_status().into_http());
             }
             let response = match response {
                 Ok(Ok(response)) => response,
-                Ok(Err(status)) => return Ok(status.into_http()),
-                Err(_) => return Ok(deadline_status().into_http()),
+                Ok(Err(status)) => {
+                    observation.finish(status.code());
+                    return Ok(status.into_http());
+                }
+                Err(_) => {
+                    observation.finish(Code::DeadlineExceeded);
+                    return Ok(deadline_status().into_http());
+                }
             };
-            if Status::from_header_map(response.headers()).is_some() {
+            if let Some(code) = grpc_code(response.headers()) {
                 call.cancellation.disarm();
+                observation.finish(code);
                 return Ok(response);
             }
-            Ok(response.map(|body| Completion::wrap(body, call)))
+            Ok(response.map(|body| Completion::wrap(body, call, observation)))
         })
     }
 }

@@ -7,10 +7,11 @@ use http::HeaderMap;
 use http_body::Frame;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
-use tonic::Status;
 use tonic::body::Body;
+use tonic::{Code, Status};
 
 use crate::server::{Call, deadline_status};
+use crate::telemetry::{Observation, grpc_code};
 
 // HTTP/2 may stop polling a response body while out of send credit. Own the
 // deadline independently so a stalled peer cannot retain a handler or permit.
@@ -22,15 +23,25 @@ pub(crate) struct Completion {
 }
 
 struct State {
-    active: Option<(Body, Call)>,
+    active: Option<Active>,
     waker: Option<Waker>,
 }
 
+struct Active {
+    body: Body,
+    call: Call,
+    observation: Observation,
+}
+
 impl Completion {
-    pub(crate) fn wrap(body: Body, call: Call) -> Body {
+    pub(crate) fn wrap(body: Body, call: Call, observation: Observation) -> Body {
         let deadline = call.context.deadline();
         let state = Arc::new(Mutex::new(State {
-            active: Some((body, call)),
+            active: Some(Active {
+                body,
+                call,
+                observation,
+            }),
             waker: None,
         }));
         let watched = Arc::clone(&state);
@@ -40,7 +51,9 @@ impl Completion {
                 let mut state = watched.lock().unwrap_or_else(|error| error.into_inner());
                 (state.active.take(), state.waker.take())
             };
-            drop(active);
+            if let Some(active) = active {
+                active.finish(Code::DeadlineExceeded);
+            }
             if let Some(waker) = waker {
                 waker.wake();
             }
@@ -66,9 +79,10 @@ impl http_body::Body for Completion {
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         let polled = match state.active.as_mut() {
-            Some((body, call)) if Instant::now() < call.context.deadline() => {
-                Pin::new(body).poll_frame(cx)
-            }
+            Some(active) if Instant::now() < active.call.context.deadline() => active
+                .observation
+                .span
+                .in_scope(|| Pin::new(&mut active.body).poll_frame(cx)),
             _ => Poll::Ready(Some(Ok(status_frame(deadline_status())))),
         };
         let result = match polled {
@@ -81,11 +95,19 @@ impl http_body::Body for Completion {
         };
         let active = state.active.take();
         drop(state);
-        if let Some((_, mut call)) = active
-            && !call.context.is_cancelled()
-            && result.as_ref().is_none_or(|frame| frame.is_ok())
-        {
-            call.cancellation.disarm();
+        if let Some(mut active) = active {
+            if !active.call.context.is_cancelled() && result.as_ref().is_none_or(Result::is_ok) {
+                active.call.cancellation.disarm();
+            }
+            let code = match &result {
+                Some(Ok(frame)) => frame
+                    .trailers_ref()
+                    .and_then(grpc_code)
+                    .unwrap_or(Code::Unknown),
+                Some(Err(_)) => Code::Internal,
+                None => Code::Unknown,
+            };
+            active.finish(code);
         }
         self.done = true;
         self.watchdog.abort();
@@ -99,6 +121,14 @@ impl http_body::Body for Completion {
 
     fn is_end_stream(&self) -> bool {
         self.done
+    }
+}
+
+impl Active {
+    fn finish(self, code: Code) {
+        drop(self.body);
+        drop(self.call);
+        self.observation.finish(code);
     }
 }
 
