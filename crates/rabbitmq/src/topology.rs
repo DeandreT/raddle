@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use lapin::Channel;
 use lapin::options::{ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions};
-use lapin::types::FieldTable;
+use lapin::types::{AMQPValue, FieldTable};
 
 use crate::Error;
 
@@ -58,6 +58,7 @@ pub struct Topology {
     exchanges: Vec<Exchange>,
     queues: Vec<Queue>,
     bindings: Vec<Binding>,
+    single_active: bool,
 }
 
 impl Topology {
@@ -125,7 +126,18 @@ impl Topology {
             exchanges,
             queues,
             bindings,
+            single_active: false,
         })
+    }
+
+    pub(crate) fn native_ack_shards(names: &[String]) -> Result<Self, Error> {
+        let queues = names.iter().cloned().map(|name| Queue {
+            name,
+            durable: true,
+        });
+        let mut topology = Self::new([], queues, [])?;
+        topology.single_active = true;
+        Ok(topology)
     }
 
     pub(crate) async fn declare(&self, channel: &Channel) -> Result<(), Error> {
@@ -148,6 +160,14 @@ impl Topology {
                 .await
                 .map_err(|_| Error::Broker)?;
         }
+        let mut queue_arguments = FieldTable::default();
+        if self.single_active {
+            queue_arguments.insert(
+                "x-queue-type".into(),
+                AMQPValue::LongString("classic".into()),
+            );
+            queue_arguments.insert("x-single-active-consumer".into(), AMQPValue::Boolean(true));
+        }
         for queue in &self.queues {
             channel
                 .queue_declare(
@@ -156,7 +176,7 @@ impl Topology {
                         durable: queue.durable,
                         ..Default::default()
                     },
-                    FieldTable::default(),
+                    queue_arguments.clone(),
                 )
                 .await
                 .map_err(|_| Error::Broker)?;
@@ -177,7 +197,7 @@ impl Topology {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), Error> {
+pub(crate) fn validate_name(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > 255
         || name.starts_with("amq.")
