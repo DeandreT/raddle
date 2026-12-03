@@ -110,11 +110,13 @@ scoped recovery for opaque SDK errors is not provided by this profile.
 
 Enable `listener` to bind a polled Kafka topic to an application's
 `MessageBus::receiving_endpoint`. `Listener::new` expects native Raddle
-envelopes. Opt in per topic with `with_raw_json::<T>()` for an ordinary JSON
-record value without an envelope or message-type header. The application
-chooses `T` and its Serde configuration (for example,
-`#[serde(rename_all = "camelCase")]`), registers `BusBuilder::handle::<T, _, _>`
-on an inline local endpoint, and binds it with its configured `TrustedOrigin`.
+envelopes. Opt in to plain JSON for a specific topic and endpoint binding with
+`with_raw_json::<T>()`. The application chooses `T` and its Serde configuration
+(for example, `#[serde(rename_all = "camelCase")]`), registers
+`BusBuilder::handle::<T, _, _>` on an inline local endpoint, and binds it with
+its configured `TrustedOrigin`. The Kafka record value contains only the JSON
+payload. Kafka headers are optional;
+`message-type` and `content-type` cannot select the type or decoder.
 
 ```rust
 // `receiver` subscribes to `topic`. The bus has an inline Order handler at "orders".
@@ -126,18 +128,22 @@ if let Some(record) = receiver.receive().await? {
 }
 ```
 
-Use this pattern inside the application's existing receive loop. The handler
-sees the Kafka record timestamp as the envelope creation time when available,
-and nonreserved application headers as strings. The last value for a name
-wins; nulls are omitted and normal envelope limits apply. Reserved headers
+The application owns the receive loop and calls `Receiver::receive()`.
+`Listener::dispatch()` waits for the inline handler and does not settle the
+record. After dispatch succeeds, the application calls `Receiver::complete()`
+to advance its normal Kafka offset settlement.
+
+The handler sees the Kafka record timestamp as the envelope creation time when
+available, and nonreserved application headers as strings. The last value for
+a name wins; nulls are omitted and normal envelope limits apply. Reserved headers
 cannot set the identity, type, destination or tenant. The key, topic, partition
 and offset remain available separately on `Received::message()`; they are not
 inserted into application headers.
 
-Raw JSON is limited to inline handlers: it assigns a fresh message ID when
-mapping and does not promise durable deduplication on redelivery. A missing
-raw-JSON binding leaves the native envelope decoder in place. Format, typed
-decode and dispatch errors return to the caller without settling the record.
+Raw JSON is limited to inline handlers. Each mapping assigns a fresh message
+ID; redelivery does not give the application a repeatable durable identity.
+A missing raw-JSON binding leaves the native envelope decoder in place.
+Format, typed decode and dispatch errors return without settling the record.
 Leave it unfinished unless custody is established separately, for example by
 durable quarantine. A handler error can occur after some business effects.
 
