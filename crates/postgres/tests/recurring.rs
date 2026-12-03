@@ -62,6 +62,126 @@ async fn envelopes(pool: &PgPool) -> Vec<Envelope> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn oldest_cadence_and_renewed_manual_triggers_make_progress_with_a_one_occurrence_page(
+    pool: PgPool,
+) {
+    let store = Store::new(pool.clone());
+    let scheduler = RecurringScheduler::new(store.clone());
+    let anchor: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let first = anchor - TimeDelta::minutes(30);
+    let interval = TimeDelta::minutes(15);
+    let through = anchor + TimeDelta::hours(1);
+    let key = key("a-owner", "cadence");
+    let definition = RecurringSchedule::new(
+        key.clone(),
+        first,
+        interval.to_std().unwrap(),
+        MissedTickPolicy::CatchUp {
+            max_occurrences: 256,
+        },
+        &Tick(7),
+        &[Delivery::new(DeliveryKind::Local, "ticks", first)],
+    )
+    .unwrap();
+    register(&store, &definition).await;
+    register(
+        &store,
+        &schedule("b-neighbor", "healthy", first, MissedTickPolicy::SkipMissed),
+    )
+    .await;
+    let request = || async {
+        let mut scope = store.begin().await.unwrap();
+        assert!(scope.trigger_recurring(&key).await.unwrap());
+        scope.commit(anchor).await.unwrap();
+        sqlx::query_scalar::<_, Uuid>("SELECT trigger_id FROM raddle_recurring WHERE tenant=$1")
+            .bind(key.tenant())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let tick = || async {
+        let page = scheduler.run_at(10, 1, through).await.unwrap();
+        assert!(page.failures.is_empty(), "{:?}", page.failures);
+        assert_eq!(page.occurrences, 1);
+    };
+    let state = || async { store.recurring_state(&key).await.unwrap().unwrap() };
+    let manual = request().await;
+    // Exact tie without waiting on wall-clock precision; the token and normal
+    // trigger admission above are unchanged.
+    sqlx::query("UPDATE raddle_recurring SET trigger_requested_at=$1 WHERE tenant=$2")
+        .bind(anchor)
+        .bind(key.tenant())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    tick().await;
+    assert_eq!(state().await.next_due, Some(first + interval));
+    tick().await;
+    let neighbor_jobs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM raddle_jobs WHERE tenant='b-neighbor'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(neighbor_jobs, 1);
+    assert_eq!(state().await.next_due, Some(first + interval));
+    tick().await;
+    assert_eq!(state().await.next_due, Some(anchor));
+    tick().await;
+    assert_eq!(state().await.next_due, Some(anchor + interval));
+    assert_eq!(state().await.trigger_requested_at, Some(anchor));
+    let retained: Uuid =
+        sqlx::query_scalar("SELECT trigger_id FROM raddle_recurring WHERE tenant=$1")
+            .bind(key.tenant())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retained, manual);
+    tick().await;
+    assert!(state().await.trigger_requested_at.is_none());
+    assert_eq!(state().await.next_due, Some(anchor + interval));
+
+    let renewed = request().await;
+    assert_ne!(renewed, manual);
+    tick().await;
+    assert!(state().await.trigger_requested_at.is_none());
+    assert_eq!(state().await.next_due, Some(anchor + interval));
+    tick().await;
+    assert_eq!(state().await.next_due, Some(anchor + interval * 2));
+
+    let delivered: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT message_id,available_at FROM raddle_jobs WHERE tenant=$1 ORDER BY available_at,message_id",
+    ).bind(key.tenant()).fetch_all(&pool).await.unwrap();
+    assert_eq!(delivered.len(), 6);
+    assert!(
+        delivered
+            .iter()
+            .any(|(id, time)| *id == manual && *time == anchor)
+    );
+    assert!(delivered.iter().any(|(id, _)| *id == renewed));
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|(id, _)| *id != manual && *id != renewed)
+            .map(|(_, time)| *time)
+            .collect::<Vec<_>>(),
+        [first, first + interval, anchor, anchor + interval],
+    );
+    assert_eq!(
+        delivered
+            .iter()
+            .map(|(id, _)| id)
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        6
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn two_pollers_adopt_and_repair_one_prescheduled_occurrence(pool: PgPool) {
     let producer = Store::new(pool.clone());
     let successor_pool = PgPool::connect_with((*pool.connect_options()).clone())
@@ -122,12 +242,22 @@ async fn two_pollers_adopt_and_repair_one_prescheduled_occurrence(pool: PgPool) 
             .unwrap()
             .is_none()
     );
+    let mut operation = successor.begin().await.unwrap();
+    assert!(operation.trigger_recurring(&key).await.unwrap());
+    operation.commit(start).await.unwrap();
+    let requested = successor
+        .recurring_state(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .trigger_requested_at;
     assert_eq!(
         replacement.run_at(1, 1, start).await.unwrap().occurrences,
         1
     );
     let repaired = successor.recurring_state(&key).await.unwrap().unwrap();
     assert_eq!(repaired.next_due, Some(due));
+    assert_eq!(repaired.trigger_requested_at, requested);
     let repaired_job = repaired.pending_jobs[0];
     assert_ne!(repaired_job, original_job);
     assert_eq!(
@@ -139,19 +269,39 @@ async fn two_pollers_adopt_and_repair_one_prescheduled_occurrence(pool: PgPool) 
             .message_id,
         logical
     );
+    assert_eq!(
+        replacement.run_at(1, 1, start).await.unwrap().occurrences,
+        1
+    );
     assert!(
         successor
-            .claim_for(
-                DeliveryKind::Local,
-                "ticks",
-                1,
-                Duration::from_secs(30),
-                start
-            )
+            .recurring_state(&key)
             .await
             .unwrap()
-            .is_empty()
+            .unwrap()
+            .trigger_requested_at
+            .is_none()
     );
+    let manual_claim = successor
+        .claim_for(
+            DeliveryKind::Local,
+            "ticks",
+            1,
+            Duration::from_secs(30),
+            start,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_ne!(manual_claim.id(), repaired_job);
+    successor
+        .execution(&manual_claim, start)
+        .await
+        .unwrap()
+        .commit(start)
+        .await
+        .unwrap();
     let claim = successor
         .claim_for(
             DeliveryKind::Local,
@@ -179,7 +329,7 @@ async fn two_pollers_adopt_and_repair_one_prescheduled_occurrence(pool: PgPool) 
             .prune_completed(key.tenant(), cutoff, 10)
             .await
             .unwrap(),
-        0
+        1
     );
     assert_eq!(replacement.run_at(1, 1, due).await.unwrap().occurrences, 1);
     assert_eq!(
