@@ -1,9 +1,10 @@
-//! Redis Streams broker custody and explicitly mapped Redis saga state.
+//! Redis Streams broker custody, mapped documents, and revisioned saga state.
 
 mod clients;
 mod config;
 mod connection;
 mod delivery;
+mod documents;
 mod receiver;
 mod saga;
 mod schedule;
@@ -12,6 +13,7 @@ pub use clients::Clients;
 pub use config::{AckMode, Config, Durability, Error, Ownership, Route, Source};
 pub use connection::{Broker, Capabilities, Receipt};
 pub use delivery::HeldMessage;
+pub use documents::{DocumentError, DocumentStore};
 pub use receiver::{GroupStart, Pending, Receiver};
 pub use redis::aio::MultiplexedConnection;
 pub use saga::{Saga, SagaError, SagaStore};

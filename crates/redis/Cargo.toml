@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
-description = "Redis Streams transport and typed saga state for raddle"
+description = "Redis Streams transport, typed documents, and saga state for raddle"
 
 [dependencies]
 raddle.workspace = true
