@@ -4,8 +4,11 @@
 use std::pin::Pin;
 
 use futures_util::Stream;
-use raddle_grpc::{ConfigurationError, GrpcStream, MAX_MESSAGE_BYTES, TypedGrpc, TypedService};
-use tonic::{Request, Response, Status, Streaming};
+use raddle_grpc::{
+    ConfigurationError, GrpcStream, MAX_MESSAGE_BYTES, Rejection, RichDetail, TypedGrpc,
+    TypedService, google_rpc,
+};
+use tonic::{Code, Request, Response, Status, Streaming};
 
 tonic::include_proto!("examples.v1");
 
@@ -35,6 +38,19 @@ impl telemetry_server::Telemetry for TelemetryRpc {
     type ExchangeStream = GrpcStream<Reading>;
 
     async fn lookup(&self, request: Request<LookupRequest>) -> Result<Response<Reading>, Status> {
+        self.0.validate(&request, |message, _, _| {
+            if message.sensor.chars().any(char::is_control) {
+                let detail = google_rpc::BadRequest {
+                    field_violations: vec![google_rpc::FieldViolation {
+                        field: "sensor".into(),
+                        description: "sensor cannot contain control characters".into(),
+                    }],
+                };
+                return Err(Rejection::new(Code::InvalidArgument, "invalid sensor")
+                    .with_details(RichDetail::bad_request(&detail)));
+            }
+            Ok(())
+        })?;
         self.0.unary(request).await
     }
 

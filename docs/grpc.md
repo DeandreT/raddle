@@ -49,6 +49,8 @@ by ordinary Prost decode.
    "permission.alias"), ...])` and pass the resulting `TypedService` to Tonic's
    `add_service`. Use the exact case-sensitive protobuf method names. A method
    omitted from the allowlist is unavailable regardless of its implementation.
+   `TypedService::methods()` lists the mounted method paths and permissions
+   without inspecting request data.
 
 The verifier and exact method permission run before the generated decoder or
 stream handler starts. Credentials are removed from typed service requests;
@@ -112,6 +114,12 @@ Run the [loopback Telemetry example](../crates/grpc/examples/telemetry.rs) with
 and fixture credentials.
 
 ### Public errors and validation details
+
+Generated shims can call `typed.validate(&request, validate)` before they
+invoke a unary or server-streaming handler. The validator receives the
+decoded message, verified principal, and call context. Return a `Rejection`
+to skip execution. For client-streaming and bidi requests, validate individual
+items as the handler reads them; there is no decoded single body at call setup.
 
 The default typed bridge returns fixed error messages and never includes a
 handler's `Display` text. Install an `ErrorPolicy` with
@@ -279,8 +287,10 @@ Missing runtime handlers are reported as unavailable, not dynamically installed.
 
 The application chooses TLS settings and enables its Tonic TLS provider/features
 when using `Server::tls_config` or a TLS client channel. Bearer authentication
-does not encrypt credentials; use TLS across trust boundaries. Plaintext loopback
-in tests is not production TLS qualification.
+does not encrypt credentials; use TLS across trust boundaries. Plaintext
+loopback and the opt-in local CA test cover the socket and TLS handshake
+separately. The latter checks that an absent trust root or wrong hostname fails
+before the gRPC authenticator runs.
 
 ## Authentication and ownership
 

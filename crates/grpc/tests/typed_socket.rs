@@ -83,6 +83,7 @@ impl Socket {
         let mut handlers = RuntimeBuilder::default();
         handlers
             .handle(|request: Authenticated<LookupRequest>| async move {
+                assert!(!request.message().sensor.chars().any(char::is_control));
                 Ok(Reading {
                     sensor: format!(
                         "{}/{}",
@@ -188,6 +189,15 @@ impl Socket {
         grpc.request::<Legacy>("legacy.echo").unwrap();
         let grpc = grpc.build();
         let telemetry = telemetry::service(&grpc.typed()).unwrap();
+        assert_eq!(
+            telemetry.methods().collect::<Vec<_>>(),
+            [
+                ("/examples.v1.Telemetry/Exchange", "telemetry.read"),
+                ("/examples.v1.Telemetry/Lookup", "telemetry.read"),
+                ("/examples.v1.Telemetry/Read", "telemetry.read"),
+                ("/examples.v1.Telemetry/Upload", "telemetry.write"),
+            ]
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = oneshot::channel();
@@ -289,6 +299,17 @@ async fn generated_unary_remains_typed_with_unknown_proto_fields_and_verified_id
         .await
         .unwrap();
     assert_eq!(reply.into_inner().sensor, "trusted/future-monitor");
+    let failure = socket
+        .client
+        .clone()
+        .lookup(authenticated(LookupRequest {
+            sensor: "hidden\nvalue".into(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    assert_eq!(failure.message(), "invalid sensor");
+    assert!(!failure.details().is_empty());
     let reply = GrpcClient::new(socket.channel.clone())
         .invoke(&Legacy("legacy still works".into()), "valid", BUDGET)
         .await

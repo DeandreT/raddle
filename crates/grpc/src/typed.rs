@@ -21,7 +21,7 @@ use crate::logical::LogicalPolicy;
 use crate::server::{Ingress, ResponseFuture, authenticate, canonical, deadline_status, immediate};
 use crate::{
     Authenticated, Authenticator, ConfigurationError, ErrorPolicy, MAX_MESSAGE_BYTES, Principal,
-    RpcContext,
+    Rejection, RpcContext,
 };
 
 /// Pull-driven protobuf replies for a generated Tonic method.
@@ -90,6 +90,19 @@ impl TypedGrpc {
             #[cfg(feature = "messaging")]
             logical: Arc::new(BTreeMap::new()),
         })
+    }
+
+    /// Explicit pre-dispatch validation for a decoded unary or server-streaming
+    /// input. Call this from the generated service shim before invoking the
+    /// handler. A validation rejection can include bounded public rich details.
+    #[allow(clippy::result_large_err)]
+    pub fn validate<M: Message>(
+        &self,
+        request: &tonic::Request<M>,
+        check: impl FnOnce(&M, &Principal, &RpcContext) -> Result<(), Rejection>,
+    ) -> Result<(), Status> {
+        let (principal, context) = verified(request.extensions())?;
+        check(request.get_ref(), principal, context).map_err(Rejection::into_status)
     }
 
     /// Invokes the `Authenticated<M>` handler for a unary protobuf request.
@@ -274,6 +287,16 @@ pub struct TypedService<S> {
     logical: Arc<BTreeMap<String, LogicalPolicy>>,
 }
 
+impl<S> TypedService<S> {
+    /// Payload-free manifest of the exact routes and permissions mounted by
+    /// this service. Method names retain their declared protobuf case.
+    pub fn methods(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.routes
+            .iter()
+            .map(|(path, permission)| (path.as_str(), permission.as_str()))
+    }
+}
+
 #[cfg(feature = "messaging")]
 impl<S: NamedService> TypedService<S> {
     /// Requires a logical idempotency key in initial metadata for one registered
@@ -423,6 +446,17 @@ pub(crate) fn authenticated<T>(request: tonic::Request<T>) -> Result<Authenticat
         .remove::<RpcContext>()
         .ok_or_else(|| Status::internal("missing call context"))?;
     Ok(Authenticated::new(principal, context, message))
+}
+
+#[allow(clippy::result_large_err)]
+fn verified(extensions: &http::Extensions) -> Result<(&Principal, &RpcContext), Status> {
+    let principal = extensions
+        .get::<Principal>()
+        .ok_or_else(|| Status::unauthenticated("missing verified RPC identity"))?;
+    let context = extensions
+        .get::<RpcContext>()
+        .ok_or_else(|| Status::internal("missing call context"))?;
+    Ok((principal, context))
 }
 
 #[allow(clippy::result_large_err)]
