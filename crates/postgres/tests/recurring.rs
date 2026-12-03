@@ -6,7 +6,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{
-    Delivery, DeliveryKind, Error, JobStatus, MissedTickPolicy, RecurringSchedule,
+    CronSchedule, Delivery, DeliveryKind, Error, JobStatus, MissedTickPolicy, RecurringSchedule,
     RecurringScheduler, ScheduleKey, Scope, Store,
 };
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,201 @@ async fn envelopes(pool: &PgPool) -> Vec<Envelope> {
     .into_iter()
     .map(|bytes| Envelope::from_slice(&bytes, Default::default()).unwrap())
     .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn zoned_cron_keeps_its_cursor_and_identity_across_restart_pause_and_dst(pool: PgPool) {
+    let time = |value: &str| value.parse::<DateTime<Utc>>().unwrap();
+    let start = time("2026-03-08T06:00:00Z");
+    let spring = time("2026-03-08T08:00:00Z");
+    let fall = time("2026-11-01T06:30:00Z");
+    let store = Store::new(pool.clone());
+    let spring_key = key("calendar", "spring");
+    let fall_key = key("calendar", "fall");
+    let route = Delivery::new(DeliveryKind::Local, "ticks", start);
+    let definition = |key, expression, after| {
+        RecurringSchedule::cron(
+            key,
+            after,
+            CronSchedule::new(expression, Some("America/Chicago")).unwrap(),
+            &Tick(7),
+            std::slice::from_ref(&route),
+        )
+        .unwrap()
+        .prescheduled()
+        .unwrap()
+    };
+    register(&store, &definition(spring_key.clone(), "30 2 * * *", start)).await;
+    let first = RecurringScheduler::new(store.clone());
+    assert_eq!(first.run_at(10, 10, start).await.unwrap().occurrences, 1);
+    let tracked = store.recurring_state(&spring_key).await.unwrap().unwrap();
+    assert_eq!(tracked.next_due, Some(spring));
+    let job = store
+        .inspect(spring_key.tenant(), tracked.pending_jobs[0])
+        .await
+        .unwrap()
+        .unwrap();
+    let available: DateTime<Utc> =
+        sqlx::query_scalar("SELECT available_at FROM raddle_jobs WHERE id=$1")
+            .bind(job.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(available, spring);
+    drop(first);
+
+    let restarted_pool = PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let restarted = Store::new(restarted_pool.clone());
+    let scheduler = RecurringScheduler::new(restarted.clone());
+    register(
+        &restarted,
+        &definition(spring_key.clone(), "30 2 * * *", spring),
+    )
+    .await;
+    assert_eq!(
+        scheduler.run_at(10, 10, start).await.unwrap().occurrences,
+        0
+    );
+    assert_eq!(
+        restarted
+            .recurring_state(&spring_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_jobs,
+        [job.id]
+    );
+    let mut control = restarted.begin().await.unwrap();
+    assert_eq!(
+        control
+            .cancel_pending_recurring_occurrence(&spring_key)
+            .await
+            .unwrap(),
+        1
+    );
+    control.commit(start).await.unwrap();
+    assert_eq!(
+        scheduler.run_at(10, 10, start).await.unwrap().occurrences,
+        1
+    );
+    let repaired = restarted
+        .recurring_state(&spring_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .pending_jobs[0];
+    assert_eq!(
+        restarted
+            .inspect(spring_key.tenant(), repaired)
+            .await
+            .unwrap()
+            .unwrap()
+            .message_id,
+        job.message_id,
+    );
+    let mut control = restarted.begin().await.unwrap();
+    assert!(control.cancel_recurring(&spring_key).await.unwrap());
+    control.commit(start).await.unwrap();
+    assert!(
+        restarted
+            .inspect(spring_key.tenant(), repaired)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        scheduler.run_at(10, 10, spring).await.unwrap().occurrences,
+        0
+    );
+
+    let before_fall = time("2026-11-01T00:00:00Z");
+    register(
+        &restarted,
+        &definition(fall_key.clone(), "30 1 * * *", before_fall),
+    )
+    .await;
+    assert_eq!(
+        scheduler
+            .run_at(10, 10, before_fall)
+            .await
+            .unwrap()
+            .occurrences,
+        1
+    );
+    assert_eq!(
+        restarted
+            .recurring_state(&fall_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .next_due,
+        Some(fall)
+    );
+    let mut control = store.begin().await.unwrap();
+    assert!(control.pause_recurring(&fall_key).await.unwrap());
+    control.commit(before_fall).await.unwrap();
+    let mut control = restarted.begin().await.unwrap();
+    assert!(control.resume_recurring_at(&fall_key, fall).await.unwrap());
+    control.commit(fall).await.unwrap();
+    let next = time("2026-11-02T07:30:00Z");
+    assert_eq!(
+        restarted
+            .recurring_state(&fall_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .next_due,
+        Some(next)
+    );
+    assert_eq!(scheduler.run_at(10, 10, fall).await.unwrap().occurrences, 1);
+    let messages = envelopes(&pool).await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].created_at(), next);
+
+    // Same source, schedule name, payload and UTC firing in a different
+    // tenant must not adopt the first tenant's jobs or inherit its controls.
+    let other_key = key("other-calendar", "fall");
+    register(
+        &restarted,
+        &definition(other_key.clone(), "30 1 * * *", fall),
+    )
+    .await;
+    assert_eq!(scheduler.run_at(10, 10, fall).await.unwrap().occurrences, 1);
+    let other = restarted
+        .recurring_state(&other_key)
+        .await
+        .unwrap()
+        .unwrap();
+    let other_job = restarted
+        .inspect(other_key.tenant(), other.pending_jobs[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.next_due, Some(next));
+    assert_ne!(other_job.message_id, messages[0].id());
+    let mut control = restarted.begin().await.unwrap();
+    assert!(control.pause_recurring(&fall_key).await.unwrap());
+    control.commit(fall).await.unwrap();
+    assert!(
+        restarted
+            .inspect(other_key.tenant(), other_job.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        restarted
+            .recurring_state(&other_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .paused_at
+            .is_none()
+    );
+    restarted_pool.close().await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
