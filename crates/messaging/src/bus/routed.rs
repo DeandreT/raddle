@@ -5,10 +5,10 @@ use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
 
-use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
+use super::{BusBuilder, BusError, CancelOnDrop, Endpoint, MessageBus, key};
 use crate::effects::Outgoing;
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
-use crate::{Cancellation, MessageContext, TrustedOrigin};
+use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
 impl BusBuilder {
     /// Freezes declared layered publication plans and explanations. No I/O or
@@ -57,7 +57,65 @@ impl BusBuilder {
     }
 }
 
+/// An application-owned binding to one inline endpoint and a trusted origin.
+pub struct InlineIngress {
+    bus: MessageBus,
+    endpoint: String,
+    queue: LocalQueue,
+    origin: TrustedOrigin,
+}
+
+impl InlineIngress {
+    /// Runs the registered handler for this envelope's contract and version.
+    ///
+    /// Awaits normal inline completion. Cancellation stops waiting for admission
+    /// or drops in-flight execution; it does not undo effects already performed.
+    /// Dropping this future also stops its inline job and signals its context.
+    pub async fn dispatch(
+        &self,
+        envelope: Envelope,
+        cancellation: &Cancellation,
+    ) -> Result<(), BusError> {
+        let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
+            .with_cancellation(cancellation.child())
+            .with_bus(self.bus.clone());
+        let mut guard = CancelOnDrop(Some(context.cancellation().clone()));
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(QueueError::Cancelled.into()),
+            result = self.bus.submit_local(&self.endpoint, &self.queue, context) => result,
+        };
+        guard.0 = None;
+        result
+    }
+}
+
 impl MessageBus {
+    /// Binds ingress to one configured inline endpoint before messages are read.
+    ///
+    /// Dispatch uses the registered handlers on that endpoint. Publication
+    /// routes and envelope headers cannot select the destination or origin.
+    pub fn bind_inline_ingress(
+        &self,
+        endpoint: &str,
+        origin: TrustedOrigin,
+    ) -> Result<InlineIngress, BusError> {
+        let queue = match self.0.endpoints.get(endpoint) {
+            Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline => queue,
+            _ => {
+                return Err(BusError::Invalid(
+                    "ingress binding requires an inline endpoint",
+                ));
+            }
+        };
+        Ok(InlineIngress {
+            bus: self.clone(),
+            endpoint: endpoint.to_owned(),
+            queue: queue.clone(),
+            origin,
+        })
+    }
+
     /// Frozen publication plan and exact legacy invocation view. This executes
     /// neither discovery nor conversion callbacks and promises no handler success.
     pub fn explain<M: WireMessage>(&self) -> Result<RoutingExplanation, BusError> {
@@ -113,10 +171,6 @@ impl MessageBus {
         failure.map_or(Ok(()), Err)
     }
     async fn admit(&self, destination: &str, context: MessageContext) -> Result<(), BusError> {
-        let key = (
-            context.envelope().contract().to_owned(),
-            context.envelope().version(),
-        );
         match &self.0.endpoints[destination] {
             Endpoint::Policy(queue) => {
                 queue
@@ -124,24 +178,12 @@ impl MessageBus {
                     .await?
             }
             Endpoint::Local(queue) => {
-                let handler = Arc::clone(
-                    self.0
-                        .handlers
-                        .get(&(destination.into(), key.clone()))
-                        .ok_or(BusError::Invalid("local route has no handler"))?,
-                );
-                let context = context.with_cancellation(Cancellation::new());
-                let timeout = self
-                    .0
-                    .endpoint_timeouts
-                    .get(&(destination.into(), key.clone()))
-                    .copied()
-                    .or_else(|| self.0.timeouts.get(&key).copied())
-                    .unwrap_or(self.0.timeout);
-                let deadline = tokio::time::Instant::now() + timeout;
-                queue
-                    .submit(async move { handler(context, deadline).await })
-                    .await?;
+                self.submit_local(
+                    destination,
+                    queue,
+                    context.with_cancellation(Cancellation::new()),
+                )
+                .await?;
             }
             Endpoint::Durable(store) => {
                 let mut scope = store.begin().await?;
@@ -161,6 +203,38 @@ impl MessageBus {
         }
         Ok(())
     }
+
+    async fn submit_local(
+        &self,
+        destination: &str,
+        queue: &LocalQueue,
+        context: MessageContext,
+    ) -> Result<(), BusError> {
+        let key = (
+            context.envelope().contract().to_owned(),
+            context.envelope().version(),
+        );
+        let handler_key = (destination.to_owned(), key);
+        let handler = Arc::clone(
+            self.0
+                .handlers
+                .get(&handler_key)
+                .ok_or(BusError::Invalid("local route has no handler"))?,
+        );
+        let timeout = self
+            .0
+            .endpoint_timeouts
+            .get(&handler_key)
+            .or_else(|| self.0.timeouts.get(&handler_key.1))
+            .copied()
+            .unwrap_or(self.0.timeout);
+        let deadline = tokio::time::Instant::now() + timeout;
+        queue
+            .submit(async move { handler(context, deadline).await })
+            .await?;
+        Ok(())
+    }
+
     /// Resolves all payload branches once, before transaction staging. Any
     /// volatile destination or failed projection rejects the whole returned unit.
     pub fn intents<M: WireMessage>(

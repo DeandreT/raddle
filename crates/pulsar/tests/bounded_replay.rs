@@ -12,6 +12,10 @@ use tokio::time::{sleep, timeout};
 use url::{Host, Url};
 use uuid::Uuid;
 
+#[cfg(feature = "handler-replay")]
+#[path = "bounded_replay/handlers.rs"]
+mod handlers;
+
 const WAIT: Duration = Duration::from_secs(10);
 const LIVE: &str = "durable-live";
 

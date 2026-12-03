@@ -39,6 +39,16 @@ was empty. Messages published after the snapshot are outside the window.
 The caller can decode and process replayed envelopes; the reader requires no
 application ACK and leaves every named durable subscription's cursor alone.
 
+With the `handler-replay` feature, bind a configured inline endpoint and
+trusted tenant/source using `MessageBus::bind_inline_ingress`, then call
+`Connection::replay_handlers`. It runs the endpoint's normal registered
+handlers one message at a time and counts them after successful completion.
+Envelope headers and publication routes do not select the endpoint or
+trusted origin. A read, decode or handler failure stops the replay.
+Cancellation abandons unfinished inline work; effects already performed
+remain. The replay does not save progress or retry; a fresh invocation can
+repeat those effects.
+
 Call `HeldMessage::complete` after committing custody or effects. It queues an
 individual ACK in the Rust client; it does not wait for a broker ACK receipt.
 If an ACK is lost before reaching the broker, a later receiver may see the

@@ -15,6 +15,7 @@ use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, Truste
 
 mod routed;
 mod streaming;
+pub use routed::InlineIngress;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
 
 /// Application routing/admission failure, deliberately separate from typed handler errors.
