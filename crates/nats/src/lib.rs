@@ -5,6 +5,8 @@ mod config;
 mod core;
 mod delivery;
 mod jetstream;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod push;
 
 pub use async_nats::jetstream::consumer::pull::Config as ConsumerConfig;
@@ -19,4 +21,6 @@ pub use delivery::{HeldMessage, Position};
 pub use jetstream::{
     JetStream, Provision, PublishOptions, Receipt, Receiver, ScheduleOptions, ScheduleResult,
 };
+#[cfg(feature = "postgres")]
+pub use postgres::{PostgresRoute, PostgresScheduleError, PostgresScheduler, ScheduledSend};
 pub use push::{PushDelivery, PushReceiver};
