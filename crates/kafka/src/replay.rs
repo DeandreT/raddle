@@ -4,7 +4,7 @@ use raddle::wire::{Envelope, EnvelopeLimits, WireError};
 use raddle_messaging::{BusError, ReceivingEndpoint};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::error::KafkaError;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::Message;
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use tokio::runtime::Handle;
@@ -21,9 +21,7 @@ use crate::{ClientSettings, ConsumerSettings, Error, Limits, Topic};
 pub struct ReplayRequest {
     topic: Topic,
     partition: i32,
-    start: Option<i64>,
-    end: Option<i64>,
-    group: Option<String>,
+    options: ReplayOptions,
 }
 
 impl ReplayRequest {
@@ -35,15 +33,82 @@ impl ReplayRequest {
         Ok(Self {
             topic,
             partition,
-            start: None,
-            end: None,
-            group: None,
+            options: ReplayOptions::default(),
         })
     }
 
     /// Overrides the inclusive start and exclusive end, independently.
     /// Explicit bounds are clipped to the captured retained offset interval.
     pub fn with_offsets(mut self, start: Option<i64>, end: Option<i64>) -> Result<Self, Error> {
+        self.options.set_offsets(start, end)?;
+        Ok(self)
+    }
+
+    /// Uses an authorized replay group ID verbatim, without joining that group
+    /// or consulting its committed offsets. The default derives a unique ID
+    /// from the supplied live subscription's group.
+    pub fn with_group_id(mut self, group: impl Into<String>) -> Result<Self, Error> {
+        self.options.set_group_id(group.into())?;
+        Ok(self)
+    }
+}
+
+/// A bounded topic replay across all or a selected subset of its partitions.
+#[derive(Clone, Debug)]
+pub struct TopicReplayRequest {
+    topic: Topic,
+    partitions: Vec<i32>,
+    options: ReplayOptions,
+}
+
+impl TopicReplayRequest {
+    /// Selects all partitions, from each one's earliest retained offset through
+    /// its captured high watermark.
+    pub fn new(topic: Topic) -> Self {
+        Self {
+            topic,
+            partitions: Vec::new(),
+            options: ReplayOptions::default(),
+        }
+    }
+
+    /// Selects the intersection with the broker's current partition IDs.
+    /// An empty slice selects all partitions. Duplicates and unknown IDs do not
+    /// add work; negative IDs are invalid.
+    pub fn with_partitions(mut self, partitions: &[i32]) -> Result<Self, Error> {
+        if partitions.iter().any(|&partition| partition < 0) {
+            return Err(Error::Configuration);
+        }
+        self.partitions = partitions.to_vec();
+        self.partitions.sort_unstable();
+        self.partitions.dedup();
+        Ok(self)
+    }
+
+    /// Sets the same inclusive start and exclusive end on each selected
+    /// partition, clipped independently to its captured retained interval.
+    pub fn with_offsets(mut self, start: Option<i64>, end: Option<i64>) -> Result<Self, Error> {
+        self.options.set_offsets(start, end)?;
+        Ok(self)
+    }
+
+    /// Uses an authorized group ID verbatim without joining the group or
+    /// consulting its committed offsets.
+    pub fn with_group_id(mut self, group: impl Into<String>) -> Result<Self, Error> {
+        self.options.set_group_id(group.into())?;
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ReplayOptions {
+    start: Option<i64>,
+    end: Option<i64>,
+    group: Option<String>,
+}
+
+impl ReplayOptions {
+    fn set_offsets(&mut self, start: Option<i64>, end: Option<i64>) -> Result<(), Error> {
         if start.is_some_and(|start| start < 0)
             || end.is_some_and(|end| end < 0)
             || matches!((start, end), (Some(start), Some(end)) if start > end)
@@ -52,19 +117,15 @@ impl ReplayRequest {
         }
         self.start = start;
         self.end = end;
-        Ok(self)
+        Ok(())
     }
 
-    /// Uses an authorized replay group ID verbatim, without joining that group
-    /// or consulting its committed offsets. The default derives a unique ID
-    /// from the supplied live subscription's group.
-    pub fn with_group_id(mut self, group: impl Into<String>) -> Result<Self, Error> {
-        let group = group.into();
+    fn set_group_id(&mut self, group: String) -> Result<(), Error> {
         if !identifier(&group) {
             return Err(Error::Configuration);
         }
         self.group = Some(group);
-        Ok(self)
+        Ok(())
     }
 
     fn consumer_config(&self, settings: &ClientSettings, live: &ConsumerSettings) -> ClientConfig {
@@ -107,6 +168,16 @@ pub struct ReplayReport {
     pub records_replayed: u64,
 }
 
+/// Completed topic replay. Each selected partition has its own captured window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct TopicReplayReport {
+    /// Selected partitions in ID order, including empty windows.
+    pub partitions: Vec<ReplayReport>,
+    /// Total records accepted by the receiving endpoint.
+    pub records_replayed: u64,
+}
+
 /// An incomplete replay. Earlier endpoint admissions may already have effects.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -141,6 +212,15 @@ pub enum ReplayError {
         #[source]
         source: BusError,
     },
+    /// A selected partition could not be planned or replayed.
+    #[error("Kafka topic replay failed on partition {partition}")]
+    Partition {
+        /// The partition where the failure occurred.
+        partition: i32,
+        /// The underlying snapshot or replay failure.
+        #[source]
+        source: Box<ReplayError>,
+    },
 }
 
 /// Replays a fixed offset window through a configured receiving endpoint.
@@ -160,26 +240,137 @@ pub async fn replay(
     request: &ReplayRequest,
     endpoint: &ReceivingEndpoint,
 ) -> Result<ReplayReport, ReplayError> {
-    if !live.topics.contains(&request.topic) {
+    let reports = replay_partitions(
+        settings,
+        live,
+        &request.topic,
+        &request.options,
+        Selection::One(request.partition),
+        endpoint,
+    )
+    .await?;
+    reports.into_iter().next().ok_or(Error::Native.into())
+}
+
+/// Discovers the selected partitions and captures all their offset bounds
+/// before dispatching the first record. The captures are separate broker reads,
+/// so this is not an atomic topic-wide snapshot.
+///
+/// There is no cross-partition order guarantee. Empty windows dispatch nothing.
+/// The entire request shares one deadline and stops on the first failure;
+/// earlier admissions may already have effects. See [`replay`] for the
+/// receiving endpoint, cancellation and group offset contract.
+pub async fn replay_topic(
+    settings: &ClientSettings,
+    live: &ConsumerSettings,
+    request: &TopicReplayRequest,
+    endpoint: &ReceivingEndpoint,
+) -> Result<TopicReplayReport, ReplayError> {
+    let partitions = replay_partitions(
+        settings,
+        live,
+        &request.topic,
+        &request.options,
+        Selection::Topic(request.partitions.clone()),
+        endpoint,
+    )
+    .await?;
+    let records_replayed = partitions.iter().map(|part| part.records_replayed).sum();
+    Ok(TopicReplayReport {
+        partitions,
+        records_replayed,
+    })
+}
+
+enum Selection {
+    One(i32),
+    Topic(Vec<i32>),
+}
+
+impl Selection {
+    fn resolve(
+        &self,
+        consumer: &BaseConsumer,
+        topic: &str,
+        wait: Duration,
+    ) -> Result<Vec<i32>, ReplayError> {
+        let wanted = match self {
+            Self::One(partition) => return Ok(vec![*partition]),
+            Self::Topic(wanted) => wanted,
+        };
+        let metadata = consumer
+            .fetch_metadata(Some(topic), wait)
+            .map_err(|_| Error::Native)?;
+        let metadata = metadata
+            .topics()
+            .iter()
+            .find(|entry| entry.name() == topic)
+            .ok_or(Error::MissingTopic)?;
+        match metadata.error().map(RDKafkaErrorCode::from) {
+            None => {}
+            Some(
+                RDKafkaErrorCode::UnknownTopicOrPartition
+                | RDKafkaErrorCode::UnknownTopic
+                | RDKafkaErrorCode::UnknownTopicId,
+            ) => return Err(Error::MissingTopic.into()),
+            Some(_) => return Err(Error::Native.into()),
+        }
+        let mut partitions = Vec::new();
+        for entry in metadata.partitions() {
+            let partition = entry.id();
+            if wanted.is_empty() || wanted.binary_search(&partition).is_ok() {
+                if entry.error().is_some() {
+                    return Err(self.partition_error(partition, Error::Native.into()));
+                }
+                partitions.push(partition);
+            }
+        }
+        partitions.sort_unstable();
+        Ok(partitions)
+    }
+
+    fn partition_error(&self, partition: i32, source: ReplayError) -> ReplayError {
+        match self {
+            Self::One(_) => source,
+            Self::Topic(_) => ReplayError::Partition {
+                partition,
+                source: Box::new(source),
+            },
+        }
+    }
+}
+
+struct ReplayPlan {
+    topic: Topic,
+    options: ReplayOptions,
+    selection: Selection,
+}
+
+async fn replay_partitions(
+    settings: &ClientSettings,
+    live: &ConsumerSettings,
+    topic: &Topic,
+    options: &ReplayOptions,
+    selection: Selection,
+    endpoint: &ReceivingEndpoint,
+) -> Result<Vec<ReplayReport>, ReplayError> {
+    if !live.topics.contains(topic) {
         return Err(Error::Configuration.into());
     }
-    let config = request.consumer_config(settings, live);
+    let config = options.consumer_config(settings, live);
     let limits = settings.limits;
     let deadline = Instant::now() + limits.deadline;
-    let request = request.clone();
+    let plan = ReplayPlan {
+        topic: topic.clone(),
+        options: options.clone(),
+        selection,
+    };
     let endpoint = endpoint.clone();
     let cancellation = CancellationToken::new();
     let _cancel_on_drop = cancellation.clone().drop_guard();
     let runtime = Handle::current();
     let task = tokio::task::spawn_blocking(move || {
-        runtime.block_on(run(
-            config,
-            limits,
-            request,
-            endpoint,
-            deadline,
-            cancellation,
-        ))
+        runtime.block_on(run(config, limits, plan, endpoint, deadline, cancellation))
     });
     timeout_at(deadline, task)
         .await
@@ -192,54 +383,104 @@ pub async fn replay(
 async fn run(
     config: ClientConfig,
     limits: Limits,
-    request: ReplayRequest,
+    plan: ReplayPlan,
     endpoint: ReceivingEndpoint,
     deadline: Instant,
     cancellation: CancellationToken,
-) -> Result<ReplayReport, ReplayError> {
-    let read_uncommitted = config.get("isolation.level") == Some("read_uncommitted");
-    let topic = request.topic.as_str();
-    let partition = request.partition;
+) -> Result<Vec<ReplayReport>, ReplayError> {
+    let topic = plan.topic.as_str();
     let consumer: BaseConsumer = config.create().map_err(|_| Error::Configuration)?;
-    let wait = remaining(deadline, &cancellation)?;
-    let (low, high) = if read_uncommitted {
-        consumer.fetch_watermarks(topic, partition, wait)
-    } else {
-        // ListOffsets inherits the client's isolation. Use an unassigned
-        // probe for the high watermark rather than capturing a lower LSO.
-        let mut probe_config = config;
-        probe_config.set("isolation.level", "read_uncommitted");
-        let probe: BaseConsumer = probe_config.create().map_err(|_| Error::Configuration)?;
-        probe.fetch_watermarks(topic, partition, wait)
+    let partitions =
+        plan.selection
+            .resolve(&consumer, topic, remaining(deadline, &cancellation)?)?;
+    if partitions.is_empty() {
+        return Ok(Vec::new());
     }
-    .map_err(|_| Error::Native)?;
+
+    // ListOffsets inherits the client's isolation. Reuse one unassigned
+    // probe where needed to capture high watermarks rather than lower LSOs.
+    let probe: Option<BaseConsumer> = if config.get("isolation.level") == Some("read_uncommitted") {
+        None
+    } else {
+        let mut config = config;
+        config.set("isolation.level", "read_uncommitted");
+        Some(config.create().map_err(|_| Error::Configuration)?)
+    };
+    let snapshots = probe.as_ref().unwrap_or(&consumer);
+    let mut reports = Vec::with_capacity(partitions.len());
+    for partition in partitions {
+        let wait = remaining(deadline, &cancellation)?;
+        let snapshot = capture_window(snapshots, topic, partition, wait, &plan.options)
+            .map_err(|error| plan.selection.partition_error(partition, error))?;
+        reports.push(snapshot);
+    }
+    drop(probe);
+
+    for report in &mut reports {
+        if report.start == report.end {
+            continue;
+        }
+        let partition = report.partition;
+        read_partition(
+            &consumer,
+            topic,
+            report,
+            limits,
+            &endpoint,
+            deadline,
+            &cancellation,
+        )
+        .await
+        .map_err(|error| plan.selection.partition_error(partition, error))?;
+    }
+    Ok(reports)
+}
+
+fn capture_window(
+    consumer: &BaseConsumer,
+    topic: &str,
+    partition: i32,
+    wait: Duration,
+    options: &ReplayOptions,
+) -> Result<ReplayReport, ReplayError> {
+    let (low, high) = consumer
+        .fetch_watermarks(topic, partition, wait)
+        .map_err(|_| Error::Native)?;
     if low < 0 || high < low {
         return Err(Error::Native.into());
     }
-    let mut report = ReplayReport {
+    Ok(ReplayReport {
         partition,
-        start: request.start.unwrap_or(low).clamp(low, high),
-        end: request.end.unwrap_or(high).clamp(low, high),
+        start: options.start.unwrap_or(low).clamp(low, high),
+        end: options.end.unwrap_or(high).clamp(low, high),
         records_replayed: 0,
-    };
-    if report.start == report.end {
-        return Ok(report);
-    }
+    })
+}
 
+async fn read_partition(
+    consumer: &BaseConsumer,
+    topic: &str,
+    report: &mut ReplayReport,
+    limits: Limits,
+    endpoint: &ReceivingEndpoint,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<(), ReplayError> {
+    let partition = report.partition;
     let mut assignment = TopicPartitionList::with_capacity(1);
     assignment
         .add_partition_offset(topic, partition, Offset::Offset(report.start))
         .map_err(|_| Error::Configuration)?;
     consumer.assign(&assignment).map_err(|_| Error::Native)?;
     loop {
-        let wait = remaining(deadline, &cancellation)?.min(Duration::from_millis(100));
+        let wait = remaining(deadline, cancellation)?.min(Duration::from_millis(100));
         let message = match consumer.poll(wait) {
             None => continue,
             Some(Ok(message)) => message,
             Some(Err(KafkaError::PartitionEOF(at))) if at == partition => {
                 // EOF only names a partition. The fetch replica's high
                 // watermark or last stable offset can be below our snapshot.
-                if reached_end(&consumer, topic, partition, report.end)? {
+                if reached_end(consumer, topic, partition, report.end)? {
                     break;
                 }
                 continue;
@@ -264,7 +505,7 @@ async fn run(
         )
         .map_err(|source| ReplayError::Decode { offset, source })?;
         drop(message);
-        remaining(deadline, &cancellation)?;
+        remaining(deadline, cancellation)?;
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(ReplayError::TimedOut),
@@ -277,7 +518,7 @@ async fn run(
             break;
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 fn reached_end(
@@ -329,8 +570,8 @@ mod tests {
             .set("enable.auto.offset.store", "true");
         let settings = ClientSettings::try_new(config, Limits::default()).unwrap();
         let request = ReplayRequest::new(topic, 0).unwrap();
-        let first = request.consumer_config(&settings, &live);
-        let second = request.consumer_config(&settings, &live);
+        let first = request.options.consumer_config(&settings, &live);
+        let second = request.options.consumer_config(&settings, &live);
         assert!(
             first
                 .get("group.id")
@@ -345,7 +586,10 @@ mod tests {
         assert_eq!(first.get("auto.offset.reset"), Some("error"));
         let explicit = request.with_group_id("exact-replay-id").unwrap();
         assert_eq!(
-            explicit.consumer_config(&settings, &live).get("group.id"),
+            explicit
+                .options
+                .consumer_config(&settings, &live)
+                .get("group.id"),
             Some("exact-replay-id")
         );
         assert!(explicit.with_offsets(Some(5), Some(2)).is_err());
