@@ -113,6 +113,37 @@ Run the [loopback Telemetry example](../crates/grpc/examples/telemetry.rs) with
 `cargo run -p raddle-grpc --example telemetry`. It uses an ephemeral listener
 and fixture credentials.
 
+### Select a verified tenant
+
+The default for every call is `Principal::tenant()`, set by the credential
+verifier. To let a caller choose another tenant it already belongs to, return a
+principal with `Principal::with_tenant_grant(tenant, permissions)` from that
+verifier. Supply each tenant's permissions independently from trusted grants.
+Then opt the generated service into metadata selection:
+
+```rust,ignore
+let selection = TenantSelection::metadata("x-workspace", MissingTenant::UseVerifiedDefault)?;
+let service = typed.service(server, &[("Lookup", "lookup.read")])?
+    .with_tenant_selection(selection);
+```
+
+One initial `x-workspace` value selects an exact, case-sensitive tenant ID.
+Use `MissingTenant::Reject` if the configured field is mandatory. Missing
+mandatory, malformed or duplicate values return `InvalidArgument`; an
+ungranted tenant or missing permission in the selected tenant returns
+`PermissionDenied`. Authentication still runs first. A selected tenant's
+permissions replace the default tenant's permissions for that call.
+The selected identity reaches the typed handler and the logical-key check.
+Other services, generic Dispatch, and peer services without this opt-in
+continue using the verifier's default tenant.
+
+This is the native counterpart of the explicit metadata selection and
+required/fallback options in [Wolverine V6.62.0 gRPC tenant detection][grpc-tenants].
+Raddle does not automatically use `tenant-id` as a selector or assign a
+tenant that the verifier has not granted.
+
+[grpc-tenants]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/grpc/multi-tenancy.md
+
 ### Public errors and validation details
 
 Generated shims can call `typed.validate(&request, validate)` before they

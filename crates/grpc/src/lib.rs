@@ -18,6 +18,7 @@ mod rpc_context;
 #[cfg(feature = "messaging")]
 mod scoped;
 mod server;
+mod tenant;
 mod typed;
 mod typed_client;
 
@@ -37,5 +38,6 @@ pub use rpc_context::RpcContext;
 pub use server::{
     GrpcService, INVOKE_PATH, MAX_HEADER_BYTES, MAX_HEADERS, MAX_JSON_BYTES, MAX_MESSAGE_BYTES,
 };
+pub use tenant::{MissingTenant, TenantSelection};
 pub use typed::{GrpcInput, GrpcStream, TypedGrpc, TypedService};
 pub use typed_client::{ClientStream, GrpcCall, RpcFailure, RpcFailureKind};

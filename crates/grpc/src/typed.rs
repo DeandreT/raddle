@@ -21,7 +21,7 @@ use crate::logical::{LogicalCall, LogicalPolicy};
 use crate::server::{Ingress, ResponseFuture, authenticate, canonical, deadline_status, immediate};
 use crate::{
     Authenticated, Authenticator, ConfigurationError, ErrorPolicy, MAX_MESSAGE_BYTES, Principal,
-    Rejection, RpcContext,
+    Rejection, RpcContext, TenantSelection,
 };
 
 /// Pull-driven protobuf replies for a generated Tonic method.
@@ -87,6 +87,7 @@ impl TypedGrpc {
             inner: service,
             grpc: self.clone(),
             routes: Arc::new(routes),
+            tenant_selection: None,
             #[cfg(feature = "messaging")]
             logical: Arc::new(BTreeMap::new()),
         })
@@ -290,11 +291,19 @@ pub struct TypedService<S> {
     inner: S,
     grpc: TypedGrpc,
     routes: Arc<BTreeMap<String, String>>,
+    tenant_selection: Option<TenantSelection>,
     #[cfg(feature = "messaging")]
     logical: Arc<BTreeMap<String, LogicalPolicy>>,
 }
 
 impl<S> TypedService<S> {
+    /// Applies tenant selection to this service's mounted methods. Services
+    /// without an explicit policy continue to use the verifier's default tenant.
+    pub fn with_tenant_selection(mut self, selection: TenantSelection) -> Self {
+        self.tenant_selection = Some(selection);
+        self
+    }
+
     /// Payload-free manifest of the exact routes and permissions mounted by
     /// this service. Method names retain their declared protobuf case.
     pub fn methods(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
@@ -368,6 +377,7 @@ where
         };
         let permission = permission.clone();
         let auth = Arc::clone(&self.grpc.auth);
+        let tenant_selection = self.tenant_selection.clone();
         // Preserve the ready instance across asynchronous credential validation.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
@@ -383,6 +393,10 @@ where
                         .and_then(|value| value.to_str().ok()),
                 )
                 .await?;
+                let principal = match tenant_selection {
+                    Some(selection) => selection.select(principal, request.headers())?,
+                    None => principal,
+                };
                 if !principal.allows(&permission) {
                     return Err(Status::permission_denied("RPC permission required"));
                 }
