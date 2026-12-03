@@ -130,6 +130,28 @@ its preliminary flush or simply dropping a Receiver is not graceful close and ca
 run native destruction on the dropping thread. This native profile does not establish durable
 key scheduling, retry/DLQ topic workflows or schema interoperability.
 
+## Live broadcast from latest
+
+Create `ConsumerSettings::tail_from_latest(service_name, topic, membership)`
+inside each listener's startup factory and pass it to the ordinary
+`Receiver::connect`. Each listener attempt gets a fresh group derived from the
+service name, overriding any inherited group or static member identity. Poll
+`receive` normally and dispatch through the registered receiving endpoint.
+Kafka starts each newly assigned partition at latest, so listeners in separate
+groups can all receive new records. `connect` only subscribes: start publishing
+after the listeners have assigned partitions and resolved their start positions
+if those records must reach every listener. A later instance skips the backlog
+at its own start. This mode is not for durable restart/resume.
+
+Wolverine V6.62.0's `TailFromLatest()` enables Kafka auto-commit and suppresses
+Wolverine's manual broker commits. The native listener uses the safe-store
+variant: `complete` stores only completed custody locally; Kafka auto-commits
+the ephemeral group's position. No synchronous broker commit is issued on the
+normal receive, complete or shutdown path. An explicit `flush` still requests
+broker confirmation. This does not promise an absence of offsets on the broker,
+including at native close. The application's ordinary durable groups are
+independent of these ephemeral subscriptions.
+
 ## Bounded offset replay
 
 Enable the `replay` feature and pass the application's Kafka `ClientSettings`,
@@ -180,8 +202,8 @@ For multiple Kafka clusters, keep separate `ClientSettings` configurations
 and pass the selected one with its matching subscription and receiving
 endpoint. This is the explicit native equivalent of Wolverine's default and
 named-broker replay overloads; one call targets one cluster. Wolverine's
-`TailFromLatest()` is a separate live broadcast listener. Bounded replay does
-not implement that listener or extend its captured end to follow new writes.
+`TailFromLatest()` maps to the separate live listener above. Bounded replay
+does not extend its captured end to follow new writes.
 
 Replay stops on a read, validation or admission failure or when its deadline
 expires. An EOF can come from a lagging fetch replica or reflect a lower last
