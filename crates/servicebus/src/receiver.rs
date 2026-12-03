@@ -10,7 +10,12 @@ use azservicebus::{
     ServiceBusRetryOptions, ServiceBusSessionReceiver, ServiceBusSessionReceiverOptions, SubQueue,
 };
 use azure_core::date::{self, OffsetDateTime};
-use raddle::wire::{Envelope, EnvelopeLimits, WireError};
+use chrono::DateTime;
+use fe2o3_amqp_types::{
+    messaging::{MessageId, annotations::AnnotationKey},
+    primitives::Value,
+};
+use raddle::wire::{Envelope, EnvelopeLimits, WireError, WireMessage};
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
@@ -22,6 +27,8 @@ const EXCEPTION_MESSAGE: &str = "exception-message";
 const EXCEPTION_STACK: &str = "exception-stack";
 const FAILED_AT: &str = "failed-at";
 const ORIGINAL_DESTINATION: &str = "original-destination";
+const DEDUPLICATION_ID: &str = "deduplication-id";
+const ENQUEUED_TIME: &str = "x-opt-enqueued-time";
 
 /// A configured incoming entity; not obtained from untrusted message metadata.
 #[derive(Clone, Debug)]
@@ -120,6 +127,57 @@ impl HeldMessage {
         Envelope::from_slice(self.data_body()?, EnvelopeLimits::default())
     }
 
+    /// Adapts a single native JSON data section to the caller-selected contract `M`.
+    ///
+    /// An AMQP UUID or a compact, hyphenated, braced, or parenthesized UUID
+    /// string supplies the envelope ID. A nil UUID is rejected. Other IDs
+    /// remain available through [`Self::native_message_id`] and are not stable
+    /// envelope IDs: the adaptation generates a new UUID on every decode.
+    ///
+    /// Uses the broker enqueue annotation as `created_at` so redelivery does
+    /// not change the timestamp. An absent annotation uses the Unix epoch;
+    /// invalid annotations fail decoding. Sender creation time is ignored.
+    ///
+    /// Only the string application property `deduplication-id` is mapped to an
+    /// envelope header. It supplies an application key, not trusted origin or
+    /// routing. Use [`Self::decode`] for serialized Raddle envelopes.
+    pub fn decode_native_json<M: WireMessage>(&self) -> Result<Envelope, WireError> {
+        let body = self.data_body()?;
+        if body.len() > EnvelopeLimits::default().max_bytes {
+            return Err(WireError::Invalid("native JSON body exceeds byte limit"));
+        }
+        let message: M = serde_json::from_slice(body)?;
+        let native = self.message.raw_amqp_message();
+        let native_id = native
+            .properties
+            .as_ref()
+            .and_then(|p| p.message_id.as_ref());
+        let physical_id = match native_id {
+            Some(MessageId::Uuid(id)) => Some(Uuid::from_bytes(*id.as_inner())),
+            Some(MessageId::String(id)) => parse_native_uuid(id),
+            _ => None,
+        };
+        let enqueued = native
+            .message_annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(&ENQUEUED_TIME as &dyn AnnotationKey));
+        let created_at = match enqueued {
+            Some(Value::Timestamp(time)) => DateTime::from_timestamp_millis(time.milliseconds())
+                .ok_or(WireError::Invalid("native enqueue time out of range"))?,
+            Some(_) => return Err(WireError::Invalid("invalid native enqueue time")),
+            None => DateTime::UNIX_EPOCH,
+        };
+        let envelope = Envelope::with_identity(
+            physical_id.unwrap_or_else(Uuid::new_v4),
+            created_at,
+            &message,
+        )?;
+        match self.message.application_property_string(DEDUPLICATION_ID) {
+            Some(id) => envelope.with_header(DEDUPLICATION_ID.into(), id.into()),
+            None => Ok(envelope),
+        }
+    }
+
     /// The original bytes for a single AMQP data section, even when not a Raddle envelope.
     pub fn data_body(&self) -> Result<&[u8], WireError> {
         self.message
@@ -155,6 +213,15 @@ impl HeldMessage {
     /// Whether a broker-confirmed disposition already consumed this lock.
     pub fn is_settled(&self) -> bool {
         self.settled
+    }
+}
+
+fn parse_native_uuid(id: &str) -> Option<Uuid> {
+    let id = id.trim();
+    match id.as_bytes() {
+        [b'(', inner @ .., b')'] if inner.len() == 36 => Uuid::try_parse_ascii(inner).ok(),
+        id if matches!(id.len(), 32 | 36 | 38) => Uuid::try_parse_ascii(id).ok(),
+        _ => None,
     }
 }
 
