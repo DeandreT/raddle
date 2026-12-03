@@ -597,6 +597,162 @@ async fn sns_fans_out_wrapped_and_raw_with_attributes_and_batching() {
     );
 }
 
+struct RouteAttribute(&'static str);
+
+impl EnvelopeMapper for RouteAttribute {
+    fn encode(&self, envelope: &Envelope) -> Result<Message, Error> {
+        let mut message = raddle_sqs::Canonical.encode(envelope)?;
+        message
+            .attributes
+            .insert("route-key".into(), Attribute::string(self.0));
+        Ok(message)
+    }
+
+    fn decode(
+        &self,
+        message: &Message,
+        inbound: Inbound<'_>,
+        limits: EnvelopeLimits,
+    ) -> Result<Envelope, Error> {
+        raddle_sqs::Canonical.decode(message, inbound, limits)
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
+async fn sns_single_publish_selects_subscriptions_by_native_attributes() {
+    let fixture = Fixture::new();
+    let topic = fixture
+        .topics
+        .declare(TopicDefinition::new(fixture.name("attribute-routing")).unwrap())
+        .await
+        .unwrap();
+    let mut subscribers = Vec::new();
+    for (name, filter_value) in [
+        ("orders", Some("orders")),
+        ("billing", Some("billing")),
+        ("all", None),
+    ] {
+        let queue = fixture.queue(name).await;
+        let filter = filter_value.map(|value| json!({"route-key": [value]}));
+        let subscription = fixture
+            .topics
+            .subscribe_sqs(
+                &topic,
+                &fixture.queues,
+                &queue,
+                SubscriptionOptions {
+                    raw_message_delivery: true,
+                    filter_policy: filter
+                        .as_ref()
+                        .map(|value| value.as_object().unwrap().clone()),
+                    grant_queue_send: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let Subscription::Confirmed(arn) = &subscription else {
+            panic!("{name} subscription was not confirmed");
+        };
+        let observed = fixture
+            .sns
+            .get_subscription_attributes()
+            .subscription_arn(arn)
+            .send()
+            .await
+            .unwrap();
+        let attributes = observed.attributes().unwrap();
+        if let Some(filter) = filter {
+            assert_eq!(
+                serde_json::from_str::<Value>(&attributes["FilterPolicy"]).unwrap(),
+                filter
+            );
+            assert_eq!(attributes["FilterPolicyScope"], "MessageAttributes");
+        }
+        let receiver = fixture.receive(
+            &queue,
+            ReceiveSettings {
+                wait_seconds: 1,
+                ..Default::default()
+            },
+        );
+        subscribers.push((name, filter_value, subscription, queue, receiver));
+    }
+
+    let publisher = raddle_sns::Publisher::new(
+        fixture.sns.clone(),
+        BTreeMap::from([
+            (
+                "orders".into(),
+                raddle_sns::Route::new(topic.clone()).mapper(Arc::new(RouteAttribute("orders"))),
+            ),
+            (
+                "billing".into(),
+                raddle_sns::Route::new(topic.clone()).mapper(Arc::new(RouteAttribute("billing"))),
+            ),
+            ("no-attribute".into(), raddle_sns::Route::new(topic.clone())),
+        ]),
+        Timing::default(),
+    )
+    .unwrap();
+    let mut published = BTreeMap::new();
+    for (route, native, header) in [
+        ("orders", Some("orders"), "billing"),
+        ("billing", Some("billing"), "orders"),
+        ("no-attribute", None, "orders"),
+    ] {
+        let envelope = Envelope::encode(&Event(route.into()))
+            .unwrap()
+            .with_header("route-key".into(), header.into())
+            .unwrap();
+        let receipt = publisher
+            .publish_with(route, &envelope, DeliveryOptions::default())
+            .await
+            .unwrap();
+        assert!(!receipt.message_id.is_empty());
+        published.insert(envelope.id(), (native, envelope.to_vec().unwrap()));
+    }
+
+    for (name, filter, subscription, queue, mut receiver) in subscribers {
+        let mut expected: BTreeMap<_, _> = published
+            .iter()
+            .filter(|(_, (native, _))| filter.is_none() || filter == *native)
+            .map(|(id, publication)| (*id, publication))
+            .collect();
+        let mut deliveries = read(&mut receiver, expected.len()).await;
+        let count = deliveries.len();
+        for delivery in &deliveries {
+            let envelope = delivery.envelope().unwrap();
+            let (native, body) = expected.remove(&envelope.id()).unwrap_or_else(|| {
+                panic!(
+                    "{name} got an unexpected or duplicate delivery: {}",
+                    envelope.id()
+                )
+            });
+            assert_eq!(&envelope.to_vec().unwrap(), body);
+            let attributes = &delivery.message().unwrap().attributes;
+            assert!(attributes.get("route-key") == native.map(Attribute::string).as_ref());
+        }
+        assert!(expected.is_empty(), "{name} missed a selected delivery");
+        assert!(
+            receiver
+                .complete_batch(&mut deliveries)
+                .await
+                .iter()
+                .all(Result::is_ok)
+        );
+        assert!(
+            receiver.receive().await.unwrap().is_empty(),
+            "{name} got extra deliveries"
+        );
+        println!("sns_subscription={name} deliveries={count}");
+        fixture.topics.unsubscribe(&subscription).await.unwrap();
+        fixture.queues.delete(&queue).await.unwrap();
+    }
+    fixture.topics.delete(&topic).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
 async fn fifo_preserves_group_order_and_deduplicates() {
