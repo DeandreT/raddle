@@ -1,10 +1,13 @@
-//! Exercise the compiled CLI against an isolated migrated database.
+//! Exercise the compiled CLI against isolated PostgreSQL databases.
 #![allow(clippy::unwrap_used)]
 
 use std::process::{Command, Output};
 
 use chrono::Utc;
-use raddle_postgres::Store;
+use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle_postgres::{Delivery, DeliveryKind, JobStatus, RetryPolicy, Store, Worker};
+use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{ConnectOptions, PgPool};
 
 fn cli(pool: &PgPool, args: &[&str]) -> Output {
@@ -126,4 +129,162 @@ async fn diagnostics_are_read_only_and_replay_is_explicit_audited_and_scoped(poo
         .status
         .success()
     );
+}
+
+#[derive(Deserialize, Serialize)]
+struct Message(u32);
+
+impl WireMessage for Message {
+    const NAME: &'static str = "admin.rebuild-witness";
+    const VERSION: u32 = 1;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires a fresh disposable PostgreSQL database"]
+async fn rebuild_migrates_legacy_storage_then_clears_it_and_workers_resume(pool: PgPool) {
+    sqlx::raw_sql(
+        r#"CREATE SCHEMA "Legacy Store";
+           CREATE TABLE public.app_sentinel (value text NOT NULL);
+           INSERT INTO public.app_sentinel VALUES ('app-owned');"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let schema = "Legacy Store";
+    let selected = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query(r#"SET search_path TO "Legacy Store""#)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let mut initial = sqlx::migrate!("../postgres/migrations");
+    let all_versions: Vec<_> = initial.iter().map(|migration| migration.version).collect();
+    initial.migrations = std::borrow::Cow::Owned(initial.iter().take(1).cloned().collect());
+    initial.run(&selected).await.unwrap();
+    let store = Store::new(selected.clone());
+    let original = Envelope::encode(&Message(7)).unwrap();
+    let now = Utc::now();
+    let route = [Delivery::new(DeliveryKind::Local, "handler", now)];
+    let mut scope = store.begin().await.unwrap();
+    let old_id = scope
+        .stage("ops", "tenant", &original, &route)
+        .await
+        .unwrap()[0];
+    scope.commit(now).await.unwrap();
+
+    let database = pool.connect_options().get_database().unwrap().to_owned();
+    let url = pool.connect_options().to_url_lossy().to_string();
+    let args = ["storage", "rebuild", &database, schema, "--confirm-rebuild"];
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_raddle-admin"));
+        command.env("DATABASE_URL", &url);
+        command.env_remove("RADDLE_REBUILD_DATABASE_URL");
+        command
+    };
+    let no_confirmation = command()
+        .env("RADDLE_REBUILD_DATABASE_URL", &url)
+        .args(&args[..4])
+        .output()
+        .unwrap();
+    assert_eq!(no_confirmation.status.code(), Some(2));
+    let no_rebuild_url = command().args(args).output().unwrap();
+    assert_eq!(no_rebuild_url.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&no_rebuild_url.stderr).trim(),
+        "RADDLE_REBUILD_DATABASE_URL is required"
+    );
+    let wrong_schema = command()
+        .env("RADDLE_REBUILD_DATABASE_URL", &url)
+        .args([
+            "storage",
+            "rebuild",
+            &database,
+            "missing",
+            "--confirm-rebuild",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(wrong_schema.status.code(), Some(1));
+
+    let migration_versions = "SELECT version FROM _sqlx_migrations WHERE success ORDER BY version";
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(migration_versions)
+            .fetch_all(&selected)
+            .await
+            .unwrap(),
+        all_versions[..1]
+    );
+    assert_eq!(
+        store
+            .inspect("tenant", old_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Ready
+    );
+    let output = command()
+        .env_remove("DATABASE_URL")
+        .env("RADDLE_REBUILD_DATABASE_URL", &url)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+        serde_json::json!({"rebuilt":true,"database":database,"schema":schema})
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(migration_versions)
+            .fetch_all(&selected)
+            .await
+            .unwrap(),
+        all_versions
+    );
+    assert!(store.inspect("tenant", old_id).await.unwrap().is_none());
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT value FROM public.app_sentinel")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        "app-owned"
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('public._sqlx_migrations') IS NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+
+    let mut worker = Worker::new(store.clone(), RetryPolicy::default());
+    worker
+        .handle::<Message, _>("handler", Codecs::default(), |message, _| {
+            assert_eq!(message.0, 7);
+            Box::pin(async { Ok(()) })
+        })
+        .unwrap();
+    assert_eq!(worker.run_once(4).await.unwrap(), 0);
+    let mut scope = store.begin().await.unwrap();
+    let new_id = scope
+        .stage("ops", "tenant", &original, &route)
+        .await
+        .unwrap()[0];
+    scope.commit(Utc::now()).await.unwrap();
+    assert_ne!(new_id, old_id);
+    assert_eq!(worker.run_once(4).await.unwrap(), 1);
+    let handled = store.inspect("tenant", new_id).await.unwrap().unwrap();
+    assert_eq!(handled.status, JobStatus::Completed);
+    assert_eq!(handled.attempts, 1);
+    selected.close().await;
 }

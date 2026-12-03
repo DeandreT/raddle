@@ -6,8 +6,9 @@ use std::time::Duration;
 use raddle_postgres::Store;
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use url::Url;
 
-const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay";
+const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay | storage rebuild DATABASE SCHEMA --confirm-rebuild";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -19,6 +20,10 @@ enum Command {
         job: uuid::Uuid,
         actor: String,
         reason: String,
+    },
+    Rebuild {
+        database: String,
+        schema: String,
     },
 }
 
@@ -49,11 +54,103 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
                 reason: reason.clone(),
             })
         }
+        [storage, action, database, schema, confirm]
+            if storage == "storage"
+                && action == "rebuild"
+                && confirm == "--confirm-rebuild"
+                && bounded(database, 63)
+                && bounded(schema, 63) =>
+        {
+            Ok(Command::Rebuild {
+                database: database.clone(),
+                schema: schema.clone(),
+            })
+        }
         _ => Err(USAGE),
     }
 }
 
+fn rebuild_options(url: &str, database: &str) -> Result<PgConnectOptions, &'static str> {
+    const INVALID: &str =
+        "rebuild requires a PostgreSQL URL with explicit host, port, user and database";
+    let url = Url::parse(url).map_err(|_| INVALID)?;
+    if !matches!(url.scheme(), "postgres" | "postgresql")
+        || url.host_str().is_none_or(str::is_empty)
+        || url.port().is_none()
+        || url.username().is_empty()
+        || url.path().trim_start_matches('/').is_empty()
+        || url.query_pairs().any(|(key, _)| {
+            matches!(
+                key.as_ref(),
+                "host" | "hostaddr" | "port" | "user" | "dbname"
+            )
+        })
+    {
+        return Err(INVALID);
+    }
+
+    let options = PgConnectOptions::from_url(&url).map_err(|_| INVALID)?;
+    if options.get_database() != Some(database) {
+        return Err("rebuild database does not match the URL");
+    }
+    Ok(options.disable_statement_logging())
+}
+
+async fn rebuild(database: String, schema: String) -> Result<serde_json::Value, &'static str> {
+    let url = std::env::var("RADDLE_REBUILD_DATABASE_URL")
+        .map_err(|_| "RADDLE_REBUILD_DATABASE_URL is required")?;
+    let options = rebuild_options(&url, &database)?;
+    let target_schema = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .after_connect(move |connection, _| {
+            let schema = target_schema.clone();
+            Box::pin(async move {
+                // No fallback to public or to a search path from the environment.
+                sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), false)")
+                    .bind(schema)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .map_err(|_| "database unavailable")?;
+    let result = async {
+        let selected: bool = sqlx::query_scalar(
+            "SELECT pg_catalog.current_database()::text = $1
+                AND COALESCE(pg_catalog.current_schema()::text = $2, false)",
+        )
+        .bind(&database)
+        .bind(&schema)
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| "rebuild target unavailable")?;
+        if !selected {
+            return Err("rebuild database or schema did not match");
+        }
+        let store = Store::new(pool.clone());
+        store
+            .migrate()
+            .await
+            .map_err(|_| "rebuild migration failed; envelope clear was not attempted")?;
+        store
+            .clear_envelope_storage(&database)
+            .await
+            .map_err(|_| "rebuild envelope clear failed after migration")?;
+        Ok(serde_json::json!({"rebuilt":true,"database":database,"schema":schema}))
+    }
+    .await;
+    pool.close().await;
+    result
+}
+
 async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
+    if let Command::Rebuild { database, schema } = command {
+        return rebuild(database, schema).await;
+    }
     let url = std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL is required")?;
     let mut options = PgConnectOptions::from_str(&url)
         .map_err(|_| "invalid database configuration")?
@@ -120,6 +217,7 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
             }
             Ok(serde_json::json!({"replayed":true,"id":job}))
         }
+        Command::Rebuild { .. } => unreachable!(),
     };
     pool.close().await;
     result
@@ -139,6 +237,10 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    let timeout_message = match command {
+        Command::Rebuild { .. } => "rebuild timed out; migration or clear may have committed",
+        _ => "operation timed out; a replay outcome may be uncertain",
+    };
     match tokio::time::timeout(Duration::from_secs(20), execute(command)).await {
         Ok(Ok(value)) => {
             println!("{value}");
@@ -149,7 +251,7 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
         Err(_) => {
-            eprintln!("operation timed out; a replay outcome may be uncertain");
+            eprintln!("{timeout_message}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -157,7 +259,7 @@ async fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, parse};
+    use super::{Command, parse, rebuild_options};
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_owned()).collect()
@@ -192,5 +294,31 @@ mod tests {
         assert!(parse(&args(&["inspect", "tenant", "invalid-id"])).is_err());
         assert_eq!(parse(&args(&["check"])), Ok(Command::Check));
         assert!(parse(&args(&["stats", "tenant", "extra"])).is_err());
+    }
+
+    #[test]
+    fn rebuild_requires_explicit_confirmation_and_connection_coordinates() {
+        assert!(parse(&args(&["storage", "rebuild", "test", "public"])).is_err());
+        assert!(
+            parse(&args(&[
+                "storage",
+                "rebuild",
+                "test",
+                "",
+                "--confirm-rebuild"
+            ]))
+            .is_err()
+        );
+        for url in [
+            "postgres:///test",
+            "postgres://user@host/test",
+            "postgres://host:5432/test",
+            "postgres://user@host:5432/",
+            "postgres://user@host:5432/other",
+            "postgres://user@host:5432/test?host=other",
+        ] {
+            assert!(rebuild_options(url, "test").is_err(), "{url}");
+        }
+        assert!(rebuild_options("postgres://user@host:5432/test", "test").is_ok());
     }
 }
