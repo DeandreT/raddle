@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{
     DeadLetterAction, DeadLetterHistoryQuery, DeadLetterSelection, DeadLetterTime, Delivery,
@@ -16,6 +16,124 @@ use uuid::Uuid;
 #[derive(Deserialize, Serialize)]
 struct Failed {
     private: String,
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn selection_rechecks_explicit_replayability_at_confirmation(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    store.set_capacity("tenant", 1).await.unwrap();
+    let envelope = Envelope::encode(&Failed {
+        private: "secret".into(),
+    })
+    .unwrap();
+    let mut scope = store.begin().await.unwrap();
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let expires = now + TimeDelta::seconds(5);
+    let mut route = Delivery::new(DeliveryKind::Local, "orders", now);
+    route.expires_at = Some(expires);
+    let id = scope
+        .stage("source", "tenant", &envelope, &[route])
+        .await
+        .unwrap()[0];
+    scope.commit(now).await.unwrap();
+    let claim = store
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            1,
+            Duration::from_secs(30),
+            now,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    store
+        .fail(
+            &claim,
+            FailureDisposition::Reject,
+            RetryPolicy::default(),
+            "class-a",
+            now,
+        )
+        .await
+        .unwrap();
+    let filter = DeadLetterSelection {
+        destination: Some("orders"),
+        replayable: Some(true),
+        ..DeadLetterSelection::default()
+    };
+    let preview = store
+        .summarize_dead_letters("tenant", &filter)
+        .await
+        .unwrap();
+    assert_eq!(preview.job_ids().collect::<Vec<_>>(), [id]);
+
+    // Let the persisted expiry pass on the database clock; no row changes.
+    sqlx::query("SELECT pg_sleep_until($1)")
+        .bind(expires)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for action in [DeadLetterAction::Replay, DeadLetterAction::Discard] {
+        let result = preview
+            .apply("tenant", action, "operator", "previously replayable", now)
+            .await
+            .unwrap();
+        assert_eq!((result.changed, result.unchanged), (0, 1));
+    }
+    let stats = store.statistics("tenant").await.unwrap();
+    assert_eq!((stats.dead, stats.ready, stats.active), (1, 0, 0));
+    let audits: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM raddle_replay_audit), (SELECT count(*) FROM raddle_discard_audit)",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(audits, (0, 0));
+
+    let expired = store
+        .summarize_dead_letters(
+            "tenant",
+            &DeadLetterSelection {
+                replayable: Some(false),
+                ..filter
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired.job_ids().collect::<Vec<_>>(), [id]);
+    let current = store
+        .summarize_dead_letters(
+            "tenant",
+            &DeadLetterSelection {
+                replayable: None,
+                ..filter
+            },
+        )
+        .await
+        .unwrap();
+    let result = current
+        .apply(
+            "tenant",
+            DeadLetterAction::Discard,
+            "operator",
+            "expired",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((result.changed, result.unchanged), (1, 0));
+    assert_eq!(
+        store.inspect("tenant", id).await.unwrap().unwrap().status,
+        JobStatus::Discarded
+    );
+    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_discard_audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audits, 1);
 }
 
 #[sqlx::test(migrations = false)]

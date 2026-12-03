@@ -143,6 +143,8 @@ pub struct DeadLetterSummaryPage {
     tenant: String,
     #[serde(skip)]
     targeted: bool,
+    #[serde(skip)]
+    replayable: Option<bool>,
     #[serde(rename = "targets")]
     selected: Vec<SelectedJob>,
 }
@@ -316,6 +318,7 @@ impl Store {
             store: self.clone(),
             tenant: tenant.into(),
             targeted: filter.narrowed(),
+            replayable: filter.replayable,
             selected,
         })
     }
@@ -332,7 +335,8 @@ impl DeadLetterSummaryPage {
     ///
     /// The caller must authorize the action for `tenant` separately from viewing
     /// the preview. Unfiltered previews cannot be applied. Locks are skipped,
-    /// and a job that was replayed or failed again after preview stays untouched.
+    /// and a job that was replayed, failed again, or no longer matches an
+    /// explicit replayability filter stays untouched.
     /// A capacity, transaction, or audit failure rolls back the whole page.
     pub async fn apply(
         &self,
@@ -385,13 +389,20 @@ impl DeadLetterSummaryPage {
                 "SELECT (SELECT sequence FROM raddle_dead_letter_history
                          WHERE tenant=$1 AND job_id=$2 ORDER BY sequence DESC LIMIT 1)
                          IS NOT DISTINCT FROM $3
-                    AND ($4::boolean OR NOT EXISTS (
-                         SELECT 1 FROM raddle_policy_attempts WHERE job_id=$2 AND uncertain))",
+                    AND ($4::boolean OR state.replayable)
+                    AND ($5::boolean IS NULL OR $5 = state.replayable)
+                 FROM (
+                     SELECT ((j.expires_at IS NULL OR j.expires_at>statement_timestamp())
+                         AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts
+                                         WHERE job_id=j.id AND uncertain)) AS replayable
+                     FROM raddle_jobs j WHERE j.tenant=$1 AND j.id=$2
+                 ) state",
             )
             .bind(tenant)
             .bind(target.id)
             .bind(target.episode)
             .bind(action == DeadLetterAction::Discard)
+            .bind(self.replayable)
             .fetch_one(&mut *tx)
             .await?;
             if !current {
