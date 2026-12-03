@@ -8,9 +8,11 @@
 mod connection;
 mod delivery;
 mod error;
+mod shards;
 mod topology;
 
 pub use connection::{Connection, Publisher, Receiver, Route};
 pub use delivery::{HeldMessage, Requeue};
 pub use error::Error;
+pub use shards::{NativeAckShards, ShardedPublisher};
 pub use topology::{Binding, Exchange, ExchangeKind, Queue, Topology};
