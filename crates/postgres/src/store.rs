@@ -4,18 +4,25 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, JobStatus, RetryPolicy, Scope};
+use crate::{
+    Claim, DeliveryKind, Error, FailureDisposition, Job, JobStatus, LogicalDeduplicationMode,
+    RetryPolicy, Scope,
+};
 
-/// PostgreSQL-backed inbox/outbox. Clones share only SQLx's connection pool.
+/// PostgreSQL-backed inbox/outbox. Clones share SQLx's pool and copy store settings.
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: PgPool,
+    pub(crate) logical_deduplication_mode: LogicalDeduplicationMode,
 }
 
 impl Store {
     /// Uses an application-provided pool. Does not migrate automatically.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            logical_deduplication_mode: LogicalDeduplicationMode::CompareByHash,
+        }
     }
     /// Applies checksummed versioned migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {

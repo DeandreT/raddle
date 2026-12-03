@@ -45,7 +45,8 @@ formatted domain errors are never persisted. A successful result commits the
 business transaction and inbox completion together.
 
 A worker claims and expires work only for destinations registered through
-`handle` or `handle_saga`. An empty registry does not consume unrelated queues.
+`handle`, `handle_deduplicated`, `handle_deduplicated_in_scope`, or `handle_saga`.
+An empty registry does not consume unrelated queues.
 Multiple workers sharing one destination must register its complete contract set;
 an unknown contract within an owned queue is still quarantined. Destination
 filtering happens in the claim transaction, before taking a lease or incrementing
@@ -99,6 +100,51 @@ Completed records remain as deduplication tombstones. `prune_completed` removes
 a bounded tenant-scoped page older than an explicitly supplied cutoff, excluding
 records with retained replay audit. Deleting tombstones also ends their
 duplicate-detection window; select retention according to broker retry horizons.
+
+## Logical deduplication
+
+`Store::enable_logical_deduplication` provisions the selected claim table in the
+store schema. Call it once during controlled setup, before starting workers.
+`Store::new` selects hash comparison; use
+`Store::with_logical_deduplication_mode(LogicalDeduplicationMode::CompareByString)`
+to select string comparison. Store creation and normal migrations provision
+neither table. A handler opts in separately with `Worker::handle_deduplicated`
+and a positive retention window. Ordinary `Worker::handle` registrations,
+physical inbox UUIDs and producer idempotency are unchanged.
+
+The key comes from the envelope's `deduplication-id` header. A missing, blank
+or NUL-containing ID rejects the job; string mode also rejects IDs longer than
+250 characters. Hash mode compares SHA-256 of the exact UTF-8 key and retains
+the readable ID. String mode compares a `varchar(250)` under PostgreSQL's
+default column collation, as in [Wolverine V6.62.0][pg-string]. Case and accent
+variants are distinct with PostgreSQL's ordinary deterministic default collation.
+
+The default namespace is shared across tenants and destinations in the same
+store schema. To let independently registered chains process the same ID, use
+`Worker::handle_deduplicated_in_scope` with
+`LogicalDeduplicationScope::HandlerChain`. Like [Wolverine's separated
+handlers][pg-separated], each chain claims independently. Raddle uses an explicit,
+stable `(subscription, contract)` identity and does not scope single-chain
+registrations automatically. Chain scope is shared by all replicas of that
+registration and still spans tenants. Include a trusted tenant identifier in the
+logical ID if tenant isolation is needed. Changing scope leaves existing claims
+in their original namespace.
+
+The claim, handler writes through `Scope` and inbox completion commit in one
+PostgreSQL transaction. A retained claim completes the physical job without
+calling the handler. Rejection or rollback leaves a newly claimed key available
+to a later delivery. External effects are outside this transaction.
+
+Expiry alone does not free a key. `Store::delete_expired_logical_claims` explicitly
+removes a bounded page for the selected mode, skipping locked rows. Coordinate a
+mode change across all workers using the schema: stop them, provision the newly
+selected table, and restart with that mode. The old table and its claims are
+untouched. The new mode does not consult them, so a previously processed ID can
+run again. Returning to the old mode consults its retained claims, including
+expired rows that have not been cleaned up.
+
+[pg-string]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.Postgresql/Schema/DeduplicationTable.cs#L20-L28
+[pg-separated]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/PostgresqlTests/deduplication_with_separated_handlers.cs#L24-L35
 
 ## Local qualification
 
