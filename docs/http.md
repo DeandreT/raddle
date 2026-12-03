@@ -127,3 +127,8 @@ authorization cannot be bypassed by a previous response. Responses use
 no shared response cache and buffers at most 1 MiB for two seconds; it does not
 apply conditional caching to SSE or error responses. This saves unchanged response
 transfer, not application/database execution.
+## Native batch intake
+
+The separate [HTTP batch transport](http-batch-transport.md) receives native
+Raddle envelopes into authorized PostgreSQL queues and returns ordered custody
+receipts.

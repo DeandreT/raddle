@@ -11,6 +11,7 @@ mod limits;
 pub mod native;
 mod specification;
 mod streaming;
+pub mod transport;
 
 pub use api::{Accepted, Api, ApiBuilder};
 pub use authentication::{Authenticated, Authenticator, Permission, Principal};
