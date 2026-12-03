@@ -3,11 +3,19 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use raddle_postgres::{DeadLetterHistoryQuery, DeadLetterSelection, Store};
+use raddle_postgres::{
+    DeadLetterAction, DeadLetterArchiveFilter, DeadLetterHistoryQuery, DeadLetterSelection, Store,
+};
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | failures TENANT JOB [AFTER] | failure-summary TENANT [AFTER] | replay TENANT JOB ACTOR REASON --confirm-replay";
+const USAGE: &str = "usage:
+  raddle-admin check | stats TENANT | inspect TENANT JOB | failures TENANT JOB [AFTER]
+  raddle-admin failure-summary TENANT [AFTER] | archived-summary TENANT [AFTER]
+  raddle-admin replay TENANT JOB ACTOR REASON --confirm-replay
+  raddle-admin archive TENANT CLASSIFIER ACTOR REASON --confirm-archive [AFTER]
+  raddle-admin restore TENANT CLASSIFIER ACTOR REASON --confirm-restore [AFTER]
+  raddle-admin expire-archives TENANT BEFORE_RFC3339 LIMIT ACTOR REASON --confirm-expire-archives";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -16,6 +24,22 @@ enum Command {
     Inspect(String, uuid::Uuid),
     Failures(String, uuid::Uuid, i64),
     FailureSummary(String, i64),
+    ArchivedSummary(String, i64),
+    ArchivePage {
+        tenant: String,
+        group: String,
+        actor: String,
+        reason: String,
+        action: DeadLetterAction,
+        after: i64,
+    },
+    ExpireArchives {
+        tenant: String,
+        before: chrono::DateTime<chrono::Utc>,
+        limit: u32,
+        actor: String,
+        reason: String,
+    },
     Replay {
         tenant: String,
         job: uuid::Uuid,
@@ -62,6 +86,52 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         {
             Ok(Command::FailureSummary(tenant.clone(), cursor(after)?))
         }
+        [command, tenant, after @ ..]
+            if command == "archived-summary" && bounded(tenant, 128) && after.len() <= 1 =>
+        {
+            Ok(Command::ArchivedSummary(tenant.clone(), cursor(after)?))
+        }
+        [command, tenant, group, actor, reason, confirm, after @ ..]
+            if matches!(command.as_str(), "archive" | "restore")
+                && bounded(tenant, 128)
+                && bounded(group, 64)
+                && bounded(actor, 128)
+                && bounded(reason, 512)
+                && after.len() <= 1 =>
+        {
+            let action = match (command.as_str(), confirm.as_str()) {
+                ("archive", "--confirm-archive") => DeadLetterAction::Archive,
+                ("restore", "--confirm-restore") => DeadLetterAction::Restore,
+                _ => return Err(USAGE),
+            };
+            Ok(Command::ArchivePage {
+                tenant: tenant.clone(),
+                group: group.clone(),
+                actor: actor.clone(),
+                reason: reason.clone(),
+                action,
+                after: cursor(after)?,
+            })
+        }
+        [command, tenant, before, limit, actor, reason, confirm]
+            if command == "expire-archives"
+                && confirm == "--confirm-expire-archives"
+                && bounded(tenant, 128)
+                && bounded(actor, 128)
+                && bounded(reason, 512) =>
+        {
+            let limit = limit.parse().map_err(|_| USAGE)?;
+            if !(1..=10).contains(&limit) {
+                return Err(USAGE);
+            }
+            Ok(Command::ExpireArchives {
+                tenant: tenant.clone(),
+                before: before.parse().map_err(|_| USAGE)?,
+                limit,
+                actor: actor.clone(),
+                reason: reason.clone(),
+            })
+        }
         [command, tenant, job, actor, reason, confirm]
             if command == "replay"
                 && confirm == "--confirm-replay"
@@ -85,7 +155,10 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
     let mut options = PgConnectOptions::from_str(&url)
         .map_err(|_| "invalid database configuration")?
         .disable_statement_logging();
-    if !matches!(command, Command::Replay { .. }) {
+    if !matches!(
+        command,
+        Command::Replay { .. } | Command::ArchivePage { .. } | Command::ExpireArchives { .. }
+    ) {
         options = options.options([("default_transaction_read_only", "on")]);
     }
     let pool = PgPoolOptions::new()
@@ -147,19 +220,69 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
                 .map_err(|_| "dead-letter history unavailable")?,
         )
         .map_err(|_| "response unavailable"),
-        Command::FailureSummary(tenant, after) => serde_json::to_value(
+        Command::FailureSummary(ref tenant, after)
+        | Command::ArchivedSummary(ref tenant, after) => serde_json::to_value(
             store
-                .summarize_dead_letters(
-                    &tenant,
+                .summarize_dead_letters_in(
+                    tenant,
                     &DeadLetterSelection {
                         after,
                         ..DeadLetterSelection::default()
+                    },
+                    if matches!(command, Command::ArchivedSummary(..)) {
+                        DeadLetterArchiveFilter::Archived
+                    } else {
+                        DeadLetterArchiveFilter::Active
                     },
                 )
                 .await
                 .map_err(|_| "dead-letter summary unavailable")?,
         )
         .map_err(|_| "response unavailable"),
+        Command::ArchivePage {
+            tenant,
+            group,
+            actor,
+            reason,
+            action,
+            after,
+        } => {
+            let archive = if action == DeadLetterAction::Restore {
+                DeadLetterArchiveFilter::Archived
+            } else {
+                DeadLetterArchiveFilter::Active
+            };
+            let page = store
+                .summarize_dead_letters_in(
+                    &tenant,
+                    &DeadLetterSelection {
+                        after,
+                        failure_group: Some(&group),
+                        ..DeadLetterSelection::default()
+                    },
+                    archive,
+                )
+                .await
+                .map_err(|_| "dead-letter summary unavailable")?;
+            let result = page
+                .apply(&tenant, action, &actor, &reason, chrono::Utc::now())
+                .await
+                .map_err(|_| "archive action unavailable")?;
+            Ok(serde_json::json!({"result":result,"next_after":page.next_after}))
+        }
+        Command::ExpireArchives {
+            tenant,
+            before,
+            limit,
+            actor,
+            reason,
+        } => {
+            let changed = store
+                .expire_archived_dead_letters(&tenant, before, limit, &actor, &reason)
+                .await
+                .map_err(|_| "archive retention unavailable")?;
+            Ok(serde_json::json!({"expired":changed}))
+        }
         Command::Replay {
             tenant,
             job,
@@ -204,7 +327,7 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
         Err(_) => {
-            eprintln!("operation timed out; a replay outcome may be uncertain");
+            eprintln!("operation timed out; a write outcome may be uncertain");
             std::process::ExitCode::FAILURE
         }
     }
