@@ -38,5 +38,18 @@ body/alias bytes and their typed canonical content. Diagnostic timestamps
 never set canonical creation times.
 Do not authorize operators or routing from producer-supplied payload fields.
 
-This slice does not supply a durable handler worker, handler DLQ, transport
-queues, outbox, scheduling, saga state, database tenancy, or cluster placement.
+## Same-database native queue sender
+
+Apply `Store::migrate`, then use `Store::native_queue` and
+`NativeQueue::provision` to bind a trusted tenant and destination in this
+database. `Store::outbox_transaction` commits business DML and
+`Scope::stage_native` together. Use InnoDB tables and avoid SQL that implicitly
+commits the transaction. A failed or cancelled staging call prevents commit.
+
+Poll `NativeQueue::handoff_once` to move one committed outgoing row. Inserting
+the unchanged envelope into the registered destination and removing the
+outgoing row share one InnoDB commit. Rollback retains the pending row. An
+identical existing copy confirms custody without duplicating it; a conflicting
+copy leaves both rows in place. `NativeQueue::received` reads the committed
+envelope by identity. Handoff does not establish handler execution. This
+sender does not publish remote rows or infer routing from envelope headers.
