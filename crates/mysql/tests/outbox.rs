@@ -3,12 +3,19 @@
 
 #[path = "outbox/native.rs"]
 mod native;
+#[path = "outbox/recipient.rs"]
+mod recipient;
+
+use std::time::Duration;
 
 use raddle::wire::{Envelope, WireMessage};
 use raddle_mysql::{Store, outbox::Error};
 use serde::{Deserialize, Serialize};
 use sqlx::{MySqlPool, mysql::MySqlConnectOptions};
+use tokio::sync::Notify;
 use uuid::Uuid;
+
+const WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize, Serialize)]
 struct Order(u32);
