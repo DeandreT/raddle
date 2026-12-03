@@ -14,6 +14,9 @@ use super::{
     valid_name,
 };
 
+mod buffered;
+pub use buffered::{BufferedBatchSettings, BufferedTransport, BufferedTransportRunner};
+
 const MAX_RECEIPT_BYTES: usize = 8192;
 
 /// Exact peer HTTP origin and queue with a credential bound to one tenant.
@@ -186,16 +189,7 @@ impl TransportClient {
         let bytes = frame_envelopes(envelopes.iter().copied())
             .map_err(|_| TransportClientError::Invalid)?;
         let ids: Vec<_> = envelopes.iter().map(|envelope| envelope.id()).collect();
-        let count = ids.len();
-        let receipts = if Instant::now() < deadline {
-            timeout_at(deadline, self.send(endpoint, bytes, &ids))
-                .await
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let receipts = receipts.unwrap_or_else(|| vec![BatchReceipt::Retry; count]);
+        let receipts = self.post_batch(endpoint, bytes, &ids, deadline).await;
         Ok(BatchReport {
             members: envelopes
                 .into_iter()
@@ -203,6 +197,21 @@ impl TransportClient {
                 .map(|(envelope, receipt)| BatchMember { envelope, receipt })
                 .collect(),
         })
+    }
+
+    async fn post_batch(
+        &self,
+        endpoint: &BatchEndpoint,
+        bytes: Vec<u8>,
+        ids: &[Uuid],
+        deadline: Instant,
+    ) -> Vec<BatchReceipt> {
+        if Instant::now() < deadline
+            && let Ok(Some(receipts)) = timeout_at(deadline, self.send(endpoint, bytes, ids)).await
+        {
+            return receipts;
+        }
+        vec![BatchReceipt::Retry; ids.len()]
     }
 
     async fn send(
@@ -339,10 +348,14 @@ impl Transport for TransportClient {
                     TransportClientError::Invalid => TransportError::Rejected,
                     TransportClientError::Unavailable => TransportError::Transient,
                 })?;
-        match report.members[0].receipt() {
-            BatchReceipt::Accepted => Ok(()),
-            BatchReceipt::Retry => Err(TransportError::Transient),
-            BatchReceipt::Rejected => Err(TransportError::Rejected),
-        }
+        publication_result(report.members[0].receipt())
+    }
+}
+
+fn publication_result(receipt: BatchReceipt) -> Result<(), TransportError> {
+    match receipt {
+        BatchReceipt::Accepted => Ok(()),
+        BatchReceipt::Retry => Err(TransportError::Transient),
+        BatchReceipt::Rejected => Err(TransportError::Rejected),
     }
 }

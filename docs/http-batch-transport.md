@@ -81,6 +81,27 @@ only when that iterator is nonempty. Confirmed and permanently rejected members
 are excluded; this reuses the original envelopes and IDs. No implicit repeat is
 performed by the HTTP client.
 
+### Host-owned outgoing batches
+
+For ordinary bus publications, opt in per alias with
+`TransportClient::buffered(alias, BufferedBatchSettings { capacity, max_members, linger })`.
+Register the returned transport with `BusBuilder::remote(alias, transport)` and
+attach the returned runner to the application's `Host`. Concurrent sends to
+that route can share one POST without the caller building an envelope list.
+Each runner is bound to one alias and credential; the bus still checks the
+trusted tenant before admission and the transport checks it again.
+
+The bounded sender flushes when it reaches the configured member count, when
+the collection window elapses, or before crossing the body limit or repeating
+an identity in a request. Each send still waits for its own custody receipt;
+the outgoing buffer does not acknowledge acceptance to the caller, and peer
+custody does not wait for handler execution. A full or stopped buffer, an
+uncertain receipt, or an expired client deadline returns a transient failure.
+A caller that stops waiting after admission may still have its original
+envelope delivered; retry uncertain sends with the same identity. The runner
+does not retry automatically. Cooperative shutdown closes admission and drains
+within the host's grace period; the outgoing buffer is not durable.
+
 This implements the native durable batch-receive and acknowledgment behavior
 from Wolverine **V6.62.0** (`3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e`).
 Its binary encoding and legacy aggregate receipt are not Raddle's wire format.
