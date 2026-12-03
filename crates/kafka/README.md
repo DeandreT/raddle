@@ -195,9 +195,17 @@ request deadline and the receiving endpoint.
 
 A separate assign-only consumer seeks directly to the requested start. It
 neither joins the live subscription nor reads, stores or commits group offsets.
-The default replay group ID is unique under the configured live subscription's
-prefix (shortened only if needed for the ID limit); use `with_group_id` for a
-literal authorized ID. The call uses the broker in `ClientSettings`.
+Use `with_group_id` for a literal authorized ID. Otherwise the replay generates
+an ID under the supplied subscription's group, including for a subscription
+that covers multiple topics. A live-tail subscription instead uses the
+configured client's `group.id`, or the service name from `tail_from_latest`
+when there is no configured group. It never borrows the throwaway tail ID.
+Prefixes are shortened only if needed for the native adapter's ID limit.
+Wolverine finds the listening endpoint on its host; Raddle takes that
+subscription explicitly. `TopicReplayRequest::native_config` previews the
+resolved provider configuration without contacting a broker.
+
+The call uses the broker in `ClientSettings`.
 For multiple Kafka clusters, keep separate `ClientSettings` configurations
 and pass the selected one with its matching subscription and receiving
 endpoint. This is the explicit native equivalent of Wolverine's default and
@@ -212,6 +220,63 @@ the captured end. If progress cannot be established, the request reaches its
 deadline instead of reporting success.
 Earlier admissions may already have effects. A new request can revisit the
 same messages; use the listener's normal deduplication or idempotence rules.
+
+### Application command
+
+With `replay` enabled, have the application's executable recognize
+`kafka-replay` and hand the remaining arguments to `ReplayCommand`. The
+application supplies its own configured broker/topic bindings and registered
+receiving endpoints, just as it does for live dispatch. There is no standalone
+broker administration tool. The application's normal operator authorization
+and startup still apply.
+
+```text
+my-app kafka-replay orders --from-offset 2 --to-offset 5 --partitions 0
+my-app kafka-replay orders --broker archive --from-timestamp 2026-11-06T12:00:00Z --group-id orders-replay
+```
+
+For example, call this from the application's subcommand branch with a lookup
+over existing configuration (and print `REPLAY_USAGE` for help):
+
+```rust
+use std::process::ExitCode;
+
+use raddle_kafka::{ReplayCommand, ReplayTarget, Topic};
+
+async fn kafka_replay<'a>(
+    args: &[String],
+    configured_target: impl FnOnce(Option<&str>, &Topic) -> Option<ReplayTarget<'a>>,
+) -> ExitCode {
+    let command = match ReplayCommand::parse(args.iter().map(String::as_str)) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("{error}\n{}", raddle_kafka::REPLAY_USAGE);
+            return ExitCode::from(2);
+        }
+    };
+    match command.run(configured_target).await {
+        Ok(report) => {
+            println!("Accepted {} replay record(s).", report.records_replayed);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            let mut source = std::error::Error::source(&error);
+            while let Some(cause) = source {
+                eprintln!("  {cause}");
+                source = cause.source();
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+```
+
+Resolve `None` as the default broker and return no target for an unconfigured
+broker/topic pair. The command accepts independent offset or timestamp bounds,
+a comma-separated partition selection, and an optional literal replay group
+ID. Timestamps use RFC 3339 or `YYYY-MM-DDTHH:MM:SS[.fraction]` interpreted as
+UTC. Success reports the selected endpoint's normal admission result.
 
 The SDK owns native worker threads. Call `Publisher::shutdown().await` to flush
 and destroy the producer off an asynchronous worker. Native destruction is not a

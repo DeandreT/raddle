@@ -14,6 +14,8 @@ mod receiver;
 mod record;
 #[cfg(feature = "replay")]
 mod replay;
+#[cfg(feature = "replay")]
+mod replay_command;
 mod topology;
 
 pub use config::{ClientSettings, Limits, Topic};
@@ -29,4 +31,6 @@ pub use replay::{
     ReplayError, ReplayReport, ReplayRequest, TopicReplayReport, TopicReplayRequest, replay,
     replay_topic,
 };
+#[cfg(feature = "replay")]
+pub use replay_command::{REPLAY_USAGE, ReplayCommand, ReplayCommandError, ReplayTarget};
 pub use topology::{Admin, TopicSpec, TopologyOutcome, TopologyResult};
