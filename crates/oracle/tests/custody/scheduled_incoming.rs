@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use oracle::{Connection, Version};
 use raddle::wire::Envelope;
 use raddle_oracle::{Admission, Error, Handling, InboxState, Scope, Store, inbox::InboxWorker};
@@ -8,10 +8,15 @@ use raddle_oracle::{Admission, Error, Handling, InboxState, Scope, Store, inbox:
 use super::{Message, key, session_args};
 
 fn oracle_now(observer: &Connection) -> DateTime<Utc> {
-    observer
-        .query_row_as("SELECT SYSTIMESTAMP AT TIME ZONE 'UTC' FROM dual", &[])
+    // Oracle converts to UTC before returning a zone-free timestamp to OCI.
+    let utc: NaiveDateTime = observer
+        .query_row_as(
+            "SELECT CAST(SYS_EXTRACT_UTC(SYSTIMESTAMP) AS TIMESTAMP(9)) FROM dual",
+            &[],
+        )
         .map_err(Error::from)
-        .unwrap()
+        .unwrap();
+    utc.and_utc()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
