@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use raddle::wire::{Envelope, EnvelopeLimits, WireError};
 use raddle_messaging::{BusError, ReceivingEndpoint};
 use rdkafka::config::ClientConfig;
@@ -16,7 +17,7 @@ use crate::consumer_config::{configure_fetch, identifier};
 use crate::record::validate_received;
 use crate::{ClientSettings, ConsumerSettings, Error, Limits, Topic};
 
-/// One explicitly selected topic partition, with an absolute offset window.
+/// One explicitly selected topic partition, with a bounded replay window.
 #[derive(Clone, Debug)]
 pub struct ReplayRequest {
     topic: Topic,
@@ -39,8 +40,22 @@ impl ReplayRequest {
 
     /// Overrides the inclusive start and exclusive end, independently.
     /// Explicit bounds are clipped to the captured retained offset interval.
+    /// An edge cannot have both an offset and a timestamp.
     pub fn with_offsets(mut self, start: Option<i64>, end: Option<i64>) -> Result<Self, Error> {
         self.options.set_offsets(start, end)?;
+        Ok(self)
+    }
+
+    /// Resolves inclusive start and exclusive end by Kafka record timestamp at
+    /// millisecond precision. An edge cannot have both a timestamp and an
+    /// offset. Timestamps before the Unix epoch are invalid. A lookup with no
+    /// match falls back to the captured high watermark.
+    pub fn with_timestamps(
+        mut self,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+    ) -> Result<Self, Error> {
+        self.options.set_timestamps(start, end)?;
         Ok(self)
     }
 
@@ -87,8 +102,22 @@ impl TopicReplayRequest {
 
     /// Sets the same inclusive start and exclusive end on each selected
     /// partition, clipped independently to its captured retained interval.
+    /// An edge cannot have both an offset and a timestamp.
     pub fn with_offsets(mut self, start: Option<i64>, end: Option<i64>) -> Result<Self, Error> {
         self.options.set_offsets(start, end)?;
+        Ok(self)
+    }
+
+    /// Resolves each timestamp independently for each selected partition.
+    /// The first record at or after the timestamp defines the edge; the start
+    /// includes that offset and the end excludes it. A missing match uses the
+    /// captured high watermark. See [`ReplayRequest::with_timestamps`].
+    pub fn with_timestamps(
+        mut self,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+    ) -> Result<Self, Error> {
+        self.options.set_timestamps(start, end)?;
         Ok(self)
     }
 
@@ -104,6 +133,8 @@ impl TopicReplayRequest {
 struct ReplayOptions {
     start: Option<i64>,
     end: Option<i64>,
+    start_time_ms: Option<i64>,
+    end_time_ms: Option<i64>,
     group: Option<String>,
 }
 
@@ -112,11 +143,33 @@ impl ReplayOptions {
         if start.is_some_and(|start| start < 0)
             || end.is_some_and(|end| end < 0)
             || matches!((start, end), (Some(start), Some(end)) if start > end)
+            || (start.is_some() && self.start_time_ms.is_some())
+            || (end.is_some() && self.end_time_ms.is_some())
         {
             return Err(Error::Configuration);
         }
         self.start = start;
         self.end = end;
+        Ok(())
+    }
+
+    fn set_timestamps(
+        &mut self,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+    ) -> Result<(), Error> {
+        let start = start.map(|time| time.timestamp_millis());
+        let end = end.map(|time| time.timestamp_millis());
+        // Negative ListOffsets timestamps are Kafka's special offset selectors.
+        if start.is_some_and(|time| time < 0)
+            || end.is_some_and(|time| time < 0)
+            || (start.is_some() && self.start.is_some())
+            || (end.is_some() && self.end.is_some())
+        {
+            return Err(Error::Configuration);
+        }
+        self.start_time_ms = start;
+        self.end_time_ms = end;
         Ok(())
     }
 
@@ -397,6 +450,27 @@ async fn run(
         return Ok(Vec::new());
     }
 
+    // Resolve timestamps for all selected partitions first, using the
+    // dispatch consumer's isolation. Retained bounds are captured separately.
+    let timestamps = TimestampOffsets {
+        start: lookup_timestamp(
+            &consumer,
+            topic,
+            &partitions,
+            plan.options.start_time_ms,
+            deadline,
+            &cancellation,
+        )?,
+        end: lookup_timestamp(
+            &consumer,
+            topic,
+            &partitions,
+            plan.options.end_time_ms,
+            deadline,
+            &cancellation,
+        )?,
+    };
+
     // ListOffsets inherits the client's isolation. Reuse one unassigned
     // probe where needed to capture high watermarks rather than lower LSOs.
     let probe: Option<BaseConsumer> = if config.get("isolation.level") == Some("read_uncommitted") {
@@ -410,14 +484,21 @@ async fn run(
     let mut reports = Vec::with_capacity(partitions.len());
     for partition in partitions {
         let wait = remaining(deadline, &cancellation)?;
-        let snapshot = capture_window(snapshots, topic, partition, wait, &plan.options)
-            .map_err(|error| plan.selection.partition_error(partition, error))?;
+        let snapshot = capture_window(
+            snapshots,
+            topic,
+            partition,
+            wait,
+            &plan.options,
+            &timestamps,
+        )
+        .map_err(|error| plan.selection.partition_error(partition, error))?;
         reports.push(snapshot);
     }
     drop(probe);
 
     for report in &mut reports {
-        if report.start == report.end {
+        if report.start >= report.end {
             continue;
         }
         let partition = report.partition;
@@ -436,12 +517,58 @@ async fn run(
     Ok(reports)
 }
 
+struct TimestampOffsets {
+    start: Option<TopicPartitionList>,
+    end: Option<TopicPartitionList>,
+}
+
+fn lookup_timestamp(
+    consumer: &BaseConsumer,
+    topic: &str,
+    partitions: &[i32],
+    timestamp: Option<i64>,
+    deadline: Instant,
+    cancellation: &CancellationToken,
+) -> Result<Option<TopicPartitionList>, ReplayError> {
+    let Some(timestamp) = timestamp else {
+        return Ok(None);
+    };
+    let mut query = TopicPartitionList::with_capacity(partitions.len());
+    for &partition in partitions {
+        query
+            .add_partition_offset(topic, partition, Offset::Offset(timestamp))
+            .map_err(|_| Error::Configuration)?;
+    }
+    let result = consumer
+        .offsets_for_times(query, remaining(deadline, cancellation)?)
+        .map_err(|_| Error::Native)?;
+    Ok(Some(result))
+}
+
+fn timestamp_offset(
+    offsets: &TopicPartitionList,
+    topic: &str,
+    partition: i32,
+) -> Result<Option<i64>, Error> {
+    let entry = offsets
+        .find_partition(topic, partition)
+        .ok_or(Error::Native)?;
+    entry.error().map_err(|_| Error::Native)?;
+    match entry.offset() {
+        Offset::Offset(offset) if offset >= 0 => Ok(Some(offset)),
+        // ListOffsets returns -1 (Offset::End in the SDK) for no match.
+        Offset::End | Offset::Invalid => Ok(None),
+        _ => Err(Error::Native),
+    }
+}
+
 fn capture_window(
     consumer: &BaseConsumer,
     topic: &str,
     partition: i32,
     wait: Duration,
     options: &ReplayOptions,
+    timestamps: &TimestampOffsets,
 ) -> Result<ReplayReport, ReplayError> {
     let (low, high) = consumer
         .fetch_watermarks(topic, partition, wait)
@@ -449,10 +576,18 @@ fn capture_window(
     if low < 0 || high < low {
         return Err(Error::Native.into());
     }
+    let start = match &timestamps.start {
+        Some(offsets) => timestamp_offset(offsets, topic, partition)?.unwrap_or(high),
+        None => options.start.unwrap_or(low),
+    };
+    let end = match &timestamps.end {
+        Some(offsets) => timestamp_offset(offsets, topic, partition)?.unwrap_or(high),
+        None => options.end.unwrap_or(high),
+    };
     Ok(ReplayReport {
         partition,
-        start: options.start.unwrap_or(low).clamp(low, high),
-        end: options.end.unwrap_or(high).clamp(low, high),
+        start: start.clamp(low, high),
+        end: end.clamp(low, high),
         records_replayed: 0,
     })
 }
@@ -545,7 +680,10 @@ fn remaining(deadline: Instant, cancellation: &CancellationToken) -> Result<Dura
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{ClientConfig, ClientSettings, ConsumerSettings, Limits, ReplayRequest, Topic};
+    use super::{
+        ClientConfig, ClientSettings, ConsumerSettings, DateTime, Limits, ReplayRequest, Topic,
+        TopicReplayRequest,
+    };
     use crate::{CommitStrategy, Membership};
 
     #[test]
@@ -593,5 +731,27 @@ mod tests {
             Some("exact-replay-id")
         );
         assert!(explicit.with_offsets(Some(5), Some(2)).is_err());
+    }
+
+    #[test]
+    fn replay_bounds_reject_only_conflicting_edges_or_invalid_values() {
+        let topic = Topic::try_new("orders").unwrap();
+        let time = DateTime::from_timestamp_millis(1000).unwrap();
+        let request = ReplayRequest::new(topic.clone(), 0).unwrap();
+        let with_start = request.with_offsets(Some(1), None).unwrap();
+        assert!(
+            with_start
+                .clone()
+                .with_timestamps(Some(time), None)
+                .is_err()
+        );
+        assert!(with_start.with_timestamps(None, Some(time)).is_ok());
+
+        let request = TopicReplayRequest::new(topic);
+        let with_end = request.clone().with_timestamps(None, Some(time)).unwrap();
+        assert!(with_end.clone().with_offsets(None, Some(1)).is_err());
+        assert!(with_end.with_offsets(Some(1), None).is_ok());
+        let before_epoch = DateTime::from_timestamp_millis(-1).unwrap();
+        assert!(request.with_timestamps(Some(before_epoch), None).is_err());
     }
 }

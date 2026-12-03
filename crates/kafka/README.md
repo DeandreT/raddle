@@ -154,6 +154,15 @@ partitions discovered in one broker metadata lookup. A nonempty selection
 intersects that set; duplicates or unknown IDs add no work. The same optional
 absolute bounds apply to each partition and are clipped separately.
 
+Both replay requests accept `with_timestamps(start, end)`. Kafka looks up
+the first record at or after each timestamp, at millisecond precision, per
+partition. The start includes that offset and the end excludes it. Either
+edge can use an offset or a timestamp, but supplying both for the same edge
+is a configuration error. A timestamp with no match uses that partition's
+captured high watermark: a future starting timestamp gives an empty window,
+while a future ending timestamp allows replay through the captured end. The
+lookup uses Kafka record timestamps, not envelope time or headers.
+
 All selected windows are captured before any dispatch, with a separate
 watermark read per partition. This is neither an atomic topic-wide cut nor a
 cross-partition order guarantee. The report lists each selected partition's
@@ -168,8 +177,8 @@ The default replay group ID is unique under the configured live subscription's
 prefix (shortened only if needed for the ID limit); use `with_group_id` for a
 literal authorized ID. The call uses the broker in `ClientSettings`.
 Wolverine V6.62.0 offers both default and named-broker overloads; this native
-slice does not add a broker registry or timestamp bounds. It neither follows
-the tail nor implements hot-tail broadcast.
+slice uses the configured client for one broker. It neither follows the tail
+nor implements hot-tail broadcast.
 
 Replay stops on a read, validation or admission failure or when its deadline
 expires. An EOF can come from a lagging fetch replica or reflect a lower last

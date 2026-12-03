@@ -2,17 +2,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use raddle::RuntimeBuilder;
 use raddle::wire::Envelope;
 use raddle_kafka::{
     Admin, ClientSettings, CommitStrategy, ConsumerSettings, Error, Limits, Membership, Publisher,
-    Receiver, ReplayError, Settlement, Topic, TopicReplayReport, TopicReplayRequest, TopicSpec,
-    replay_topic,
+    Receiver, ReplayError, ReplayRequest, Settlement, Topic, TopicReplayReport, TopicReplayRequest,
+    TopicSpec, replay, replay_topic,
 };
 use raddle_messaging::{
     BusBuilder, LocalQueue, QueueError, QueueMode, QueueSettings, TrustedOrigin,
 };
 use rdkafka::message::Message;
+use rdkafka::producer::{FutureProducer, FutureRecord};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -256,6 +258,201 @@ async fn topic_replay_captures_independent_partition_windows_before_dispatch() {
 
     receiver.shutdown().await.unwrap();
     publisher.shutdown().await.unwrap();
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Kafka 4 via RADDLE_KAFKA_TEST_BROKERS"]
+async fn topic_replay_resolves_record_timestamp_edges_and_no_matches_per_partition() {
+    let topic = name("replay-timestamps");
+    let specs = [TopicSpec::managed(topic.clone(), 3, 1).unwrap()];
+    let client = settings();
+    let admin = Admin::connect(&client).await.unwrap();
+    admin.declare(&specs).await.unwrap();
+    let broker_time = Utc::now().timestamp_millis() - 60_000;
+    let at = |delta| DateTime::from_timestamp_millis(broker_time + delta).unwrap();
+    let envelope_time = at(-30_000);
+    let producer: FutureProducer = config().create().unwrap();
+    let mut samples = [Vec::<Captured>::new(), Vec::<Captured>::new()];
+
+    // Test-only SDK production sets Kafka CreateTime and the partition.
+    // Replay and handler dispatch use the public Raddle API.
+    for (partition, timestamps) in [
+        (0, &[0, 1000, 2000, 3000, 5000][..]),
+        (1, &[0, 500, 1000, 2500, 3000, 6000][..]),
+    ] {
+        for (offset, delta) in timestamps.iter().enumerate() {
+            let input = u32::try_from(partition).unwrap() * 100 + u32::try_from(offset).unwrap();
+            let envelope = Envelope::with_identity(Uuid::new_v4(), envelope_time, &Input(input))
+                .unwrap()
+                .with_header("tenant".into(), "original-envelope-header".into())
+                .unwrap();
+            let bytes = envelope.to_vec().unwrap();
+            let delivery = producer
+                .send(
+                    FutureRecord::to(topic.as_str())
+                        .partition(partition)
+                        .key(b"timestamp-test")
+                        .payload(bytes.as_slice())
+                        .timestamp(at(*delta).timestamp_millis()),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (delivery.partition, delivery.offset),
+                (partition, i64::try_from(offset).unwrap())
+            );
+            samples[usize::try_from(partition).unwrap()].push((input, envelope.id(), bytes));
+        }
+    }
+
+    let group = format!("raddle-timestamp-live-{}", Uuid::new_v4());
+    let subscription = || {
+        ConsumerSettings::try_new(
+            &group,
+            vec![topic.clone()],
+            Membership::Classic,
+            None,
+            CommitStrategy::PerMessage,
+        )
+        .unwrap()
+        .from_beginning()
+    };
+    let live = subscription();
+    let mut receiver = Receiver::connect(settings(), subscription()).await.unwrap();
+    timeout(Duration::from_secs(30), async {
+        let mut committed_first = 0;
+        while committed_first < 2 {
+            let received = next(&mut receiver).await;
+            if received.message().offset() == 0 {
+                assert_eq!(
+                    received.message().timestamp().to_millis(),
+                    Some(broker_time)
+                );
+                assert_eq!(
+                    receiver.complete(&received).await.unwrap(),
+                    Settlement::Committed
+                );
+                committed_first += 1;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let before = live_offsets(&group, &topic).await;
+    assert_eq!(before, [Some(1), Some(1), None]);
+
+    let received = Arc::new(Mutex::new(Vec::<Captured>::new()));
+    let (queue, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+    bus.local("timestamp-listener", queue).unwrap();
+    bus.handle::<Input, _, _>("timestamp-listener", {
+        let received = received.clone();
+        move |input, context| {
+            let received = received.clone();
+            async move {
+                assert_eq!(context.envelope().created_at(), envelope_time);
+                received.lock().unwrap().push((
+                    input.0,
+                    context.envelope().id(),
+                    context.envelope().to_vec().unwrap(),
+                ));
+                Ok(())
+            }
+        }
+    })
+    .unwrap();
+    let endpoint = bus
+        .build()
+        .receiving_endpoint(
+            "timestamp-listener",
+            TrustedOrigin::authenticated("fixture-tenant", "timestamp-listener", None).unwrap(),
+        )
+        .unwrap();
+    let take_received = || {
+        let mut actual = std::mem::take(&mut *received.lock().unwrap());
+        actual.sort_unstable_by_key(|record| record.0);
+        actual
+    };
+    let request = TopicReplayRequest::new(topic.clone())
+        .with_group_id(&group)
+        .unwrap();
+    let temporal = request
+        .clone()
+        .with_partitions(&[0, 1])
+        .unwrap()
+        .with_timestamps(Some(at(1000)), Some(at(3000)))
+        .unwrap();
+    let matched = replay_topic(&client, &live, &temporal, &endpoint)
+        .await
+        .unwrap();
+    assert_eq!(windows(&matched), [(0, 1, 3, 2), (1, 2, 4, 2)]);
+    assert_eq!(matched.records_replayed, 4);
+    assert_eq!(
+        take_received(),
+        [&samples[0][1..3], &samples[1][2..4]].concat()
+    );
+
+    let mixed = request
+        .clone()
+        .with_offsets(Some(4), None)
+        .unwrap()
+        .with_timestamps(None, Some(at(5500)))
+        .unwrap();
+    let mixed = replay_topic(&client, &live, &mixed, &endpoint)
+        .await
+        .unwrap();
+    assert_eq!(windows(&mixed), [(0, 4, 5, 1), (1, 4, 5, 1), (2, 0, 0, 0)]);
+    assert_eq!(mixed.records_replayed, 2);
+    assert_eq!(
+        take_received(),
+        [&samples[0][4..5], &samples[1][4..5]].concat()
+    );
+
+    let future = request
+        .with_timestamps(Some(at(7000)), Some(at(3000)))
+        .unwrap();
+    let empty = replay_topic(&client, &live, &future, &endpoint)
+        .await
+        .unwrap();
+    assert_eq!(windows(&empty), [(0, 5, 3, 0), (1, 6, 4, 0), (2, 0, 0, 0)]);
+    assert_eq!(empty.records_replayed, 0);
+    assert!(take_received().is_empty());
+
+    let single = ReplayRequest::new(topic.clone(), 1)
+        .unwrap()
+        .with_timestamps(Some(at(1100)), Some(at(3000)))
+        .unwrap();
+    let single = replay(&client, &live, &single, &endpoint).await.unwrap();
+    assert_eq!(
+        (
+            single.partition,
+            single.start,
+            single.end,
+            single.records_replayed
+        ),
+        (1, 3, 4, 1)
+    );
+    assert_eq!(take_received(), samples[1][3..4]);
+    let after = live_offsets(&group, &topic).await;
+    assert_eq!(after, before);
+    println!(
+        "sdk_kafka_createtime_base_ms={broker_time} envelope_time_ms={} timestamps=[+1000,+3000) windows={:?} mixed_end=+5500 windows={:?} no_match_start=+7000 windows={:?} single=[3,4) live_before={before:?} live_after={after:?}",
+        envelope_time.timestamp_millis(),
+        windows(&matched),
+        windows(&mixed),
+        windows(&empty),
+    );
+
+    receiver.shutdown().await.unwrap();
+    drop(producer);
     admin.delete_managed(&specs).await.unwrap();
     admin.shutdown().await.unwrap();
 }
