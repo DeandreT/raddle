@@ -141,6 +141,23 @@ an oversized group is omitted while preserving the original code and message.
 On output streams, a rich error arrives as the final status after any previous
 items, and `RpcFailure::status` preserves those raw details.
 
+### Unary method middleware
+
+For an application-generated unary method, store a
+`typed.unary_method(middleware).with_validation(validate)` on the service and
+delegate that method to `UnaryMethod::invoke(request)`. Mount it with the usual
+`typed.service` allowlist. The validator is optional; when present it runs
+after authentication and method permission, before `UnaryMiddleware::before`.
+The normal runtime handler follows `before`; `after` sees only a successful,
+size-checked reply. Neither hook changes the verified principal.
+
+The hooks run inside the call budget and apply only to the generated method
+that delegates to this configuration. A validation refusal can release an
+opt-in logical key under the existing pre-dispatch rule; a middleware refusal
+retains it because middleware may already have performed work. `after` is
+not a `finally` or delivery acknowledgment. Streaming methods and scoped
+transactional invocation keep their existing entry points.
+
 ### Enrolled persistence
 
 Enable the `messaging` feature to invoke the application's existing
