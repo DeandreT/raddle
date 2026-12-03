@@ -1,4 +1,27 @@
+use rdkafka::message::{Headers, Message};
+
 use crate::{Error, Limits};
+
+pub(crate) fn validate_received(message: &impl Message, limits: Limits) -> Result<(), Error> {
+    let mut bytes = message
+        .payload()
+        .map_or(0, <[u8]>::len)
+        .checked_add(message.key().map_or(0, <[u8]>::len));
+    if let Some(headers) = message.headers() {
+        if headers.count() > limits.max_headers {
+            return Err(Error::Rejected);
+        }
+        for header in headers.iter() {
+            bytes = bytes
+                .and_then(|bytes| bytes.checked_add(header.key.len()))
+                .and_then(|bytes| bytes.checked_add(header.value.map_or(0, <[u8]>::len)));
+        }
+    }
+    if bytes.is_none_or(|bytes| bytes > limits.max_record_bytes) {
+        return Err(Error::Rejected);
+    }
+    Ok(())
+}
 
 /// A native Kafka header. Duplicate names and null/empty values are preserved.
 #[derive(Clone)]

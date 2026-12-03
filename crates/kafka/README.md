@@ -128,7 +128,41 @@ an async worker. Unfinished records remain uncommitted. Native shutdown/Drop its
 is not a hard-deadline guarantee. Await shutdown to completion: cancelling during
 its preliminary flush or simply dropping a Receiver is not graceful close and can
 run native destruction on the dropping thread. This native profile does not establish durable
-key scheduling, replay/hot-tail, retry/DLQ topic workflows or schema interoperability.
+key scheduling, retry/DLQ topic workflows or schema interoperability.
+
+## Bounded offset replay
+
+Enable the `replay` feature and pass the application's Kafka `ClientSettings`,
+live `ConsumerSettings`, a `ReplayRequest`, and the normal listener's
+`MessageBus::receiving_endpoint` binding to `raddle_kafka::replay`. The binding
+supplies trusted origin and destination. Envelope metadata cannot select
+either one. The replay decodes the original Raddle envelope without changing its
+ID, payload, or headers. Inline handlers finish before the next admission;
+buffered and durable endpoints report their normal admission/custody outcomes.
+
+An explicit request selects one partition and can set an inclusive start and
+exclusive end. The default start is earliest retained and the default end is the
+high watermark fetched once before dispatch. Explicit bounds are clipped to
+that retained interval. New appends at or after the captured end are excluded
+even during a handler. The report gives the effective range and number of
+records accepted; broker positions in record/dispatch errors refer to the
+selected partition. Empty windows accept zero records.
+
+A separate assign-only consumer seeks directly to the requested start. It
+neither joins the live subscription nor reads, stores or commits group offsets.
+The default replay group ID is unique under the configured live subscription's
+prefix (shortened only if needed for the ID limit); use `with_group_id` for a
+literal authorized ID. The call uses the broker in `ClientSettings`.
+Wolverine V6.62.0 offers both default and named-broker overloads; this native
+slice does not add a broker registry, timestamp bounds, or multi-partition
+plans. It neither follows the tail nor implements hot-tail broadcast.
+
+Replay stops on a read, validation or admission failure or when its deadline
+expires. Under `read_committed`, an EOF below the captured high watermark is
+not evidence that the snapshot is complete. If progress to the end cannot be
+established, the request reaches its deadline instead of reporting success.
+Earlier admissions may already have effects. A new request can revisit the
+same messages; use the listener's normal deduplication or idempotence rules.
 
 The SDK owns native worker threads. Call `Publisher::shutdown().await` to flush
 and destroy the producer off an asynchronous worker. Native destruction is not a
