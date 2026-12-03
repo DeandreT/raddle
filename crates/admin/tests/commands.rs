@@ -124,6 +124,14 @@ async fn diagnostics_are_read_only_and_replay_is_explicit_audited_and_scoped(poo
     assert_eq!(data["items"][0]["job_id"], id.to_string());
     assert_eq!(data["items"][0]["failure_group"], "unclassified");
     assert!(data["next_after"].is_null());
+    // No current dead job remains after replay; summaries and retained history
+    // answer different questions. Both commands are read-only.
+    let output = cli(&pool, &["failure-summary", "tenant"]);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["matched"],
+        0
+    );
     assert!(
         !cli(
             &pool,

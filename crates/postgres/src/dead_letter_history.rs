@@ -107,11 +107,16 @@ impl Store {
     }
 }
 
-fn valid_group(group: &str) -> bool {
+pub(crate) fn valid_group(group: &str) -> bool {
     let mut bytes = group.bytes();
     group.len() <= 64
         && bytes.next().is_some_and(|byte| byte.is_ascii_lowercase())
         && bytes.all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
         })
+}
+
+pub(crate) fn classifier(code: Option<&str>) -> &str {
+    code.filter(|code| valid_group(code))
+        .unwrap_or("unclassified")
 }

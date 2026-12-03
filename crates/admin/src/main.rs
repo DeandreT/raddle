@@ -3,11 +3,11 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use raddle_postgres::{DeadLetterHistoryQuery, Store};
+use raddle_postgres::{DeadLetterHistoryQuery, DeadLetterSelection, Store};
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | failures TENANT JOB [AFTER] | replay TENANT JOB ACTOR REASON --confirm-replay";
+const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | failures TENANT JOB [AFTER] | failure-summary TENANT [AFTER] | replay TENANT JOB ACTOR REASON --confirm-replay";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -15,6 +15,7 @@ enum Command {
     Stats(String),
     Inspect(String, uuid::Uuid),
     Failures(String, uuid::Uuid, i64),
+    FailureSummary(String, i64),
     Replay {
         tenant: String,
         job: uuid::Uuid,
@@ -25,6 +26,17 @@ enum Command {
 
 fn bounded(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn cursor(after: &[String]) -> Result<i64, &'static str> {
+    let after = after
+        .first()
+        .map_or(Ok(0), |value| value.parse())
+        .map_err(|_| USAGE)?;
+    if after < 0 {
+        return Err(USAGE);
+    }
+    Ok(after)
 }
 
 fn parse(args: &[String]) -> Result<Command, &'static str> {
@@ -39,18 +51,16 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         [command, tenant, job, after @ ..]
             if command == "failures" && bounded(tenant, 128) && after.len() <= 1 =>
         {
-            let after = after
-                .first()
-                .map_or(Ok(0), |value| value.parse())
-                .map_err(|_| USAGE)?;
-            if after < 0 {
-                return Err(USAGE);
-            }
             Ok(Command::Failures(
                 tenant.clone(),
                 job.parse().map_err(|_| USAGE)?,
-                after,
+                cursor(after)?,
             ))
+        }
+        [command, tenant, after @ ..]
+            if command == "failure-summary" && bounded(tenant, 128) && after.len() <= 1 =>
+        {
+            Ok(Command::FailureSummary(tenant.clone(), cursor(after)?))
         }
         [command, tenant, job, actor, reason, confirm]
             if command == "replay"
@@ -135,6 +145,19 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
                 )
                 .await
                 .map_err(|_| "dead-letter history unavailable")?,
+        )
+        .map_err(|_| "response unavailable"),
+        Command::FailureSummary(tenant, after) => serde_json::to_value(
+            store
+                .summarize_dead_letters(
+                    &tenant,
+                    &DeadLetterSelection {
+                        after,
+                        ..DeadLetterSelection::default()
+                    },
+                )
+                .await
+                .map_err(|_| "dead-letter summary unavailable")?,
         )
         .map_err(|_| "response unavailable"),
         Command::Replay {
