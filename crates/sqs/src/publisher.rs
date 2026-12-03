@@ -8,7 +8,7 @@ use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, EnvelopeLimits};
 use uuid::Uuid;
 
-use crate::config::{NATIVE_BATCH, client_without_retries};
+use crate::config::{NATIVE_BATCH, client_without_retries, project_broker_group};
 use crate::error::{classify, entry_error};
 use crate::{Canonical, DeliveryOptions, EnvelopeMapper, Error, Queue, Timing, fragments};
 
@@ -18,7 +18,7 @@ const MESSAGE_BYTES: usize = 256 * 1024;
 /// SQS endpoint configuration. Aliases are configured separately from native URLs.
 pub struct Route {
     queue: Queue,
-    mapper: Arc<dyn EnvelopeMapper>,
+    mapper: Option<Arc<dyn EnvelopeMapper>>,
     limits: EnvelopeLimits,
     default_group: Option<String>,
     fair_groups: bool,
@@ -30,7 +30,7 @@ impl Route {
     pub fn new(queue: Queue) -> Self {
         Self {
             queue,
-            mapper: Arc::new(Canonical),
+            mapper: None,
             limits: EnvelopeLimits::default(),
             default_group: None,
             fair_groups: false,
@@ -40,7 +40,7 @@ impl Route {
 
     /// Selects a custom, raw JSON or CloudEvents mapper.
     pub fn mapper(mut self, mapper: Arc<dyn EnvelopeMapper>) -> Self {
-        self.mapper = mapper;
+        self.mapper = Some(mapper);
         self
     }
 
@@ -324,13 +324,20 @@ fn prepare(
     if options.delay_seconds > 900 || (fifo && options.delay_seconds != 0) {
         return Err(Error::Rejected);
     }
+    if envelope.dispatch().is_some() && (route.mapper.is_some() || !(fifo || route.fair_groups)) {
+        return Err(Error::Rejected);
+    }
+    let group = project_broker_group(envelope, options.group)?.or(route.default_group.as_deref());
     envelope
         .validate(route.limits)
         .map_err(|_| Error::Mapping)?;
-    let message = route.mapper.encode(envelope)?;
+    let message = route
+        .mapper
+        .as_deref()
+        .unwrap_or(&Canonical)
+        .encode(envelope)?;
     let size = message.size()?;
     let oversized = size > MESSAGE_BYTES || message.body.len() > MESSAGE_BYTES - 4096;
-    let group = options.group.or(route.default_group.as_deref());
     let fallback_group = (oversized && route.fragment).then(|| format!("raddle-{}", envelope.id()));
     let options = DeliveryOptions {
         group: if fifo || route.fair_groups {
@@ -377,6 +384,21 @@ fn prepare(
 }
 
 impl Transport for Publisher {
+    fn preflight_dispatch(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        if envelope.dispatch().is_some() {
+            let route = self
+                .routes
+                .get(destination)
+                .ok_or(TransportError::Rejected)?;
+            prepare(route, envelope, DeliveryOptions::default())?;
+        }
+        Ok(())
+    }
+
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
         self.publish_with(destination, envelope, DeliveryOptions::default())
             .await?;

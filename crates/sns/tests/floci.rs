@@ -7,8 +7,15 @@ use std::time::Duration;
 
 use aws_sdk_sqs::types::QueueAttributeName;
 use chrono::Utc;
-use raddle::transport::Transport;
+use raddle::RuntimeBuilder;
+use raddle::grouping::{Dispatch, DispatchOptions, GroupId};
+use raddle::sequencing::SlotSet;
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, EnvelopeLimits, WireMessage};
+use raddle_messaging::{
+    BusBuilder, BusError, IngressError, JsonIngress, LocalQueue, QueueMode, QueueSettings,
+    TrustedOrigin,
+};
 use raddle_sns::{Subscription, SubscriptionOptions, TopicDefinition};
 use raddle_sqlite::{Delivery as InboxDelivery, DeliveryKind, Store};
 use raddle_sqs::{
@@ -573,4 +580,267 @@ async fn fifo_preserves_group_order_and_deduplicates() {
         receiver.complete(&mut delivery).await.unwrap();
     }
     assert!(receiver.receive().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
+async fn message_bus_preflights_dispatch_before_any_fanout() {
+    let fixture = Fixture::new();
+    let fifo = fixture.queue("dispatch.fifo").await;
+    let fair = fixture.queue("fair").await;
+    let ordinary = fixture.queue("ordinary").await;
+    let fanout = fixture.queue("sns-dispatch.fifo").await;
+    let topic = fixture
+        .topics
+        .declare(TopicDefinition::new(fixture.name("dispatch.fifo")).unwrap())
+        .await
+        .unwrap();
+    fixture
+        .topics
+        .subscribe_sqs(
+            &topic,
+            &fixture.queues,
+            &fanout,
+            SubscriptionOptions {
+                grant_queue_send: true,
+                raw_message_delivery: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let sqs = |alias: &str, route| {
+        raddle_sqs::Publisher::new(
+            fixture.sqs.clone(),
+            BTreeMap::from([(alias.to_owned(), route)]),
+            Timing::default(),
+        )
+        .unwrap()
+    };
+    let publisher = sqs(
+        "fifo",
+        raddle_sqs::Route::new(fifo.clone()).default_group("configured"),
+    );
+    let raw = Arc::new(RawJson::for_type::<Event>().unwrap());
+    let raw_publisher = sqs("raw", raddle_sqs::Route::new(fifo.clone()).mapper(raw));
+    let sns = raddle_sns::Publisher::new(
+        fixture.sns.clone(),
+        BTreeMap::from([(
+            "sns".into(),
+            raddle_sns::Route::new(topic.clone()).default_group("configured"),
+        )]),
+        Timing::default(),
+    )
+    .unwrap();
+    let custom_sns = raddle_sns::Publisher::new(
+        fixture.sns.clone(),
+        BTreeMap::from([(
+            "custom".into(),
+            raddle_sns::Route::new(topic).mapper(Arc::new(RawWithAttributes {
+                json: RawJson::for_type::<Event>().unwrap(),
+            })),
+        )]),
+        Timing::default(),
+    )
+    .unwrap();
+
+    let event = Event("grouped".into());
+    let options = DispatchOptions {
+        group: Some(GroupId::new("trusted")),
+        partition_key: None,
+    };
+    let original = Envelope::encode(&event)
+        .unwrap()
+        .with_dispatch(Dispatch::explicit(options.clone()))
+        .unwrap();
+    let conflicting = DeliveryOptions {
+        group: Some("override"),
+        ..Default::default()
+    };
+    assert_eq!(
+        publisher.publish_with("fifo", &original, conflicting).await,
+        Err(Error::Rejected)
+    );
+    assert_eq!(
+        sns.publish_with("sns", &original, conflicting).await,
+        Err(Error::Rejected)
+    );
+    assert_eq!(
+        raw_publisher
+            .publish_with("raw", &original, DeliveryOptions::default())
+            .await,
+        Err(Error::Rejected)
+    );
+    assert_eq!(
+        custom_sns
+            .publish_with("custom", &original, DeliveryOptions::default())
+            .await,
+        Err(Error::Rejected)
+    );
+
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.remote("fifo", publisher).unwrap();
+    builder
+        .remote(
+            "fair",
+            sqs("fair", raddle_sqs::Route::new(fair.clone()).fair_groups()),
+        )
+        .unwrap();
+    builder.remote("sns", sns).unwrap();
+    for alias in ["fifo", "fair", "sns"] {
+        builder.route::<Event>(alias).unwrap();
+    }
+    let bus = builder.build_routed(Default::default()).unwrap();
+    let origin = TrustedOrigin::authenticated("tenant", "aws-fixture", None).unwrap();
+    assert!(matches!(
+        bus.receive(
+            &JsonIngress::new(EnvelopeLimits::default()),
+            &original.to_vec().unwrap(),
+            origin.clone(),
+            Utc::now(),
+            true,
+        )
+        .await,
+        Err(IngressError::Admission(BusError::Invalid(
+            "native dispatch unsupported by destination"
+        )))
+    ));
+    assert!(matches!(
+        bus.send_to_with_options(
+            "fifo",
+            &event,
+            origin.clone(),
+            DispatchOptions {
+                partition_key: Some("separate-key".into()),
+                ..options.clone()
+            }
+        )
+        .await,
+        Err(BusError::Transport(TransportError::Rejected))
+    ));
+    assert!(matches!(
+        bus.send_to_with_options(
+            "fifo",
+            &event,
+            origin.clone(),
+            DispatchOptions {
+                group: Some(GroupId::new("")),
+                ..Default::default()
+            }
+        )
+        .await,
+        Err(BusError::Transport(TransportError::Rejected))
+    ));
+    bus.send_with_options(&event, origin.clone(), options.clone())
+        .await
+        .unwrap();
+
+    let settings = ReceiveSettings {
+        wait_seconds: 0,
+        ..Default::default()
+    };
+    let mut untrusted = fixture.receive(&fifo, settings.clone());
+    let mut received_without_verifier = read(&mut untrusted, 1).await.remove(0);
+    assert_eq!(received_without_verifier.group(), Some("trusted"));
+    assert!(matches!(
+        received_without_verifier.envelope(),
+        Err(Error::Rejected)
+    ));
+    untrusted
+        .retry_after(&mut received_without_verifier, 0)
+        .await
+        .unwrap();
+
+    for queue in [&fifo, &fair, &fanout] {
+        let mut receiver = fixture
+            .receive(queue, settings.clone())
+            .verify_dispatch(|envelope| {
+                // The dedicated fixture queue only authorizes the producer's
+                // declared dispatch scope for this test.
+                let group = envelope
+                    .dispatch()
+                    .and_then(Dispatch::group)
+                    .map(GroupId::as_str);
+                if group == Some("trusted") {
+                    Ok(())
+                } else {
+                    Err(Error::Rejected)
+                }
+            })
+            .unwrap();
+        let mut received = read(&mut receiver, 1).await.remove(0);
+        assert_eq!(received.group(), Some("trusted"));
+        let envelope = received.envelope().unwrap();
+        let dispatch = envelope.dispatch().unwrap();
+        assert!(dispatch.is_resolved());
+        assert_eq!(dispatch.group().unwrap().as_str(), "trusted");
+        assert_eq!(envelope.decode::<Event>().unwrap(), event);
+        receiver.complete(&mut received).await.unwrap();
+    }
+
+    let bare = Envelope::encode(&event)
+        .unwrap()
+        .with_header("group-id".into(), "header-group".into())
+        .unwrap();
+    fixture
+        .sqs
+        .send_message()
+        .queue_url(fifo.url())
+        .message_group_id("provider-only")
+        .message_deduplication_id(bare.id().to_string())
+        .message_body(String::from_utf8(bare.to_vec().unwrap()).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let mut received = read(&mut untrusted, 1).await.remove(0);
+    assert_eq!(received.group(), Some("provider-only"));
+    assert!(received.envelope().unwrap().dispatch().is_none());
+    untrusted.complete(&mut received).await.unwrap();
+
+    let mut mixed = BusBuilder::new(RuntimeBuilder::default().build());
+    let slots = SlotSet::new("aws-fanout", 1).unwrap();
+    let (local, _runner) = LocalQueue::partitioned(
+        QueueSettings {
+            mode: QueueMode::Buffered,
+            capacity: 1,
+            parallelism: 1,
+        },
+        slots,
+    )
+    .unwrap();
+    mixed.local("a-local", local.clone()).unwrap();
+    mixed
+        .handle::<Event, _, _>("a-local", |_, _| async { Ok(()) })
+        .unwrap();
+    mixed
+        .remote(
+            "b-fifo",
+            sqs("b-fifo", raddle_sqs::Route::new(fifo.clone())),
+        )
+        .unwrap();
+    mixed
+        .remote(
+            "z-ordinary",
+            sqs("z-ordinary", raddle_sqs::Route::new(ordinary.clone())),
+        )
+        .unwrap();
+    for alias in ["a-local", "b-fifo", "z-ordinary"] {
+        mixed.route::<Event>(alias).unwrap();
+    }
+    let mixed = mixed.build_routed(Default::default()).unwrap();
+    assert!(matches!(
+        mixed.send_with_options(&event, origin, options).await,
+        Err(BusError::Transport(TransportError::Rejected))
+    ));
+    assert_eq!(local.snapshot().buffered, 0);
+    assert!(untrusted.receive().await.unwrap().is_empty());
+    assert!(
+        fixture
+            .receive(&ordinary, settings)
+            .receive()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

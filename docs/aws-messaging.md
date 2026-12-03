@@ -50,6 +50,32 @@ scheduling for later dates or FIFO. For `Schedule::Durable`, enqueue the
 original envelope in the application's scheduled outbox with its intended due
 time. SNS does not support native scheduled publication.
 
+### Native dispatch on the application bus
+
+`MessageBus::send_with_options` and `send_to_with_options` can send an explicitly
+grouped canonical envelope through a registered AWS publisher. The bus
+preflights the exact envelope on every destination before starting fan-out.
+The contextual and wire-ingress bus entry points retain the refusal for
+remote dispatch; incoming metadata cannot enable grouped egress.
+SQS projects `Dispatch.group()` on FIFO and opt-in fair-standard queues. SNS
+projects it on FIFO topics and can pass it through standard-topic subscriptions
+to standard SQS queues for fairness. This gives no global execution ownership
+or SQL predecessor ordering.
+
+A stamped group takes precedence over the route's fallback group. An explicit
+per-send AWS group that conflicts with it, a distinct `Dispatch.partition_key()`,
+or an empty/invalid AWS group is refused. Ordinary standard SQS and raw,
+CloudEvents, or custom mapper routes refuse dispatch-bearing envelopes before
+encoding. Default transport wrappers do not inherit AWS support automatically.
+This path does not change grouped durable outbox or transactional return admission.
+
+By default, inbound dispatch is refused. A canonical inline SQS receiver can
+install `Receiver::verify_dispatch` to validate producer authority before
+preserving the encoded Raddle dispatch. The callback must apply the
+application's trust policy. A `Delivery::group()` value or application header
+never creates trusted dispatch or selects a Raddle scheduler. Standard queue
+fairness and FIFO broker ordering do not authenticate producer intent.
+
 Batch sends are chunked for native size and count limits. Their results match
 the input positions, including local mapper failures and partial AWS outcomes.
 Retry only eligible items and reuse the original stable IDs. If successors

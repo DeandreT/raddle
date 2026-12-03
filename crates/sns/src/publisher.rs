@@ -7,6 +7,7 @@ use aws_sdk_sns::types::{MessageAttributeValue, PublishBatchRequestEntry};
 use raddle::SubscriptionName;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, EnvelopeLimits};
+use raddle_sqs::project_broker_group;
 
 use crate::{Attribute, Canonical, DeliveryOptions, EnvelopeMapper, Error, Timing, Topic};
 use crate::{classify, client_without_retries, service_error};
@@ -17,7 +18,7 @@ const MAX_ENTRIES: usize = 10;
 /// A configured publish-only SNS endpoint.
 pub struct Route {
     topic: Topic,
-    mapper: Arc<dyn EnvelopeMapper>,
+    mapper: Option<Arc<dyn EnvelopeMapper>>,
     default_group: Option<String>,
     limits: EnvelopeLimits,
 }
@@ -27,7 +28,7 @@ impl Route {
     pub fn new(topic: Topic) -> Self {
         Self {
             topic,
-            mapper: Arc::new(Canonical),
+            mapper: None,
             default_group: None,
             limits: EnvelopeLimits::default(),
         }
@@ -35,7 +36,7 @@ impl Route {
 
     /// Selects a custom, raw JSON, or CloudEvents mapper.
     pub fn mapper(mut self, mapper: Arc<dyn EnvelopeMapper>) -> Self {
-        self.mapper = mapper;
+        self.mapper = Some(mapper);
         self
     }
 
@@ -243,15 +244,22 @@ fn prepare(
     if options.delay_seconds != 0 {
         return Err(Error::Rejected);
     }
+    if envelope.dispatch().is_some() && route.mapper.is_some() {
+        return Err(Error::Rejected);
+    }
     let options = DeliveryOptions {
-        group: options.group.or(route.default_group.as_deref()),
+        group: project_broker_group(envelope, options.group)?.or(route.default_group.as_deref()),
         ..options
     };
     let (group, dedup) = options.keys(route.topic.is_fifo(), envelope.id())?;
     envelope
         .validate(route.limits)
         .map_err(|_| Error::Mapping)?;
-    let message = route.mapper.encode(envelope)?;
+    let message = route
+        .mapper
+        .as_deref()
+        .unwrap_or(&Canonical)
+        .encode(envelope)?;
     let bytes = message.size()?;
     if bytes > MAX_BYTES {
         return Err(Error::Mapping);
@@ -288,6 +296,21 @@ fn publication(id: Option<&str>, sequence: Option<&str>) -> Result<Publication, 
 }
 
 impl Transport for Publisher {
+    fn preflight_dispatch(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        if envelope.dispatch().is_some() {
+            let route = self
+                .routes
+                .get(destination)
+                .ok_or(TransportError::Rejected)?;
+            prepare(route, envelope, DeliveryOptions::default())?;
+        }
+        Ok(())
+    }
+
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
         self.publish_with(destination, envelope, DeliveryOptions::default())
             .await?;

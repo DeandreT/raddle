@@ -131,10 +131,13 @@ emission; do not assume transparent mixed-version operation.
 
 This API currently supports **partitioned buffered canonical JSON receivers**.
 Durable staging (including direct PostgreSQL/SQLite staging), policy queue
-admission, atomic returned intents, remote/native-ack destinations, selected
+admission, atomic returned intents, native-ack destinations, selected
 serialization/body-only/CloudEvents encoding and encryption of dispatch-bearing
 envelopes refuse it explicitly. They never silently discard metadata or pretend
-to provide ordering. Grouping configured against unsupported routed endpoints
+to provide ordering. Non-durable remote destinations refuse dispatch by default;
+[AWS publishers](aws-messaging.md#native-dispatch-on-the-application-bus) can
+preflight explicitly grouped sends against the exact endpoint profile.
+Grouping rules configured against nonpartitioned routed endpoints
 fails before admission. Ungrouped uses of those APIs are unchanged. Atomic
 returned-intent refusal also applies to children of a dispatch-bearing context;
 in-memory queues cannot join an SQL commit.
