@@ -38,9 +38,10 @@ impl StaleNodeObserver {
     /// only expired peers with the same stale heartbeat on two consecutive
     /// successful ticks. A renewed heartbeat breaks the streak.
     ///
-    /// The recorded `_leader` owner is protected until normal fenced
-    /// acquisition replaces it or normal release clears it. This operation
-    /// does not renew membership, change assignments, or recover messages.
+    /// The recorded `_leader` owner is protected even after its lease lapses.
+    /// Fenced acquisition replaces the owner, and explicit release clears it.
+    /// This operation does not renew membership, change assignments, or recover
+    /// messages.
     pub async fn tick(&mut self) -> Result<Vec<Uuid>, ClusterError> {
         let cluster = &self.cluster;
         let (sample, removed) = cluster
@@ -50,8 +51,9 @@ impl StaleNodeObserver {
                 cluster.lock(&mut tx, false).await?;
                 cluster.live_member(&mut tx, self.node.instance).await?;
 
-                // Observe membership and the recorded leader together under
-                // the same namespace fence used for heartbeat and takeover.
+                // Use the recorded owner, including during the gap before a
+                // successor acquires the lapsed lease. The namespace fence
+                // keeps heartbeat, release and takeover out of this decision.
                 let sample: Vec<(Uuid, DateTime<Utc>, bool)> = sqlx::query_as(
                     "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now)
                      SELECT m.instance, m.heartbeat_at,
