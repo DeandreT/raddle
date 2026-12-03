@@ -22,6 +22,8 @@ mod native_queue;
 mod outbox;
 #[path = "custody/scheduled_incoming.rs"]
 mod scheduled_incoming;
+#[path = "custody/scheduled_management.rs"]
+mod scheduled_management;
 
 #[derive(Serialize, Deserialize)]
 struct Message(String);

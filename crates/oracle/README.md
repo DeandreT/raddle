@@ -87,8 +87,28 @@ Wolverine selects scheduled rows with execution time at or before UTC now,
 commits promotion and node ownership, then enqueues them. Raddle uses the
 Oracle clock and commits pending eligibility with no persistent node owner.
 The worker acquires ownership through its row lock in the next transaction.
-The caller runs both operations; there is no scheduler, retry, or management API
-in this path.
+The caller runs both operations; there is no scheduler or automatic retry.
+
+### Inspecting, canceling, and rescheduling
+
+`Store::scheduled_incoming_at` reads the due time by exact `DeliveryKey`.
+`Store::cancel_scheduled_incoming` removes that booking, and
+`Store::reschedule_incoming` changes only its due time. Both mutations match
+the full tenant/destination/UUID and the scheduled state in one statement.
+After promotion, inspection returns `None` and either mutation returns `false`;
+neither can alter pending or handled work. Cancel removes the unpromoted
+booking without leaving a handled marker. A later explicit rebooking is a new
+operation.
+
+Wolverine's public
+[`IScheduledMessages`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Persistence/Durability/ScheduledMessageManagement/IScheduledMessages.cs)
+is implemented directly by
+[`OracleMessageStore.ScheduledMessages`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleMessageStore.ScheduledMessages.cs).
+Its ordinary query and cancel filter scheduled rows, and reschedule updates
+only execution time for a scheduled UUID. Raddle's exact operations also require
+tenant and destination, so a same-UUID booking in another binding is preserved.
+These operations cover individual bookings; filtered lists, summaries, bulk
+cancellation, and saga-specific management are separate scopes.
 
 ## Using both delivery modes
 

@@ -61,6 +61,65 @@ impl Store {
         .await
     }
 
+    /// Reads the UTC due time for one still-scheduled delivery under the
+    /// application-authorized key. Missing, promoted and handled rows return `None`.
+    pub async fn scheduled_incoming_at(
+        &self,
+        key: DeliveryKey,
+    ) -> Result<Option<DateTime<Utc>>, Error> {
+        self.run(move |connection| {
+            let [tenant, destination, id] = key_bytes(&key);
+            optional(connection.query_row_as::<DateTime<FixedOffset>>(
+                "SELECT scheduled_at FROM raddle_custody
+                 WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I' AND state='S'",
+                &[&tenant, &destination, &id],
+            ))
+            .map(|due| due.map(|at| at.to_utc()))
+        })
+        .await
+    }
+
+    /// Removes one still-scheduled booking. `false` means no scheduled row
+    /// matched the exact key, including when promotion has already committed.
+    /// A successful cancel leaves no inbox row; a new explicit booking can reuse
+    /// the key.
+    pub async fn cancel_scheduled_incoming(&self, key: DeliveryKey) -> Result<bool, Error> {
+        self.run(move |connection| {
+            transaction(connection, || {
+                let [tenant, destination, id] = key_bytes(&key);
+                let changed = connection.execute(
+                    "DELETE FROM raddle_custody
+                     WHERE tenant_key=:1 AND destination_key=:2 AND message_id=:3 AND lane='I' AND state='S'",
+                    &[&tenant, &destination, &id],
+                )?;
+                Ok(changed.row_count()? == 1)
+            })
+        })
+        .await
+    }
+
+    /// Changes only the UTC due time of one still-scheduled booking. `false`
+    /// means no scheduled row matched the exact key. A due booking can still
+    /// be moved until promotion takes it out of scheduled custody.
+    pub async fn reschedule_incoming(
+        &self,
+        key: DeliveryKey,
+        due_at: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        self.run(move |connection| {
+            transaction(connection, || {
+                let [tenant, destination, id] = key_bytes(&key);
+                let changed = connection.execute(
+                    "UPDATE raddle_custody SET scheduled_at=:1
+                     WHERE tenant_key=:2 AND destination_key=:3 AND message_id=:4 AND lane='I' AND state='S'",
+                    &[&due_at, &tenant, &destination, &id],
+                )?;
+                Ok(changed.row_count()? == 1)
+            })
+        })
+        .await
+    }
+
     /// Promotes one due, unlocked booking for the authorized tenant and
     /// destination, using Oracle's clock. Earliest due bookings are preferred.
     ///

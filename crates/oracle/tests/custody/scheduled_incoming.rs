@@ -7,7 +7,7 @@ use raddle_oracle::{Admission, Error, Handling, InboxState, Scope, Store, inbox:
 
 use super::{Message, key, session_args};
 
-fn oracle_now(observer: &Connection) -> DateTime<Utc> {
+pub(super) fn oracle_now(observer: &Connection) -> DateTime<Utc> {
     // Oracle converts to UTC before returning a zone-free timestamp to OCI.
     let utc: NaiveDateTime = observer
         .query_row_as(
