@@ -47,8 +47,8 @@ pub struct Scope<'connection> {
 
 // A caller may drop only the borrowed staging future and retain this Scope.
 // Poison before that borrow is released unless the complete fan-out succeeded.
-struct StagingOperation<'scope, 'connection> {
-    scope: &'scope mut Scope<'connection>,
+pub(crate) struct StagingOperation<'scope, 'connection> {
+    pub(crate) scope: &'scope mut Scope<'connection>,
     success: bool,
 }
 
@@ -60,7 +60,7 @@ impl<'scope, 'connection> StagingOperation<'scope, 'connection> {
         }
     }
 
-    fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
+    pub(crate) fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
         self.success = result.is_ok();
         result
     }
@@ -83,7 +83,10 @@ impl<'connection> Scope<'connection> {
             claim: None,
         }
     }
-    /// Gives application repositories the same connection.
+    /// Gives application repositories the same connection. Do not issue
+    /// transaction control or use a conflict policy that rolls back the
+    /// transaction while keeping the connection usable. Return SQL errors
+    /// that may have ended the transaction instead of continuing to write.
     pub fn connection(&mut self) -> &mut SqliteConnection {
         self.transaction.connection()
     }
@@ -136,15 +139,19 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
-        if self.poisoned {
-            return Err(Error::RollbackOnly);
-        }
-        let operation = StagingOperation::new(self);
+        let operation = self.staging_operation()?;
         let result = operation
             .scope
             .stage_inner(source, tenant, envelope, deliveries)
             .await;
         operation.finish(result)
+    }
+
+    pub(crate) fn staging_operation(&mut self) -> Result<StagingOperation<'_, 'connection>, Error> {
+        if self.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        Ok(StagingOperation::new(self))
     }
     async fn stage_inner(
         &mut self,

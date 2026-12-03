@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::execution::Execution;
-use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
+use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Saga, SagaState, Scope, saga};
 
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]
@@ -46,6 +46,15 @@ impl Store {
         Ok(Scope::enroll(
             self.pool.begin_with("BEGIN IMMEDIATE").await?,
         ))
+    }
+    /// Reads committed saga state for an application-authorized tenant. This
+    /// does not create state or start a write transaction.
+    pub async fn load_saga<S: SagaState>(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<Saga<S>>, Error> {
+        saga::load(&self.pool, tenant, id).await
     }
     /// Closes the pool and waits for its checked-out connection to return.
     pub async fn close(&self) {

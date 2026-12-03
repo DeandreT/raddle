@@ -1,0 +1,262 @@
+//! Handler-facing saga state against a real, reopened SQLite file.
+#![allow(clippy::unwrap_used)]
+
+use std::time::Duration;
+
+use chrono::Utc;
+use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle_sqlite::{
+    Delivery, DeliveryKind, Error, FailureDisposition, SagaState, Scope, Store, Worker,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const DESTINATION: &str = "orders";
+const ID: &str = "same-order";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct Order(u32);
+
+impl SagaState for Order {
+    const NAME: &'static str = "orders.state";
+}
+
+#[derive(Deserialize, Serialize)]
+struct Change {
+    id: String,
+    quantity: u32,
+    operation: Operation,
+}
+
+#[derive(Deserialize, Serialize)]
+enum Operation {
+    Insert,
+    Save,
+    RefuseAfterSave,
+}
+
+impl WireMessage for Change {
+    const NAME: &'static str = "orders.change";
+    const VERSION: u32 = 1;
+}
+
+async fn enqueue(
+    store: &Store,
+    tenant: &str,
+    destination: &str,
+    quantity: u32,
+    operation: Operation,
+) -> Uuid {
+    let now = Utc::now();
+    let envelope = Envelope::encode(&Change {
+        id: ID.into(),
+        quantity,
+        operation,
+    })
+    .unwrap()
+    .with_header("tenant".into(), "forged".into())
+    .unwrap();
+    let mut scope = store.begin().await.unwrap();
+    let ids = scope
+        .stage(
+            "fixture",
+            tenant,
+            &envelope,
+            &[Delivery::new(DeliveryKind::Local, destination, now)],
+        )
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    ids[0]
+}
+
+async fn emit(scope: &mut Scope<'_>, change: &Change) {
+    let tenant = scope.tenant().unwrap().to_owned();
+    let envelope = scope.envelope().unwrap().unwrap();
+    assert_eq!(
+        envelope.decode::<Change>().unwrap().quantity,
+        change.quantity
+    );
+    scope
+        .stage(
+            "orders",
+            &tenant,
+            &envelope,
+            &[Delivery::new(DeliveryKind::Remote, "audit", Utc::now())],
+        )
+        .await
+        .unwrap();
+}
+
+async fn state(store: &Store, tenant: &str, revision: i64, quantity: u32) {
+    let saga = store.load_saga::<Order>(tenant, ID).await.unwrap().unwrap();
+    assert_eq!((saga.tenant(), saga.id()), (tenant, ID));
+    assert_eq!(saga.revision(), revision);
+    assert_eq!(saga.state(), &Order(quantity));
+}
+
+#[tokio::test]
+async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("saga.sqlite");
+    let store = Store::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(10)).unwrap();
+    worker
+        .handle::<Change, _>(DESTINATION, Codecs::default(), |change, scope| {
+            Box::pin(async move {
+                assert_ne!(scope.tenant(), Some("forged"));
+                let loaded = scope.load_saga::<Order>(&change.id).await.unwrap();
+                match change.operation {
+                    Operation::Insert => {
+                        assert!(loaded.is_none());
+                        let inserted = scope
+                            .insert_saga(&change.id, Order(change.quantity))
+                            .await
+                            .unwrap();
+                        assert_eq!(inserted.revision(), 1);
+                    }
+                    Operation::Save | Operation::RefuseAfterSave => {
+                        let mut saga = loaded.unwrap();
+                        saga.state_mut().0 = change.quantity;
+                        scope.save_saga(&mut saga).await.unwrap();
+                        emit(scope, &change).await;
+                        if matches!(change.operation, Operation::RefuseAfterSave) {
+                            return Err(FailureDisposition::Reject);
+                        }
+                    }
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    for (tenant, quantity) in [("tenant-a", 10), ("tenant-b", 20)] {
+        let job = enqueue(&store, tenant, DESTINATION, quantity, Operation::Insert).await;
+        assert!(worker.run_once().await.unwrap());
+        assert_eq!(
+            store.inspect(tenant, job).await.unwrap().unwrap().status,
+            "completed"
+        );
+    }
+    state(&store, "tenant-a", 1, 10).await;
+    assert!(
+        store
+            .load_saga::<Order>("tenant-c", ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let stale = store
+        .load_saga::<Order>("tenant-a", ID)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let winner = enqueue(&store, "tenant-a", DESTINATION, 11, Operation::Save).await;
+    let refused = enqueue(
+        &store,
+        "tenant-a",
+        DESTINATION,
+        99,
+        Operation::RefuseAfterSave,
+    )
+    .await;
+    let healthy = enqueue(&store, "tenant-b", DESTINATION, 21, Operation::Save).await;
+    for _ in 0..3 {
+        assert!(worker.run_once().await.unwrap());
+    }
+    assert!(!worker.run_once().await.unwrap());
+
+    let mut conflict = Worker::try_new(store.clone(), Duration::from_secs(10)).unwrap();
+    conflict
+        .handle::<Change, _>("stale", Codecs::default(), move |change, scope| {
+            let mut stale = stale.clone();
+            Box::pin(async move {
+                emit(scope, &change).await;
+                stale.state_mut().0 = change.quantity;
+                assert!(matches!(
+                    scope.save_saga(&mut stale).await,
+                    Err(Error::SagaConflict)
+                ));
+                // Even a caught conflict cannot commit the outgoing effect or mark this job completed.
+                Ok(())
+            })
+        })
+        .unwrap();
+    let loser = enqueue(&store, "tenant-a", "stale", 98, Operation::Save).await;
+    assert!(conflict.run_once().await.unwrap());
+
+    let saved_a = store
+        .load_saga::<Order>("tenant-a", ID)
+        .await
+        .unwrap()
+        .unwrap();
+    conflict
+        .handle::<Change, _>("foreign", Codecs::default(), move |change, scope| {
+            let mut foreign = saved_a.clone();
+            Box::pin(async move {
+                assert_eq!(scope.tenant(), Some("tenant-b"));
+                // The tenant-B row also has revision two. The revision alone is not authority.
+                assert_eq!(
+                    scope
+                        .load_saga::<Order>(&change.id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .revision(),
+                    foreign.revision()
+                );
+                foreign.state_mut().0 = change.quantity;
+                assert!(matches!(
+                    scope.save_saga(&mut foreign).await,
+                    Err(Error::Invalid(_))
+                ));
+                Err(FailureDisposition::Reject)
+            })
+        })
+        .unwrap();
+    let forbidden = enqueue(&store, "tenant-b", "foreign", 97, Operation::Save).await;
+    assert!(conflict.run_once().await.unwrap());
+
+    store.close().await;
+    let fresh = Store::open(path).await.unwrap();
+    state(&fresh, "tenant-a", 2, 11).await;
+    state(&fresh, "tenant-b", 2, 21).await;
+    for (tenant, job, expected) in [
+        ("tenant-a", winner, "completed"),
+        ("tenant-a", refused, "dead"),
+        ("tenant-a", loser, "ready"),
+        ("tenant-b", forbidden, "dead"),
+        ("tenant-b", healthy, "completed"),
+    ] {
+        assert_eq!(
+            fresh.inspect(tenant, job).await.unwrap().unwrap().status,
+            expected
+        );
+    }
+    let published = fresh
+        .claim(
+            DeliveryKind::Remote,
+            10,
+            Duration::from_secs(10),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    let committed: Vec<_> = published
+        .iter()
+        .map(|claim| {
+            (
+                claim.tenant(),
+                claim
+                    .envelope()
+                    .unwrap()
+                    .decode::<Change>()
+                    .unwrap()
+                    .quantity,
+            )
+        })
+        .collect();
+    assert_eq!(committed, [("tenant-a", 11), ("tenant-b", 21)]);
+    fresh.close().await;
+}
