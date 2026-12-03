@@ -403,6 +403,60 @@ async fn effects(store: &Store) -> Vec<(String, String, String)> {
 }
 
 #[tokio::test]
+async fn ordinary_handler_keeps_physical_admission_without_logical_opt_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("ordinary.sqlite"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(20)).unwrap();
+    worker
+        .handle::<Payment, _>(ROUTE, Codecs::default(), |payment, scope| {
+            Box::pin(async move {
+                record_chain(ROUTE, payment, scope).await;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let mut scope = store.begin().await.unwrap();
+    sqlx::query("CREATE TABLE payment_effects (tenant TEXT, envelope_id TEXT, payment TEXT)")
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+
+    let first = send(&store, &worker, "tenant-a", Some(KEY), "first", "completed").await;
+    let second = send(
+        &store,
+        &worker,
+        "tenant-a",
+        Some(KEY),
+        "second",
+        "completed",
+    )
+    .await;
+    assert_ne!(first, second);
+    assert_eq!(
+        effects(&store).await,
+        [
+            (
+                "tenant-a".into(),
+                first.to_string(),
+                format!("{ROUTE}: first")
+            ),
+            (
+                "tenant-a".into(),
+                second.to_string(),
+                format!("{ROUTE}: second")
+            ),
+        ]
+    );
+    assert!(logical_tables(&store).await.is_empty());
+    store.close().await;
+    directory.close().unwrap();
+}
+
+#[tokio::test]
 async fn registered_handler_refuses_retained_logical_id_after_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("logical.sqlite");
