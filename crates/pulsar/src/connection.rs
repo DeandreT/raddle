@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use url::{Host, Url};
 
-use crate::Receiver;
+use crate::{Receiver, Replay};
 
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -113,6 +113,15 @@ impl Connection {
             alias,
             producer: Mutex::new(producer),
         })
+    }
+
+    /// Snapshots the broker's last message ID and opens a one-shot replay from
+    /// the earliest retained message through that ID, inclusive.
+    ///
+    /// Supports a single non-partitioned persistent topic. The reader has its
+    /// own non-durable cursor and does not use or reset a named subscription.
+    pub async fn replay(&self, topic: &Topic) -> Result<Replay, Error> {
+        Replay::open(&self.0, topic).await
     }
 
     /// Opens a named, exclusive and durable subscription. Reopening leaves its
