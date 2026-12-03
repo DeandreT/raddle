@@ -226,6 +226,144 @@ async fn read(receiver: &mut Receiver, count: usize) -> Vec<Delivery> {
 
 #[tokio::test]
 #[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
+async fn standard_sqs_delay_holds_only_the_scheduled_send() {
+    let fixture = Fixture::new();
+    let queue = fixture.queue("standard-delay").await;
+    let decoy = fixture.queue("decoy").await;
+    assert!(!queue.name().is_fifo());
+    assert_eq!(
+        fixture
+            .queues
+            .attributes(&queue, vec![QueueAttributeName::DelaySeconds])
+            .await
+            .unwrap()
+            .get(&QueueAttributeName::DelaySeconds)
+            .map(String::as_str),
+        Some("0")
+    );
+    let publisher = raddle_sqs::Publisher::new(
+        fixture.sqs.clone(),
+        BTreeMap::from([("orders".into(), raddle_sqs::Route::new(queue.clone()))]),
+        Timing::default(),
+    )
+    .unwrap();
+    let settings = ReceiveSettings {
+        wait_seconds: 1,
+        visibility_seconds: 30,
+        ..Default::default()
+    };
+    let mut receiver = fixture.receive(&queue, settings.clone());
+    let mut decoy_receiver = fixture.receive(&decoy, settings);
+    let scheduled = Envelope::encode(&Event("scheduled".into()))
+        .unwrap()
+        .with_header("destination".into(), decoy.url().into())
+        .unwrap();
+    let immediate = Envelope::encode(&Event("immediate".into())).unwrap();
+
+    let requested = Duration::from_millis(5500);
+    let started = tokio::time::Instant::now();
+    let now = Utc::now();
+    assert_eq!(queue.schedule(now, now), Schedule::Immediate);
+    assert_eq!(
+        queue.schedule(now + chrono::Duration::seconds(900), now),
+        Schedule::Native(900)
+    );
+    assert_eq!(
+        queue.schedule(now + chrono::Duration::milliseconds(900_001), now),
+        Schedule::Durable
+    );
+    let Schedule::Native(delay_seconds) =
+        queue.schedule(now + chrono::Duration::from_std(requested).unwrap(), now)
+    else {
+        panic!("the Standard queue should choose a native delay");
+    };
+    assert_eq!(delay_seconds, 6);
+    let delayed_send = publisher
+        .publish_with(
+            "orders",
+            &scheduled,
+            DeliveryOptions {
+                delay_seconds,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let immediate_send = publisher
+        .publish_with("orders", &immediate, DeliveryOptions::default())
+        .await
+        .unwrap();
+    let [scheduled_native] = delayed_send.message_ids.as_slice() else {
+        panic!("expected one broker ID for the scheduled send");
+    };
+    let [immediate_native] = immediate_send.message_ids.as_slice() else {
+        panic!("expected one broker ID for the immediate send");
+    };
+    assert_ne!(scheduled_native, immediate_native);
+
+    let mut first = read(&mut receiver, 1).await;
+    assert_eq!(first.len(), 1);
+    let mut first = first.remove(0);
+    let immediate_elapsed = started.elapsed();
+    assert!(immediate_elapsed < requested);
+    assert_eq!(first.envelope().unwrap().id(), immediate.id());
+    assert_eq!(first.message_id(), Some(immediate_native.as_str()));
+    receiver.complete(&mut first).await.unwrap();
+    assert!(first.completed());
+
+    let counts = || async {
+        let attributes = [
+            QueueAttributeName::ApproximateNumberOfMessages,
+            QueueAttributeName::ApproximateNumberOfMessagesNotVisible,
+            QueueAttributeName::ApproximateNumberOfMessagesDelayed,
+        ];
+        let observed = fixture
+            .queues
+            .attributes(&queue, attributes.to_vec())
+            .await
+            .unwrap();
+        attributes.map(|attribute| observed[&attribute].parse::<u32>().unwrap())
+    };
+    assert_eq!(counts().await, [0, 0, 1]);
+    assert!(receiver.receive().await.unwrap().is_empty());
+    assert!(
+        started.elapsed() < requested,
+        "empty receive must finish before due time"
+    );
+
+    let mut later = read(&mut receiver, 1).await;
+    assert_eq!(later.len(), 1);
+    let mut later = later.remove(0);
+    let delayed_elapsed = started.elapsed();
+    assert!(delayed_elapsed >= requested);
+    assert_eq!(later.envelope().unwrap().id(), scheduled.id());
+    assert_eq!(later.message_id(), Some(scheduled_native.as_str()));
+    assert_eq!(
+        later
+            .envelope()
+            .unwrap()
+            .headers()
+            .get("destination")
+            .map(String::as_str),
+        Some(decoy.url())
+    );
+    receiver.complete(&mut later).await.unwrap();
+    assert!(later.completed());
+    assert!(receiver.receive().await.unwrap().is_empty());
+    assert!(decoy_receiver.receive().await.unwrap().is_empty());
+    assert_eq!(counts().await, [0, 0, 0]);
+    println!(
+        "standard queue={} native_delay_s={delay_seconds} immediate_after_ms={} delayed_after_ms={} immediate_envelope={} delayed_envelope={} both_deleted=true decoy_empty=true",
+        queue.name().as_str(),
+        immediate_elapsed.as_millis(),
+        delayed_elapsed.as_millis(),
+        immediate.id(),
+        scheduled.id(),
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
 async fn sqs_custody_heartbeat_fragmentation_and_redrive() {
     let fixture = Fixture::new();
     let queue = fixture.queue("custody").await;
