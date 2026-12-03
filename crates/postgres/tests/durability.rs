@@ -505,6 +505,153 @@ struct Uncertain {
     calls: Arc<AtomicUsize>,
 }
 
+struct RecoveryTransport;
+
+impl Transport for RecoveryTransport {
+    async fn publish(&self, destination: &str, _: &Envelope) -> Result<(), TransportError> {
+        if destination == "down" {
+            return Err(TransportError::Transient);
+        }
+        Ok(())
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn outbox_retry_wait_and_due_order_allow_healthy_work_behind_failed_pages(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let now: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let failed_at = now - TimeDelta::hours(2);
+    let healthy_at = now - TimeDelta::hours(1);
+    let mut scope = store.begin().await.unwrap();
+    let mut failed = Vec::new();
+    let mut healthy = Vec::new();
+    for (destination, tenant, due, count, ids) in [
+        ("down", "busy", failed_at, 6, &mut failed),
+        ("healthy", "other", healthy_at, 2, &mut healthy),
+    ] {
+        for number in 0..count {
+            ids.push(
+                scope
+                    .stage(
+                        "test",
+                        tenant,
+                        &Envelope::encode(&Order { number }).unwrap(),
+                        &[Delivery::new(DeliveryKind::Remote, destination, due)],
+                    )
+                    .await
+                    .unwrap()[0],
+            );
+        }
+    }
+    scope.commit(now).await.unwrap();
+    let backoff = Duration::from_secs(1800);
+    let worker = OutboxWorker::new(
+        store.clone(),
+        RecoveryTransport,
+        RetryPolicy::try_new(backoff, backoff, Duration::from_secs(5)).unwrap(),
+    );
+    assert_eq!(worker.run_once(3).await.unwrap(), 3);
+    assert_eq!(worker.run_once(3).await.unwrap(), 3);
+    // The second page could not send the first failures again before backoff.
+    for id in failed {
+        let job = store.inspect("busy", id).await.unwrap().unwrap();
+        assert_eq!((job.status, job.attempts), (JobStatus::Ready, 1));
+    }
+    // Move the retry deadlines past the database clock in this owned fixture,
+    // keeping them later than the continuously eligible healthy rows.
+    assert_eq!(
+        sqlx::query(
+            "UPDATE raddle_jobs SET available_at=clock_timestamp()-interval '1 minute'
+             WHERE tenant='busy' AND destination='down' AND status='ready'
+               AND attempts=1 AND available_at>clock_timestamp()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        6
+    );
+    assert_eq!(worker.run_once(2).await.unwrap(), 2);
+    for id in healthy {
+        let job = store.inspect("other", id).await.unwrap().unwrap();
+        assert_eq!((job.status, job.attempts), (JobStatus::Completed, 1));
+    }
+    assert_eq!(worker.run_once_for("down", 6).await.unwrap(), 6);
+    assert_eq!(worker.run_once(6).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn outbox_orders_abandoned_claims_by_expired_lease_without_bypassing_partition_head(
+    pool: PgPool,
+) {
+    let store = Store::new(pool.clone());
+    let now = Utc::now();
+    let staged = now - TimeDelta::hours(2);
+    let mut head = Delivery::new(DeliveryKind::Remote, "healthy", staged);
+    head.partition_key = Some("same-order".into());
+    let stage = async |number, route| {
+        let mut scope = store.begin().await.unwrap();
+        let id = scope
+            .stage(
+                "test",
+                "tenant",
+                &Envelope::encode(&Order { number }).unwrap(),
+                &[route],
+            )
+            .await
+            .unwrap()[0];
+        scope.commit(now).await.unwrap();
+        id
+    };
+    let abandoned = stage(1, head.clone()).await;
+    let later_in_partition = stage(2, head).await;
+    let prior_claim = store
+        .claim_for(
+            DeliveryKind::Remote,
+            "healthy",
+            1,
+            Duration::from_secs(60),
+            now - TimeDelta::minutes(2),
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(prior_claim.id(), abandoned);
+    let healthy = stage(
+        3,
+        Delivery::new(DeliveryKind::Remote, "healthy", now - TimeDelta::hours(1)),
+    )
+    .await;
+    let worker = OutboxWorker::new(store.clone(), RecoveryTransport, RetryPolicy::default());
+    for id in [healthy, abandoned, later_in_partition] {
+        assert_eq!(worker.run_once_for("healthy", 1).await.unwrap(), 1);
+        assert_eq!(
+            store.inspect("tenant", id).await.unwrap().unwrap().status,
+            JobStatus::Completed
+        );
+    }
+    assert!(matches!(
+        store
+            .complete(&prior_claim, now - TimeDelta::minutes(2))
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    assert_eq!(
+        store
+            .inspect("tenant", abandoned)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempts,
+        2
+    );
+}
+
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn replay_cannot_bypass_the_pending_capacity(pool: PgPool) {
