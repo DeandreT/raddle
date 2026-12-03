@@ -112,6 +112,12 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 }
 
 pub(crate) trait Publisher: Send + Sync {
+    fn preflight_dispatch(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError>;
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
@@ -120,6 +126,14 @@ pub(crate) trait Publisher: Send + Sync {
 }
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
+    fn preflight_dispatch(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.0.preflight_dispatch(destination, envelope)
+    }
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
@@ -643,12 +657,7 @@ impl MessageBus {
         context: MessageContext,
         require_route: bool,
     ) -> Result<(), BusError> {
-        let key = (
-            context.envelope().contract().to_owned(),
-            context.envelope().version(),
-        );
-        self.0.resolver.check_grouping(&key)?;
-        self.dispatch_routes(context, self.0.resolver.routes(&key), require_route)
+        self.dispatch_context(context, require_route, routed::RemoteDispatch::Refuse)
             .await
     }
 

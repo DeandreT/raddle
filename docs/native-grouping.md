@@ -129,6 +129,12 @@ fingerprints; dispatch-absent content fingerprints are byte-identical to legacy.
 Old readers reject new dispatch-bearing envelopes: upgrade readers before opt-in
 emission; do not assume transparent mixed-version operation.
 
+Non-durable remote destinations refuse dispatch by default;
+[AWS publishers](aws-messaging.md#native-dispatch-on-the-application-bus) can
+preflight explicitly grouped sends against the exact endpoint profile.
+Grouping rules still require partitioned receivers, and contextual/wire ingress
+does not authorize grouped remote publication.
+
 ## PostgreSQL durable grouping
 
 Register the actual `DurableEndpoint` handlers, select typed policies if used,

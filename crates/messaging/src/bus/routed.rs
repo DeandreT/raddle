@@ -11,6 +11,12 @@ use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, MessageContext, TrustedOrigin};
 
+#[derive(Clone, Copy)]
+pub(super) enum RemoteDispatch {
+    Refuse,
+    ExplicitSend,
+}
+
 impl BusBuilder {
     /// Freezes declared layered publication plans and explanations. No I/O or
     /// tasks start here. Legacy route/handler registrations remain explicit pins;
@@ -122,21 +128,22 @@ impl MessageBus {
         }
         Ok(())
     }
-    /// Sends with explicit logical group/transport-key overrides to enrolled
-    /// buffered or PostgreSQL receivers.
+    /// Sends with explicit logical group/transport-key overrides. Dispatch
+    /// requires enrolled buffered/PostgreSQL receivers or exact remote support.
     pub async fn send_with_options<M: WireMessage>(
         &self,
         message: &M,
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
-        self.dispatch(
+        self.dispatch_context(
             MessageContext::new(
                 origin,
                 with_options(Envelope::encode(message)?, options)?,
                 Utc::now(),
             ),
             true,
+            RemoteDispatch::ExplicitSend,
         )
         .await
     }
@@ -147,13 +154,14 @@ impl MessageBus {
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
-        self.dispatch(
+        self.dispatch_context(
             MessageContext::new(
                 origin,
                 with_options(Envelope::encode(message)?, options)?,
                 Utc::now(),
             ),
             false,
+            RemoteDispatch::ExplicitSend,
         )
         .await
     }
@@ -173,7 +181,7 @@ impl MessageBus {
         self.send_to_with_options(endpoint, message, origin, Default::default())
             .await
     }
-    /// Explicit configured destination with native dispatch overrides.
+    /// Explicit destination with native dispatch overrides, subject to admission checks.
     pub async fn send_to_with_options<M: WireMessage>(
         &self,
         endpoint: &str,
@@ -190,13 +198,33 @@ impl MessageBus {
             Utc::now(),
         );
         let route = Route::direct(endpoint.into(), key::<M>()?, "direct");
-        self.dispatch_routes(context, &[route], true).await
+        self.dispatch_routes(context, &[route], true, RemoteDispatch::ExplicitSend)
+            .await
     }
-    pub(super) async fn dispatch_routes(
+    pub(super) async fn dispatch_context(
+        &self,
+        context: MessageContext,
+        required: bool,
+        remote_dispatch: RemoteDispatch,
+    ) -> Result<(), BusError> {
+        let envelope = context.envelope();
+        let key = (envelope.contract().to_owned(), envelope.version());
+        self.0.resolver.check_grouping(&key)?;
+        self.dispatch_routes(
+            context,
+            self.0.resolver.routes(&key),
+            required,
+            remote_dispatch,
+        )
+        .await
+    }
+
+    async fn dispatch_routes(
         &self,
         context: MessageContext,
         routes: &[Route],
         required: bool,
+        remote_dispatch: RemoteDispatch,
     ) -> Result<(), BusError> {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
@@ -269,7 +297,7 @@ impl MessageBus {
                 })
                 .clone();
             if let Ok(envelope) = &envelope {
-                self.check_dispatch_destination(&route.destination, envelope)?;
+                self.check_dispatch_destination(&route.destination, envelope, remote_dispatch)?;
             }
             admissions.push((route, path, envelope));
         }
@@ -309,13 +337,21 @@ impl MessageBus {
         &self,
         destination: &str,
         envelope: &Envelope,
+        remote_dispatch: RemoteDispatch,
     ) -> Result<(), BusError> {
-        if envelope.dispatch().is_some() && !self.0.is_partitioned(destination) {
-            return Err(BusError::Invalid(
-                "native dispatch unsupported by destination",
-            ));
+        if envelope.dispatch().is_none() || self.0.is_partitioned(destination) {
+            return Ok(());
         }
-        Ok(())
+        let unsupported = BusError::Invalid("native dispatch unsupported by destination");
+        if let (Endpoint::Remote(transport), RemoteDispatch::ExplicitSend) =
+            (&self.0.endpoints[destination], remote_dispatch)
+        {
+            transport
+                .preflight_dispatch(destination, envelope)
+                .map_err(|_| unsupported)
+        } else {
+            Err(unsupported)
+        }
     }
     async fn admit(
         &self,
@@ -325,7 +361,6 @@ impl MessageBus {
         path: &[(String, u32)],
         route_plan: Option<&[u8; 32]>,
     ) -> Result<(), BusError> {
-        self.check_dispatch_destination(destination, context.envelope())?;
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
