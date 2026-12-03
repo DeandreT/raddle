@@ -1,4 +1,4 @@
-//! Persistent interval scheduling with bounded catch-up and schedule-local transactions.
+//! Persistent interval and cron scheduling with schedule-local transactions.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -7,13 +7,15 @@ use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Envelope, WireMessage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 
 mod control;
+mod cron;
 pub use control::ScheduleState;
+pub use cron::CronSchedule;
 
 /// Tenant/source/name identity; no part is taken from message headers.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -73,11 +75,12 @@ struct Route {
     max_attempts: u32,
 }
 
-/// A typed, validated persistent interval definition.
+/// A typed, validated persistent recurring definition.
 pub struct RecurringSchedule {
     key: ScheduleKey,
     first: DateTime<Utc>,
-    interval_us: i64,
+    interval_us: Option<i64>,
+    cron: Option<CronSchedule>,
     catch_up: i32,
     envelope: Vec<u8>,
     deliveries: serde_json::Value,
@@ -122,21 +125,7 @@ impl RecurringSchedule {
         first
             .checked_add_signed(TimeDelta::microseconds(interval_us))
             .ok_or(Error::Invalid("recurring timestamp overflow"))?;
-        let envelope = Envelope::with_identity(Uuid::from_u128(1), first, message)?.to_vec()?;
-        let routes = deliveries
-            .iter()
-            .map(|delivery| {
-                delivery.validate()?;
-                Ok(Route {
-                    kind: delivery.kind.as_str().into(),
-                    destination: delivery.destination.clone(),
-                    expires_at: delivery.expires_at,
-                    partition_key: delivery.partition_key.clone(),
-                    max_attempts: delivery.max_attempts,
-                })
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let deliveries = serde_json::to_value(routes).map_err(raddle::wire::WireError::from)?;
+        let (envelope, deliveries) = definition_payload(first, message, deliveries)?;
         let hash = Sha256::digest(
             serde_json::to_vec(&(first, interval_us, catch_up, &envelope, &deliveries))
                 .map_err(raddle::wire::WireError::from)?,
@@ -145,11 +134,47 @@ impl RecurringSchedule {
         Ok(Self {
             key,
             first,
-            interval_us,
+            interval_us: Some(interval_us),
+            cron: None,
             catch_up,
             envelope,
             deliveries,
             hash,
+            preschedule: false,
+        })
+    }
+
+    /// Creates a zoned cron definition, beginning strictly after `after`.
+    ///
+    /// Re-registering the same definition preserves the existing cursor;
+    /// `after` seeds the first registration and explicit replacements only.
+    pub fn cron<M: WireMessage>(
+        key: ScheduleKey,
+        after: DateTime<Utc>,
+        cron: CronSchedule,
+        message: &M,
+        deliveries: &[Delivery],
+    ) -> Result<Self, Error> {
+        if deliveries.is_empty() || deliveries.len() > 256 {
+            return Err(Error::Invalid("invalid recurring fan-out"));
+        }
+        let first = cron::require_next(&cron, after)?;
+        let (envelope, deliveries) = definition_payload(DateTime::UNIX_EPOCH, message, deliveries)?;
+        let mut digest = Sha256::new();
+        digest.update(b"raddle.recurring.cron.v1\0");
+        digest.update(
+            serde_json::to_vec(&(cron.expression(), cron.timezone(), &envelope, &deliveries))
+                .map_err(raddle::wire::WireError::from)?,
+        );
+        Ok(Self {
+            key,
+            first,
+            interval_us: None,
+            cron: Some(cron),
+            catch_up: 0,
+            envelope,
+            deliveries,
+            hash: digest.finalize().to_vec(),
             preschedule: false,
         })
     }
@@ -172,16 +197,40 @@ impl RecurringSchedule {
     }
 }
 
+fn definition_payload<M: WireMessage>(
+    created_at: DateTime<Utc>,
+    message: &M,
+    deliveries: &[Delivery],
+) -> Result<(Vec<u8>, serde_json::Value), Error> {
+    let envelope = Envelope::with_identity(Uuid::from_u128(1), created_at, message)?.to_vec()?;
+    let routes = deliveries
+        .iter()
+        .map(|delivery| {
+            delivery.validate()?;
+            Ok(Route {
+                kind: delivery.kind.as_str().into(),
+                destination: delivery.destination.clone(),
+                expires_at: delivery.expires_at,
+                partition_key: delivery.partition_key.clone(),
+                max_attempts: delivery.max_attempts,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let deliveries = serde_json::to_value(routes).map_err(raddle::wire::WireError::from)?;
+    Ok((envelope, deliveries))
+}
+
 impl Scope<'_> {
     /// Registers without resetting progress. Equivalent registration is idempotent;
     /// changed configuration conflicts. A cancelled schedule remains cancelled.
     pub async fn register_recurring(&mut self, schedule: &RecurringSchedule) -> Result<(), Error> {
         let mut operation = RecurringOperation::new(self);
         let result = async {
-            sqlx::query("INSERT INTO raddle_recurring(tenant,source,name,incarnation,definition_hash,next_due,interval_us,catch_up,envelope,deliveries,preschedule) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO raddle_recurring(tenant,source,name,incarnation,definition_hash,next_due,interval_us,catch_up,envelope,deliveries,preschedule,cron_expression,cron_timezone) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING")
                 .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
                 .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
-                .bind(schedule.preschedule).execute(operation.scope.connection()).await?;
+                .bind(schedule.preschedule).bind(schedule.cron.as_ref().map(CronSchedule::expression))
+                .bind(schedule.cron.as_ref().map(CronSchedule::timezone)).execute(operation.scope.connection()).await?;
             let hash: Vec<u8> = sqlx::query_scalar("SELECT definition_hash FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE")
                 .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).fetch_one(operation.scope.connection()).await?;
             if hash != schedule.hash { return Err(Error::IdentityConflict); }
@@ -203,10 +252,11 @@ impl Scope<'_> {
             };
             let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
             control::cancel_pending(operation.scope, &pending).await?;
-            sqlx::query("UPDATE raddle_recurring SET incarnation=$4,definition_hash=$5,next_due=$6,interval_us=$7,catch_up=$8,envelope=$9,deliveries=$10,cancelled=false,retry_after=NULL,last_error=NULL,preschedule=$11,pending_jobs='{}',pending_needs_repair=false,trigger_requested_at=NULL,trigger_id=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
+            sqlx::query("UPDATE raddle_recurring SET incarnation=$4,definition_hash=$5,next_due=$6,interval_us=$7,catch_up=$8,envelope=$9,deliveries=$10,cancelled=false,retry_after=NULL,last_error=NULL,preschedule=$11,pending_jobs='{}',pending_needs_repair=false,trigger_requested_at=NULL,trigger_id=NULL,cron_expression=$12,cron_timezone=$13 WHERE tenant=$1 AND source=$2 AND name=$3")
             .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
             .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
-            .bind(schedule.preschedule).execute(operation.scope.connection()).await?;
+            .bind(schedule.preschedule).bind(schedule.cron.as_ref().map(CronSchedule::expression))
+            .bind(schedule.cron.as_ref().map(CronSchedule::timezone)).execute(operation.scope.connection()).await?;
             Ok(true)
         }.await;
         operation.finish(result)
@@ -279,7 +329,7 @@ pub struct SchedulePage {
     pub failures: Vec<ScheduleFailure>,
 }
 
-/// Explicit interval scheduler; starts no background tasks.
+/// Explicit recurring scheduler; starts no background tasks.
 pub struct RecurringScheduler {
     store: Store,
 }
@@ -324,7 +374,7 @@ impl RecurringScheduler {
             let mut scope = self.store.begin().await?;
             let seen = serde_json::to_value(&visited).map_err(raddle::wire::WireError::from)?;
             let row = sqlx::query("SELECT tenant,source,name,incarnation,next_due,interval_us,catch_up,envelope,deliveries,\
-                trigger_requested_at,trigger_id,preschedule,pending_jobs,pending_needs_repair FROM raddle_recurring r
+                trigger_requested_at,trigger_id,preschedule,pending_jobs,pending_needs_repair,cron_expression,cron_timezone FROM raddle_recurring r
                 WHERE NOT cancelled AND paused_at IS NULL
                  AND (next_due <= $1 OR trigger_requested_at <= $1 OR (preschedule AND (
                        cardinality(pending_jobs)=0 OR pending_needs_repair OR EXISTS (
@@ -411,9 +461,9 @@ async fn dispatch(
     remaining: u32,
 ) -> Result<u32, Error> {
     let mut due: DateTime<Utc> = row.try_get("next_due")?;
-    let interval: i64 = row.try_get("interval_us")?;
+    let cadence = Cadence::from_row(row)?;
     let catch_up: i32 = row.try_get("catch_up")?;
-    if !(1000..=31_536_000_000_000).contains(&interval) || !(0..=256).contains(&catch_up) {
+    if !(0..=256).contains(&catch_up) {
         return Err(Error::Invalid("invalid persisted recurring bounds"));
     }
     let routes: Vec<Route> = serde_json::from_value(row.try_get("deliveries")?)
@@ -439,7 +489,7 @@ async fn dispatch(
         // A due, already materialized occurrence can be picked up by ordinary
         // workers. The next poll tracks its successor, not its terminal tombstone.
         if due <= now && !pending.is_empty() && !repair {
-            due = next_interval_after(due, interval, now)?;
+            due = cadence.next_after(due, now)?;
         }
         let ids = dispatch_occurrence(
             scope,
@@ -462,12 +512,7 @@ async fn dispatch(
     };
     let mut count = 0;
     while due <= now && count < limit {
-        let next = if catch_up == 0 {
-            next_interval_after(due, interval, now)?
-        } else {
-            due.checked_add_signed(TimeDelta::microseconds(interval))
-                .ok_or(Error::Invalid("recurring timestamp overflow"))?
-        };
+        let next = cadence.next_after(due, if catch_up == 0 { now } else { due })?;
         dispatch_occurrence(
             scope,
             key,
@@ -485,17 +530,43 @@ async fn dispatch(
     Ok(count)
 }
 
+enum Cadence {
+    Interval(i64),
+    Cron(Box<CronSchedule>),
+}
+
+impl Cadence {
+    fn from_row(row: &PgRow) -> Result<Self, Error> {
+        if let Some(interval) = row.try_get::<Option<i64>, _>("interval_us")? {
+            if !(1000..=31_536_000_000_000).contains(&interval) {
+                return Err(Error::Invalid("invalid persisted recurring bounds"));
+            }
+            return Ok(Self::Interval(interval));
+        }
+        let expression: &str = row.try_get("cron_expression")?;
+        let zone: &str = row.try_get("cron_timezone")?;
+        Ok(Self::Cron(Box::new(CronSchedule::new(
+            expression,
+            Some(zone),
+        )?)))
+    }
+
+    fn next_after(&self, due: DateTime<Utc>, now: DateTime<Utc>) -> Result<DateTime<Utc>, Error> {
+        if due > now {
+            return Ok(due);
+        }
+        match self {
+            Self::Interval(interval) => next_interval_after(due, *interval, now),
+            Self::Cron(schedule) => cron::require_next(schedule, now),
+        }
+    }
+}
+
 fn next_interval_after(
     due: DateTime<Utc>,
     interval: i64,
     now: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, Error> {
-    if !(1000..=31_536_000_000_000).contains(&interval) {
-        return Err(Error::Invalid("invalid persisted recurring bounds"));
-    }
-    if due > now {
-        return Ok(due);
-    }
     let elapsed = now
         .signed_duration_since(due)
         .num_microseconds()

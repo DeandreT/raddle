@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
-use super::{RecurringOperation, ScheduleKey, next_interval_after};
+use super::{Cadence, RecurringOperation, ScheduleKey};
 use crate::{Error, Scope, Store};
 
 /// Database state for one tenant's configured schedule; contains no payload.
@@ -110,7 +110,7 @@ impl Scope<'_> {
                 None => sqlx::query_scalar("SELECT clock_timestamp()")
                     .fetch_one(operation.scope.connection()).await?,
             };
-            let due = next_interval_after(schedule.try_get("next_due")?, schedule.try_get("interval_us")?, now)?;
+            let due = Cadence::from_row(&schedule)?.next_after(schedule.try_get("next_due")?, now)?;
             sqlx::query(
                 "UPDATE raddle_recurring SET paused_at=NULL,next_due=$4,retry_after=NULL,last_error=NULL \
                  WHERE tenant=$1 AND source=$2 AND name=$3",
@@ -193,7 +193,7 @@ pub(super) async fn lock_optional(
     key: &ScheduleKey,
 ) -> Result<Option<PgRow>, Error> {
     sqlx::query(
-        "SELECT next_due,interval_us,paused_at,cancelled,pending_jobs \
+        "SELECT next_due,interval_us,cron_expression,cron_timezone,paused_at,cancelled,pending_jobs \
          FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE",
     )
     .bind(&key.tenant)

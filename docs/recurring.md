@@ -13,7 +13,8 @@ time; expiry, partition, destination, and attempt settings remain as configured.
 Register through `Scope::register_recurring` and commit it with application writes.
 Equivalent registration preserves progress and cancellation; different settings
 under the same identity conflict. `update_recurring` explicitly replaces an
-existing definition, resets its first occurrence, and reactivates it. Each
+existing definition, resets its first occurrence, and clears cancellation.
+A paused definition still requires an explicit resume. Each
 replacement has a new incarnation, so it cannot collide with earlier emitted
 occurrences. `cancel_recurring` prevents future dispatch. Cancellation and
 replacement withdraw never-started tracked jobs and clear outstanding manual
@@ -50,6 +51,21 @@ identify the repaired deliveries. Pausing atomically withdraws those same
 pending jobs and stops repair while paused. Active, retried or completed
 deliveries are unaffected. Ordinary interval definitions continue to stage
 when due and do not have a pre-scheduled job to withdraw.
+
+### Zoned cron
+
+Construct `CronSchedule::new(expression, timezone)` with five fields or six
+fields beginning with seconds. The zone is an IANA name such as
+`America/Chicago`; `None` means UTC. `RecurringSchedule::cron` starts strictly
+after the supplied UTC timestamp and persists the expression, zone and cursor.
+Equivalent registration from a later startup timestamp preserves that cursor.
+Cron definitions use skip-missed cadence and can opt into pre-scheduled custody.
+
+When both day-of-month and day-of-week restrict an expression, both must match.
+A matching local time in a spring-forward gap moves to the first valid instant.
+During a fall-back repeat, fixed times fire on the first pass; wildcards, ranges
+or steps in the seconds/minutes/hours fields can fire on both passes. The
+scheduled identity derives from the resulting UTC instant.
 
 `RecurringScheduler::run_once(schedule_limit, occurrence_limit)` obtains time from
 PostgreSQL's real `clock_timestamp()`. `run_at` instead accepts an explicit
