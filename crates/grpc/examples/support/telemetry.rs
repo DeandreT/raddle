@@ -81,10 +81,8 @@ impl telemetry_server::Telemetry for TelemetryRpc {
 pub fn service(
     grpc: &TypedGrpc,
 ) -> Result<TypedService<telemetry_server::TelemetryServer<TelemetryRpc>>, ConfigurationError> {
-    grpc.service(
-        telemetry_server::TelemetryServer::new(TelemetryRpc(grpc.clone()))
-            .max_decoding_message_size(MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_MESSAGE_BYTES),
+    service_with_methods(
+        grpc,
         &[
             ("Lookup", "telemetry.read"),
             ("Read", "telemetry.read"),
@@ -92,4 +90,21 @@ pub fn service(
             ("Exchange", "telemetry.read"),
         ],
     )
+}
+
+pub fn service_with_methods(
+    grpc: &TypedGrpc,
+    methods: &[(&str, &str)],
+) -> Result<TypedService<telemetry_server::TelemetryServer<TelemetryRpc>>, ConfigurationError> {
+    grpc.service_with_descriptors(
+        generated_server(grpc),
+        methods,
+        tonic::include_file_descriptor_set!("raddle_grpc_descriptor"),
+    )
+}
+
+pub fn generated_server(grpc: &TypedGrpc) -> telemetry_server::TelemetryServer<TelemetryRpc> {
+    telemetry_server::TelemetryServer::new(TelemetryRpc(grpc.clone()))
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
 }
