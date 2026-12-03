@@ -22,7 +22,7 @@ chrono = "0.4.45"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
 uuid = { version = "1", features = ["v4"] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "process", "time"] }
 tempfile = "3"
 azservicebus = { version = "0.25.1", default-features = false, features = ["rustls", "unsecured"] }
 fe2o3-amqp-types = "0.14"
