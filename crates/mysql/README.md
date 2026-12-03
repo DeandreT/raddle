@@ -52,4 +52,20 @@ outgoing row share one InnoDB commit. Rollback retains the pending row. An
 identical existing copy confirms custody without duplicating it; a conflicting
 copy leaves both rows in place. `NativeQueue::received` reads the committed
 envelope by identity. Handoff does not establish handler execution. This
-sender does not publish remote rows or infer routing from envelope headers.
+sender leaves remote rows for the remote publisher and does not infer routing
+from envelope headers.
+
+## Remote transactional outbox
+
+Use `Scope::stage` inside `Store::outbox_transaction` to commit the original
+envelope with business writes for an application-configured remote alias.
+Remote and native rows use the same outbox schema and separate delivery
+modes. A failed business transaction publishes nothing.
+
+Run `outbox::Worker::run_once_for` on an authorized tenant and destination
+with a confirmed `Transport`. The worker locks one due remote row, passes the
+trusted tenant and alias through `Transport::publish_scoped`, and commits
+removal only after the transport confirms acceptance. Refusal or uncertainty
+defers the original row using database UTC and preserves its UUID and bytes.
+Acceptance is not consumer completion. If the peer accepts and local
+settlement fails or is uncertain, the same envelope can be sent again.

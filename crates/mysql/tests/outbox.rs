@@ -1,8 +1,10 @@
-//! Native MariaDB queue custody on a disposable local database.
+//! Native and remote outbox custody on a disposable MariaDB database.
 #![allow(clippy::unwrap_used)]
 
 #[path = "outbox/native.rs"]
 mod native;
+#[path = "outbox/remote.rs"]
+mod remote;
 
 use raddle::wire::{Envelope, WireMessage};
 use raddle_mysql::{Store, outbox::Error};

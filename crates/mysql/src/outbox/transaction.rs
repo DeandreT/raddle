@@ -17,12 +17,25 @@ pub struct Scope<'scope> {
     staging_failed: &'scope mut bool,
 }
 
+enum Delivery {
+    Remote,
+    Native,
+}
+
 impl Scope<'_> {
     /// Runs ordinary transactional business SQL. Use InnoDB tables; issuing
     /// transaction/session control or implicitly committing SQL (such as DDL)
     /// breaks this contract.
     pub fn connection(&mut self) -> &mut MySqlConnection {
         self.connection
+    }
+
+    /// Stages one unchanged envelope for an application-configured remote
+    /// destination alias. Pending IDs are unique within the tenant, alias,
+    /// and delivery mode. Failed or cancelled staging prevents commit.
+    pub async fn stage(&mut self, destination: &str, envelope: &Envelope) -> Result<(), Error> {
+        self.stage_for(destination, envelope, Delivery::Remote)
+            .await
     }
 
     /// Stages one unchanged envelope for a provisioned native queue in this
@@ -33,23 +46,40 @@ impl Scope<'_> {
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), Error> {
+        self.stage_for(destination, envelope, Delivery::Native)
+            .await
+    }
+
+    async fn stage_for(
+        &mut self,
+        destination: &str,
+        envelope: &Envelope,
+        delivery: Delivery,
+    ) -> Result<(), Error> {
         if *self.staging_failed {
             return Err(Error::StagingFailed);
         }
         *self.staging_failed = true;
         validate_destination(destination)?;
         envelope.validate(EnvelopeLimits::default())?;
-        let inserted = sqlx::query(
-            "INSERT INTO raddle_mysql_outbox (envelope_id, envelope, tenant, destination, delivery)
-             SELECT ?, ?, tenant, destination, 'native' FROM raddle_mysql_native_queues
-             WHERE tenant=? AND destination=?",
-        )
-        .bind(envelope.id())
-        .bind(envelope.to_vec()?)
-        .bind(self.tenant.as_bytes())
-        .bind(destination.as_bytes())
-        .execute(&mut *self.connection)
-        .await?;
+        let insert = match delivery {
+            Delivery::Remote => {
+                "INSERT INTO raddle_mysql_outbox (envelope_id, envelope, tenant, destination, delivery)
+                 VALUES (?, ?, ?, ?, 'remote')"
+            }
+            Delivery::Native => {
+                "INSERT INTO raddle_mysql_outbox (envelope_id, envelope, tenant, destination, delivery)
+                 SELECT ?, ?, tenant, destination, 'native' FROM raddle_mysql_native_queues
+                 WHERE tenant=? AND destination=?"
+            }
+        };
+        let inserted = sqlx::query(insert)
+            .bind(envelope.id())
+            .bind(envelope.to_vec()?)
+            .bind(self.tenant.as_bytes())
+            .bind(destination.as_bytes())
+            .execute(&mut *self.connection)
+            .await?;
         if inserted.rows_affected() == 0 {
             return Err(Error::UnregisteredQueue);
         }
