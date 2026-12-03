@@ -8,6 +8,9 @@ use raddle_mysql::{
 };
 use sqlx::migrate::Migrator;
 
+#[path = "recipient/hosted.rs"]
+mod hosted;
+
 use super::{Envelope, MySqlPool, Notify, Order, Store, Uuid, WAIT, database};
 
 async fn send(store: &Store, tenant: &str, destination: &'static str, envelope: Envelope) -> Uuid {

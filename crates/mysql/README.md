@@ -134,9 +134,25 @@ offline. `NativeQueue::replay_requested_at(id)` reads the committed mark.
 Repeating a request does not count or change existing marks. A later call can
 mark a new failure episode.
 
+An authorized operator can list pending episodes using
+`NativeQueue::pending_replays(None, 10)`, then pass the last UUID as the
+exclusive cursor. The listing is read-only, queue-scoped, and payload-free.
+It returns terminal episode metadata; the per-ID lookup gives the request
+timestamp. After recovery the mark no longer appears in this listing.
+
 Poll `NativeQueue::recover_replay_once()` separately from admission and handler
 polling. Each successful poll consumes one request, reopens that original row,
 and writes the replay audit using the stored operator details in a single
 transaction. The registered worker can then process the unchanged envelope.
 Immediate replay remains available; if it reopens a marked episode first, that
 request is cleared by the same commit and recovery will not reopen it again.
+
+An application using `raddle_host::Host` can register two named services
+with `Host::service`: one repeatedly polls `recover_replay_once` on the
+authorized queue and one polls `Worker::run_once` on its registered recipient.
+Initialize the store and register typed handlers before `Host::run`. Each
+service should report readiness after its first successful database poll, wait
+between idle polls, and stop cooperatively through `ServiceContext` before
+the application closes the store. Starting a store or handler does not
+implicitly register recovery; the application owns cadence and restart policy.
+See the [hosted MariaDB case](tests/outbox/recipient/hosted.rs).
