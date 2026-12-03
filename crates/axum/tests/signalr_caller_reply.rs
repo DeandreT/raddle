@@ -1,4 +1,4 @@
-//! A registered bus handler returns a separate publication to its SignalR caller.
+//! Registered handlers send targeted SignalR publications on real sockets.
 #![cfg(all(feature = "signalr-client", feature = "transport-messaging"))]
 #![allow(clippy::unwrap_used)]
 
@@ -9,7 +9,11 @@ use axum::{Extension, Router};
 use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
-use raddle_axum::signalr::{Hub, ReplyError, client::ClientEndpoint, respond_to_caller};
+use raddle_axum::signalr::{
+    GroupPublication, Hub, ReplyError, add_caller_to_group,
+    client::{Client, ClientEndpoint},
+    remove_caller_from_group, respond_to_caller,
+};
 use raddle_host::{Host, RestartPolicy, ServiceFailure};
 use raddle_messaging::{
     BusBuilder, LocalQueue, MessageBus, MessageContext, QueueError, QueueMode, QueueSettings,
@@ -19,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::{sleep, timeout};
+use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -69,6 +74,22 @@ fn queue(mode: QueueMode) -> (LocalQueue, raddle_messaging::QueueRunner) {
     .unwrap()
 }
 
+fn register_hub(host: &mut Host, listener: TcpListener, router: Router) {
+    let listener = Mutex::new(Some(listener));
+    host.service("signalr", RestartPolicy::NEVER, move |mut service| {
+        let router = router.clone();
+        let listener = listener.try_lock().unwrap().take().unwrap();
+        async move {
+            service.set_ready(true);
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move { service.cancelled().await })
+                .await
+                .map_err(|_| ServiceFailure::Permanent)
+        }
+    })
+    .unwrap();
+}
+
 #[tokio::test]
 async fn registered_handler_publishes_only_to_the_calling_connection() {
     timeout(WAIT, async {
@@ -117,19 +138,7 @@ async fn registered_handler_publishes_only_to_the_calling_connection() {
         );
         let mut host = Host::new(Duration::from_secs(5)).unwrap();
         runner.attach(&mut host, "order-queue").unwrap();
-        let listener = Mutex::new(Some(listener));
-        host.service("signalr", RestartPolicy::NEVER, move |mut service| {
-            let router = router.clone();
-            let listener = listener.try_lock().unwrap().take().unwrap();
-            async move {
-                service.set_ready(true);
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(async move { service.cancelled().await })
-                    .await
-                    .map_err(|_| ServiceFailure::Permanent)
-            }
-        })
-        .unwrap();
+        register_hub(&mut host, listener, router);
         let shutdown = host.handle();
         let hosted = tokio::spawn(host.run());
 
@@ -212,6 +221,202 @@ async fn registered_handler_publishes_only_to_the_calling_connection() {
         second.close().await.unwrap();
         hosted.await.unwrap().unwrap();
         drop(TcpListener::bind(address).await.unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+const ORDERS_GROUP: &str = "orders-editors";
+
+#[derive(Deserialize, Serialize)]
+enum MembershipChange {
+    Join,
+    Leave,
+}
+
+impl WireMessage for MembershipChange {
+    const NAME: &'static str = "membership_change";
+    const VERSION: u32 = 1;
+}
+
+struct GroupPeer {
+    client: Client,
+    seen: mpsc::Receiver<(OrderNotice, MessageContext)>,
+    origin: TrustedOrigin,
+}
+
+impl GroupPeer {
+    async fn connect(endpoint: &ClientEndpoint, identity: &str) -> Self {
+        let (bus, seen) = client_bus();
+        let origin = TrustedOrigin::authenticated("orders", identity, None).unwrap();
+        let client = endpoint
+            .connect_with_ingress::<OrderNotice>(bus, origin.clone())
+            .await
+            .unwrap();
+        Self {
+            client,
+            seen,
+            origin,
+        }
+    }
+
+    async fn change_membership(&mut self, change: MembershipChange) {
+        self.client
+            .publish(&Envelope::encode(&change).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn expect(&mut self, id: Uuid, number: u32, text: &str) {
+        self.client.receive().await.unwrap();
+        let (message, context) = self.seen.recv().await.unwrap();
+        assert_eq!(context.envelope().id(), id);
+        assert_eq!(context.origin(), &self.origin);
+        assert_eq!(message.number, number);
+        assert_eq!(message.text, text);
+    }
+}
+
+async fn publish_group(
+    bus: &MessageBus,
+    reports: &mut mpsc::Receiver<GroupPublication>,
+    number: u32,
+    expected_members: usize,
+) -> Uuid {
+    let origin = TrustedOrigin::authenticated("orders", "registered-publisher", None).unwrap();
+    let envelope = Envelope::encode(&OrderNotice {
+        number,
+        text: "group notice".into(),
+    })
+    .unwrap();
+    let id = envelope.id();
+    bus.dispatch(MessageContext::new(origin, envelope, Utc::now()), true)
+        .await
+        .unwrap();
+    let report = reports.recv().await.unwrap();
+    assert_eq!(report.queued, expected_members);
+    assert_eq!(report.skipped, 0);
+    id
+}
+
+#[tokio::test]
+async fn group_publication_targets_only_enrolled_connections_and_respects_leave() {
+    timeout(WAIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hub = Hub::new("order-service").unwrap();
+        let editors = TrustedOrigin::authenticated("orders", "editors-path", None).unwrap();
+        let viewers = TrustedOrigin::authenticated("orders", "viewers-path", None).unwrap();
+        let (memberships, mut membership_results) = mpsc::channel(4);
+        let (published, mut reports) = mpsc::channel(4);
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.local("membership", queue(QueueMode::Inline).0).unwrap();
+        bus.local("publish", queue(QueueMode::Inline).0).unwrap();
+        bus.route::<MembershipChange>("membership").unwrap();
+        bus.route::<OrderNotice>("publish").unwrap();
+        bus.handle("membership", {
+            let editors = editors.clone();
+            move |change: MembershipChange, context: MessageContext| {
+                let memberships = memberships.clone();
+                let editors = editors.clone();
+                async move {
+                    let allowed = context.origin() == &editors;
+                    if allowed {
+                        match change {
+                            MembershipChange::Join => add_caller_to_group(&context, ORDERS_GROUP),
+                            MembershipChange::Leave => {
+                                remove_caller_from_group(&context, ORDERS_GROUP)
+                            }
+                        }
+                        .map_err(|_| QueueError::Handler)?;
+                    }
+                    memberships
+                        .try_send(allowed)
+                        .map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        bus.handle("publish", {
+            let hub = hub.clone();
+            move |_: OrderNotice, context: MessageContext| {
+                let hub = hub.clone();
+                let published = published.clone();
+                async move {
+                    assert_eq!(context.origin().source(), "registered-publisher");
+                    let result = hub
+                        .publish_to_group(ORDERS_GROUP, context.envelope())
+                        .map_err(|_| QueueError::Handler)?;
+                    published.try_send(result).map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        let bus = bus.build();
+        let ingress = hub.router_with_ingress::<MembershipChange>(bus.clone());
+        let router = Router::new()
+            .nest("/editors", ingress.clone().layer(Extension(editors)))
+            .nest("/viewers", ingress.layer(Extension(viewers)));
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        register_hub(&mut host, listener, router);
+        let shutdown = host.handle();
+        let hosted = tokio::spawn(host.run());
+
+        // The fixture host supplies distinct trusted origins by endpoint. All
+        // three connections share the very same Hub instance and broadcast.
+        let edit = ClientEndpoint::new(&format!("http://{address}/editors"), "editors").unwrap();
+        let view = ClientEndpoint::new(&format!("http://{address}/viewers"), "viewers").unwrap();
+        let mut a = GroupPeer::connect(&edit, "editor-a").await;
+        let mut b = GroupPeer::connect(&edit, "editor-b").await;
+        let mut neighbor = GroupPeer::connect(&view, "viewer").await;
+        for peer in [&mut a, &mut b] {
+            peer.change_membership(MembershipChange::Join).await;
+            assert!(membership_results.recv().await.unwrap());
+        }
+        // A legitimate viewer can call the endpoint but application policy
+        // refuses enrollment despite the same typed request.
+        neighbor.change_membership(MembershipChange::Join).await;
+        assert!(!membership_results.recv().await.unwrap());
+
+        let first = publish_group(&bus, &mut reports, 1, 2).await;
+        a.expect(first, 1, "group notice").await;
+        b.expect(first, 1, "group notice").await;
+        println!("registered publisher queued the original envelope to two live group members");
+
+        b.change_membership(MembershipChange::Leave).await;
+        assert!(membership_results.recv().await.unwrap());
+        let after_leave = publish_group(&bus, &mut reports, 2, 1).await;
+        a.expect(after_leave, 2, "group notice").await;
+
+        {
+            let former_member = b.client.receive();
+            let outside = neighbor.client.receive();
+            tokio::pin!(former_member, outside);
+            tokio::select! {
+                result = &mut former_member => panic!("former member received a group publication or closed: {result:?}"),
+                result = &mut outside => panic!("excluded client received a group publication or closed: {result:?}"),
+                () = sleep(Duration::from_millis(150)) => {}
+            }
+            let control = Envelope::encode(&OrderNotice {
+                number: 0,
+                text: "broadcast control".into(),
+            })
+            .unwrap();
+            assert_eq!(hub.publish(&control).unwrap(), 3);
+            former_member.await.unwrap();
+            outside.await.unwrap();
+            for (_, context) in [b.seen.recv().await.unwrap(), neighbor.seen.recv().await.unwrap()] {
+                assert_eq!(context.envelope().id(), control.id());
+            }
+            a.expect(control.id(), 0, "broadcast control").await;
+        }
+        println!("after leave only the retained member received the next publication; both excluded connections received the broadcast control");
+
+        shutdown.shutdown();
+        a.client.close().await.unwrap();
+        b.client.close().await.unwrap();
+        neighbor.client.close().await.unwrap();
+        hosted.await.unwrap().unwrap();
     })
     .await
     .unwrap();

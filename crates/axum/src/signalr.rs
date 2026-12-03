@@ -33,6 +33,10 @@ use raddle_messaging::MessageBus;
 mod caller;
 #[cfg(feature = "transport-messaging")]
 pub use caller::{ReplyError, respond_to_caller};
+#[cfg(feature = "transport-messaging")]
+mod group;
+#[cfg(feature = "transport-messaging")]
+pub use group::{GroupError, GroupPublication, add_caller_to_group, remove_caller_from_group};
 
 const SEPARATOR: char = '\u{1e}';
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,6 +69,8 @@ pub struct Hub {
     source: Arc<str>,
     frames: broadcast::Sender<Utf8Bytes>,
     slots: Arc<Semaphore>,
+    #[cfg(feature = "transport-messaging")]
+    groups: group::Groups,
 }
 
 #[derive(Clone)]
@@ -82,6 +88,8 @@ impl Hub {
             source,
             frames: broadcast::channel(16).0,
             slots: Arc::new(Semaphore::new(64)),
+            #[cfg(feature = "transport-messaging")]
+            groups: group::Groups::default(),
         })
     }
 
@@ -202,7 +210,7 @@ async fn upgrade(
                 socket,
                 hub.frames,
                 #[cfg(feature = "transport-messaging")]
-                receiver.map(|receiver| (receiver, hub.source)),
+                receiver.map(|receiver| (receiver, hub.source, hub.groups)),
             )
             .await;
         })
@@ -217,7 +225,11 @@ struct Handshake<'a> {
 async fn serve(
     mut socket: WebSocket,
     frames: broadcast::Sender<Utf8Bytes>,
-    #[cfg(feature = "transport-messaging")] ingress: Option<(ingress::Receiver, Arc<str>)>,
+    #[cfg(feature = "transport-messaging")] ingress: Option<(
+        ingress::Receiver,
+        Arc<str>,
+        group::Groups,
+    )>,
 ) {
     let Ok(Some(Ok(Message::Text(first)))) = timeout(IO_TIMEOUT, socket.recv()).await else {
         return;
@@ -248,12 +260,12 @@ async fn serve(
     }
 
     #[cfg(feature = "transport-messaging")]
-    let (receiver, mut replies) = match ingress {
-        Some((receiver, source)) => {
-            let (caller, replies) = caller::Caller::channel(source);
-            (Some((receiver, caller)), Some(replies))
+    let (receiver, mut replies, _membership) = match ingress {
+        Some((receiver, source, groups)) => {
+            let (caller, replies, membership) = caller::Caller::channel(source, &groups);
+            (Some((receiver, caller)), Some(replies), Some(membership))
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     #[cfg(not(feature = "transport-messaging"))]
     let mut replies = None;
