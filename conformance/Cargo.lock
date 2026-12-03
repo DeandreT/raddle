@@ -2059,6 +2059,7 @@ dependencies = [
  "fe2o3-amqp-types",
  "protocol-amqp",
  "raddle",
+ "raddle-messaging",
  "raddle-postgres",
  "raddle-servicebus",
  "serde",
@@ -2070,6 +2071,50 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "raddle-host"
+version = "0.1.0"
+dependencies = [
+ "raddle",
+ "raddle-postgres",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "raddle-messaging"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures-util",
+ "raddle",
+ "raddle-host",
+ "raddle-policies",
+ "raddle-postgres",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "raddle-policies"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "raddle",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "uuid",
 ]
 
