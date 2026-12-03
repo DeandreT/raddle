@@ -15,8 +15,8 @@ pub use connection::{Connection, NetworkTransport};
 pub use dead_letter_recovery::{DeadLetterRecovery, RecoveryOutcome};
 pub use error::Error;
 pub use native_ack::{
-    AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckOptions,
-    NativeAckReceiver,
+    AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckObserver,
+    NativeAckOptions, NativeAckPhase, NativeAckReceiver, NativeAckSnapshot,
 };
 pub use publisher::{Publisher, ScheduledMessage};
 pub use receiver::{
