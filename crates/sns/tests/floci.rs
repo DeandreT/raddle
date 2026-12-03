@@ -681,6 +681,10 @@ async fn fifo_preserves_group_order_and_deduplicates() {
     assert!(receiver.receive().await.unwrap().is_empty());
     receiver.retry_after(&mut initial[0], 0).await.unwrap();
     receiver.retry_after(&mut initial[0], 0).await.unwrap();
+    assert_eq!(
+        receiver.retry_after(&mut initial[0], 1).await,
+        Err(Error::Rejected)
+    );
     for (original, count) in [(&first, 2), (&second, 1)] {
         let mut delivery = read(&mut receiver, 1).await.remove(0);
         assert_eq!(delivery.envelope().unwrap().id(), original.id());

@@ -112,7 +112,11 @@ and should return `Disposition::Complete` only once custody has been taken.
 delivery. An expired receipt or unknown response never counts as confirmed.
 Returning `Leave`, dropping a delivery, or stopping the receiver leaves the
 message to SQS redelivery; `retry_after` explicitly changes visibility. The
-broker receive count is available for retry and redrive policy. Configure
+same delay can be retried after a partial release. Once a receipt has been
+released, changing the requested delay is refused. An unobserved renewal
+also prevents a conflicting visibility change on that receipt, but a delete
+can still succeed within the last confirmed lease. The broker receive count
+is available for retry and redrive policy. Configure
 `Redrive` for broker dead-letter handling; listen to the DLQ separately to
 recover into a durable sink. `forward_to_quarantine` copies one original native
 message to a dedicated standard quarantine queue before deleting the original.
