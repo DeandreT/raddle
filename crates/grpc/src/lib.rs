@@ -5,12 +5,16 @@
 
 mod authenticated;
 mod client;
+mod completion;
 mod error;
 mod json;
 mod principal;
 mod registry;
+mod rich_status;
 mod rpc_context;
 mod server;
+mod typed;
+mod typed_client;
 
 /// Generated protobuf messages and interoperable Tonic clients/servers.
 #[allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
@@ -21,7 +25,10 @@ pub use client::GrpcClient;
 pub use error::{ClientError, ConfigurationError};
 pub use principal::{AuthenticationError, AuthenticationFuture, Authenticator, Principal};
 pub use registry::GrpcBuilder;
+pub use rich_status::{ErrorPolicy, Rejection, RichDetail, google_rpc};
 pub use rpc_context::RpcContext;
 pub use server::{
     GrpcService, INVOKE_PATH, MAX_HEADER_BYTES, MAX_HEADERS, MAX_JSON_BYTES, MAX_MESSAGE_BYTES,
 };
+pub use typed::{GrpcInput, GrpcStream, TypedGrpc, TypedService};
+pub use typed_client::{ClientStream, GrpcCall, RpcFailure, RpcFailureKind};

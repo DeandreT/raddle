@@ -1,12 +1,132 @@
 # Typed requests over protobuf gRPC
 
-`raddle-grpc` exposes selected `Request + WireMessage` types through real
-protobuf gRPC over HTTP/2. It uses Tonic's standard transport, generated services
-and Prost codec. It is not a JSON-over-HTTP endpoint that imitates gRPC.
+`raddle-grpc` connects generated protobuf services to registered runtime
+handlers over standard gRPC/HTTP/2. It supports unary, server-streaming,
+client-streaming, and bidirectional calls. The stable generic
+`raddle.v1.Dispatch/Invoke` method also remains available for versioned JSON
+application contracts.
 Applications own listeners, TLS, connection policy, credential validation and
 server task shutdown. The adapter does not start a listener automatically.
 
-## Stable transport contract
+## Application protobuf services
+
+Declare each method and its protobuf request and response alongside its application
+schema. For example, [`telemetry.proto`](../crates/grpc/proto/examples/v1/telemetry.proto)
+declares these four shapes:
+
+```proto
+service Telemetry {
+  rpc Lookup (LookupRequest) returns (Reading);
+  rpc Read (ReadRequest) returns (stream Reading);
+  rpc Upload (stream Reading) returns (UploadSummary);
+  rpc Exchange (stream ReadRequest) returns (stream Reading);
+}
+```
+
+Generate Tonic server traits and clients with `tonic-prost-build` and Prost; see
+the [vendored-protoc build script](../crates/grpc/build.rs). Keep the `.proto`
+file as the client contract. Clients need no Raddle wire registration and can
+generate stubs in any language their gRPC stack supports. Evolve schemas using
+protobuf field numbers and compatibility rules; unrecognized fields are ignored
+by ordinary Prost decode.
+
+1. Implement `raddle::Request` for the generated unary and server/bidi input
+   models. Set `Reply` to the generated protobuf response for unary, or a
+   `Send + 'static` stream of `Result<ProtobufReply, DomainError>` for server/bidi.
+   If the models live in a different crate, declare them in a contract crate
+   you own so you can implement the local trait there.
+2. Register handlers for `Authenticated<YourRequest>` using
+   `RuntimeBuilder::handle`. Register client-stream inputs as
+   `Authenticated<GrpcInput<Item, Reply, DomainError>>`; the handler polls the
+   input and returns one typed reply. Poll until EOF before returning success.
+3. Obtain `let typed = grpc.build().typed()` (retain the built `GrpcService` if
+   you are also hosting generic Dispatch). Implement the generated service trait
+   with `typed.unary`, `typed.server_streaming`, `typed.client_streaming` and
+   `typed.bidirectional` as appropriate. The [Telemetry service
+   shim](../crates/grpc/examples/support/telemetry.rs) shows the complete code.
+4. Set both generated server message limits to `MAX_MESSAGE_BYTES`. Register
+   the generated server using `typed.service(server, &[("MethodName",
+   "permission.alias"), ...])` and pass the resulting `TypedService` to Tonic's
+   `add_service`. Use the exact case-sensitive protobuf method names. A method
+   omitted from the allowlist is unavailable regardless of its implementation.
+
+The verifier and exact method permission run before the generated decoder or
+stream handler starts. Credentials are removed from typed service requests;
+identity always comes from the verified principal. Initial metadata plus any
+request trailers share the bounds described below. For streaming requests,
+trailers arrive after authentication and potentially after handlers have processed
+items: forbidden or oversized trailers terminate the call, never replace identity,
+and do not roll back effects already completed.
+
+Server streams pull from the registered handler as transport capacity becomes
+available, with Tonic's bounded codec/HTTP/2 buffering. Bidi calls drain each
+request's replies before starting the next request. No adapter queue, independent
+producer or collection of all input or output items is introduced. An input
+decode/trailer failure cannot become a successful client-stream reply even if its
+handler ignores the error. A request stream that closes without items can still
+produce a single reply.
+
+Clones of a built `GrpcService` and every service derived from its `typed()`
+share the same RPC capacity. Typed permits last through response production and
+terminal status, independently of the runtime's local handler permits. If
+HTTP/2 flow control stops polling, a per-call deadline guard still releases the
+source and admission. Its deadline trailer can reach the client only once
+transport credit permits pending data to clear. Dropping a call drops its
+remaining input, handler or reply stream and signals its `RpcContext`; handlers
+should use that context for cooperative work. No other call is cancelled.
+
+Use any generated client. In Rust, `GrpcCall` can add explicit bearer metadata,
+apply a local whole-call deadline, and classify failures without losing the
+original Tonic status, error details or trailing metadata:
+
+```rust,ignore
+let mut call = GrpcCall::new(bearer, Duration::from_secs(5))?;
+let request = call.request(ReadRequest { sensor: "temperature".into(), limit: 3 });
+let mut replies = call.stream(client.read(request)).await?.into_inner();
+while let Some(reading) = replies.message().await? {
+    println!("{} #{}", reading.sensor, reading.sequence);
+}
+```
+
+Use `finish` for single responses, including client streaming, and `stream`
+for server streaming or bidi. For streaming requests, wrap the input stream
+with `call.request(input)`; closing the producer half does not discard pending
+responses. A streaming terminal error may follow successful items and is
+reported by `message` (or the `Stream` implementation). Dropping the
+`ClientStream` also cancels an open request half; dropping only raw Tonic
+response consumption while keeping a bidi sender open does not guarantee reset.
+A custom status
+classification returning `None` falls back to the default mapping. Pass the
+final future after any application-owned resilience layer, so classification
+does not change which remote errors that layer receives.
+
+Run the [loopback Telemetry example](../crates/grpc/examples/telemetry.rs) with
+`cargo run -p raddle-grpc --example telemetry`. It uses an ephemeral listener
+and fixture credentials.
+
+### Public errors and validation details
+
+The default typed bridge returns fixed error messages and never includes a
+handler's `Display` text. Install an `ErrorPolicy` with
+`GrpcBuilder::with_error_policy` to map exact domain error types. Plain mappings
+use the most recent registration for the same Rust type. Rich providers run
+in registration order and use the first result; they can inspect the verified
+principal and call context, or return `None` to defer. An optional final opaque
+`ErrorInfo` provider precedes the plain table. The generic Dispatch error
+contract is unchanged.
+
+Use a `Rejection` with a fixed public message and `RichDetail::bad_request` for
+structured validation errors. Clients decode ordinary
+[`google.rpc.Status`](https://cloud.google.com/apis/design/errors#error_model)
+from `grpc-status-details-bin` and unpack the `Any` as `google.rpc.BadRequest`
+or the application's public detail type. Include field names and public
+validation rules, never submitted values, private errors or database diagnostics.
+The adapter emits at most 16 detail messages and 4096 encoded rich-status bytes;
+an oversized group is omitted while preserving the original code and message.
+On output streams, a rich error arrives as the final status after any previous
+items, and `RpcFailure::status` preserves those raw details.
+
+## Stable generic Dispatch contract
 
 The included [`raddle/v1/dispatch.proto`](../crates/grpc/proto/raddle/v1/dispatch.proto)
 defines one unary RPC, `/raddle.v1.Dispatch/Invoke`:
@@ -35,7 +155,7 @@ application schemas. The outer protobuf package version is separate from each
 application schema version. There is no implicit upcasting, reflection, schema
 discovery, streaming, durable acceptance or automatic retry.
 
-## Typed application assembly
+## Generic Dispatch assembly
 
 Register ordinary handlers for this adapter's `Authenticated<M>` wrapper, then
 explicitly expose each wire contract and its required permission alias:
@@ -105,8 +225,10 @@ at most 256 registrations. Registration rejects malformed names, zero versions,
 duplicates and invalid policy before altering the builder.
 
 `authorization: Bearer <token>` in the initial metadata is the only credential
-input. Duplicate initial bearer fields and all trailing bearer fields are
-rejected before credential verification, including trailer-only credentials.
+input. Duplicate initial bearer fields and trailer-only credentials are rejected
+before credential verification. Generic Dispatch also rejects trailing bearer
+fields before verification; a streaming method cannot verify a trailer that
+has not arrived, so it rejects such a field while reading the stream.
 Caller metadata such as `x-tenant`, `x-subject`, roles or
 permissions is never mapped to trusted ownership. The wrapper's fields and
 constructor are private; handlers obtain identity only from the verifier-created
@@ -129,7 +251,7 @@ transport fields. The service checks initial headers before decoding a body and
 inspects trailer frames before Tonic merges their metadata. Repeated names across
 initial headers and trailers each consume the budget; overwriting a name cannot
 hide its original cost. Trailing credentials and timeout fields are rejected
-before the authenticator runs. Other bounded request trailers remain supported.
+when read. Other bounded request trailers remain supported.
 The application should also set
 `Server::http2_max_header_list_size` and connection/stream limits: HTTP/2 header
 decompression occurs before the adapter sees a request. A transport-level header

@@ -3325,10 +3325,13 @@ dependencies = [
 name = "raddle-grpc"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
  "http",
  "http-body",
  "prost",
  "prost-build",
+ "prost-types",
  "protoc-bin-vendored",
  "raddle",
  "serde",

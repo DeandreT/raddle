@@ -5,9 +5,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     prost.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
     tonic_prost_build::configure().compile_with_config(
         prost,
-        &["proto/raddle/v1/dispatch.proto"],
+        &[
+            "proto/raddle/v1/dispatch.proto",
+            "proto/examples/v1/telemetry.proto",
+        ],
         &["proto"],
     )?;
     println!("cargo:rerun-if-changed=proto/raddle/v1/dispatch.proto");
+    println!("cargo:rerun-if-changed=proto/examples/v1/telemetry.proto");
     Ok(())
 }

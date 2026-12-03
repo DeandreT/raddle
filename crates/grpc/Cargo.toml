@@ -9,14 +9,17 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+bytes = "1"
+futures-util.workspace = true
 raddle.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time", "sync"] }
-tonic = { version = "0.14", features = ["transport"] }
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
+tonic = { version = "0.14.9", features = ["transport"] }
 tonic-prost = "0.14"
 prost = "0.14"
+prost-types = "0.14"
 http = "1"
 http-body = "1"
 tower-service = "0.3"
