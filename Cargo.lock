@@ -3387,6 +3387,7 @@ dependencies = [
  "lapin",
  "prost",
  "raddle",
+ "raddle-batching",
  "raddle-crypto",
  "raddle-host",
  "raddle-policies",

@@ -12,9 +12,11 @@ mod store;
 mod tracking;
 mod worker;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use raddle_postgres::grouping::Reservation;
 use uuid::Uuid;
 
 pub use execution::{Execution, SettlementReport};
@@ -29,6 +31,9 @@ pub enum Error {
     /// SQLx statement/connection failure before commit.
     #[error("batch database operation failed")]
     Database(#[from] sqlx::Error),
+    /// Database-wide grouping could not be validated or reserved.
+    #[error("batch grouping operation failed")]
+    Grouping(#[from] raddle_postgres::Error),
     /// Commit was sent; reconcile canonical job identities before retrying effects.
     #[error("batch commit outcome is uncertain; reconcile original job identities")]
     CommitUncertain(#[source] raddle_postgres::Error),
@@ -75,6 +80,7 @@ pub struct BatchClaim {
     generation: i64,
     tenant: String,
     attempts: u32,
+    _reservation: Option<Arc<Reservation>>,
 }
 
 impl BatchClaim {

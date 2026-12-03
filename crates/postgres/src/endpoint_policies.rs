@@ -58,6 +58,11 @@ async fn fence(
     clock: &EffectiveNow,
     kind: Fence,
 ) -> Result<(), Error> {
+    if claim.grouping_mode == Some(crate::grouping::Mode::Direct) {
+        return Err(Error::Invalid(
+            "grouped direct job cannot use policy custody",
+        ));
+    }
     let held = sqlx::query("SELECT lease_until,expires_at FROM raddle_jobs WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' FOR UPDATE")
         .bind(claim.id).bind(claim.owner).bind(claim.generation).fetch_optional(&mut **tx).await?;
     let held = held.ok_or(Error::StaleClaim)?;
@@ -102,26 +107,14 @@ impl Store {
         if paused > now {
             return Ok(Vec::new());
         }
-        sqlx::query("WITH expired AS (SELECT id FROM raddle_jobs WHERE kind='local' AND destination=$1 AND expires_at <= $2 AND (status='ready' OR (status='active' AND lease_until <= $2)) FOR UPDATE SKIP LOCKED) UPDATE raddle_jobs j SET status='dead',last_error='expired',owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id")
+        sqlx::query("WITH expired AS (SELECT id FROM raddle_jobs WHERE kind='local' AND grouping_domain IS NULL AND destination=$1 AND expires_at <= $2 AND (status='ready' OR (status='active' AND lease_until <= $2)) FOR UPDATE SKIP LOCKED) UPDATE raddle_jobs j SET status='dead',last_error='expired',owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id")
             .bind(destination).bind(now).execute(&mut *tx).await?;
-        let rows = sqlx::query("WITH candidates AS (SELECT j.id FROM raddle_jobs j WHERE j.kind='local' AND j.destination=$1 AND j.available_at <= $2 AND (j.expires_at IS NULL OR j.expires_at > $2) AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2)) AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id AND p.uncertain) AND NOT EXISTS (SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')) ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,generation=generation+1 FROM candidates c WHERE j.id=c.id RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts")
+        let rows = sqlx::query("WITH candidates AS (SELECT j.id FROM raddle_jobs j WHERE j.kind='local' AND j.grouping_domain IS NULL AND j.destination=$1 AND j.available_at <= $2 AND (j.expires_at IS NULL OR j.expires_at > $2) AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2)) AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id AND p.uncertain) AND NOT EXISTS (SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')) ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,generation=generation+1 FROM candidates c WHERE j.id=c.id RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts")
             .bind(destination).bind(now).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(lease_until)
             .fetch_all(&mut *tx).await?;
         let claims = rows
-            .into_iter()
-            .map(|row| {
-                Ok(Claim {
-                    id: row.try_get("id")?,
-                    owner: row.try_get("owner")?,
-                    generation: row.try_get("generation")?,
-                    envelope: row.try_get("envelope")?,
-                    tenant: row.try_get("tenant")?,
-                    source: row.try_get("source")?,
-                    destination: row.try_get("destination")?,
-                    attempts: row.try_get("attempts")?,
-                    max_attempts: row.try_get("max_attempts")?,
-                })
-            })
+            .iter()
+            .map(|row| Claim::from_row(row, None, None))
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
         tx.commit().await?;
         Ok(claims)
@@ -168,8 +161,17 @@ impl Store {
     ) -> Result<Scope<'static>, Error> {
         let clock = EffectiveNow::new(now);
         let mut tx = self.pool.begin().await?;
+        if let Some(slot) = &claim.slot {
+            slot.fence_transaction(&mut tx).await?;
+        }
         fence(&mut tx, claim, &clock, Fence::Execution).await?;
-        Ok(Scope::enroll(tx).with_claim(claim.clone()))
+        let scope = Scope::enroll(tx).with_claim(claim.clone());
+        Ok(if claim.grouping_mode.is_some() {
+            // Policy entry already recorded its conservative in-flight marker.
+            scope.with_grouped_pool(self.pool.clone(), false)
+        } else {
+            scope
+        })
     }
 
     /// Clears the conservative in-flight marker only after the complete failed
