@@ -35,6 +35,7 @@ impl Caller {
 
     pub(super) fn target(&self) -> ConnectionTarget {
         ConnectionTarget {
+            id: self.membership.id(),
             source: self.source.clone(),
             frames: self.replies.downgrade(),
         }
