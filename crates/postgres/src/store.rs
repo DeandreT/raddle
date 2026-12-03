@@ -278,7 +278,7 @@ impl Store {
         }
         let capacity = lock_replay_quota(&mut transaction, tenant).await?;
         // Never wait on a running execution while holding the admission lock.
-        let candidate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
+        let candidate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
             .bind(tenant).bind(id).bind(now).fetch_optional(&mut *transaction).await?;
         if candidate.is_none() {
             return Ok(false);
@@ -332,7 +332,7 @@ pub(crate) async fn replay_locked(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
-    let result = sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=$3,attempts=0,last_error=NULL WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at > $3)")
+    let result = sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=$3,attempts=0,last_error=NULL WHERE tenant=$1 AND id=$2 AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at > $3)")
         .bind(tenant).bind(id).bind(now).execute(&mut *transaction).await?;
     if result.rows_affected() == 0 {
         return Ok(false);

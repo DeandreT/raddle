@@ -16,6 +16,108 @@ fn cli(pool: &PgPool, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn archive_commands_are_confirmed_scoped_and_payload_free(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    let id = uuid::Uuid::new_v4();
+    let message = uuid::Uuid::new_v4();
+    let now = Utc::now();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "id": message, "contract": "orders.failed", "version": 1, "created_at": now,
+        "correlation_id": null, "causation_id": null, "headers": {},
+        "payload": "private-fixture-payload"
+    }))
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO raddle_jobs(id,source,tenant,destination,kind,message_id,envelope,fingerprint,
+         available_at,status,last_error,max_attempts)
+         VALUES($1,'ops','tenant','orders','local',$2,$3,$4,$5,'dead','declined',8)",
+    )
+    .bind(id)
+    .bind(message)
+    .bind(bytes)
+    .bind(vec![0u8; 32])
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = cli(&pool, args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-fixture-payload"));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert!(
+        !cli(
+            &pool,
+            &["archive", "tenant", "declined", "operator", "reason"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(
+        run(&[
+            "archive",
+            "other",
+            "declined",
+            "operator",
+            "reason",
+            "--confirm-archive"
+        ])["result"]["changed"],
+        0
+    );
+    let archive = [
+        "archive",
+        "tenant",
+        "declined",
+        "operator",
+        "retire temporarily",
+        "--confirm-archive",
+    ];
+    assert_eq!(run(&archive)["result"]["changed"], 1);
+    assert_eq!(run(&["failure-summary", "tenant"])["matched"], 0);
+    let archived = run(&["archived-summary", "tenant"]);
+    assert_eq!(archived["targets"][0]["id"], id.to_string());
+    assert!(archived["targets"][0]["archived_at"].is_string());
+    assert_eq!(
+        run(&[
+            "restore",
+            "tenant",
+            "declined",
+            "operator",
+            "restore",
+            "--confirm-restore"
+        ])["result"]["changed"],
+        1
+    );
+    assert_eq!(run(&["failure-summary", "tenant"])["matched"], 1);
+    assert_eq!(run(&archive)["result"]["changed"], 1);
+    let cutoff = (Utc::now() + chrono::TimeDelta::days(1)).to_rfc3339();
+    assert_eq!(
+        run(&[
+            "expire-archives",
+            "tenant",
+            &cutoff,
+            "1",
+            "operator",
+            "retention",
+            "--confirm-expire-archives"
+        ])["expired"],
+        1
+    );
+    assert_eq!(run(&["archived-summary", "tenant"])["matched"], 0);
+    assert_eq!(
+        run(&["inspect", "tenant", &id.to_string()])["status"],
+        "discarded"
+    );
+}
+
 #[sqlx::test]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn diagnostics_are_read_only_and_replay_is_explicit_audited_and_scoped(pool: PgPool) {
