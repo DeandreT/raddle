@@ -22,3 +22,80 @@ The opt-in `raddle_axum::native` API prepares typed endpoint pipelines before th
 existing core runtime is built. See [native HTTP contracts](../../docs/http-contracts.md)
 for binding, response, policy, replay and remaining-parity boundaries. Existing
 `ApiBuilder` behavior is unchanged.
+
+## SignalR messaging
+
+Enable `signalr`, create a `signalr::Hub` with the application's event source,
+and nest `hub.router()` at the application's hub path. Protect negotiation and
+the HTTP upgrade with the application's authentication and audience
+authorization. Each hub instance is a broadcast audience; clones share it.
+Select the hub in the application's configured handler or route, then call
+`hub.publish(&envelope)`. Envelope headers do not select the audience or the
+client operation.
+
+Clients can use `POST <hub-path>/negotiate?negotiateVersion=1`, then upgrade
+at the hub path with the returned `connectionToken` as the `id` query parameter.
+The token is single-use, expires after 30 seconds, and is scoped to the hub
+path and, for ingress, the host-verified origin. Clients can also skip
+negotiation and connect directly. In both cases the transport is WebSockets
+with text frames and SignalR's `json` Hub Protocol version 1. A publication is
+a `ReceiveMessage` invocation with one string argument containing CloudEvents
+JSON. Version-1 native envelopes supply
+the event ID, canonical contract name and JSON data; the server supplies its
+configured source and publication time. Native correlation, when present, is
+carried as `traceid`. Arbitrary headers and native dispatch metadata are not
+projected. The hub offers bounded, volatile delivery to connected clients;
+publication does not confirm receipt or persist history.
+
+With both `signalr` and `transport-messaging`, mount
+`hub.router_with_ingress::<MyMessage>(bus)` to also accept client
+`ReceiveMessage` invocations for the selected contract. The host must insert a
+verified `raddle_messaging::TrustedOrigin` request extension at negotiation and
+again at upgrade. The adapter dispatches to the application's bus; client
+`tenantid` and `source` do not set origin. The string argument needs `type` and `data`; a
+supplied UUID `id` is retained, and a missing ID is assigned on receipt. An
+identified invocation gets a void SignalR completion even if application
+dispatch fails. A send without an invocation ID gets no completion.
+There is no application reply, negotiation v0, fallback transport, group
+membership or reconnect replay.
+
+### Publish through a remote hub
+
+Enable `signalr-client` and construct
+`signalr::client::ClientEndpoint::new(configured_hub_url, event_source)`.
+Use the exact configured hub path, call `connect().await`, and publish
+`Envelope::encode(&typed_message)?` on the connected client. The destination
+and event source come from the application configuration. The operation is
+`ReceiveMessage`, with one CloudEvents JSON string argument. Envelope headers
+cannot change the destination, method or source.
+
+The client negotiates HTTP v1 and selects WebSockets/Text, then starts JSON Hub
+Protocol v1. `publish` waits for a matching void hub completion; this is not
+application acknowledgment or durable custody. Call `close().await` when
+finished. Sessions do not reconnect or retry.
+
+Client invocations are capped at 4 KiB (`MAX_CLIENT_INVOCATION_BYTES`), including
+the JSON wrapper and record separator. The client rejects oversized invocations
+before sending; the Raddle hub enforces the same limit on all client text
+messages, including the handshake. Server publications can use up to 1 MiB per
+text record. Remote hubs may impose their own limits.
+
+The native client does not attach credentials to HTTP negotiation or the
+WebSocket upgrade. It cannot connect directly to a hub that requires those
+credentials. `TrustedOrigin` is local dispatch identity, not authentication
+for the outbound connection.
+
+### Receive publications from a remote hub
+
+With `signalr-client` and `transport-messaging`, use
+`connect_with_ingress::<MyMessage>(bus, trusted_origin)` with an application
+bus that routes the selected contract to its handler. Call `receive().await`
+to drive the connection and dispatch a publication. The same session
+dispatches publications while `publish` waits for its own matching completion.
+
+This handles the hub's ordinary `ReceiveMessage` send: one CloudEvents JSON
+string and no invocation ID. It produces no protocol completion or application
+reply to the hub. A supplied UUID, type, data, timestamp, and UUID correlation
+are mapped to the native envelope. The configured `TrustedOrigin` supplies the
+tenant and origin; remote claims and arbitrary extensions do not override it.
+Coalesced batches and hub-to-client result invocations are outside this profile.

@@ -9,6 +9,8 @@ mod error;
 mod health;
 mod limits;
 pub mod native;
+#[cfg(feature = "signalr")]
+pub mod signalr;
 mod specification;
 mod streaming;
 
