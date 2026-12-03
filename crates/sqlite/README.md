@@ -8,6 +8,26 @@ synchronization on a local filesystem.
 SQLite has one active writer. Keep handlers short and free of network effects;
 use PostgreSQL when parallel writers or persisted sagas/conversations are needed.
 
+## Transactional event streams
+
+Apply `Store::migrate`, then use `events::EventStream` with a tenant, UUID, stable
+aggregate contract, and epoch. In a registered `Worker::handle` handler, use
+the tenant from `Scope::tenant()` and call `Scope::append_messages` with
+`ExpectedRevision::NoStream` to start a stream or `ExpectedRevision::Exact(n)`
+to append to revision `n`. Use `Scope::append_events` with canonical envelopes
+to preserve caller-supplied event UUIDs and wire versions. Event identities are
+unique within a tenant; reusing an event UUID is a conflict.
+
+Successful appends, `Scope::stage` outgoing work, and inbox completion commit
+on the worker's one SQLite connection. The returned revision is provisional
+until commit. A stale revision or other failed or cancelled append makes the
+scope rollback-only, even if the handler catches the error. This commits outbox
+custody; it does not publish to a broker from inside the transaction.
+
+After commit, `Store::load_events` returns the stream head and a bounded ordered
+page after an exclusive revision. The read uses an application-authorized
+tenant and does not upcast the original envelopes.
+
 The [durable example](https://github.com/DeandreT/raddle/blob/main/crates/sqlite/examples/sqlite_durable.rs)
 commits a credit, closes and reopens the database, then applies the credit once.
 Run it against a dedicated example file from the repository checkout:
