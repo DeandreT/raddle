@@ -11,6 +11,7 @@ mod scope;
 mod store;
 mod worker;
 
+pub use logical_deduplication::{LogicalDeduplication, LogicalDeduplicationMode};
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
 pub use scope::Scope;
 pub use store::Store;

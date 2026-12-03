@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -8,7 +9,10 @@ use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 
 use crate::logical_deduplication;
-use crate::{Claim, DeliveryKind, Error, FailureDisposition, Scope, Store};
+use crate::{
+    Claim, DeliveryKind, Error, FailureDisposition, LogicalDeduplication, LogicalDeduplicationMode,
+    Scope, Store,
+};
 
 /// A borrowed transactional handler, boxed at registration only.
 pub type HandlerFuture<'scope> =
@@ -21,7 +25,12 @@ type Handler = Box<
 
 struct Registration {
     handler: Handler,
-    logical_window: Option<TimeDelta>,
+    logical: Option<LogicalClaim>,
+}
+
+struct LogicalClaim {
+    window: TimeDelta,
+    suffix: Option<String>,
 }
 
 impl Registration {
@@ -29,8 +38,9 @@ impl Registration {
         &self,
         envelope: &Envelope,
         scope: &mut Scope<'static>,
+        mode: LogicalDeduplicationMode,
     ) -> Result<Result<(), FailureDisposition>, Error> {
-        if let Some(window) = self.logical_window {
+        if let Some(logical) = &self.logical {
             let Some(id) = envelope
                 .headers()
                 .get("deduplication-id")
@@ -38,7 +48,14 @@ impl Registration {
             else {
                 return Ok(Err(FailureDisposition::Reject));
             };
-            if !logical_deduplication::try_claim(scope.connection(), id, window).await? {
+            let id = match &logical.suffix {
+                Some(suffix) => Cow::Owned(format!("{id}{suffix}")),
+                None => Cow::Borrowed(id.as_str()),
+            };
+            if !mode
+                .try_claim(scope.connection(), &id, logical.window)
+                .await?
+            {
                 // Consume this inbox delivery without executing business work.
                 return Ok(Ok(()));
             }
@@ -88,10 +105,12 @@ impl Worker {
     /// envelope header. Enable logical storage first with
     /// [`Store::enable_logical_deduplication`]. Blank or missing keys reject.
     ///
-    /// This is the single-chain contract: the exact key is shared across the
-    /// file, with no automatic tenant, destination or handler namespace. Include
-    /// any needed namespace in the application key. There is no automatic
-    /// separated-handler scoping.
+    /// Passing a `Duration` keeps the single-chain contract: the exact key is
+    /// shared across the file in the selected comparison mode. Use
+    /// [`LogicalDeduplication::for_chain`] for separately registered handlers.
+    /// Neither option adds tenant identity. As in Wolverine, a scoped ID is
+    /// derived by suffixing the key; changing the registration's scope or
+    /// stable name does not move claims made under its old configuration.
     ///
     /// The claim commits with this SQLite execution; failure rolls it back.
     /// A duplicate completes its inbox job without invoking the handler.
@@ -100,7 +119,7 @@ impl Worker {
         &mut self,
         subscription: &str,
         codecs: Codecs,
-        window: Duration,
+        logical: impl Into<LogicalDeduplication>,
         handler: F,
     ) -> Result<(), Error>
     where
@@ -110,18 +129,27 @@ impl Worker {
             + Sync
             + 'static,
     {
-        let window = TimeDelta::from_std(window)
+        let logical = logical.into();
+        let window = TimeDelta::from_std(logical.window)
             .ok()
             .filter(|window| *window > TimeDelta::zero())
             .ok_or(Error::Invalid("invalid logical deduplication window"))?;
-        self.register(subscription, codecs, Some(window), handler)
+        let suffix = logical
+            .chain_scoped
+            .then(|| logical_deduplication::chain_suffix(subscription, M::NAME));
+        self.register(
+            subscription,
+            codecs,
+            Some(LogicalClaim { window, suffix }),
+            handler,
+        )
     }
 
     fn register<M, F>(
         &mut self,
         subscription: &str,
         codecs: Codecs,
-        logical_window: Option<TimeDelta>,
+        logical: Option<LogicalClaim>,
         handler: F,
     ) -> Result<(), Error>
     where
@@ -144,7 +172,7 @@ impl Worker {
                     Ok(message) => handler(message, scope),
                     Err(_) => Box::pin(async { Err(FailureDisposition::Reject) }),
                 }),
-                logical_window,
+                logical,
             },
         );
         Ok(())
@@ -203,7 +231,15 @@ impl Worker {
             .store
             .worker_execution(&claim, Utc::now(), self.timeout)
             .await?;
-        let result = tokio::time::timeout(self.timeout, handler.run(&envelope, &mut scope)).await;
+        let result = tokio::time::timeout(
+            self.timeout,
+            handler.run(
+                &envelope,
+                &mut scope,
+                self.store.logical_deduplication_mode(),
+            ),
+        )
+        .await;
         let expired = scope.stop_deadline().await?;
         let outcome = match result {
             _ if expired => Err(FailureDisposition::Retry),

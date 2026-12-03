@@ -8,12 +8,13 @@ use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::execution::Execution;
-use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
+use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, LogicalDeduplicationMode, Scope};
 
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    logical_deduplication_mode: LogicalDeduplicationMode,
 }
 impl Store {
     /// Opens an embedded database without silently running schema migrations.
@@ -25,35 +26,51 @@ impl Store {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(Duration::from_secs(5));
-        Ok(Self {
-            pool: SqlitePoolOptions::new()
+        Ok(Self::new(
+            SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect_with(options)
                 .await?,
-        })
+        ))
     }
     /// Uses an application-owned pool whose durability options it controls.
     /// Workers reserve each execution connection's SQLite progress-handler slot.
     pub fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            logical_deduplication_mode: LogicalDeduplicationMode::default(),
+        }
     }
     /// Applies versioned checksummed migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
     }
-    /// Provisions logical deduplication by binary SHA-256 for this file.
-    /// Normal opens and messaging migrations do not create this table.
-    pub async fn enable_logical_deduplication(&self) -> Result<(), Error> {
-        crate::logical_deduplication::enable(&self.pool).await
+    /// Selects logical comparison for this store handle and its workers.
+    /// Configure the same mode on every worker for the file. Changing mode
+    /// selects a separate claim table; old claims are retained, not consulted.
+    /// Call [`Self::enable_logical_deduplication`] to provision the selected mode.
+    pub fn with_logical_deduplication_mode(mut self, mode: LogicalDeduplicationMode) -> Self {
+        self.logical_deduplication_mode = mode;
+        self
     }
-    /// Removes expired logical claims (expiry at or before `now`) in committed
-    /// batches of 1–1000 rows. There is no background reaper.
+    pub(crate) fn logical_deduplication_mode(&self) -> LogicalDeduplicationMode {
+        self.logical_deduplication_mode
+    }
+    /// Provisions only the selected logical comparison table (SHA-256 by default).
+    /// Normal opens and messaging migrations do not create logical tables.
+    pub async fn enable_logical_deduplication(&self) -> Result<(), Error> {
+        self.logical_deduplication_mode.enable(&self.pool).await
+    }
+    /// Removes expired logical claims from the selected table (expiry at or
+    /// before `now`) in committed batches of 1–1000 rows. No background reaper.
     pub async fn delete_expired_logical_claims(
         &self,
         now: DateTime<Utc>,
         batch_size: u32,
     ) -> Result<u64, Error> {
-        crate::logical_deduplication::delete_expired(&self.pool, now, batch_size).await
+        self.logical_deduplication_mode
+            .delete_expired(&self.pool, now, batch_size)
+            .await
     }
     /// Starts an immediate write transaction, preventing deferred upgrade races.
     pub async fn begin(&self) -> Result<Scope<'static>, Error> {
