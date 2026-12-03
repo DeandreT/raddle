@@ -1,9 +1,10 @@
 use sqlx::{Acquire, PgConnection, Row, Transaction, postgres::PgRow};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{Assignment, Worker, finish_batch};
 use crate::cluster::{Cluster, ClusterError, Lease, Node, exclusive_inbox_agent};
-use crate::{Claim, Error};
+use crate::{Claim, DeliveryKind, Error};
 
 #[cfg(test)]
 mod tests;
@@ -19,15 +20,20 @@ pub struct ExclusiveInbox {
     tenant: String,
     destination: String,
     accepting: bool,
+    kind: DeliveryKind,
 }
 
-/// Host-driven listener assigned to one live PostgreSQL cluster member.
+/// Host-driven listener using an endpoint assignment or a supplied leadership lease.
 pub struct CoordinatedExclusiveInbox {
     inbox: ExclusiveInbox,
     cluster: Cluster,
     node: Node,
-    agent: String,
-    lease: Option<Lease>,
+    activation: Activation,
+}
+
+enum Activation {
+    Endpoint { agent: String, lease: Option<Lease> },
+    LeaderPinned(watch::Receiver<Option<Lease>>),
 }
 
 impl Worker {
@@ -52,6 +58,7 @@ impl Worker {
             tenant: tenant.into(),
             destination: destination.into(),
             accepting: true,
+            kind: DeliveryKind::ExclusiveInbox,
         })
     }
 }
@@ -77,8 +84,57 @@ impl ExclusiveInbox {
             inbox: self,
             cluster,
             node,
-            agent,
-            lease: None,
+            activation: Activation::Endpoint { agent, lease: None },
+        })
+    }
+
+    /// Pins this binding to the elected leader of the given cluster. Register the
+    /// node first and use the same database and schema for the cluster and inbox.
+    /// Stage these deliveries with [`DeliveryKind::LeaderPinnedInbox`].
+    ///
+    /// The application owns membership, observation, election, renewal and
+    /// release. Publish this node's `_leader` lease to enable the listener, or
+    /// `None` to put it on standby. A stale lease cannot authorize work.
+    pub async fn coordinated_at_leader(
+        mut self,
+        cluster: Cluster,
+        node: Node,
+        leadership: watch::Receiver<Option<Lease>>,
+    ) -> Result<CoordinatedExclusiveInbox, Error> {
+        if !self.accepting {
+            return Err(Error::Invalid("cannot host a latched exclusive inbox"));
+        }
+        let namespace = cluster.namespace_for(&node)?;
+        let mut tx = self.worker.store.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO raddle_leader_inboxes(tenant,destination,namespace) VALUES($1,$2,$3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.tenant)
+        .bind(&self.destination)
+        .bind(namespace)
+        .execute(&mut *tx)
+        .await?;
+        let configured: String = sqlx::query_scalar(
+            "SELECT namespace FROM raddle_leader_inboxes WHERE tenant=$1 AND destination=$2",
+        )
+        .bind(&self.tenant)
+        .bind(&self.destination)
+        .fetch_one(&mut *tx)
+        .await?;
+        if configured != namespace {
+            return Err(Error::Invalid("leader-pinned inbox namespace differs"));
+        }
+        tx.commit().await?;
+        self.kind = DeliveryKind::LeaderPinnedInbox;
+        Ok(CoordinatedExclusiveInbox {
+            inbox: self,
+            cluster,
+            node,
+            activation: Activation::LeaderPinned(leadership),
         })
     }
 
@@ -96,19 +152,22 @@ impl ExclusiveInbox {
     /// generation are unchanged; the next `run_once` issues a new generation
     /// or applies the usual expiry and attempt limits.
     pub async fn release_abandoned(&mut self, limit: u32) -> Result<u64, Error> {
-        self.release_with_assignment(limit, None).await
+        Ok(self
+            .release_with_assignment(limit, None)
+            .await?
+            .unwrap_or(0))
     }
 
     async fn release_with_assignment(
         &self,
         limit: u32,
         assignment: Assignment<'_>,
-    ) -> Result<u64, Error> {
+    ) -> Result<Option<u64>, Error> {
         if !(1..=256).contains(&limit) {
             return Err(Error::Invalid("invalid exclusive inbox release page size"));
         }
         if !self.accepting {
-            return Ok(0);
+            return Ok(None);
         }
 
         let mut tx = self.worker.store.pool.begin().await?;
@@ -122,7 +181,7 @@ impl ExclusiveInbox {
             .await?;
         if !acquired {
             tx.rollback().await?;
-            return Ok(0);
+            return Ok(None);
         }
         if let Some((cluster, lease)) = assignment {
             cluster.fence(&mut tx, lease, false).await?;
@@ -131,10 +190,10 @@ impl ExclusiveInbox {
         let released = sqlx::query(
             "WITH abandoned AS MATERIALIZED (
                  SELECT j.id,j.owner,j.generation FROM raddle_jobs j
-                 WHERE j.kind='exclusive-inbox' AND j.tenant=$1 AND j.destination=$2
+                 WHERE j.kind=$3 AND j.tenant=$1 AND j.destination=$2
                    AND j.status='active' AND j.owner IS NOT NULL
                    AND j.lease_until<=statement_timestamp()
-                 ORDER BY j.lease_until,j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED
+                 ORDER BY j.lease_until,j.sequence LIMIT $4 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE raddle_jobs j SET status='ready',owner=NULL,lease_until=NULL
              FROM abandoned a
@@ -142,11 +201,12 @@ impl ExclusiveInbox {
         )
         .bind(&self.tenant)
         .bind(&self.destination)
+        .bind(self.kind.as_str())
         .bind(i64::from(limit))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(released.rows_affected())
+        Ok(Some(released.rows_affected()))
     }
 
     /// Observes at most one due, unowned inbox row for this listener and runs
@@ -234,7 +294,7 @@ impl ExclusiveInbox {
                      WHEN j.attempts>=j.max_attempts THEN 'attempts-exhausted'
                  END AS terminal
                  FROM raddle_jobs j
-                 WHERE j.kind='exclusive-inbox' AND j.tenant=$1 AND j.destination=$2
+                 WHERE j.kind=$5 AND j.tenant=$1 AND j.destination=$2
                    AND j.status='ready' AND j.owner IS NULL AND j.lease_until IS NULL
                    AND j.available_at<=statement_timestamp()
                    AND NOT EXISTS (
@@ -261,6 +321,7 @@ impl ExclusiveInbox {
         .bind(&self.destination)
         .bind(Uuid::new_v4())
         .bind(lease_ms)
+        .bind(self.kind.as_str())
         .fetch_optional(&mut *connection)
         .await?)
     }
@@ -281,52 +342,75 @@ impl ExclusiveInbox {
 }
 
 impl CoordinatedExclusiveInbox {
-    /// Heartbeats this incarnation, renews or acquires the endpoint assignment,
-    /// then releases a bounded page of abandoned claims and dispatches at most
-    /// one dormant job. `true` means this listener owns the endpoint, even if
-    /// the inbox was empty. A departed incarnation must register again.
+    /// For an ordinary exclusive listener, heartbeats and renews or acquires
+    /// the endpoint assignment. A leader-pinned listener uses its application's
+    /// current leadership lease instead. The active listener releases a bounded
+    /// page of abandoned claims and dispatches at most one dormant job.
+    /// `true` means active even if the inbox was empty.
     pub async fn poll(&mut self, release_limit: u32) -> Result<bool, Error> {
         if !(1..=256).contains(&release_limit) {
             return Err(Error::Invalid("invalid exclusive inbox release page size"));
         }
-        self.cluster.heartbeat(&self.node).await?;
-        if let Some(lease) = &self.lease {
-            match self.cluster.renew(lease).await {
-                Ok(()) => {}
-                Err(ClusterError::StaleLease) => self.lease = None,
-                Err(error) => return Err(error.into()),
+        let lease = match &mut self.activation {
+            Activation::Endpoint { agent, lease } => {
+                self.cluster.heartbeat(&self.node).await?;
+                if let Some(held) = lease.as_ref() {
+                    match self.cluster.renew(held).await {
+                        Ok(()) => {}
+                        Err(ClusterError::StaleLease) => *lease = None,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                if lease.is_none() {
+                    *lease = self.cluster.acquire(&self.node, agent).await?;
+                }
+                lease.clone()
             }
-        }
-        if self.lease.is_none() {
-            self.lease = self.cluster.acquire(&self.node, &self.agent).await?;
-        }
-        let Some(lease) = &self.lease else {
+            Activation::LeaderPinned(leadership) => {
+                let current = leadership.borrow().clone();
+                if let Some(lease) = &current {
+                    self.cluster.verify_leadership_token(&self.node, lease)?;
+                }
+                current
+            }
+        };
+        let Some(lease) = &lease else {
             return Ok(false);
         };
         let assignment = Some((&self.cluster, lease));
         let result = async {
-            self.inbox
+            let released = self
+                .inbox
                 .release_with_assignment(release_limit, assignment)
                 .await?;
+            // A busy binding was not fenced. Do not report a supplied leader
+            // lease as active until a poll has actually checked it in PostgreSQL.
+            if released.is_none() && matches!(self.activation, Activation::LeaderPinned(_)) {
+                return Ok(false);
+            }
             self.inbox.run_with_assignment(assignment).await?;
             Ok(true)
         }
         .await;
         match result {
             Err(Error::Cluster(ClusterError::StaleLease)) => {
-                self.lease = None;
+                if let Activation::Endpoint { lease, .. } = &mut self.activation {
+                    *lease = None;
+                }
                 Ok(false)
             }
             result => result,
         }
     }
 
-    /// Releases this service's assignment after its current poll has drained.
-    /// Membership is owned by the caller and is left in place.
+    /// Releases an endpoint assignment after the poll drains. Membership and
+    /// any supplied leadership lease remain owned by the application.
     pub async fn deactivate(&mut self) -> Result<(), Error> {
-        if let Some(lease) = &self.lease {
-            match self.cluster.release(lease).await {
-                Ok(()) | Err(ClusterError::StaleLease) => self.lease = None,
+        if let Activation::Endpoint { lease, .. } = &mut self.activation
+            && let Some(held) = lease.as_ref()
+        {
+            match self.cluster.release(held).await {
+                Ok(()) | Err(ClusterError::StaleLease) => *lease = None,
                 Err(error) => return Err(error.into()),
             }
         }

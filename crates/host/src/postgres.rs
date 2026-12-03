@@ -46,15 +46,16 @@ pub async fn postgres_worker(
 }
 
 /// Runs one registered exclusive inbox service. Standby hosts stay not-ready;
-/// an owner is ready after a successful poll, including an empty inbox.
+/// an active listener is ready after a successful poll, including an empty inbox.
 ///
 /// `settings` bounds abandoned-claim release and the delay between polls.
 /// Configure membership and assignment TTLs to cover that delay and the longest
 /// poll. The handler transaction holds the existing namespace-wide fence. Size
 /// the cluster operation budget for the time handlers can spend in a transaction
 /// and other operations can spend waiting on that fence. Shutdown drains the
-/// current poll before releasing the assignment. If the host is aborted,
-/// database-clock expiry allows another host to take over.
+/// current poll before releasing an endpoint assignment. A leader-pinned
+/// listener instead follows the current lease supplied by the application;
+/// this service does not elect, renew or release that leadership lease.
 pub async fn postgres_exclusive_inbox(
     listener: &mut CoordinatedExclusiveInbox,
     settings: PollSettings,
