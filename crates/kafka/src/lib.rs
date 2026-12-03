@@ -8,6 +8,8 @@ mod config;
 mod consumer_config;
 mod context;
 mod error;
+#[cfg(feature = "listener")]
+mod listener;
 mod offsets;
 mod publisher;
 mod receiver;
@@ -23,6 +25,8 @@ pub use consumer_config::{
     CommitStrategy, ConfigurationWarning, ConsumerSettings, Membership, ResolvedConsumerConfig,
 };
 pub use error::Error;
+#[cfg(feature = "listener")]
+pub use listener::{Listener, ListenerError};
 pub use publisher::{Publication, Publisher};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};

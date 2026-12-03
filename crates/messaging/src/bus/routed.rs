@@ -19,6 +19,21 @@ pub struct ReceivingEndpoint {
 }
 
 impl ReceivingEndpoint {
+    /// Verifies a transport binding that requires a registered inline handler
+    /// for the given contract. Buffered or durable custody is not sufficient.
+    pub fn require_inline_handler<M: WireMessage>(&self) -> Result<(), BusError> {
+        if !matches!(&self.bus.0.endpoints[&self.destination],
+            Endpoint::Local(queue) if queue.mode() == crate::QueueMode::Inline)
+        {
+            return Err(BusError::Invalid("binding requires an inline endpoint"));
+        }
+        let handler = (self.destination.clone(), key::<M>()?);
+        if !self.bus.0.handlers.contains_key(&handler) {
+            return Err(BusError::Invalid("binding requires a registered handler"));
+        }
+        Ok(())
+    }
+
     /// Admits an existing envelope through the endpoint's normal handling or
     /// custody path. Admission to a buffered or durable endpoint is not handler
     /// completion. The envelope is preserved and publication routes are bypassed.
