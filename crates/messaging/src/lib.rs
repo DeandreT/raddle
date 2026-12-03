@@ -20,6 +20,8 @@ mod request_reply;
 pub mod routing;
 pub mod scoped;
 
+#[cfg(feature = "rabbitmq-native-ack")]
+pub use bus::RabbitShardListener;
 pub use bus::ScopedRegistration;
 pub use bus::{BusBuilder, BusError, InvokeError, InvokeOptions, MessageBus, RemoteInvoker};
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};

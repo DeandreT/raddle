@@ -13,8 +13,12 @@ use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
+#[cfg(feature = "rabbitmq-native-ack")]
+mod rabbit_shard;
 mod routed;
 mod streaming;
+#[cfg(feature = "rabbitmq-native-ack")]
+pub use rabbit_shard::RabbitShardListener;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
 
 /// Application routing/admission failure, deliberately separate from typed handler errors.

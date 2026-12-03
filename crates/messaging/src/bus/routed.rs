@@ -374,56 +374,22 @@ impl MessageBus {
         path: &[(String, u32)],
         route_plan: Option<&[u8; 32]>,
     ) -> Result<(), BusError> {
-        let key = (
-            context.envelope().contract().to_owned(),
-            context.envelope().version(),
-        );
         match &self.0.endpoints[destination] {
             Endpoint::Policy(queue) => {
                 queue
                     .submit(context.with_cancellation(Cancellation::new()))
                     .await?
             }
-            Endpoint::Local(queue) => {
-                let handler = Arc::clone(
-                    self.0
-                        .handlers
-                        .get(&(destination.into(), key.clone()))
-                        .ok_or(BusError::Invalid("local route has no handler"))?,
-                );
-                let context = context.with_cancellation(Cancellation::new());
-                let timeout = self
-                    .0
-                    .endpoint_timeouts
-                    .get(&(destination.into(), key.clone()))
-                    .copied()
-                    .or_else(|| self.0.timeouts.get(&key).copied())
-                    .unwrap_or(self.0.timeout);
-                if queue.is_partitioned() {
-                    let envelope = context.envelope().clone();
-                    let tenant = context.origin().tenant().to_owned();
-                    let exempt = self.0.resolver.exempt(&envelope);
-                    queue
-                        .submit_envelope(&envelope, &tenant, exempt, async move {
-                            handler(context, tokio::time::Instant::now() + timeout).await
-                        })
-                        .await?;
-                } else {
-                    let deadline = tokio::time::Instant::now() + timeout;
-                    queue
-                        .submit(async move { handler(context, deadline).await })
-                        .await?;
-                }
-            }
+            Endpoint::Local(queue) => self.admit_local(destination, queue, context).await?,
             Endpoint::Durable(store) => {
                 let delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
                 if let Some((grouping, contracts)) = self.0.grouped_durable.get(destination) {
-                    if !contracts.contains(&key) {
+                    let envelope = context.envelope();
+                    if !contracts.contains(&(envelope.contract().into(), envelope.version())) {
                         return Err(BusError::Invalid(
                             "grouped durable target has no matching receiver",
                         ));
                     }
-                    let envelope = context.envelope();
                     let prepared = grouping.prepare(
                         context.origin().tenant(),
                         envelope,
@@ -459,6 +425,48 @@ impl MessageBus {
                     .publish(destination, context.origin().tenant(), context.envelope())
                     .await?
             }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn admit_local(
+        &self,
+        destination: &str,
+        queue: &crate::LocalQueue,
+        context: MessageContext,
+    ) -> Result<(), BusError> {
+        let key = (
+            context.envelope().contract().to_owned(),
+            context.envelope().version(),
+        );
+        let handler = Arc::clone(
+            self.0
+                .handlers
+                .get(&(destination.into(), key.clone()))
+                .ok_or(BusError::Invalid("local route has no handler"))?,
+        );
+        let context = context.with_cancellation(Cancellation::new());
+        let timeout = self
+            .0
+            .endpoint_timeouts
+            .get(&(destination.into(), key.clone()))
+            .copied()
+            .or_else(|| self.0.timeouts.get(&key).copied())
+            .unwrap_or(self.0.timeout);
+        if queue.is_partitioned() {
+            let envelope = context.envelope().clone();
+            let tenant = context.origin().tenant().to_owned();
+            let exempt = self.0.resolver.exempt(&envelope);
+            queue
+                .submit_envelope(&envelope, &tenant, exempt, async move {
+                    handler(context, tokio::time::Instant::now() + timeout).await
+                })
+                .await?;
+        } else {
+            let deadline = tokio::time::Instant::now() + timeout;
+            queue
+                .submit(async move { handler(context, deadline).await })
+                .await?;
         }
         Ok(())
     }

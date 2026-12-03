@@ -41,6 +41,11 @@ impl NativeAckShards {
         &self.names
     }
 
+    /// Stable zero-based slot for the configured tenant and original group.
+    pub fn slot_for(&self, tenant: &str, group: &GroupId, envelope: &Envelope) -> usize {
+        self.slots.slot(tenant, Some(group), envelope.id())
+    }
+
     /// Explicitly declares durable classic queues with single-active consumption.
     /// Compatible redeclaration preserves queued messages. The broker rejects
     /// incompatible queues; earlier declarations may remain after a failure.
@@ -63,6 +68,7 @@ impl NativeAckShards {
         Ok(ShardedPublisher {
             shards: self.clone(),
             publisher,
+            tenant: None,
         })
     }
 
@@ -73,11 +79,23 @@ impl NativeAckShards {
     /// RabbitMQ selects the active consumer; a broken connection can cause
     /// redelivery even while its former consumer's application code is still running.
     pub async fn receiver(&self, connection: &Connection, slot: usize) -> Result<Receiver, Error> {
+        self.receiver_with_prefetch(connection, slot, 1).await
+    }
+
+    /// Registers a manual-ack shard receiver with a bounded delivery window.
+    /// A handler host using prefetch greater than one must serialize each group
+    /// until settlement and drain before giving up the consumer.
+    pub async fn receiver_with_prefetch(
+        &self,
+        connection: &Connection,
+        slot: usize,
+        prefetch: u16,
+    ) -> Result<Receiver, Error> {
         let name = self
             .names
             .get(slot)
             .ok_or(Error::Invalid("shard slot out of range"))?;
-        connection.receiver(name, 1).await
+        connection.receiver(name, prefetch).await
     }
 }
 
@@ -85,9 +103,21 @@ impl NativeAckShards {
 pub struct ShardedPublisher {
     shards: NativeAckShards,
     publisher: Publisher,
+    tenant: Option<String>,
 }
 
 impl ShardedPublisher {
+    /// Binds ordinary bus publication to one trusted tenant. Register the
+    /// transport under the shard base name. Direct grouped sends remain an
+    /// application-owned entry point with their own explicit tenant.
+    pub fn for_tenant(mut self, tenant: &str) -> Result<Self, Error> {
+        if tenant.is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control) {
+            return Err(Error::Invalid("invalid shard tenant"));
+        }
+        self.tenant = Some(tenant.into());
+        Ok(self)
+    }
+
     /// Publishes through RabbitMQ, even when this application also listens on the slot.
     /// Use the same application-owned tenant and group at each publisher; envelope
     /// headers do not determine routing or authenticate them.
@@ -97,7 +127,7 @@ impl ShardedPublisher {
         group: &GroupId,
         envelope: &Envelope,
     ) -> Result<(), TransportError> {
-        let slot = self.shards.slots.slot(tenant, Some(group), envelope.id());
+        let slot = self.shards.slot_for(tenant, group, envelope);
         self.publisher
             .publish(&self.shards.names[slot], envelope)
             .await
@@ -106,5 +136,57 @@ impl ShardedPublisher {
     /// Closes the publisher channel after publication futures finish.
     pub async fn close(self) -> Result<(), Error> {
         self.publisher.close().await
+    }
+}
+
+impl Transport for ShardedPublisher {
+    fn preflight_dispatch(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        if destination != self.shards.slots.domain()
+            || envelope.require_plaintext().is_err()
+            || !envelope
+                .dispatch()
+                .is_some_and(|d| d.group().is_some() && d.partition_key().is_none())
+        {
+            return Err(TransportError::Rejected);
+        }
+        Ok(())
+    }
+
+    fn preflight_publish(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+    ) -> Result<(), TransportError> {
+        if destination != self.shards.slots.domain()
+            || self.tenant.is_none()
+            || tenant != self.tenant.as_deref()
+        {
+            return Err(TransportError::Rejected);
+        }
+        Ok(())
+    }
+
+    async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
+        Err(TransportError::Rejected)
+    }
+
+    async fn publish_scoped(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.preflight_publish(destination, tenant)?;
+        self.preflight_dispatch(destination, envelope)?;
+        let tenant = tenant.ok_or(TransportError::Rejected)?;
+        let group = envelope
+            .dispatch()
+            .and_then(raddle::grouping::Dispatch::group)
+            .ok_or(TransportError::Rejected)?;
+        self.publish(tenant, group, envelope).await
     }
 }
