@@ -273,10 +273,18 @@ async fn kafka_replay<'a>(
 ```
 
 Resolve `None` as the default broker and return no target for an unconfigured
-broker/topic pair. The command accepts independent offset or timestamp bounds,
-a comma-separated partition selection, and an optional literal replay group
-ID. Timestamps use RFC 3339 or `YYYY-MM-DDTHH:MM:SS[.fraction]` interpreted as
-UTC. Success reports the selected endpoint's normal admission result.
+broker/topic pair. Each `ReplayTarget` groups the selected `ClientSettings`,
+the application's `ConsumerSettings`, and the `ReceivingEndpoint` bound to
+its registered handler or inbox. Each partition uses a half-open window:
+the start is included and the end is excluded. Either edge can use an offset
+or a Kafka timestamp. The command also accepts a comma-separated partition
+selection and an optional literal replay group ID. Timestamps use RFC 3339
+or `YYYY-MM-DDTHH:MM:SS[.fraction]` interpreted as UTC.
+
+The accepted-record count reports the selected endpoint's normal admission
+result. For a durable endpoint it counts records whose inbox custody was
+accepted; the registered worker runs business handlers separately. This count
+does not mean that work finished or that a duplicate caused a new effect.
 
 The SDK owns native worker threads. Call `Publisher::shutdown().await` to flush
 and destroy the producer off an asynchronous worker. Native destruction is not a
