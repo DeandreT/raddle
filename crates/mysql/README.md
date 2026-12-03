@@ -85,3 +85,20 @@ The next ordinary native worker poll can handle the reopened row. Replay does
 not resend through the queue, edit the body, or settle the handler in the
 operator transaction. This is the exact-selection counterpart to
 [Wolverine V6.62.0 relational replay](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/Durability/MoveReplayableErrorMessagesToIncomingOperation.cs#L20-L55).
+
+### Filtered native replay
+
+List current native terminal episodes with
+`NativeQueue::dead_letters_by_code("handler-rejected", None, 10)`. The
+configured queue fixes the database, tenant, and destination; the failure code
+is an exact match on the worker's stored classification. Listing is read-only
+and returns metadata without reading envelope bytes. Use the page's
+`next_after()` with the same code to continue in UUID order. Pages are live
+views of the queue.
+
+After separately authorizing replay, call `page.replay(actor, reason)` to
+reopen the still-current episodes from that preview. It returns the UUIDs
+reopened in the bound queue. The entire page's changes and audits commit
+together, and a stale or previously used episode is skipped. Any newly
+matching delivery needs its own preview. The ordinary worker handles the
+original messages after commit.

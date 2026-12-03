@@ -4,7 +4,7 @@ mod dead_letters;
 mod native;
 mod worker;
 
-pub use dead_letters::DeadLetter;
+pub use dead_letters::{DeadLetter, NativeDeadLetterPage};
 pub use native::NativeDeliveryState;
 pub use worker::{HandlerFailure, HandlerFuture, Outcome, Scope, Worker};
 

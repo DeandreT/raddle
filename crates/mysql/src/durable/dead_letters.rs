@@ -1,13 +1,14 @@
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use sqlx::{Connection, Row, mysql::MySqlRow};
+use sqlx::{Connection, MySqlConnection, Row, mysql::MySqlRow};
 use uuid::Uuid;
 
 use super::{Error, source_id};
 use crate::{Store, external_tables::bounded, outbox::NativeQueue};
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PAGE_SIZE: u32 = 10;
 
 /// A payload-free view of one current terminal failure.
 ///
@@ -63,6 +64,66 @@ impl DeadLetter {
     }
 }
 
+/// A read-only preview of terminal episodes in one configured native queue.
+///
+/// The page retains its queue binding so replay uses the same store, tenant
+/// and destination that produced the preview.
+pub struct NativeDeadLetterPage<'queue> {
+    queue: &'queue NativeQueue,
+    items: Vec<DeadLetter>,
+    next_after: Option<Uuid>,
+}
+
+impl NativeDeadLetterPage<'_> {
+    /// The matching terminal episodes, ordered by original UUID.
+    pub fn items(&self) -> &[DeadLetter] {
+        &self.items
+    }
+
+    /// Exclusive UUID cursor for the next page, if another match was observed.
+    pub fn next_after(&self) -> Option<Uuid> {
+        self.next_after
+    }
+
+    /// Reopens the still-current episodes in this preview, and returns their UUIDs.
+    ///
+    /// The caller must authorize replay separately from listing. Every reopen
+    /// and its audit commit in one transaction, preserving the original envelope.
+    /// Stale episodes are skipped. A database error or timeout does not confirm
+    /// the commit outcome.
+    pub async fn replay(&self, actor: &str, reason: &str) -> Result<Vec<Uuid>, Error> {
+        validate_replay_audit(actor, reason)?;
+        if self.items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        tokio::time::timeout(OPERATION_TIMEOUT, async {
+            let mut connection = self.queue.store.pool.acquire().await?;
+            connection.close_on_drop();
+            let mut tx = connection.begin().await?;
+            let mut reopened = Vec::with_capacity(self.items.len());
+            for failure in &self.items {
+                if reopen_native(
+                    &mut tx,
+                    &self.queue.tenant,
+                    &self.queue.destination,
+                    failure,
+                    actor,
+                    reason,
+                )
+                .await?
+                {
+                    reopened.push(failure.id);
+                }
+            }
+            tx.commit().await?;
+            Ok(reopened)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+}
+
 impl NativeQueue {
     /// Reads a terminal failure for this configured tenant and destination.
     /// Authorize the binding before looking up the delivery. Use
@@ -82,21 +143,121 @@ impl NativeQueue {
             .bind(id)
             .fetch_optional(&self.store.pool)
             .await?;
-            row.map(|row| {
-                DeadLetter::from_row(
-                    &self.tenant,
-                    Binding::Native {
-                        destination: self.destination.clone(),
-                    },
-                    id,
-                    row,
-                )
-            })
-            .transpose()
+            row.map(|row| self.terminal_episode(id, row)).transpose()
         })
         .await
         .map_err(|_| Error::Timeout)?
     }
+
+    /// Lists one page of active dead letters with an exact stored failure code.
+    ///
+    /// Authorize this queue before listing. A page contains at most ten
+    /// payload-free episodes. Start with `after = None`; continue using
+    /// [`NativeDeadLetterPage::next_after`] and the same code. Pages are live
+    /// reads, so start a fresh scan to see new failures at or before the cursor.
+    pub async fn dead_letters_by_code(
+        &self,
+        code: &str,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<NativeDeadLetterPage<'_>, Error> {
+        if !bounded(code, 32) || !(1..=MAX_PAGE_SIZE).contains(&limit) {
+            return Err(Error::Invalid("invalid native dead-letter query"));
+        }
+        tokio::time::timeout(OPERATION_TIMEOUT, async {
+            let rows = sqlx::query(
+                "SELECT envelope_id, failure_episode, failed_at, failure_code
+                 FROM raddle_mysql_native_queue_items
+                 WHERE tenant=? AND destination=? AND work_state='dead' AND failure_code=?
+                       AND envelope_id>?
+                 ORDER BY envelope_id LIMIT ?",
+            )
+            .bind(self.tenant.as_bytes())
+            .bind(self.destination.as_bytes())
+            .bind(code.as_bytes())
+            .bind(after.unwrap_or(Uuid::nil()))
+            .bind(limit + 1)
+            .fetch_all(&self.store.pool)
+            .await?;
+            let has_more = rows.len() > limit as usize;
+            let items = rows
+                .into_iter()
+                .take(limit as usize)
+                .map(|row| self.terminal_episode(row.try_get("envelope_id")?, row))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let next_after = items.last().filter(|_| has_more).map(DeadLetter::id);
+            Ok(NativeDeadLetterPage {
+                queue: self,
+                items,
+                next_after,
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    fn terminal_episode(&self, id: Uuid, row: MySqlRow) -> Result<DeadLetter, Error> {
+        DeadLetter::from_row(
+            &self.tenant,
+            Binding::Native {
+                destination: self.destination.clone(),
+            },
+            id,
+            row,
+        )
+    }
+}
+
+fn validate_replay_audit(actor: &str, reason: &str) -> Result<(), Error> {
+    if !bounded(actor, 128) || !bounded(reason, 512) {
+        return Err(Error::Invalid("invalid dead-letter replay audit"));
+    }
+    Ok(())
+}
+
+async fn reopen_native(
+    tx: &mut MySqlConnection,
+    tenant: &str,
+    destination: &str,
+    failure: &DeadLetter,
+    actor: &str,
+    reason: &str,
+) -> Result<bool, Error> {
+    let result = sqlx::query(
+        "UPDATE raddle_mysql_native_queue_items
+         SET work_state='ready', failed_at=NULL, failure_code=NULL
+         WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
+               AND failure_episode=? AND failed_at=? AND failure_code=?",
+    )
+    .bind(tenant.as_bytes())
+    .bind(destination.as_bytes())
+    .bind(failure.id)
+    .bind(failure.episode)
+    .bind(failure.failed_at.naive_utc())
+    .bind(failure.code.as_bytes())
+    .execute(&mut *tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let audit = sqlx::query(
+        "INSERT INTO raddle_mysql_native_replay_audit
+            (tenant,destination,envelope_id,failed_at,failure_episode,replayed_at,actor,reason)
+         VALUES (?,?,?,?,?,UTC_TIMESTAMP(6),?,?)",
+    )
+    .bind(tenant.as_bytes())
+    .bind(destination.as_bytes())
+    .bind(failure.id)
+    .bind(failure.failed_at.naive_utc())
+    .bind(failure.episode)
+    .bind(actor.as_bytes())
+    .bind(reason.as_bytes())
+    .execute(tx)
+    .await?;
+    if audit.rows_affected() != 1 {
+        return Err(Error::Conflict);
+    }
+    Ok(true)
 }
 
 impl Store {
@@ -160,9 +321,10 @@ impl Store {
         actor: &str,
         reason: &str,
     ) -> Result<bool, Error> {
-        if !bounded(tenant, 128) || !bounded(actor, 128) || !bounded(reason, 512) {
+        if !bounded(tenant, 128) {
             return Err(Error::Invalid("invalid dead-letter replay audit"));
         }
+        validate_replay_audit(actor, reason)?;
         if tenant != failure.tenant {
             return Ok(false);
         }
@@ -193,46 +355,14 @@ impl Store {
                     .bind(failure.id),
                 ),
                 Binding::Native { destination } => {
-                    let destination = destination.as_bytes();
-                    let current_failed_at: Option<NaiveDateTime> = sqlx::query_scalar(
-                        "SELECT failed_at FROM raddle_mysql_native_queue_items
-                         WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
-                               AND failure_episode=? AND failed_at=? AND failure_code=?
-                         FOR UPDATE",
-                    )
-                    .bind(tenant.as_bytes())
-                    .bind(destination)
-                    .bind(failure.id)
-                    .bind(failure.episode)
-                    .bind(failure.failed_at.naive_utc())
-                    .bind(failure.code.as_bytes())
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    let Some(current_failed_at) = current_failed_at else {
+                    let reopened =
+                        reopen_native(&mut tx, tenant, destination, failure, actor, reason).await?;
+                    if reopened {
+                        tx.commit().await?;
+                    } else {
                         tx.rollback().await?;
-                        return Ok(false);
-                    };
-
-                    (
-                        sqlx::query(
-                            "UPDATE raddle_mysql_native_queue_items
-                             SET work_state='ready', failed_at=NULL, failure_code=NULL
-                             WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
-                                   AND failure_episode=?",
-                        )
-                        .bind(tenant.as_bytes())
-                        .bind(destination)
-                        .bind(failure.id),
-                        sqlx::query(
-                            "INSERT INTO raddle_mysql_native_replay_audit
-                                (tenant,destination,envelope_id,failed_at,failure_episode,replayed_at,actor,reason)
-                             VALUES (?,?,?,?,?,UTC_TIMESTAMP(6),?,?)",
-                        )
-                        .bind(tenant.as_bytes())
-                        .bind(destination)
-                        .bind(failure.id)
-                        .bind(current_failed_at),
-                    )
+                    }
+                    return Ok(reopened);
                 }
             };
             let result = reopen.bind(failure.episode).execute(&mut *tx).await?;
