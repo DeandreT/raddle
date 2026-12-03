@@ -3477,6 +3477,7 @@ dependencies = [
  "futures-util",
  "lapin",
  "raddle",
+ "raddle-policies",
  "raddle-postgres",
  "serde",
  "sqlx",

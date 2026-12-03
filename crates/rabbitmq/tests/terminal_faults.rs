@@ -1,13 +1,16 @@
 //! Ordinary PostgreSQL worker, durable outbox, and RabbitMQ fault delivery.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
 use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle_policies::{AttemptCounters, ExceptionNode, FailureDisposition, Fault};
 use raddle_postgres::{
-    AUTO_PUBLISHED, Delivery, DeliveryKind, FaultFailure, HandlerFault, JobStatus, OutboxWorker,
-    RetryPolicy, Store, Worker,
+    AUTO_PUBLISHED, Delivery, DeliveryKind, Error, FaultFailure, HandlerFailure, HandlerFault,
+    JobStatus, OutboxWorker, RetryPolicy, Store, Worker,
 };
 use raddle_rabbitmq::{Connection, Queue, Route, Topology};
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,7 @@ use uuid::Uuid;
 struct Order(u32);
 
 impl WireMessage for Order {
-    const NAME: &'static str = "fixture.order";
+    const NAME: &'static str = "raddle.fault.fixture-order";
     const VERSION: u32 = 1;
 }
 
@@ -97,10 +100,26 @@ async fn terminal_fault_survives_postgres_outbox_and_rabbitmq_delivery() {
     let refused = Envelope::encode(&Order(2)).unwrap();
     let retry = Envelope::encode(&Order(3)).unwrap();
     let healthy = Envelope::encode(&Order(4)).unwrap();
+    let legacy_fault = Fault::<Order>::from_envelope(
+        &root,
+        AttemptCounters::default(),
+        Utc::now().timestamp_millis(),
+        "verified-source".into(),
+        Some("tenant-a".into()),
+        FailureDisposition::DeadLetter,
+        ExceptionNode {
+            summary: "prior fault".into(),
+            cause: None,
+        },
+    )
+    .unwrap();
+    let legacy_envelope = Envelope::encode(&legacy_fault).unwrap();
+    assert!(!legacy_envelope.headers().contains_key(AUTO_PUBLISHED));
     let root_id = stage(&store, "tenant-a", &root).await;
     let refused_id = stage(&store, "tenant-refused", &refused).await;
     let retry_id = stage(&store, "tenant-a", &retry).await;
     let healthy_id = stage(&store, "tenant-a", &healthy).await;
+    let legacy_id = stage(&store, "tenant-a", &legacy_envelope).await;
 
     let policy = RetryPolicy::try_new(
         Duration::from_secs(30),
@@ -142,12 +161,34 @@ async fn terminal_fault_survives_postgres_outbox_and_rabbitmq_delivery() {
             )
             .is_err()
     );
-    assert_eq!(worker.run_once(8).await.unwrap(), 4);
+    assert!(matches!(
+        worker.handle_with_faults::<Fault<Order>, RefusedOrder, _>(
+            "orders",
+            Codecs::default(),
+            "faults",
+            |_, _| Box::pin(async { Err(FaultFailure::reject(RefusedOrder)) })
+        ),
+        Err(Error::Invalid("recursive fault notification"))
+    ));
+    let legacy_executed = Arc::new(AtomicBool::new(false));
+    worker
+        .handle::<Fault<Order>, _>("orders", Codecs::default(), {
+            let executed = Arc::clone(&legacy_executed);
+            move |fault, _| {
+                assert_eq!(fault.message, Order(1));
+                executed.store(true, Ordering::Relaxed);
+                Box::pin(async { Err(HandlerFailure::Reject) })
+            }
+        })
+        .unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 5);
+    assert!(legacy_executed.load(Ordering::Relaxed));
     for (tenant, id, status) in [
         ("tenant-a", root_id, JobStatus::Dead),
         ("tenant-refused", refused_id, JobStatus::Dead),
         ("tenant-a", retry_id, JobStatus::Ready),
         ("tenant-a", healthy_id, JobStatus::Completed),
+        ("tenant-a", legacy_id, JobStatus::Dead),
     ] {
         let job = store.inspect(tenant, id).await.unwrap().unwrap();
         assert_eq!((job.status, job.attempts), (status, 1));

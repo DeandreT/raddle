@@ -135,6 +135,7 @@ impl Worker {
             + Sync
             + 'static,
     {
+        // `raddle.fault` is reserved by raddle_policies::Fault<M>.
         if matches!(M::NAME, HandlerFault::NAME | "raddle.fault") {
             return Err(Error::Invalid("recursive fault notification"));
         }
