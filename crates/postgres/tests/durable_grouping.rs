@@ -4,7 +4,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use raddle::grouping::{Dispatch, GroupId};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::grouping::{Grouping, Mode};
@@ -198,4 +198,117 @@ async fn grouping_migration_keeps_legacy_bytes_and_refuses_lossy_downgrade(pool:
     assert!(MIGRATIONS.undo(&pool, 202611080011).await.is_err());
     store.migrate().await.unwrap();
     assert!(store.inspect("tenant", grouped).await.unwrap().is_some());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn grouped_policy_uses_database_time_for_begin_execution_and_recovery(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let grouping = Grouping::new("orders", 1, Mode::Policy).unwrap();
+    let first = stage(&store, 1, &grouping).await;
+    let second = stage(&store, 2, &grouping).await;
+    let behind = Utc::now() - TimeDelta::days(7);
+    let ahead = Utc::now() + TimeDelta::days(7);
+    let lease = Duration::from_secs(15);
+    let claim = store
+        .claim_grouped_for("orders", &grouping, 1, lease)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(claim.id(), first);
+    assert_eq!(
+        store
+            .begin_policy_attempt(&claim, lease, ahead)
+            .await
+            .unwrap(),
+        1
+    );
+    let live: bool = sqlx::query_scalar(
+        "SELECT lease_until > clock_timestamp() AND lease_until < clock_timestamp()+interval '1 minute' FROM raddle_jobs WHERE id=$1",
+    ).bind(first).fetch_one(&pool).await.unwrap();
+    assert!(live);
+    store
+        .policy_execution(&claim, ahead)
+        .await
+        .unwrap()
+        .rollback()
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE raddle_jobs SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(first)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.policy_execution(&claim, behind).await,
+        Err(raddle_postgres::Error::StaleClaim)
+    ));
+    sqlx::query("UPDATE raddle_jobs SET expires_at=NULL WHERE id=$1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .recover_policy_uncertain(
+                "tenant",
+                first,
+                raddle_postgres::endpoint_policies::PolicyRecovery::RolledBack,
+                "tester",
+                "confirmed",
+                ahead,
+            )
+            .await
+            .unwrap()
+    );
+    store
+        .settle_policy(
+            &claim,
+            raddle_postgres::endpoint_policies::PolicySettlement::Discard,
+            ahead,
+        )
+        .await
+        .unwrap();
+    drop(claim);
+
+    let next = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(claim) = store
+                .claim_grouped_for("orders", &grouping, 1, lease)
+                .await
+                .unwrap()
+                .pop()
+            {
+                break claim;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(next.id(), second);
+    sqlx::query(
+        "UPDATE raddle_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(second)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        store.begin_policy_attempt(&next, lease, behind).await,
+        Err(raddle_postgres::Error::StaleClaim)
+    ));
+    assert_eq!(
+        store
+            .inspect("tenant", second)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempts,
+        0
+    );
 }

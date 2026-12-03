@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle_postgres::grouping::Reservation;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 pub use execution::{Execution, SettlementReport};
@@ -80,6 +81,7 @@ pub struct BatchClaim {
     generation: i64,
     tenant: String,
     attempts: u32,
+    grouped: bool,
     _reservation: Option<Arc<Reservation>>,
 }
 
@@ -120,6 +122,20 @@ impl EffectiveClock {
     }
     fn now(&self) -> Result<DateTime<Utc>, Error> {
         until(self.origin, self.started.elapsed())
+    }
+
+    async fn authority(
+        &self,
+        connection: &mut PgConnection,
+        grouped: bool,
+    ) -> Result<DateTime<Utc>, Error> {
+        if grouped {
+            Ok(sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(connection)
+                .await?)
+        } else {
+            self.now()
+        }
     }
 }
 

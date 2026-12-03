@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use raddle::RuntimeBuilder;
 use raddle::grouping::GroupId;
 use raddle::sequencing::SlotSet;
@@ -24,6 +24,7 @@ use raddle_postgres::grouping::{Grouping, Mode};
 use raddle_postgres::{DeliveryKind, RetryPolicy, Scope, Store};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tokio::sync::{Semaphore, mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -540,6 +541,176 @@ async fn atomic_grouped_children_propagate_the_parent_key_once(pool: PgPool) {
     );
     assert_eq!(child.dispatch().unwrap().partition_key(), Some(""));
     assert!(db_key.is_none());
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn changed_grouped_root_plan_does_not_commit_a_sibling_in_another_store(pool: PgPool) {
+    // Distinct schemas at the same server are distinct custody authorities.
+    sqlx::query("CREATE SCHEMA alternate_custody")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let alternate = PgPoolOptions::new()
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path = alternate_custody")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let primary = Store::new(pool.clone());
+    let other = Store::new(alternate.clone());
+    other.migrate().await.unwrap();
+    let group = Grouping::new("orders", 1, Mode::Batch).unwrap();
+    let make_bus = |other_route| {
+        let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+        builder
+            .partitioned_batch::<Item>("original", primary.clone(), group.clone())
+            .unwrap();
+        match other_route {
+            Some(true) => {
+                builder
+                    .partitioned_batch::<Item>("replacement", other.clone(), group.clone())
+                    .unwrap();
+                builder.route::<Item>("replacement").unwrap();
+            }
+            Some(false) => {
+                builder.durable("replacement", other.clone()).unwrap();
+                builder.route::<Item>("replacement").unwrap();
+            }
+            None => {}
+        }
+        builder.route::<Item>("original").unwrap();
+        builder.build()
+    };
+    let root = Envelope::encode(&Item {
+        id: 1,
+        group: "hot".into(),
+        coalesce: "a".into(),
+    })
+    .unwrap();
+    let old = make_bus(None);
+    ingress(&old, &root).await;
+    ingress(&old, &root).await;
+    let receive = |bus: MessageBus| {
+        let bytes = root.to_vec().unwrap();
+        async move {
+            bus.receive(
+                &JsonIngress::new(Default::default()),
+                &bytes,
+                origin(),
+                Utc::now(),
+                true,
+            )
+            .await
+        }
+    };
+    assert!(matches!(
+        receive(make_bus(Some(true))).await,
+        Err(raddle_messaging::IngressError::Admission(
+            raddle_messaging::BusError::Invalid(
+                "a grouped publication must share one PostgreSQL receipt store",
+            )
+        ))
+    ));
+    assert!(matches!(
+        receive(make_bus(Some(false))).await,
+        Err(raddle_messaging::IngressError::Admission(
+            raddle_messaging::BusError::Storage(raddle_postgres::Error::IdentityConflict,)
+        ))
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_jobs")
+            .fetch_one(&alternate)
+            .await
+            .unwrap(),
+        0
+    );
+    alternate.close().await;
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn grouped_batch_claim_takeover_and_execution_ignore_skewed_caller_clock(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let batch = BatchStore::new(pool.clone());
+    let grouping = Grouping::new("orders", 1, Mode::Batch).unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder
+        .partitioned_batch::<Item>("batch", store, grouping.clone())
+        .unwrap();
+    builder.route::<Item>("batch").unwrap();
+    builder
+        .build()
+        .send(
+            &Item {
+                id: 1,
+                group: "value".into(),
+                coalesce: "a".into(),
+            },
+            origin(),
+        )
+        .await
+        .unwrap();
+    let batch_id = batch
+        .assemble_grouped(
+            "batch",
+            &grouping,
+            Options::new(1, Duration::from_millis(10), 1).unwrap(),
+            Utc::now(),
+            |_| Ok(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let earlier = Utc::now() - TimeDelta::days(7);
+    let later = Utc::now() + TimeDelta::days(7);
+    let claim = batch
+        .claim_grouped("batch", &grouping, earlier, TIMEOUT)
+        .await
+        .unwrap()
+        .unwrap();
+    let execution = batch.execution(&claim, later, TIMEOUT).await.unwrap();
+    execution.rollback().await.unwrap();
+    // No advisory reservation for an absent group, so the row clock alone
+    // determines whether a future-dated competing poll may steal its lease.
+    assert!(
+        batch
+            .claim_grouped("batch", &grouping, later, TIMEOUT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query(
+        "UPDATE raddle_batches SET lease_until=clock_timestamp()-interval '1 minute' WHERE id=$1",
+    )
+    .bind(batch_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        batch.execution(&claim, earlier, TIMEOUT).await,
+        Err(raddle_batching::postgres::Error::Stale)
+    ));
+    let successor = batch
+        .claim_grouped("batch", &grouping, earlier, TIMEOUT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(successor.id(), batch_id);
+    assert_eq!(successor.attempts(), 2);
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]

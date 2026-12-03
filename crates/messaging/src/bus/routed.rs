@@ -202,10 +202,20 @@ impl MessageBus {
             return Err(BusError::NoRoute);
         }
         let context = context.with_bus(self.clone());
-        let route_plan = if routes
-            .iter()
-            .any(|route| self.0.grouped_durable.contains_key(&route.destination))
-        {
+        let mut authority: Option<&raddle_postgres::Store> = None;
+        for route in routes {
+            if self.0.grouped_durable.contains_key(&route.destination)
+                && let Endpoint::Durable(store) = &self.0.endpoints[&route.destination]
+            {
+                if authority.is_some_and(|first| !first.shares_pool(store)) {
+                    return Err(BusError::Invalid(
+                        "a grouped publication must share one PostgreSQL receipt store",
+                    ));
+                }
+                authority = Some(store);
+            }
+        }
+        let route_plan = if authority.is_some() {
             Some(route_plan(routes)?)
         } else {
             None
@@ -220,8 +230,10 @@ impl MessageBus {
             *grouped_paths.entry(route.path_key()).or_insert(false) |= grouped;
         }
         let mut failure = None;
+        let mut skip = Vec::with_capacity(routes.len());
         for route in routes {
             let path = route.path_key();
+            let mut skip_branch = false;
             if self.0.grouped_durable.contains_key(&route.destination)
                 && let Endpoint::Durable(store) = &self.0.endpoints[&route.destination]
             {
@@ -238,13 +250,22 @@ impl MessageBus {
                     )
                     .await
                 {
-                    Ok(Some(_)) => continue,
+                    Ok(Some(_)) => skip_branch = true,
                     Ok(None) => {}
+                    Err(raddle_postgres::Error::IdentityConflict) => {
+                        return Err(BusError::Storage(raddle_postgres::Error::IdentityConflict));
+                    }
                     Err(error) => {
                         failure.get_or_insert(BusError::Storage(error));
-                        continue;
+                        skip_branch = true;
                     }
                 }
+            }
+            skip.push((path, skip_branch));
+        }
+        for (route, (path, skip_branch)) in routes.iter().zip(skip) {
+            if skip_branch {
+                continue;
             }
             let grouped = grouped_paths[&path];
             let envelope = prepared
@@ -262,6 +283,11 @@ impl MessageBus {
             }
             admissions.push((route, path, envelope));
         }
+        // A concurrent first admission can install a conflicting plan after
+        // preflight. Let grouped custody recheck under its tenant lock before
+        // any independent non-grouped sibling can accept the root.
+        admissions
+            .sort_by_key(|(route, _, _)| !self.0.grouped_durable.contains_key(&route.destination));
         for (route, path, envelope) in admissions {
             let result = match envelope {
                 Ok(envelope) => {
@@ -276,10 +302,15 @@ impl MessageBus {
                 }
                 Err(error) => Err(BusError::Routing(error)),
             };
-            if let Err(error) = result
-                && failure.is_none()
-            {
-                failure = Some(error);
+            if let Err(error) = result {
+                if matches!(
+                    error,
+                    BusError::Storage(raddle_postgres::Error::IdentityConflict)
+                ) && self.0.grouped_durable.contains_key(&route.destination)
+                {
+                    return Err(error);
+                }
+                failure.get_or_insert(error);
             }
         }
         failure.map_or(Ok(()), Err)

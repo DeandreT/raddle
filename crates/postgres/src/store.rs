@@ -17,6 +17,11 @@ impl Store {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+    /// Whether two stores share the exact same SQLx pool. Distinct pools can
+    /// point at the same database, but their effective schema may differ.
+    pub fn shares_pool(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.pool.connect_options(), &other.pool.connect_options())
+    }
     /// Applies checksummed versioned migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
@@ -224,6 +229,13 @@ impl Store {
                 "grouped policy job requires policy settlement",
             ));
         }
+        let now = if claim.grouping_mode.is_some() {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.pool)
+                .await?
+        } else {
+            now
+        };
         let terminal =
             disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
         let due = if terminal {

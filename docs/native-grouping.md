@@ -145,6 +145,10 @@ skips successful branches and their conversion callbacks. Changed input or a
 changed routing plan against retained receipts fails with an identity conflict
 instead of staging a replacement. Apply configuration changes to new identities;
 keep the original routing plan available to retry an incomplete publication.
+All grouped branches of one publication must share the same SQLx pool; an
+independent PostgreSQL store cannot attest another store's receipts. Use a stable
+receipt store and grouped routes for redelivery. Moving custody to a different
+store or removing all grouped routes requires draining those redeliveries first.
 Pruning completed tombstones ends their receipt protection.
 
 Processes connected to the same PostgreSQL database and canonical schema share

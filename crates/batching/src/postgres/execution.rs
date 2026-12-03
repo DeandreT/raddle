@@ -80,7 +80,7 @@ impl BatchStore {
         let batch = sqlx::query("SELECT probing,group_key,grouping_domain,grouping_group,expires_at,lease_until FROM raddle_batches WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' FOR NO KEY UPDATE")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).fetch_optional(&mut *tx).await?.ok_or(Error::Stale)?;
         let lease_until: DateTime<Utc> = batch.try_get("lease_until")?;
-        if lease_until <= clock.now()? {
+        if lease_until <= clock.authority(&mut tx, claim.grouped).await? {
             return Err(Error::Stale);
         }
         let rows =
@@ -88,7 +88,7 @@ impl BatchStore {
                 .await?;
         // Both the pool acquisition and either row-lock wait can consume the
         // lease. The logical UTC origin remains the caller's deterministic one.
-        let now = clock.now()?;
+        let now = clock.authority(&mut tx, claim.grouped).await?;
         if lease_until <= now {
             return Err(Error::Stale);
         }

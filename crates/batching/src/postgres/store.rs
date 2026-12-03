@@ -294,7 +294,8 @@ impl BatchStore {
     }
 
     /// Acquires one available shared execution slot before counting any
-    /// original attempts. Other slots still progress when one is busy.
+    /// original attempts. Other slots still progress when one is busy. The
+    /// database clock is authoritative, independent of the caller's sample.
     pub async fn claim_grouped(
         &self,
         destination: &str,
@@ -309,19 +310,18 @@ impl BatchStore {
         if !store.validate_grouping(destination, grouping).await? {
             return Ok(None);
         }
-        let clock = super::EffectiveClock::new(now);
         let rows: Vec<(Uuid, Option<i16>)> = sqlx::query_as(
             "SELECT id,grouping_slot FROM (
                 SELECT DISTINCT ON (grouping_slot) id,grouping_slot,available_at,created_at
                  FROM raddle_batches b WHERE destination=$1 AND grouping_domain=$2
-                  AND available_at<=$3 AND (status='ready' OR (status='active' AND lease_until<=$3))
+                  AND available_at<=statement_timestamp()
+                  AND (status='ready' OR (status='active' AND lease_until<=statement_timestamp()))
                   AND NOT EXISTS (SELECT 1 FROM raddle_batch_commit_guards g WHERE g.batch_id=b.id)
                  ORDER BY grouping_slot,available_at,created_at,id
              ) candidates ORDER BY available_at,created_at,id",
         )
         .bind(destination)
         .bind(grouping.domain())
-        .bind(now)
         .fetch_all(&self.pool)
         .await?;
         for (id, slot) in rows {
@@ -339,7 +339,7 @@ impl BatchStore {
                     Some(grouping.domain()),
                     Some(id),
                     reservation,
-                    clock.now()?,
+                    now,
                     lease,
                 )
                 .await?
@@ -371,7 +371,8 @@ impl BatchStore {
                 Err(error) => return Err(error.into()),
             }
         }
-        let now = clock.now()?;
+        let grouped = domain.is_some();
+        let now = clock.authority(&mut tx, grouped).await?;
         let row = sqlx::query("SELECT id,tenant,generation,attempts,expires_at FROM raddle_batches b WHERE destination=$1 AND available_at <= $2 AND (status='ready' OR (status='active' AND lease_until <= $2)) AND grouping_domain IS NOT DISTINCT FROM $3 AND ($4::uuid IS NULL OR id=$4) AND NOT EXISTS (SELECT 1 FROM raddle_batch_commit_guards g WHERE g.batch_id=b.id) ORDER BY available_at,created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED")
             .bind(destination).bind(now).bind(domain).bind(candidate).fetch_optional(&mut *tx).await?;
         let Some(row) = row else {
@@ -392,7 +393,7 @@ impl BatchStore {
         // is internal infinity; only this batch generation grants execution rights.
         let members =
             super::custody::lock_members(&mut tx, id, super::custody::MemberRead::Metadata).await?;
-        let now = clock.now()?;
+        let now = clock.authority(&mut tx, grouped).await?;
         super::custody::quarantine(
             &mut tx,
             id,
@@ -407,7 +408,12 @@ impl BatchStore {
             tx.commit().await.map_err(Error::CustodyUncertain)?;
             return Ok(None);
         }
-        let until = super::until(now, lease)?;
+        let lease_start = if grouped {
+            clock.authority(&mut tx, true).await?
+        } else {
+            now
+        };
+        let until = super::until(lease_start, lease)?;
         let owner = Uuid::new_v4();
         let generation: i64 = row.try_get("generation")?;
         let generation = generation
@@ -430,6 +436,7 @@ impl BatchStore {
             generation,
             tenant: row.try_get("tenant")?,
             attempts: attempts as u32,
+            grouped,
             _reservation: reservation,
         }))
     }
@@ -503,7 +510,9 @@ impl BatchStore {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query("SELECT isolation_used,matching_failures,lease_until FROM raddle_batches WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' FOR UPDATE")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).fetch_optional(&mut *tx).await?.ok_or(Error::Stale)?;
-        if row.try_get::<DateTime<Utc>, _>("lease_until")? <= clock.now()? {
+        if row.try_get::<DateTime<Utc>, _>("lease_until")?
+            <= clock.authority(&mut tx, claim.grouped).await?
+        {
             return Err(Error::Stale);
         }
         if row.try_get::<bool, _>("isolation_used")? {
