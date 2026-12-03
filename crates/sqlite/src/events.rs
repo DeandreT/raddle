@@ -1,6 +1,6 @@
 //! Typed event streams on the existing single-file inbox/outbox transaction.
 
-use raddle::wire::{Envelope, WireError, WireMessage};
+use raddle::wire::{Envelope, EnvelopeLimits, WireError, WireMessage};
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 
@@ -127,7 +127,9 @@ impl Scope<'_> {
     }
 
     /// Starts or appends 1 through 256 canonical event envelopes, retaining
-    /// their UUIDs and wire versions. A reused tenant/event UUID is a conflict.
+    /// their UUIDs and wire versions. Envelopes must be readable within the
+    /// default wire limits used by [`crate::Store::load_events`]. A reused
+    /// tenant/event UUID is a conflict.
     /// The new revision is provisional until commit. A failed or cancelled
     /// write makes the scope rollback-only, even if the caller catches the error.
     pub async fn append_events(
@@ -168,10 +170,6 @@ async fn append(
             "event stream is outside the worker tenant",
         ));
     }
-    // Callers can construct envelopes with looser limits than this store reads.
-    for event in events {
-        event.validate(Default::default())?;
-    }
     let connection = scope.connection();
     let id = stream.id.to_string();
     let current = stream_revision(connection, stream, &id).await?;
@@ -187,7 +185,6 @@ async fn append(
         .checked_add(events.len() as u64)
         .filter(|revision| *revision <= i64::MAX as u64)
         .ok_or(EventError::Invalid("stream revision exhausted"))?;
-
     // Worker and Store::begin scopes already hold SQLite's single writer lock.
     // An externally enrolled deferred transaction with an older snapshot fails
     // on writer upgrade rather than overwriting the newer committed revision.
@@ -204,9 +201,12 @@ async fn append(
             .await?;
     }
     for (index, event) in events.iter().enumerate() {
+        let bytes = event.to_vec()?;
+        // Public constructors can accept envelopes the store's decoder rejects.
+        decode_event(&bytes)?;
         let inserted = sqlx::query("INSERT INTO raddle_events(tenant,stream_id,revision,event_id,envelope) VALUES(?,?,?,?,?) ON CONFLICT(tenant,event_id) DO NOTHING")
             .bind(&stream.tenant).bind(&id).bind((actual + index as u64 + 1) as i64)
-            .bind(event.id().to_string()).bind(event.to_vec()?).execute(&mut *connection).await?;
+            .bind(event.id().to_string()).bind(bytes).execute(&mut *connection).await?;
         if inserted.rows_affected() != 1 {
             return Err(EventError::DuplicateEvent);
         }
@@ -271,7 +271,7 @@ pub(super) async fn load_page(
         .into_iter()
         .enumerate()
         .map(|(index, (revision, id, bytes))| {
-            let envelope = Envelope::from_slice(&bytes, Default::default())?;
+            let envelope = decode_event(&bytes)?;
             if revision != (after_revision + index as u64 + 1) as i64
                 || Uuid::parse_str(&id).ok() != Some(envelope.id())
             {
@@ -284,4 +284,8 @@ pub(super) async fn load_page(
         })
         .collect::<Result<_, EventError>>()?;
     Ok(Some(EventPage { revision, events }))
+}
+
+fn decode_event(bytes: &[u8]) -> Result<Envelope, WireError> {
+    Envelope::from_slice(bytes, EnvelopeLimits::default())
 }
