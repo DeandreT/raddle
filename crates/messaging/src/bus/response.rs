@@ -96,7 +96,8 @@ impl BusBuilder {
 
     /// Registers an inline handler that returns ordinary wire messages. A
     /// requested contract goes to the validated reply route; other messages
-    /// use publication routes. This does not open a durable transaction.
+    /// use publication routes. Routing attempts continue after an error within
+    /// the handler deadline. Sends are not part of a durable transaction.
     pub fn handle_returning<M, F, Fut, R, const N: usize>(
         &mut self,
         endpoint: &str,
@@ -168,29 +169,43 @@ impl MessageContext {
         returned: Vec<Envelope>,
         required: Option<RequiredResponse<'_>>,
     ) -> Result<(), BusError> {
+        let mut failure = None;
         if let Some(required) = &required
             && !returned.iter().any(|message| required.matches(message))
         {
             let missing = Envelope::encode(&MissingResponse {
                 contract: required.contract.to_owned(),
                 version: required.version,
-            })?;
-            let missing = self.outgoing(missing, &bus.0.propagated)?;
-            publish_response(bus, required.endpoint, &missing).await?;
+            })
+            .and_then(|message| self.outgoing(message, &bus.0.propagated));
+            failure = match missing {
+                Ok(message) => publish_response(bus, required.endpoint, &message)
+                    .await
+                    .err(),
+                Err(error) => Some(error.into()),
+            };
         }
         for message in returned {
             let response_route = required
                 .as_ref()
                 .filter(|required| required.matches(&message))
                 .map(|required| required.endpoint);
-            let message = self.outgoing(message, &bus.0.propagated)?;
-            if let Some(endpoint) = response_route {
-                publish_response(bus, endpoint, &message).await?;
-            } else {
-                Box::pin(bus.dispatch(self.clone().with_envelope(message), false)).await?;
+            let result = match self.outgoing(message, &bus.0.propagated) {
+                Ok(message) => match response_route {
+                    Some(endpoint) => publish_response(bus, endpoint, &message).await,
+                    None => {
+                        Box::pin(bus.dispatch(self.clone().with_envelope(message), false)).await
+                    }
+                },
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result
+                && failure.is_none()
+            {
+                failure = Some(error);
             }
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     pub(super) fn required_response<'a>(

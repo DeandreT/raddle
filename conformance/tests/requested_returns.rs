@@ -114,15 +114,14 @@ async fn dispatch_one(
     bus: &MessageBus,
     receiver: &mut Receiver,
     origin: TrustedOrigin,
-) -> TestResult {
+) -> TestResult<Uuid> {
     let mut held = receive(receiver).await?;
-    bus.dispatch(
-        MessageContext::new(origin, held.decode()?, Utc::now()),
-        true,
-    )
-    .await?;
+    let envelope = held.decode()?;
+    let id = envelope.id();
+    bus.dispatch(MessageContext::new(origin, envelope, Utc::now()), true)
+        .await?;
     receiver.complete(&mut held).await?;
-    Ok(())
+    Ok(id)
 }
 
 async fn take<M: WireMessage>(receiver: &mut Receiver) -> TestResult<(M, Envelope)> {
@@ -174,6 +173,7 @@ async fn exchange(caller: &Connection, peer: &Connection) -> TestResult {
     let (observed, mut observations) = mpsc::channel(2);
     let (failure, mut failures) = mpsc::channel(2);
     let (local_notice, mut local_notices) = mpsc::channel(1);
+    let rejected_notice = Uuid::new_v4();
     let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
     sender.remote(CALL, SharedPublisher(calls.clone()))?;
     sender.route::<Ping>(CALL)?;
@@ -247,6 +247,9 @@ async fn exchange(caller: &Connection, peer: &Connection) -> TestResult {
             let queue = queue.clone();
             async move {
                 assert_eq!(queue.snapshot().active, 1);
+                if notice.0 == rejected_notice {
+                    return Err(QueueError::Handler);
+                }
                 local_notice
                     .send((notice, context.envelope().causation_id()))
                     .await
@@ -366,40 +369,59 @@ async fn exchange(caller: &Connection, peer: &Connection) -> TestResult {
 
     let first = Uuid::new_v4();
     let second = Uuid::new_v4();
-    let sent = sender
-        .send_requiring_response::<_, Pong>(&Multiple(first, second), RETURN)
-        .await?;
-    dispatch_one(&responder, &mut requests, caller_origin.clone()).await?;
-    let (notice, published) = take::<Notice>(&mut neighbor).await?;
-    assert_eq!(notice, Notice(first));
-    assert_eq!(published.causation_id(), Some(sent));
-    assert_eq!(local_notices.try_recv()?, (Notice(first), Some(sent)));
-
-    let mut received_values = Vec::new();
-    let mut reply_ids = Vec::new();
-    for _ in 0..2 {
-        let mut held = receive(&mut replies).await?;
+    for (first, notice_fails) in [(first, false), (rejected_notice, true)] {
+        let sent = sender
+            .send_requiring_response::<_, Pong>(&Multiple(first, second), RETURN)
+            .await?;
+        let mut held = receive(&mut requests).await?;
         let envelope = held.decode()?;
-        reply_ids.push(envelope.id());
-        sender
+        assert_eq!(envelope.id(), sent);
+        let result = responder
             .dispatch(
-                MessageContext::new(responder_origin.clone(), envelope, Utc::now()),
+                MessageContext::new(caller_origin.clone(), envelope, Utc::now()),
                 true,
             )
-            .await?;
-        replies.complete(&mut held).await?;
-        let (Pong(value), parent, correlation) = observations.try_recv()?;
-        assert_eq!((parent, correlation), (Some(sent), sent));
-        received_values.push(value);
+            .await;
+        if notice_fails {
+            assert!(matches!(result, Err(BusError::Queue(QueueError::Handler))));
+            assert!(!held.is_settled());
+            requests
+                .dead_letter(&mut held, "notice handler failed")
+                .await?;
+            assert!(local_notices.try_recv().is_err());
+        } else {
+            result?;
+            requests.complete(&mut held).await?;
+            assert_eq!(local_notices.try_recv()?, (Notice(first), Some(sent)));
+        }
+        let (notice, published) = take::<Notice>(&mut neighbor).await?;
+        assert_eq!(notice, Notice(first));
+        assert_eq!(published.causation_id(), Some(sent));
+
+        let mut received_values = Vec::new();
+        let mut reply_ids = Vec::new();
+        for _ in 0..2 {
+            let id = dispatch_one(&sender, &mut replies, responder_origin.clone()).await?;
+            reply_ids.push(id);
+            let (Pong(value), parent, correlation) = observations.try_recv()?;
+            assert_eq!((parent, correlation), (Some(sent), sent));
+            received_values.push(value);
+        }
+        assert_ne!(reply_ids[0], reply_ids[1]);
+        received_values.sort_unstable();
+        let mut expected = [first, second];
+        expected.sort_unstable();
+        assert_eq!(received_values, expected);
+        if notice_fails {
+            eprintln!(
+                "dispatch returned the Notice failure and both matching Pong replies still reached the caller"
+            );
+        } else {
+            eprintln!(
+                "two distinct correlated Pong returns reached the caller's ordinary handler; only Notice used publication"
+            );
+        }
     }
-    assert_ne!(reply_ids[0], reply_ids[1]);
-    received_values.sort_unstable();
-    let mut expected = [first, second];
-    expected.sort_unstable();
-    assert_eq!(received_values, expected);
-    eprintln!(
-        "two distinct correlated Pong returns reached the caller's ordinary handler; only Notice used publication"
-    );
 
     let other_tenant = TrustedOrigin::authenticated("other-tenant", CALLER, None)?;
     for (alias, origin) in [
@@ -432,8 +454,8 @@ async fn exchange(caller: &Connection, peer: &Connection) -> TestResult {
         .send_requiring_response::<_, Pong>(&Fanout, RETURN)
         .await?;
     reject_ambiguous(&responder, &mut requests, &caller_origin).await?;
-    assert_eq!(peer_queue.snapshot().completed, 10);
-    assert_eq!(caller_queue.snapshot().completed, 6);
+    assert_eq!(peer_queue.snapshot().completed, 11);
+    assert_eq!(caller_queue.snapshot().completed, 8);
     for receiver in [&mut requests, &mut replies, &mut neighbor] {
         assert!(receiver.receive(1, EMPTY).await?.is_empty());
     }
