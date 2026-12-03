@@ -16,7 +16,7 @@ const VERSION: &str = "2024-05";
 const MAX_DEFINITIONS: usize = 32;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
-/// One application-owned, non-session entity definition. The optional duplicate
+/// One ordinary entity in an application topology. The optional duplicate
 /// history is measured in whole seconds, from 20 seconds to seven days.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -35,6 +35,11 @@ pub enum Definition {
         /// Enables duplicate detection for this history window when set.
         duplicate_history_seconds: Option<u32>,
     },
+    /// A topic provisioned by its owner. Startup checks its existence and kind.
+    ExternalTopic {
+        /// The existing topic name.
+        name: String,
+    },
     /// An ordinary named subscription created with the broker's match-all default rule.
     Subscription {
         /// The topic, declared in the same plan.
@@ -49,6 +54,7 @@ impl Definition {
         match self {
             Self::Queue { name, .. }
             | Self::Topic { name, .. }
+            | Self::ExternalTopic { name }
             | Self::Subscription { name, .. } => name,
         }
     }
@@ -63,14 +69,14 @@ impl Definition {
                 duplicate_history_seconds,
                 ..
             } => *duplicate_history_seconds,
-            Self::Subscription { .. } => None,
+            Self::Subscription { .. } | Self::ExternalTopic { .. } => None,
         }
     }
 
     fn description(&self) -> &'static str {
         match self {
             Self::Queue { .. } => "QueueDescription",
-            Self::Topic { .. } => "TopicDescription",
+            Self::Topic { .. } | Self::ExternalTopic { .. } => "TopicDescription",
             Self::Subscription { .. } => "SubscriptionDescription",
         }
     }
@@ -148,7 +154,10 @@ impl Topology {
                             "duplicate queue or topic definition",
                         ));
                     }
-                    if matches!(entity, Definition::Topic { .. }) {
+                    if matches!(
+                        entity,
+                        Definition::Topic { .. } | Definition::ExternalTopic { .. }
+                    ) {
                         topics.insert(entity.name());
                     }
                 }
@@ -162,7 +171,11 @@ impl Topology {
                 "subscription needs a declared topic",
             ));
         }
-        definitions.sort_by_key(|entity| matches!(entity, Definition::Subscription { .. }));
+        definitions.sort_by_key(|entity| match entity {
+            Definition::ExternalTopic { .. } => 0,
+            Definition::Topic { .. } | Definition::Queue { .. } => 1,
+            Definition::Subscription { .. } => 2,
+        });
         Ok(Self(definitions))
     }
 }
@@ -197,6 +210,12 @@ pub enum TopologyError {
     /// The response did not describe the selected ordinary entity and options.
     #[error("Service Bus definition does not match the configured topology")]
     DefinitionMismatch,
+    /// An externally owned topic must exist before startup can provision its subscription.
+    #[error("externally owned Service Bus topic '{name}' does not exist")]
+    MissingExternalTopic {
+        /// Validated application-configured topic name.
+        name: String,
+    },
 }
 
 /// Separate, explicitly configured management plane. No AMQP credential,
@@ -242,7 +261,8 @@ impl AtomAdministration {
 
     /// Creates missing definitions and checks existing ones using the supplied
     /// management bearer credential. Call during startup before opening AMQP
-    /// links and reporting readiness. Does not update, delete, or purge.
+    /// links and reporting readiness. External topics are read only. Does not
+    /// update, delete, or purge.
     ///
     /// An error can leave a partially applied plan. A later call can inspect
     /// and resume it; callers must keep concurrent changes out of their topology.
@@ -288,6 +308,9 @@ impl AtomAdministration {
         let response = read().send().await.map_err(|_| TopologyError::Request)?;
         match response.status() {
             StatusCode::OK => return check_response(response, entity).await,
+            StatusCode::NOT_FOUND if let Definition::ExternalTopic { name } = entity => {
+                return Err(TopologyError::MissingExternalTopic { name: name.clone() });
+            }
             StatusCode::NOT_FOUND => {}
             status => return Err(TopologyError::Status(status.as_u16())),
         }
@@ -338,6 +361,9 @@ async fn check_response(mut response: Response, entity: &Definition) -> Result<(
         || child(root, ATOM, "title")?.text() != Some(entity.name())
     {
         return Err(TopologyError::DefinitionMismatch);
+    }
+    if matches!(entity, Definition::ExternalTopic { .. }) {
+        return Ok(());
     }
     if !matches!(entity, Definition::Topic { .. })
         && child(description, CONNECT, "RequiresSession")?.text() != Some("false")
