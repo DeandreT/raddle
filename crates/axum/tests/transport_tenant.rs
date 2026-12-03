@@ -23,7 +23,7 @@ use raddle_messaging::{
 };
 use raddle_postgres::{Delivery, DeliveryKind, JobStatus, OutboxWorker, RetryPolicy, Scope, Store};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -109,18 +109,10 @@ fn policy() -> RetryPolicy {
     RetryPolicy::try_new(Duration::from_millis(1), Duration::from_secs(1), WAIT).unwrap()
 }
 
-#[tokio::test]
-#[ignore = "requires task-owned RADDLE_HTTP_TENANT_TEST_SOCKET and RADDLE_HTTP_TENANT_SQLITE"]
-async fn bus_preflights_all_routes_and_outboxes_publish_the_persisted_tenant() {
-    let options = PgConnectOptions::new()
-        .socket(std::env::var("RADDLE_HTTP_TENANT_TEST_SOCKET").unwrap())
-        .username(&std::env::var("USER").unwrap())
-        .database("postgres");
-    let pool = PgPoolOptions::new()
-        .max_connections(8)
-        .connect_with(options.clone())
-        .await
-        .unwrap();
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable DATABASE_URL and RADDLE_HTTP_TENANT_FIXTURE_DIR"]
+async fn bus_preflights_all_routes_and_outboxes_publish_the_persisted_tenant(pool: PgPool) {
+    let options = pool.connect_options().as_ref().clone();
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -299,7 +291,9 @@ async fn bus_preflights_all_routes_and_outboxes_publish_the_persisted_tenant() {
         JobStatus::Completed
     );
 
-    let path = std::env::var("RADDLE_HTTP_TENANT_SQLITE").unwrap();
+    let files =
+        tempfile::tempdir_in(std::env::var_os("RADDLE_HTTP_TENANT_FIXTURE_DIR").unwrap()).unwrap();
+    let path = files.path().join("outbox.sqlite");
     let sqlite = raddle_sqlite::Store::open(&path).await.unwrap();
     sqlite.migrate().await.unwrap();
     let mut scope = sqlite.begin().await.unwrap();

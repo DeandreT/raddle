@@ -39,6 +39,7 @@ raddle-host.workspace = true
 raddle-sqlite = { path = "../sqlite", version = "0.1.0" }
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
 tokio-util = "0.7"
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }
 tower.workspace = true
 sqlx.workspace = true

@@ -16,7 +16,6 @@ use raddle_axum::{ApiError, Permission, Principal};
 use raddle_postgres::Store;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -123,19 +122,6 @@ fn member(body: &mut Vec<u8>, bytes: &[u8]) {
     body.extend_from_slice(bytes);
 }
 
-async fn pool() -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(6)
-        .connect_with(
-            PgConnectOptions::new()
-                .socket(std::env::var("RADDLE_HTTP_TEST_PG_SOCKET").unwrap())
-                .username(&std::env::var("USER").unwrap())
-                .database("postgres"),
-        )
-        .await
-        .unwrap()
-}
-
 async fn jobs(pool: &PgPool) -> Vec<(String, String, String, i32)> {
     sqlx::query_as(
         "SELECT tenant, source, destination, (convert_from(envelope, 'UTF8')::jsonb->'payload'->>'value')::int
@@ -144,10 +130,9 @@ async fn jobs(pool: &PgPool) -> Vec<(String, String, String, i32)> {
     .fetch_all(pool).await.unwrap()
 }
 
-#[tokio::test]
-#[ignore = "requires RADDLE_HTTP_TEST_PG_SOCKET for a disposable local PostgreSQL cluster"]
-async fn authenticated_ordered_receipts_require_commit_and_allow_failed_only_retry() {
-    let pool = pool().await;
+#[sqlx::test(migrations = false)]
+#[ignore = "requires DATABASE_URL for a disposable local PostgreSQL cluster"]
+async fn authenticated_ordered_receipts_require_commit_and_allow_failed_only_retry(pool: PgPool) {
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
     // A deferred trigger fails at COMMIT, after stage_received can return a job ID.

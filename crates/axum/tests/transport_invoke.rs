@@ -196,7 +196,7 @@ mod scoped {
         BoxFuture, BusBuilder, LocalQueue, MessageContext, QueueMode, QueueSettings, TrustedOrigin,
     };
     use raddle_postgres::{Scope, Store};
-    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::PgPool;
     use tokio::sync::Notify;
 
     #[derive(Deserialize, Serialize)]
@@ -258,19 +258,9 @@ mod scoped {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires RADDLE_HTTP_TEST_PG_SOCKET for a disposable local PostgreSQL cluster"]
-    async fn bus_inline_reply_follows_postgres_commit_and_cascades() {
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect_with(
-                PgConnectOptions::new()
-                    .socket(std::env::var("RADDLE_HTTP_TEST_PG_SOCKET").unwrap())
-                    .username(&std::env::var("USER").unwrap())
-                    .database("postgres"),
-            )
-            .await
-            .unwrap();
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires DATABASE_URL for a disposable local PostgreSQL cluster"]
+    async fn bus_inline_reply_follows_postgres_commit_and_cascades(pool: PgPool) {
         let store = Store::new(pool.clone());
         store.migrate().await.unwrap();
         sqlx::raw_sql(
