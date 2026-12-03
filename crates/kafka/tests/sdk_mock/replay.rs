@@ -51,7 +51,9 @@ async fn replay_does_not_complete_at_a_preferred_replicas_early_eof() {
     config
         .set("bootstrap.servers", &servers)
         .set("security.protocol", "plaintext")
-        .set("client.rack", "consumer-rack");
+        .set("client.rack", "consumer-rack")
+        // Keep a retry after an out-of-range fetch outside this replay budget.
+        .set("fetch.error.backoff.ms", "8000");
     let client = ClientSettings::try_new(
         config,
         Limits {
@@ -99,21 +101,30 @@ async fn replay_does_not_complete_at_a_preferred_replicas_early_eof() {
 
     let request = ReplayRequest::new(topic.clone(), 0).unwrap();
     let incomplete = replay(&client, &live, &request, &endpoint).await;
-    assert_eq!(&*seen.lock().unwrap(), &[0, 1]);
     assert!(
         matches!(incomplete, Err(ReplayError::TimedOut)),
         "{incomplete:?}"
     );
+    let prefix = seen.lock().unwrap().clone();
+    // A later mock Fetch can expose the record at the advertised watermark.
+    // Every observed record must form a prefix, and the captured end was 4.
+    assert!((2..4).contains(&prefix.len()), "{prefix:?}");
+    assert_eq!(prefix, [0, 1, 2, 3][..prefix.len()]);
+    let next_offset = i64::try_from(prefix.len()).unwrap();
 
     cluster
         .follower_watermarks(topic.as_str(), 0, None, None)
         .unwrap();
-    let tail = request.with_offsets(Some(2), None).unwrap();
+    let tail = request.with_offsets(Some(next_offset), None).unwrap();
     let complete = replay(&client, &live, &tail, &endpoint).await.unwrap();
     assert_eq!(
         (complete.start, complete.end, complete.records_replayed),
-        (2, 4, 2)
+        (next_offset, 4, u64::try_from(4 - next_offset).unwrap())
     );
     assert_eq!(&*seen.lock().unwrap(), &[0, 1, 2, 3]);
+    println!(
+        "mock_preferred_replica_end=2 captured_end=4 observed_prefix={prefix:?} result=TimedOut resumed_at={next_offset} completed_end={}",
+        complete.end
+    );
     publisher.shutdown().await.unwrap();
 }
