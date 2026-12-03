@@ -498,6 +498,24 @@ impl Cluster {
         Ok(())
     }
 
+    pub(crate) fn namespace_for(&self, node: &Node) -> Result<&str, ClusterError> {
+        self.node_namespace(node)?;
+        Ok(&self.options.namespace)
+    }
+
+    pub(crate) fn verify_leadership_token(
+        &self,
+        node: &Node,
+        lease: &Lease,
+    ) -> Result<(), ClusterError> {
+        self.node_namespace(node)?;
+        self.lease_namespace(lease)?;
+        if lease.agent != LEADER_AGENT || lease.owner != node.instance {
+            return Err(ClusterError::StaleLease);
+        }
+        Ok(())
+    }
+
     fn lease_namespace(&self, lease: &Lease) -> Result<(), ClusterError> {
         if lease.namespace != self.options.namespace {
             return Err(ClusterError::StaleLease);

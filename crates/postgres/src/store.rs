@@ -120,7 +120,10 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        if kind == DeliveryKind::ExclusiveInbox {
+        if matches!(
+            kind,
+            DeliveryKind::ExclusiveInbox | DeliveryKind::LeaderPinnedInbox
+        ) {
             return Err(Error::Invalid("exclusive inbox requires a listener"));
         }
         if !(1..=256).contains(&limit)
