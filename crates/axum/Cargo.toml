@@ -8,10 +8,15 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+pubsub-push = ["dep:base64", "dep:http-body-util"]
+
 [dependencies]
 raddle.workspace = true
 raddle-postgres.workspace = true
 axum = { workspace = true, features = ["http2"] }
+base64 = { version = "0.22", optional = true }
+http-body-util = { workspace = true, optional = true }
 multer = "3.1"
 matchit = "=0.8.4"
 url.workspace = true

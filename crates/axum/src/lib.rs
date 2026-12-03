@@ -9,6 +9,8 @@ mod error;
 mod health;
 mod limits;
 pub mod native;
+#[cfg(feature = "pubsub-push")]
+pub mod pubsub;
 mod specification;
 mod streaming;
 
