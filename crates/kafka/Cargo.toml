@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
-listener = ["dep:raddle-messaging"]
+listener = ["dep:raddle-messaging", "uuid/v5"]
 replay = ["dep:raddle-messaging"]
 
 [dependencies]

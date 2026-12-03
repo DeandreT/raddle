@@ -146,6 +146,11 @@ impl Received {
     pub fn validate(&self) -> Result<(), Error> {
         self.validity
     }
+
+    #[cfg(feature = "listener")]
+    pub(crate) fn belongs_to(&self, owner: Uuid) -> bool {
+        self.owner == owner
+    }
 }
 
 /// Observed settlement, not an assertion of exactly-once business execution.
@@ -175,6 +180,8 @@ pub struct Receiver {
     incidental: Option<Received>,
     strategy: CommitStrategy,
     live_tail: bool,
+    #[cfg(feature = "listener")]
+    group: String,
     last_flush: Instant,
     warnings: Vec<ConfigurationWarning>,
 }
@@ -213,6 +220,8 @@ impl Receiver {
                 incidental: None,
                 strategy: subscription.strategy,
                 live_tail: subscription.tail_service.is_some(),
+                #[cfg(feature = "listener")]
+                group: subscription.group,
                 last_flush: Instant::now(),
                 warnings: resolved.warnings,
             })
@@ -233,6 +242,12 @@ impl Receiver {
     /// explicit classic setting appears once; values/credentials are not exposed.
     pub fn configuration_warnings(&self) -> &[ConfigurationWarning] {
         &self.warnings
+    }
+
+    #[cfg(feature = "listener")]
+    pub(crate) fn durable_binding(&self) -> Option<(Uuid, &str)> {
+        // TailFromLatest generates a new group for each startup.
+        (!self.live_tail).then_some((self.owner, self.group.as_str()))
     }
 
     fn synchronize(&mut self) -> Result<(), Error> {
