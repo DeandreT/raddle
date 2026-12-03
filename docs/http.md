@@ -127,3 +127,31 @@ authorization cannot be bypassed by a previous response. Responses use
 no shared response cache and buffers at most 1 MiB for two seconds; it does not
 apply conditional caching to SSE or error responses. This saves unchanged response
 transfer, not application/database execution.
+## Native batch intake
+
+The separate [HTTP batch transport](http-batch-transport.md) receives native
+Raddle envelopes into authorized PostgreSQL queues and returns ordered custody
+receipts.
+
+The separate [inline invoke transport](http-inline-invoke.md) returns a native
+response envelope on the same HTTP exchange and can use a registered scoped
+PostgreSQL handler.
+
+## Arbitrary streaming responses
+
+Native endpoints can return `EndpointResponse::Started` with an application
+stream. Declare `ResponseKind::Started` and explicit response metadata on the
+`EndpointContract`. `stream_response` accepts a content type and a fallible
+byte stream. `sse_response` accepts Axum SSE `Event`s, including event names,
+IDs, retry hints, comments and multiline data. Bind path, query and headers
+through the endpoint's normal typed input.
+
+The helpers start pulling when the response body starts. A one-frame buffer
+backpressures slow readers, frames are capped at 1 MiB, and `StreamOptions`
+limits the number of frames and the source's lifetime. Disconnects and
+deadlines drop the source, including while waiting for send capacity.
+Midstream errors interrupt the body without exposing diagnostics or rewriting
+the HTTP status. The endpoint's runtime permit covers response creation;
+the application owns any independent producer and resources. These responses
+are not replayable. The existing finite JSON `ApiBuilder::events` API remains
+available for simple SSE.

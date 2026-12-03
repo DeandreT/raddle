@@ -112,20 +112,28 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 }
 
 pub(crate) trait Publisher: Send + Sync {
+    fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError>;
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
+        tenant: &'a str,
         envelope: &'a Envelope,
     ) -> BoxFuture<'a, Result<(), TransportError>>;
 }
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
+    fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError> {
+        self.0.preflight_publish(destination, Some(tenant))
+    }
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
+        tenant: &'a str,
         envelope: &'a Envelope,
     ) -> BoxFuture<'a, Result<(), TransportError>> {
-        Box::pin(self.0.publish(destination, envelope))
+        Box::pin(self.0.publish_scoped(destination, Some(tenant), envelope))
     }
 }
 
