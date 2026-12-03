@@ -102,3 +102,23 @@ reopened in the bound queue. The entire page's changes and audits commit
 together, and a stale or previously used episode is skipped. Any newly
 matching delivery needs its own preview. The ordinary worker handles the
 original messages after commit.
+
+### Replay all matches by wire contract
+
+`NativeQueue::replay_all_dead_letters_by_contract(contract, actor, reason)` is
+a separately authorized operation for one configured database, tenant and
+destination. It matches the exact wire contract in validated retained
+envelopes, across all terminal episodes in the initial database snapshot.
+Unreadable or identity-mismatched envelopes cannot establish a match. The
+operation does not depend on a preview or its page size.
+
+The selection is read in UUID order, and each episode is checked again
+against the current inbox row before it is reopened. The transaction commits
+all the reopens and their audits together and returns the number reopened.
+The original rows are immediately eligible for the next normal worker poll.
+By comparison, Wolverine's relational `ReplayMatchingAsync` marks matching
+dead letters for a later durability pass.
+
+Each call takes a new snapshot, so retrying after an error or timeout can
+include newly terminal episodes, including a replayed delivery that failed
+again. An error or timeout does not establish the commit outcome.
