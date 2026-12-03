@@ -1,6 +1,6 @@
 [package]
 name = "raddle-pubsub"
-description = "Google Pub/Sub pull subscriptions with durable Raddle inbox custody"
+description = "Google Pub/Sub publishing and pull subscriptions with durable Raddle inbox custody"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

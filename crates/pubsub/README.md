@@ -1,5 +1,50 @@
 # raddle-pubsub
 
+## Publishing
+
+Use `Publisher::new(channel, topic, tenant, authorization)` for an existing
+topic. The application configures its TLS channel, the exact topic resource and
+the credential for that tenant. Select the binding from trusted application
+context and pass that context's tenant to `publish` or `publish_batch`:
+
+```rust,ignore
+let publisher = Publisher::new(
+    channel,
+    "projects/order-project/topics/orders",
+    "orders-tenant",
+    authorization,
+)?;
+let receipt = publisher.publish(trusted_tenant, &envelope, None).await?;
+```
+
+`data` contains the canonical native envelope, including its stable ID,
+contract/version, timestamps, correlation, causation, headers and body.
+The fixed attributes are `id`, `message-type`, `tenant-id` (from the binding)
+and `content-type: application/vnd.raddle.envelope+json`. These attributes are
+not a proof of tenant identity to consumers. Envelope headers never override
+the configured topic, tenant or credential. The optional ordering key is
+explicit application input, with one key shared by all entries in a request.
+Broker `message_id` and `publish_time` are left unset when sending.
+
+`publish_batch` sends one [Google `Publish` request][api] with up to eight native
+messages, at most 8 MiB encoded. A complete response returns one broker ID per
+entry in request order. An unavailable call, deadline or incomplete response
+leaves the request unconfirmed. There are no per-entry failure statuses in the
+response and the adapter performs no implicit retries. When the application
+retries, preserve the exact envelopes and ordering key. Pub/Sub can assign new
+broker IDs to a retried publication; the native envelope ID is stable for
+downstream deduplication by a consumer that understands this envelope format.
+
+Wolverine V6.62.0's [inline publisher][upstream-publisher] uses the tenant's
+configured client and topic, and its [buffered publisher][upstream-batch] sends
+one Wolverine batch carrier and reports the result at the batch boundary.
+Raddle uses Google's repeated native message entries, with no Wolverine carrier
+format, automatic grouping or ordered-publisher scheduler. The typed JSON pull
+profile below does not decode this native envelope format or deduplicate
+distinct provider message IDs using its `id` attribute.
+
+## Pulling
+
 Pull typed JSON from an existing Google Pub/Sub subscription and acknowledge it
 after PostgreSQL has accepted a local durable job. Enable the crate in the
 consumer application and provision the existing `raddle_postgres::Store` schema.
@@ -48,10 +93,12 @@ The native profile covers the durable intake boundary of Wolverine V6.62.0's
 the Google SDK's StreamingPull subscriber; Raddle uses the [unary Subscriber
 RPCs][api]. This profile is separate from HTTP push and uses its own receipt
 namespace. It does not implement StreamingPull lease extension, broker ordering,
-Wolverine envelopes or batches, managed authentication, publishing or provisioning.
+Wolverine envelopes or batches, managed authentication or provisioning.
 For this bounded poll the pull timeout is 15 seconds, each custody timeout is
 5 seconds, and each settlement timeout is 3 seconds. Size the subscription's
 ack deadline for custody and settlement; this adapter never extends it.
 
 [listening]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/gcp-pubsub/listening.md
+[upstream-publisher]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/GCP/Wolverine.Pubsub/PubsubEndpoint.cs
+[upstream-batch]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/GCP/Wolverine.Pubsub/Internal/PubsubSenderProtocol.cs
 [api]: https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1

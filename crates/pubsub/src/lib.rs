@@ -1,5 +1,7 @@
-//! Bounded Google Pub/Sub pull intake into the native PostgreSQL inbox.
+//! Bounded Google Pub/Sub publishing and pull intake into the PostgreSQL inbox.
 
+mod config;
+mod publisher;
 mod subscriber;
 
 #[allow(dead_code, missing_docs, clippy::all)]
@@ -7,6 +9,7 @@ mod protocol {
     tonic::include_proto!("google.pubsub.v1");
 }
 
+pub use publisher::{PublishError, PublishReceipt, Publisher};
 pub use subscriber::{Custody, DeliveryReport, Error, Subscriber};
 pub use tonic::Code;
 pub use tonic::metadata::AsciiMetadataValue;

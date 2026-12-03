@@ -14,6 +14,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Request};
 use uuid::Uuid;
 
+use crate::config::{bounded_id, routing_metadata, valid_resource};
 use crate::protocol::subscriber_client::SubscriberClient;
 use crate::protocol::{
     AcknowledgeRequest, ModifyAckDeadlineRequest, PubsubMessage, PullRequest, ReceivedMessage,
@@ -92,7 +93,7 @@ impl<M: WireMessage> Subscriber<M> {
         destination: &str,
         store: Store,
     ) -> Result<Self, Error> {
-        if !valid_subscription(subscription)
+        if !valid_resource(subscription, "subscriptions")
             || !bounded_id(tenant)
             || SubscriptionName::try_new(destination).is_err()
             || SubscriptionName::try_new(M::NAME).is_err()
@@ -100,11 +101,7 @@ impl<M: WireMessage> Subscriber<M> {
         {
             return Err(Error::Configuration);
         }
-        let routing = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("subscription", subscription)
-            .finish()
-            .parse()
-            .map_err(|_| Error::Configuration)?;
+        let routing = routing_metadata("subscription", subscription).ok_or(Error::Configuration)?;
         Ok(Self {
             client: SubscriberClient::new(channel).max_decoding_message_size(MAX_RESPONSE_BYTES),
             subscription: subscription.into(),
@@ -300,36 +297,5 @@ impl<M: WireMessage> Subscriber<M> {
             metadata.insert("authorization", value);
         }
         request
-    }
-}
-
-fn bounded_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
-}
-
-fn valid_subscription(resource: &str) -> bool {
-    let mut segments = resource.split('/');
-    match (
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-    ) {
-        (Some("projects"), Some(project), Some("subscriptions"), Some(name), None) => {
-            !project.is_empty()
-                && project.len() <= 128
-                && project
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
-                && (3..=255).contains(&name.len())
-                && name.as_bytes()[0].is_ascii_alphabetic()
-                && !name.starts_with("goog")
-                && name.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric()
-                        || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'%')
-                })
-        }
-        _ => false,
     }
 }
