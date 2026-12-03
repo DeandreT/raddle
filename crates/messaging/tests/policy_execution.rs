@@ -13,8 +13,8 @@ use raddle_messaging::{
     BusBuilder, EndpointPolicies, MessageContext, PolicyQueue, PolicyQueueBuilder, TrustedOrigin,
 };
 use raddle_policies::{
-    Action, ErrorFilter, Jitter, MemoryDelivery, MemoryStatus, Plan, PolicySet, ReplaySafety, Rule,
-    Step, Tail,
+    Action, ErrorFilter, Jitter, MemoryDelivery, MemoryStatus, Plan, PolicySet, Quota, QuotaKind,
+    ReplaySafety, Rule, ScopedQuotas, Step, Tail,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -25,6 +25,14 @@ impl WireMessage for Work {
     const NAME: &'static str = "test.policy-work";
     const VERSION: u32 = 1;
 }
+
+#[derive(Serialize, Deserialize)]
+struct Unmetered;
+impl WireMessage for Unmetered {
+    const NAME: &'static str = "test.policy-unmetered";
+    const VERSION: u32 = 1;
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("scripted typed failure")]
 struct TypedFailure;
@@ -435,6 +443,149 @@ async fn typed_handler_panic_is_quarantined_without_stopping_healthy_siblings() 
     assert_eq!(states[2].status, MemoryStatus::Completed);
     assert!(states.iter().all(|d| d.attempts.handling == 1));
     handle.shutdown();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_rate_overrides_message_default_in_host_owned_dispatch() {
+    let endpoint_window = Duration::from_secs(10);
+    let message_window = Duration::from_secs(20);
+    let mut quotas = ScopedQuotas::default();
+    quotas
+        .endpoint(
+            "override".into(),
+            Quota::new(QuotaKind::FixedWindow {
+                permits: 2,
+                window: endpoint_window,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    quotas
+        .message(
+            Work::NAME.into(),
+            Quota::new(QuotaKind::FixedWindow {
+                permits: 1,
+                window: message_window,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let quotas = Arc::new(quotas);
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(Duration::from_secs(2)).unwrap();
+    let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+    let mut queues = Vec::new();
+    for name in ["override", "default"] {
+        let mut builder = PolicyQueueBuilder::new(
+            name,
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(PolicySet::default()).with_quotas(Arc::clone(&quotas)),
+        )
+        .unwrap();
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |work, context| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        assert!(context.bus().is_some());
+                        seen.lock().await.push((name, work.0));
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        if name == "default" {
+            let seen = Arc::clone(&handled);
+            builder
+                .handle::<Unmetered, TypedFailure, _, _>(
+                    move |_, _| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock().await.push((name, 0));
+                            Ok(())
+                        }
+                    },
+                    ReplaySafety::Never,
+                )
+                .unwrap();
+        }
+        let (queue, runner) = builder.build().unwrap();
+        runner.attach(&mut host, name).unwrap();
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>(name).unwrap();
+        queues.push(queue);
+    }
+    let [overridden, fallback] = queues.as_slice() else {
+        unreachable!()
+    };
+    let bus = bus.build();
+    let stop = host.handle();
+    let task = tokio::spawn(host.run());
+
+    bus.send(&Work(1), origin()).await.unwrap();
+    for queue in &queues {
+        wait(queue, |s| {
+            s.len() == 1 && s[0].status == MemoryStatus::Completed
+        })
+        .await;
+    }
+    bus.send(&Work(2), origin()).await.unwrap();
+    wait(overridden, |s| {
+        s.len() == 2 && s[1].status == MemoryStatus::Completed
+    })
+    .await;
+    let states = wait(fallback, |s| s.len() == 2 && s[1].due == message_window).await;
+    let default_deferred = states[1].envelope.id();
+    assert_eq!(states[1].status, MemoryStatus::Ready);
+    assert_eq!(states[1].attempts.handling, 0);
+
+    bus.send_to("override", &Work(3), origin()).await.unwrap();
+    let states = wait(overridden, |s| s.len() == 3 && s[2].due == endpoint_window).await;
+    let override_deferred = states[2].envelope.id();
+    assert_eq!(states[2].status, MemoryStatus::Ready);
+    assert_eq!(states[2].attempts.handling, 0);
+
+    // This contract has no quota, but this endpoint's pause also defers it.
+    bus.send_to("default", &Unmetered, origin()).await.unwrap();
+    let states = wait(fallback, |s| s.len() == 3).await;
+    assert_eq!(states[2].due, Duration::ZERO);
+    assert_eq!(states[2].status, MemoryStatus::Ready);
+
+    tokio::time::advance(endpoint_window - Duration::from_secs(1)).await;
+    assert_eq!(overridden.deliveries().unwrap()[2].attempts.handling, 0);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let states = wait(overridden, |s| s[2].status == MemoryStatus::Completed).await;
+    assert_eq!(states[2].envelope.id(), override_deferred);
+    assert_eq!(states[2].attempts.handling, 1);
+    let states = fallback.deliveries().unwrap();
+    assert_eq!(states[1].attempts.handling, 0);
+    assert_eq!(states[2].attempts.handling, 0);
+
+    tokio::time::advance(message_window - endpoint_window).await;
+    let states = wait(fallback, |s| s[1].status == MemoryStatus::Completed).await;
+    assert_eq!(states[1].envelope.id(), default_deferred);
+    assert_eq!(states[1].attempts.handling, 1);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    wait(fallback, |s| s[2].status == MemoryStatus::Completed).await;
+
+    let mut calls = handled.lock().await.clone();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            ("default", 0),
+            ("default", 1),
+            ("default", 2),
+            ("override", 1),
+            ("override", 2),
+            ("override", 3)
+        ]
+    );
+    stop.shutdown();
     task.await.unwrap().unwrap();
 }
 
