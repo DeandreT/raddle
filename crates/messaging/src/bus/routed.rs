@@ -18,7 +18,7 @@ impl BusBuilder {
         let resolver = self.routing_preview(&config)?;
         self.validate_routing(&resolver)?;
         self.resolver = resolver;
-        Ok(MessageBus(Arc::new(self)))
+        Ok(MessageBus::from_builder(self))
     }
     pub(crate) fn routing_preview(&self, config: &RoutingConfig) -> Result<Resolver, BusError> {
         for target in config.locals.values().flatten() {
