@@ -1,4 +1,5 @@
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
@@ -12,7 +13,7 @@ use tokio::time::timeout;
 use crate::connection::OPERATION_TIMEOUT;
 use crate::{Error, Topic};
 
-/// A broker position, ordered within one non-partitioned Pulsar topic.
+/// A broker position. Order is meaningful only within the same physical topic.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub struct ReplayMessageId {
@@ -22,6 +23,8 @@ pub struct ReplayMessageId {
     pub entry_id: u64,
     /// The zero-based index within a batched entry, if any.
     pub batch_index: Option<u32>,
+    /// The broker partition index, or `None` for a non-partitioned topic.
+    pub partition: Option<u32>,
 }
 
 impl ReplayMessageId {
@@ -30,6 +33,7 @@ impl ReplayMessageId {
             ledger_id: id.ledger_id,
             entry_id: id.entry_id,
             batch_index: id.batch_index.and_then(|index| u32::try_from(index).ok()),
+            partition: id.partition.and_then(|index| u32::try_from(index).ok()),
         }
     }
 }
@@ -76,13 +80,15 @@ pub struct ReplayRange {
     pub to: Option<ReplayBound>,
 }
 
-/// A one-shot replay with a fixed upper bound and a private non-durable reader.
+/// A one-shot replay with a private non-durable reader per physical topic.
 ///
-/// Use [`Self::read_next`] to drain the window. Dropping the replay abandons it
-/// and lets the Pulsar client detach the reader asynchronously.
+/// Use [`Self::read_next`] to drain the captured window. Partitioned replay
+/// preserves order within each partition and makes no cross-partition ordering
+/// guarantee. Dropping the replay lets the client detach the readers asynchronously.
 pub struct Replay {
-    reader: Option<Reader<Vec<u8>, TokioExecutor>>,
+    readers: VecDeque<ReplayCursor>,
     end: Option<ReplayMessageId>,
+    partition_ends: BTreeMap<u32, ReplayMessageId>,
     range: ReplayRange,
 }
 
@@ -92,37 +98,50 @@ impl Replay {
         topic: &Topic,
         range: ReplayRange,
     ) -> Result<Self, Error> {
+        let uses_partition_id = [range.from, range.to]
+            .into_iter()
+            .flatten()
+            .any(|bound| matches!(bound, ReplayBound::MessageId(id) if id.partition.is_some()));
+        if uses_partition_id {
+            return Err(Error::Invalid(
+                "explicit replay IDs must be non-partitioned",
+            ));
+        }
         let open = async {
-            // Pulsar encodes the earliest position as (-1, -1) in uint64 fields.
-            let earliest = MessageIdData {
-                ledger_id: u64::MAX,
-                entry_id: u64::MAX,
-                ..Default::default()
-            };
-            let mut reader = client
-                .reader()
-                .with_topic(topic.as_str())
-                .with_options(ConsumerOptions::default().starting_on_message(earliest))
-                .into_reader()
+            let count = Box::pin(client.lookup_partitioned_topic_number(topic.as_str()))
                 .await
                 .map_err(|_| Error::Broker)?;
-            let last = reader
-                .get_last_message_id()
-                .await
-                .map_err(|_| Error::Broker)?;
-            if last.partition.is_some_and(|partition| partition >= 0) {
-                return Err(Error::Invalid("replay requires a non-partitioned topic"));
-            }
-            if last.ledger_id == u64::MAX || last.entry_id == u64::MAX {
+            if count == 0 {
+                let reader = ReplayCursor::open(client, topic.as_str(), None).await?;
                 return Ok(Self {
-                    reader: None,
-                    end: None,
+                    end: reader.as_ref().map(|cursor| cursor.end),
+                    readers: reader.into_iter().collect(),
+                    partition_ends: BTreeMap::new(),
                     range,
                 });
             }
+            if range != ReplayRange::default() {
+                return Err(Error::Invalid(
+                    "explicit replay bounds require a non-partitioned topic",
+                ));
+            }
+
+            // Finish all snapshots before exposing any message. These are
+            // independent broker observations, not an atomic topic-wide cut.
+            let mut readers = VecDeque::new();
+            let mut partition_ends = BTreeMap::new();
+            for partition in 0..count {
+                let physical = format!("{}-partition-{partition}", topic.as_str());
+                if let Some(cursor) = ReplayCursor::open(client, &physical, Some(partition)).await?
+                {
+                    partition_ends.insert(partition, cursor.end);
+                    readers.push_back(cursor);
+                }
+            }
             Ok(Self {
-                reader: Some(reader),
-                end: Some(ReplayMessageId::from_broker(&last)),
+                readers,
+                end: None,
+                partition_ends,
                 range,
             })
         };
@@ -131,29 +150,101 @@ impl Replay {
             .map_err(|_| Error::Broker)?
     }
 
-    /// The inclusive broker ID captured when the replay opened, independent of
-    /// any explicit bounds. `None` means the broker reported an empty topic.
+    /// The inclusive snapshot ID for a non-partitioned topic, independent of
+    /// explicit bounds. `None` means empty or partitioned.
     pub fn end_message_id(&self) -> Option<ReplayMessageId> {
         self.end
+    }
+
+    /// Inclusive snapshot IDs for the nonempty partitions. Empty partitions
+    /// and non-partitioned topics have no entries in this map.
+    pub fn partition_end_message_ids(&self) -> &BTreeMap<u32, ReplayMessageId> {
+        &self.partition_ends
     }
 
     /// Reads one message in the captured window, or returns `None` when done.
     ///
     /// Errors and read timeouts are reported separately from completion. The
     /// client queues ACKs on the reader's own cursor; callers do not settle
-    /// replayed messages. Reaching the snapshot end or passing the explicit
-    /// upper bound drops the reader immediately.
+    /// replayed messages. Reaching a partition's end or passing the explicit
+    /// upper bound drops that reader immediately.
     pub async fn read_next(&mut self) -> Result<Option<ReplayMessage>, Error> {
-        while let Some((reader, end)) = self.reader.as_mut().zip(self.end) {
+        while let Some(cursor) = self.readers.front_mut() {
+            let message = cursor.read_next(self.range).await?;
+            if cursor.reader.is_none() {
+                self.readers.pop_front();
+            }
+            if message.is_some() {
+                return Ok(message);
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(feature = "handler-replay")]
+    pub(crate) fn into_partition_ends(self) -> BTreeMap<u32, ReplayMessageId> {
+        self.partition_ends
+    }
+}
+
+struct ReplayCursor {
+    reader: Option<Reader<Vec<u8>, TokioExecutor>>,
+    end: ReplayMessageId,
+}
+
+impl ReplayCursor {
+    async fn open(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        partition: Option<u32>,
+    ) -> Result<Option<Self>, Error> {
+        // Pulsar encodes the earliest position as (-1, -1) in uint64 fields.
+        let earliest = MessageIdData {
+            ledger_id: u64::MAX,
+            entry_id: u64::MAX,
+            ..Default::default()
+        };
+        let open = client
+            .reader()
+            .with_topic(topic)
+            .with_options(ConsumerOptions::default().starting_on_message(earliest))
+            .into_reader();
+        // The SDK's reader creation future carries nested broker lookups.
+        // Keep that state out of the caller's inline replay future.
+        let mut reader = Box::pin(open).await.map_err(|_| Error::Broker)?;
+        let last = Box::pin(reader.get_last_message_id())
+            .await
+            .map_err(|_| Error::Broker)?;
+        let end = ReplayMessageId::from_broker(&last);
+        if end.partition != partition {
+            return Err(Error::Invalid("replay requires the logical topic name"));
+        }
+        if last.ledger_id == u64::MAX || last.entry_id == u64::MAX {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            reader: Some(reader),
+            end,
+        }))
+    }
+
+    async fn read_next(&mut self, range: ReplayRange) -> Result<Option<ReplayMessage>, Error> {
+        while let Some(reader) = self.reader.as_mut() {
             let message = timeout(OPERATION_TIMEOUT, reader.next())
                 .await
                 .map_err(|_| Error::Broker)?
                 .ok_or(Error::Closed)?
                 .map_err(|_| Error::Broker)?;
-            let message = ReplayMessage(message);
-            let snapshot_order = message.message_id().cmp(&end);
-            let past_upper = self
-                .range
+            let mut id = ReplayMessageId::from_broker(message.message_id());
+            if id.partition.is_some() && id.partition != self.end.partition {
+                return Err(Error::Broker);
+            }
+            // Pulsar may omit the partition from delivery IDs. The reader is
+            // attached to exactly the broker partition verified at open.
+            id.partition = self.end.partition;
+            let message = ReplayMessage { message, id };
+            let snapshot_order = id.cmp(&self.end);
+            let past_upper = range
                 .to
                 .is_some_and(|bound| bound.compare_message(&message) == Ordering::Greater);
             if snapshot_order != Ordering::Less || past_upper {
@@ -162,8 +253,7 @@ impl Replay {
             if snapshot_order == Ordering::Greater || past_upper {
                 break;
             }
-            if self
-                .range
+            if range
                 .from
                 .is_none_or(|bound| bound.compare_message(&message) != Ordering::Less)
             {
@@ -175,26 +265,29 @@ impl Replay {
 }
 
 /// An owned replay message. Reading it has no effect on durable subscriptions.
-pub struct ReplayMessage(Message<Vec<u8>>);
+pub struct ReplayMessage {
+    message: Message<Vec<u8>>,
+    id: ReplayMessageId,
+}
 
 impl ReplayMessage {
     /// The message ID supplied by Pulsar, rather than the envelope's logical ID.
     pub fn message_id(&self) -> ReplayMessageId {
-        ReplayMessageId::from_broker(self.0.message_id())
+        self.id
     }
 
     /// The topic supplied by Pulsar for this message.
     pub fn topic(&self) -> &str {
-        &self.0.topic
+        &self.message.topic
     }
 
     /// Pulsar's stored publish time in milliseconds since the Unix epoch.
     pub fn publish_time_millis(&self) -> u64 {
-        self.0.metadata().publish_time
+        self.message.metadata().publish_time
     }
 
     /// Decodes the canonical envelope using Raddle's default wire bounds.
     pub fn decode(&self) -> Result<Envelope, WireError> {
-        Envelope::from_slice(&self.0.payload.data, Default::default())
+        Envelope::from_slice(&self.message.payload.data, Default::default())
     }
 }

@@ -1,15 +1,19 @@
+use std::collections::BTreeMap;
+
 use raddle::wire::WireError;
 use raddle_messaging::{BusError, Cancellation, InlineIngress, QueueError};
 
 use crate::{Connection, Error, ReplayMessageId, ReplayRange, Topic};
 
 /// Completion of a bounded replay through registered inline handlers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct HandlerReplayReport {
-    /// The inclusive broker snapshot ID, independent of explicit bounds,
-    /// or `None` for an empty snapshot.
+    /// The inclusive broker snapshot ID for a non-partitioned topic,
+    /// independent of explicit bounds. `None` means empty or partitioned.
     pub end_message_id: Option<ReplayMessageId>,
+    /// The inclusive broker snapshot IDs for nonempty partitions.
+    pub partition_end_message_ids: BTreeMap<u32, ReplayMessageId>,
     /// The number of messages whose inline dispatch returned success.
     pub messages_replayed: u64,
 }
@@ -46,7 +50,9 @@ pub enum HandlerReplayError {
 
 impl Connection {
     /// Reinvokes registered inline handlers from earliest retained through the
-    /// broker's inclusive snapshot ID on a single non-partitioned topic.
+    /// broker's inclusive snapshot IDs on a single persistent topic.
+    /// Partitioned topics have one snapshot ID per nonempty partition and
+    /// no ordering guarantee across partitions.
     ///
     /// The application must supply a trusted ingress binding for this topic.
     /// Replays are sequential and stop at the first read, decode or dispatch
@@ -75,10 +81,7 @@ impl Connection {
     ) -> Result<HandlerReplayReport, HandlerReplayError> {
         let replay = async {
             let mut replay = self.replay_range(topic, range).await?;
-            let mut report = HandlerReplayReport {
-                end_message_id: replay.end_message_id(),
-                messages_replayed: 0,
-            };
+            let mut messages_replayed = 0;
             while let Some(message) = replay.read_next().await? {
                 let message_id = message.message_id();
                 let envelope = message
@@ -92,9 +95,13 @@ impl Connection {
                     }
                     return Err(HandlerReplayError::Dispatch { message_id, source });
                 }
-                report.messages_replayed += 1;
+                messages_replayed += 1;
             }
-            Ok(report)
+            Ok(HandlerReplayReport {
+                end_message_id: replay.end_message_id(),
+                partition_end_message_ids: replay.into_partition_ends(),
+                messages_replayed,
+            })
         };
         tokio::select! {
             biased;
