@@ -3,20 +3,23 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use futures_util::future::join_all;
+use futures_util::future::ready;
+use futures_util::{StreamExt, stream};
 use raddle::SubscriptionName;
 use raddle::wire::{Envelope, EnvelopeLimits, EnvelopeMetadata, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind, Error as StoreError, Store};
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::transport::Channel;
-use tonic::{Code, Request};
+use tonic::{Code, Request, Streaming};
 use uuid::Uuid;
 
 use crate::protocol::subscriber_client::SubscriberClient;
 use crate::protocol::{
     AcknowledgeRequest, ModifyAckDeadlineRequest, PubsubMessage, PullRequest, ReceivedMessage,
+    StreamingPullRequest, StreamingPullResponse,
 };
 
 const MAX_PULL: i32 = 8;
@@ -24,8 +27,10 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const PULL_TIMEOUT: Duration = Duration::from_secs(15);
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+const STREAM_ACK_DEADLINE_SECONDS: i32 = 30;
+const STREAM_MAX_OUTSTANDING_BYTES: i64 = 8 * 1024 * 1024;
 
-/// Subscriber configuration or pull-level failure, before a batch is processed.
+/// Subscriber configuration or receive-level failure, before a batch is processed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -35,8 +40,11 @@ pub enum Error {
     /// Pull failed or the broker did not return before the poll budget expired.
     #[error("Pub/Sub Pull failed: {0}")]
     Pull(Code),
-    /// The broker exceeded the batch count or supplied empty or repeated settlement handles.
-    #[error("invalid Pub/Sub Pull response")]
+    /// Opening or reading a StreamingPull session failed.
+    #[error("Pub/Sub StreamingPull failed: {0}")]
+    Stream(Code),
+    /// A unary pull exceeded its requested count, or a response contained invalid handles.
+    #[error("invalid Pub/Sub subscriber response")]
     InvalidResponse,
 }
 
@@ -77,6 +85,7 @@ pub struct Subscriber<M> {
     tenant: String,
     destination: String,
     source: String,
+    client_id: String,
     store: Store,
     contract: PhantomData<fn() -> M>,
 }
@@ -112,6 +121,7 @@ impl<M: WireMessage> Subscriber<M> {
             tenant: tenant.into(),
             destination: destination.into(),
             source: format!("pubsub.pull.{:x}", Sha256::digest(subscription.as_bytes())),
+            client_id: Uuid::new_v4().to_string(),
             store,
             contract: PhantomData,
         })
@@ -133,28 +143,73 @@ impl<M: WireMessage> Subscriber<M> {
                 max_messages: MAX_PULL,
             },
             authorization,
-            PULL_TIMEOUT,
+            Some(PULL_TIMEOUT),
         );
         let response = timeout(PULL_TIMEOUT, self.client.pull(pull))
             .await
             .map_err(|_| Error::Pull(Code::DeadlineExceeded))?
             .map_err(|status| Error::Pull(status.code()))?
             .into_inner();
-        let received = response.received_messages;
+        if response.received_messages.len() > MAX_PULL as usize {
+            return Err(Error::InvalidResponse);
+        }
+        self.process_batch(response.received_messages, authorization)
+            .await
+    }
+
+    /// Opens one bounded, at-least-once StreamingPull session on this binding.
+    ///
+    /// The application supplies the current authorization used for opening and
+    /// unary settlement. Drop the session to stop, and reopen it on disconnect
+    /// with application backoff and a fresh credential if needed. Reopening with
+    /// the same subscriber preserves the broker client ID and durable identity.
+    pub async fn open_stream(
+        &mut self,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<StreamingPull<'_, M>, Error> {
+        let opening = StreamingPullRequest {
+            subscription: self.subscription.clone(),
+            stream_ack_deadline_seconds: STREAM_ACK_DEADLINE_SECONDS,
+            client_id: self.client_id.clone(),
+            max_outstanding_messages: i64::from(MAX_PULL),
+            max_outstanding_bytes: STREAM_MAX_OUTSTANDING_BYTES,
+        };
+        let (stop, stopped) = oneshot::channel();
+        // Keep the request side open for the entire session, even though
+        // acknowledgments travel on separate unary calls.
+        let input = stream::once(ready(opening)).chain(stream::pending().take_until(stopped));
+        let request = self.request(input, authorization, None);
+        let responses = timeout(PULL_TIMEOUT, self.client.streaming_pull(request))
+            .await
+            .map_err(|_| Error::Stream(Code::DeadlineExceeded))?
+            .map_err(|status| Error::Stream(status.code()))?
+            .into_inner();
+        Ok(StreamingPull {
+            subscriber: self,
+            authorization: authorization.cloned(),
+            responses,
+            _stop: stop,
+        })
+    }
+
+    async fn process_batch(
+        &self,
+        received: Vec<ReceivedMessage>,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<Vec<DeliveryReport>, Error> {
         let mut ids = BTreeSet::new();
-        if received.len() > MAX_PULL as usize
-            || received
-                .iter()
-                .any(|item| item.ack_id.is_empty() || !ids.insert(item.ack_id.as_str()))
+        if received
+            .iter()
+            .any(|item| item.ack_id.is_empty() || !ids.insert(item.ack_id.as_str()))
         {
             return Err(Error::InvalidResponse);
         }
-        Ok(join_all(
-            received
-                .into_iter()
-                .map(|item| self.process(item, authorization)),
-        )
-        .await)
+        // A streaming response can push past the requested flow-control window.
+        Ok(stream::iter(received)
+            .map(|item| self.process(item, authorization))
+            .buffered(MAX_PULL as usize)
+            .collect()
+            .await)
     }
 
     async fn process(
@@ -186,7 +241,7 @@ impl<M: WireMessage> Subscriber<M> {
                             ack_ids: vec![item.ack_id],
                         },
                         authorization,
-                        SETTLE_TIMEOUT,
+                        Some(SETTLE_TIMEOUT),
                     ))
                     .await
             } else {
@@ -198,7 +253,7 @@ impl<M: WireMessage> Subscriber<M> {
                             ack_deadline_seconds: 0,
                         },
                         authorization,
-                        SETTLE_TIMEOUT,
+                        Some(SETTLE_TIMEOUT),
                     ))
                     .await
             }
@@ -288,10 +343,12 @@ impl<M: WireMessage> Subscriber<M> {
         &self,
         payload: T,
         authorization: Option<&AsciiMetadataValue>,
-        budget: Duration,
+        budget: Option<Duration>,
     ) -> Request<T> {
         let mut request = Request::new(payload);
-        request.set_timeout(budget);
+        if let Some(budget) = budget {
+            request.set_timeout(budget);
+        }
         let metadata = request.metadata_mut();
         metadata.insert("x-goog-request-params", self.routing.clone());
         if let Some(value) = authorization {
@@ -300,6 +357,41 @@ impl<M: WireMessage> Subscriber<M> {
             metadata.insert("authorization", value);
         }
         request
+    }
+}
+
+/// A single StreamingPull session with no detached processing tasks.
+///
+/// Process responses on demand. Dropping the session closes the RPC without
+/// acknowledging unread work; the broker may redeliver unsettled messages.
+pub struct StreamingPull<'a, M> {
+    subscriber: &'a Subscriber<M>,
+    authorization: Option<AsciiMetadataValue>,
+    responses: Streaming<StreamingPullResponse>,
+    _stop: oneshot::Sender<()>,
+}
+
+impl<M: WireMessage> StreamingPull<'_, M> {
+    /// Processes the next nonempty response, then returns custody and settlement
+    /// reports. `None` denotes clean broker EOF. Drop and reopen after EOF or
+    /// error. If cancelling this future, also drop the session so unread or
+    /// interrupted deliveries can expire and be redelivered.
+    pub async fn receive_next(&mut self) -> Result<Option<Vec<DeliveryReport>>, Error> {
+        while let Some(response) = self
+            .responses
+            .message()
+            .await
+            .map_err(|status| Error::Stream(status.code()))?
+        {
+            if !response.received_messages.is_empty() {
+                return self
+                    .subscriber
+                    .process_batch(response.received_messages, self.authorization.as_ref())
+                    .await
+                    .map(Some);
+            }
+        }
+        Ok(None)
     }
 }
 
