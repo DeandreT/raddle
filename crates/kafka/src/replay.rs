@@ -201,9 +201,18 @@ async fn run(
     let topic = request.topic.as_str();
     let partition = request.partition;
     let consumer: BaseConsumer = config.create().map_err(|_| Error::Configuration)?;
-    let (low, high) = consumer
-        .fetch_watermarks(topic, partition, remaining(deadline, &cancellation)?)
-        .map_err(|_| Error::Native)?;
+    let wait = remaining(deadline, &cancellation)?;
+    let (low, high) = if read_uncommitted {
+        consumer.fetch_watermarks(topic, partition, wait)
+    } else {
+        // ListOffsets inherits the client's isolation. Use an unassigned
+        // probe for the high watermark rather than capturing a lower LSO.
+        let mut probe_config = config;
+        probe_config.set("isolation.level", "read_uncommitted");
+        let probe: BaseConsumer = probe_config.create().map_err(|_| Error::Configuration)?;
+        probe.fetch_watermarks(topic, partition, wait)
+    }
+    .map_err(|_| Error::Native)?;
     if low < 0 || high < low {
         return Err(Error::Native.into());
     }

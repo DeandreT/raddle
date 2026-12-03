@@ -9,6 +9,7 @@ use raddle_kafka::{
     Settlement, TopicSpec, replay,
 };
 use raddle_messaging::{BusBuilder, LocalQueue, QueueMode, QueueSettings, TrustedOrigin};
+use rdkafka::message::Message;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use uuid::Uuid;
