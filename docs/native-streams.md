@@ -131,9 +131,11 @@ automatic lease worker, partition-owner service or push-consumer service is star
 by this adapter.
 
 Native scheduling requires a 2.12+ server, an enabled Limits-retention stream and
-capture of both target and per-envelope scheduling subjects. Otherwise `schedule`
-returns `RequiresDurableScheduler` **without publishing anything**; the caller
-must persist a fallback schedule. Native receipt means the broker stored a
+capture of both target and per-envelope scheduling subjects. When the adapter
+determines that a requirement is absent, `schedule` returns
+`RequiresDurableScheduler` **without publishing anything**. Application code
+can handle that decision or opt into the [PostgreSQL fallback][nats-pg-fallback].
+A native receipt means the broker stored a
 scheduling entry, not that it fired. Wildcard pulls skip schedule controls instead
 of dispatching them as application messages. NATS 2.14.7 is the recommended
 qualification target for the scheduler/purge fixes.
@@ -143,6 +145,8 @@ key, so unrelated equal UUIDs cannot replace each other's schedules; retries can
 then create extra controls. `ScheduleOptions` selects the validated subject suffix
 (default `.scheduled`). DLQ keys use the held receipt's trusted source and native
 stream/consumer/position, not an unscoped Envelope UUID.
+
+[nats-pg-fallback]: ../crates/nats/README.md#postgresql-scheduled-send-fallback
 
 ## Redis Streams
 
