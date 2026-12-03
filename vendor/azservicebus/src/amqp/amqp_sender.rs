@@ -292,7 +292,7 @@ impl TransportSender for AmqpSender {
         messages: impl Iterator<Item = ServiceBusMessage> + Send,
     ) -> Result<Vec<i64>, Self::ScheduleError> {
         use super::scheduled_message::ScheduledBatchEnvelope;
-        use fe2o3_amqp::link::SendError;
+        use fe2o3_amqp::link::{RecvError, SendError};
 
         let encoded_messages = messages
             .map(|m| m.amqp_message)
@@ -311,16 +311,17 @@ impl TransportSender for AmqpSender {
                     let associated_link_name = self.sender.name().to_string();
                     let mut request =
                         ScheduleMessageRequest::new(messages, Some(associated_link_name));
-                    // Keep the link marked if the wait is dropped or fails without
-                    // a correlated response. Only the next explicit call recovers.
-                    self.schedule_recovery_pending = true;
+                    // A cancelled wait can leave a live link with a late reply.
+                    // Keep using correlation on that link. Repair a link-state
+                    // failure only for the next explicit request.
                     let result = self.schedule_message_inner(&mut request, try_timeout).await;
-                    self.schedule_recovery_pending = !matches!(
+                    self.schedule_recovery_pending = matches!(
                         result,
-                        Ok(_)
-                            | Err(AmqpRequestResponseError::RequestResponse(
-                                ManagementError::Status(_)
-                            ))
+                        Err(AmqpRequestResponseError::RequestResponse(
+                            ManagementError::Send(SendError::LinkStateError(_))
+                                | ManagementError::Recv(RecvError::LinkStateError(_))
+                                | ManagementError::Disposition(_)
+                        ))
                     );
                     result.map_err(|error| RetryError::Operation(error).into())
                 })
