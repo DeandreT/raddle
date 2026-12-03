@@ -133,6 +133,15 @@ not reconcile unrelated settings or existing subscription rules, purge
 messages, update, or delete. An interrupted or refused run can leave some
 definitions created; rerunning the same configuration checks and reuses them.
 
+A subscriber can declare `Definition::ExternalTopic { name: "events".into() }`
+instead of `Definition::Topic` in that plan and still declare its own
+`Subscription`. Startup checks that the parent exists and is a topic before
+creating anything. It neither creates the parent nor imposes the subscriber's
+desired topic settings. If the parent is missing, startup returns
+`TopologyError::MissingExternalTopic` naming the configured topic. The owner
+must provision it before the subscriber starts. The managed subscription
+continues to use the broker's default rule on creation.
+
 This startup path is qualified locally against [Switchyard `f1a8860`][atom].
 The ignored `servicebus_host_topology` test selects an external fixture through
 `RADDLE_TOPOLOGY_ATOM_URL` (HTTPS on `localhost`), `RADDLE_TOPOLOGY_CA_FILE`,
