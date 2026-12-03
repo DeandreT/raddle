@@ -3,17 +3,18 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use raddle_postgres::Store;
+use raddle_postgres::{DeadLetterHistoryQuery, Store};
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay";
+const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | failures TENANT JOB [AFTER] | replay TENANT JOB ACTOR REASON --confirm-replay";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Check,
     Stats(String),
     Inspect(String, uuid::Uuid),
+    Failures(String, uuid::Uuid, i64),
     Replay {
         tenant: String,
         job: uuid::Uuid,
@@ -35,6 +36,22 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         [command, tenant, job] if command == "inspect" && bounded(tenant, 128) => Ok(
             Command::Inspect(tenant.clone(), job.parse().map_err(|_| USAGE)?),
         ),
+        [command, tenant, job, after @ ..]
+            if command == "failures" && bounded(tenant, 128) && after.len() <= 1 =>
+        {
+            let after = after
+                .first()
+                .map_or(Ok(0), |value| value.parse())
+                .map_err(|_| USAGE)?;
+            if after < 0 {
+                return Err(USAGE);
+            }
+            Ok(Command::Failures(
+                tenant.clone(),
+                job.parse().map_err(|_| USAGE)?,
+                after,
+            ))
+        }
         [command, tenant, job, actor, reason, confirm]
             if command == "replay"
                 && confirm == "--confirm-replay"
@@ -105,6 +122,21 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
                 serde_json::json!({"id":view.id,"message_id":view.message_id,"status":format!("{:?}",view.status).to_lowercase(),"attempts":view.attempts}),
             )
         }
+        Command::Failures(tenant, job, after) => serde_json::to_value(
+            store
+                .dead_letter_history(
+                    &tenant,
+                    &DeadLetterHistoryQuery {
+                        after,
+                        limit: 50,
+                        job_id: Some(job),
+                        failure_group: None,
+                    },
+                )
+                .await
+                .map_err(|_| "dead-letter history unavailable")?,
+        )
+        .map_err(|_| "response unavailable"),
         Command::Replay {
             tenant,
             job,
@@ -112,7 +144,7 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
             reason,
         } => {
             if !store
-                .replay(&tenant, job, &actor, &reason, chrono::Utc::now())
+                .replay_dead_letter_bounded(&tenant, job, &actor, &reason, chrono::Utc::now())
                 .await
                 .map_err(|_| "replay unavailable")?
             {

@@ -49,6 +49,12 @@ async fn diagnostics_are_read_only_and_replay_is_explicit_audited_and_scoped(poo
     let output = cli(&pool, &["inspect", "tenant", &id.to_string()]);
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("private"));
+    let output = cli(&pool, &["failures", "other", &id.to_string()]);
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["items"],
+        serde_json::json!([]),
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_replay_audit")
             .fetch_one(&pool)
@@ -111,6 +117,13 @@ async fn diagnostics_are_read_only_and_replay_is_explicit_audited_and_scoped(poo
             .unwrap(),
         "ready"
     );
+    let output = cli(&pool, &["failures", "tenant", &id.to_string(), "0"]);
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private"));
+    let data = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+    assert_eq!(data["items"][0]["job_id"], id.to_string());
+    assert_eq!(data["items"][0]["failure_group"], "unclassified");
+    assert!(data["next_after"].is_null());
     assert!(
         !cli(
             &pool,
