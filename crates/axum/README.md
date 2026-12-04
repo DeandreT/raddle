@@ -113,6 +113,9 @@ These settings do not rename the client-to-hub invocation: the stock hub
 still accepts `ReceiveMessage`, and the native client still uses that name when
 publishing to it. A custom publisher shares its hub's existing audience;
 operation names select application handlers, not who is authorized to see
-the data. Configuration sets the operation independently of envelope headers.
+the data. An unmatched broadcast can traverse the client's socket without
+entering its registered handler. Configuration sets the operation independently
+of envelope headers.
 The special `ReceiveCoalescedMessages` target is reserved, and configured
-names here apply to ordinary single-message publications only.
+names here apply to ordinary single-message publications only. The batch
+wrapper does not specify the original operation for each item.
