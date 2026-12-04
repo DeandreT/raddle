@@ -7,7 +7,14 @@ use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease};
 use tokio::sync::watch;
 
 use crate::host::ServiceControl;
-use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
+use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure, ServiceState};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingTask {
+    Unavailable,
+    Waiting,
+    Requested,
+}
 
 /// A pause could not be persisted or the local stop could not be confirmed.
 #[derive(Debug, thiserror::Error)]
@@ -32,6 +39,7 @@ pub struct PostgresAgentHandle {
     stop: watch::Sender<bool>,
     joined: watch::Receiver<Option<Result<(), ServiceFailure>>>,
     running: Arc<AtomicBool>,
+    missing: Option<watch::Sender<MissingTask>>,
 }
 
 impl PostgresAgentHandle {
@@ -48,6 +56,7 @@ impl PostgresAgentHandle {
             agent: self.clone(),
             peer: None,
             stop_pending: false,
+            missing_ticks: 0,
         }
     }
 
@@ -102,15 +111,56 @@ pub struct PostgresAgentReconciler {
     agent: PostgresAgentHandle,
     peer: Option<(i64, u8)>,
     stop_pending: bool,
+    missing_ticks: u8,
 }
 
 impl PostgresAgentReconciler {
+    /// For an opt-in registration, requests a new run after three consecutive
+    /// observations of a cleanly exited task with the same live assignment.
+    /// `true` means a start request was queued, not that the task is running or
+    /// ready. The host revalidates the lease before calling the
+    /// factory. A hold, lost assignment, or stop request prevents a restart.
+    pub async fn tick_missing(&mut self) -> Result<bool, ClusterError> {
+        let Some(missing) = &self.agent.missing else {
+            return Ok(false);
+        };
+        if *self.agent.stop.borrow() || *missing.borrow() != MissingTask::Waiting {
+            self.missing_ticks = 0;
+            return Ok(false);
+        }
+        let lease = &self.agent.lease;
+        let assignments = self.agent.cluster.assignments(256).await.inspect_err(|_| {
+            self.missing_ticks = 0;
+        })?;
+        if !assignments.into_iter().any(|assignment| {
+            assignment.agent == lease.agent()
+                && assignment.live
+                && assignment.owner == Some(lease.owner())
+                && assignment.epoch == lease.epoch()
+        }) {
+            self.missing_ticks = 0;
+            return Ok(false);
+        }
+        self.missing_ticks += 1;
+        if self.missing_ticks < 3 {
+            return Ok(false);
+        }
+        self.missing_ticks = 0;
+        Ok(missing.send_if_modified(|state| {
+            if *state != MissingTask::Waiting || *self.agent.stop.borrow() {
+                return false;
+            }
+            *state = MissingTask::Requested;
+            true
+        }))
+    }
+
     /// Three consecutive ticks observing the same live peer epoch while this
     /// local task is running request a cooperative stop. The tick returns
     /// `true` only after the host joins that task successfully. A cancelled or
     /// timed-out wait leaves the stop requested; tick again to check the join.
     /// Reads use the cluster operation budget; `confirmation_timeout` bounds the
-    /// join wait. The reconciler never changes assignments or starts tasks.
+    /// join wait. This surplus check never changes assignments or starts tasks.
     pub async fn tick(
         &mut self,
         confirmation_timeout: Duration,
@@ -165,6 +215,71 @@ impl Drop for RunningAgent {
     }
 }
 
+struct RecoveryRegistration(watch::Sender<MissingTask>);
+
+impl Drop for RecoveryRegistration {
+    fn drop(&mut self) {
+        self.0.send_replace(MissingTask::Unavailable);
+    }
+}
+
+async fn run_agent<F, Fut>(
+    mut context: ServiceContext,
+    cluster: Cluster,
+    lease: Lease,
+    factory: Arc<F>,
+    running: Arc<AtomicBool>,
+    missing: Option<watch::Sender<MissingTask>>,
+) -> Result<(), ServiceFailure>
+where
+    F: Fn(ServiceContext, Lease) -> Fut,
+    Fut: Future<Output = Result<(), ServiceFailure>>,
+{
+    let recovery = missing.map(RecoveryRegistration);
+    loop {
+        if *context.shutdown.borrow() {
+            return Ok(());
+        }
+        match cluster.renew(&lease).await {
+            Ok(()) if !*context.shutdown.borrow() => {}
+            Ok(()) | Err(ClusterError::StaleLease) => return Ok(()),
+            Err(ClusterError::Database(_) | ClusterError::Timeout) => {
+                return Err(ServiceFailure::Transient);
+            }
+            Err(_) => return Err(ServiceFailure::Permanent),
+        }
+        {
+            running.store(true, Ordering::Release);
+            let _running = RunningAgent(running.clone());
+            let attempt = ServiceContext {
+                shutdown: context.shutdown.clone(),
+                status: context.status.clone(),
+                attempt: context.attempt,
+            };
+            factory(attempt, lease.clone()).await?;
+        }
+        let (Some(recovery), Some(next_attempt)) = (&recovery, context.attempt.checked_add(1))
+        else {
+            return Ok(());
+        };
+        context
+            .status
+            .send_modify(|status| status.state = ServiceState::Stopped);
+        let mut request = recovery.0.subscribe();
+        recovery.0.send_replace(MissingTask::Waiting);
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => return Ok(()),
+            _ = request.wait_for(|state| *state == MissingTask::Requested) => {}
+        }
+        context.attempt = next_attempt;
+        context.status.send_modify(|status| {
+            status.attempt = next_attempt;
+            status.state = ServiceState::Starting;
+        });
+    }
+}
+
 impl Host {
     /// Registers one local service for a previously acquired ordinary agent
     /// lease, under the lease's name. The host checks the lease at startup.
@@ -183,6 +298,40 @@ impl Host {
         F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
     {
+        self.add_postgres_agent(cluster, lease, factory, None)
+    }
+
+    /// Registers a named agent whose factory remains available after a clean
+    /// exit. The application must schedule `PostgresAgentReconciler::tick_missing`
+    /// to request another run. Failures still use the normal host failure path.
+    /// At most 255 runs are allowed per registration, with fresh service
+    /// contexts. A revoked or paused lease cannot start another run, and resume
+    /// still requires acquiring and registering a fresh lease.
+    pub fn postgres_reconciled_agent<F, Fut>(
+        &mut self,
+        cluster: Cluster,
+        lease: Lease,
+        factory: F,
+    ) -> Result<PostgresAgentHandle, HostError>
+    where
+        F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
+        let (missing, _) = watch::channel(MissingTask::Unavailable);
+        self.add_postgres_agent(cluster, lease, factory, Some(missing))
+    }
+
+    fn add_postgres_agent<F, Fut>(
+        &mut self,
+        cluster: Cluster,
+        lease: Lease,
+        factory: F,
+        missing: Option<watch::Sender<MissingTask>>,
+    ) -> Result<PostgresAgentHandle, HostError>
+    where
+        F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
         if lease.agent() == LEADER_AGENT {
             return Err(HostError::Invalid("leadership is not an application agent"));
         }
@@ -195,28 +344,21 @@ impl Host {
             stop: stop.clone(),
             joined,
             running: running.clone(),
+            missing: missing.clone(),
         };
         let factory = Arc::new(factory);
         self.add_service(
             agent.lease.agent(),
             RestartPolicy::NEVER,
             move |context| {
-                let (cluster, lease, factory) = (cluster.clone(), lease.clone(), factory.clone());
-                let running = running.clone();
-                async move {
-                    match cluster.renew(&lease).await {
-                        Ok(()) if !*context.shutdown().borrow() => {
-                            running.store(true, Ordering::Release);
-                            let _running = RunningAgent(running);
-                            factory(context, lease).await
-                        }
-                        Ok(()) | Err(ClusterError::StaleLease) => Ok(()),
-                        Err(ClusterError::Database(_) | ClusterError::Timeout) => {
-                            Err(ServiceFailure::Transient)
-                        }
-                        Err(_) => Err(ServiceFailure::Permanent),
-                    }
-                }
+                run_agent(
+                    context,
+                    cluster.clone(),
+                    lease.clone(),
+                    factory.clone(),
+                    running.clone(),
+                    missing.clone(),
+                )
             },
             Some(ServiceControl {
                 stop,
