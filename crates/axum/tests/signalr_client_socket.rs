@@ -181,9 +181,11 @@ mod receive {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use axum::http::StatusCode;
+    use axum::extract::OriginalUri;
+    use axum::http::{HeaderMap, StatusCode, Uri, header::AUTHORIZATION};
     use chrono::{DateTime, Utc};
     use raddle::RuntimeBuilder;
+    use raddle_axum::signalr::client::AccessTokenError;
     use raddle_messaging::{
         BusBuilder, LocalQueue, MessageContext, QueueError, QueueMode, QueueSettings, TrustedOrigin,
     };
@@ -291,6 +293,7 @@ mod receive {
         negotiations: Arc<AtomicUsize>,
         connected: mpsc::Sender<PeerConnection>,
         reject_retry: Option<Arc<tokio::sync::Notify>>,
+        require_token: bool,
     }
 
     struct PeerConnection {
@@ -302,8 +305,14 @@ mod receive {
     async fn negotiate_new_connection(
         Query(query): Query<NegotiateQuery>,
         State(peer): State<ReconnectPeer>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
     ) -> impl IntoResponse {
         assert_eq!(query.negotiate_version, 1);
+        let next = peer.negotiations.load(Ordering::SeqCst) + 1;
+        if peer.require_token && !accepts_token(&uri, &headers, 2 * next - 1) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         let number = peer.negotiations.fetch_add(1, Ordering::SeqCst) + 1;
         if number > 1
             && let Some(rejected) = peer.reject_retry
@@ -323,57 +332,87 @@ mod receive {
     async fn upgrade_new_connection(
         Query(query): Query<UpgradeQuery>,
         State(peer): State<ReconnectPeer>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
         socket: WebSocketUpgrade,
     ) -> impl IntoResponse {
         let number = peer.negotiations.load(Ordering::SeqCst);
-        assert_eq!(query.id, format!("token-{number}"));
-        socket.on_upgrade(move |mut socket| async move {
-            assert_eq!(
-                text_record(&mut socket).await,
-                json!({"protocol": "json", "version": 1})
-            );
-            socket.send(Message::Text("{}\x1e".into())).await.unwrap();
-            let (publications, mut send) = mpsc::channel::<String>(1);
-            let (report_end, ended) = oneshot::channel();
-            peer.connected
-                .send(PeerConnection {
-                    number,
-                    publications,
-                    ended,
-                })
-                .await
-                .unwrap();
-            let graceful = loop {
-                tokio::select! {
-                    publication = send.recv() => {
-                        let Some(publication) = publication else { break false };
-                        socket.send(Message::Text(publication.into())).await.unwrap();
-                    }
-                    inbound = socket.recv() => {
-                        match inbound {
-                            Some(Ok(Message::Close(_))) => break true,
-                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                            other => panic!("unexpected reconnect fixture frame: {other:?}"),
+        assert!(query.id == format!("token-{number}"));
+        if peer.require_token && !accepts_token(&uri, &headers, 2 * number) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        socket
+            .on_upgrade(move |mut socket| async move {
+                assert_eq!(
+                    text_record(&mut socket).await,
+                    json!({"protocol": "json", "version": 1})
+                );
+                socket.send(Message::Text("{}\x1e".into())).await.unwrap();
+                let (publications, mut send) = mpsc::channel::<String>(1);
+                let (report_end, ended) = oneshot::channel();
+                peer.connected
+                    .send(PeerConnection {
+                        number,
+                        publications,
+                        ended,
+                    })
+                    .await
+                    .unwrap();
+                let graceful = loop {
+                    tokio::select! {
+                        publication = send.recv() => {
+                            let Some(publication) = publication else { break false };
+                            socket.send(Message::Text(publication.into())).await.unwrap();
+                        }
+                        inbound = socket.recv() => {
+                            match inbound {
+                                Some(Ok(Message::Close(_))) => break true,
+                                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                                other => panic!("unexpected reconnect fixture frame: {other:?}"),
+                            }
                         }
                     }
-                }
-            };
-            drop(socket);
-            report_end.send(graceful).unwrap();
-        })
+                };
+                drop(socket);
+                report_end.send(graceful).unwrap();
+            })
+            .into_response()
+    }
+
+    fn synthetic_token(call: usize) -> String {
+        format!("fixture-value-{call}")
+    }
+
+    fn accepts_token(uri: &Uri, headers: &HeaderMap, call: usize) -> bool {
+        assert!(!uri.query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "access_token")
+        }));
+        let expected = format!("Bearer {}", synthetic_token(call));
+        headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value == expected)
     }
 
     #[tokio::test]
     async fn registered_client_reconnects_and_dispatches_a_fresh_publication() {
-        exercise_reconnect(None).await;
+        exercise_reconnect(None, false).await;
     }
 
     #[tokio::test]
     async fn stopping_receive_cancels_pending_reconnect() {
-        exercise_reconnect(Some(Arc::new(tokio::sync::Notify::new()))).await;
+        exercise_reconnect(Some(Arc::new(tokio::sync::Notify::new())), false).await;
     }
 
-    async fn exercise_reconnect(reject_retry: Option<Arc<tokio::sync::Notify>>) {
+    #[tokio::test]
+    async fn registered_client_supplies_access_tokens_on_start_and_reconnect() {
+        exercise_reconnect(None, true).await;
+    }
+
+    async fn exercise_reconnect(
+        reject_retry: Option<Arc<tokio::sync::Notify>>,
+        require_token: bool,
+    ) {
         timeout(Duration::from_secs(10), async {
             let negotiations = Arc::new(AtomicUsize::new(0));
             let (connected, mut peers) = mpsc::channel(2);
@@ -384,6 +423,7 @@ mod receive {
                     negotiations: negotiations.clone(),
                     connected,
                     reject_retry: reject_retry.clone(),
+                    require_token,
                 });
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -407,17 +447,53 @@ mod receive {
                 let observe = observe.clone();
                 async move { observe.try_send((notice, context)).map_err(|_| QueueError::Handler) }
             }).unwrap();
+            let bus = bus.build();
             let origin = TrustedOrigin::authenticated("host-tenant", "configured-hub", None).unwrap();
             let endpoint = ClientEndpoint::new(&format!("http://{address}{HUB_PATH}"), "orders-application")
                 .unwrap()
                 .with_automatic_reconnect();
-            let mut client = endpoint.connect_with_ingress::<OrderNotice>(bus.build(), origin.clone())
+            let calls = Arc::new(AtomicUsize::new(0));
+            let endpoint = if require_token {
+                let failed = endpoint.clone()
+                    .with_access_token_provider(|| async { Err(AccessTokenError) })
+                    .unwrap();
+                let rejected = endpoint.clone()
+                    .with_access_token_provider(|| async { Ok(Some("invalid-for-fixture".into())) })
+                    .unwrap();
+                let no_token = endpoint.clone()
+                    .with_access_token_provider(|| async { Ok(None) }).unwrap();
+                for refused in [&endpoint, &rejected, &no_token] {
+                    assert!(matches!(
+                        refused.connect_with_ingress::<OrderNotice>(bus.clone(), origin.clone()).await,
+                        Err(ClientError::Negotiation)
+                    ));
+                }
+                assert!(matches!(
+                    failed.connect_with_ingress::<OrderNotice>(bus.clone(), origin.clone()).await,
+                    Err(ClientError::AccessToken(AccessTokenError))
+                ));
+                assert_eq!(negotiations.load(Ordering::SeqCst), 0);
+                assert!(peers.try_recv().is_err());
+                println!("startup refusals returned errors without any upgraded socket");
+                let calls = calls.clone();
+                endpoint.with_access_token_provider(move || {
+                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    async move { Ok(Some(synthetic_token(call))) }
+                }).unwrap()
+            } else {
+                endpoint
+            };
+            let mut client = endpoint.connect_with_ingress::<OrderNotice>(bus, origin.clone())
                 .await.unwrap();
             let first = peers.recv().await.unwrap();
             assert_eq!(first.number, 1);
             first.publications.send(publication(OrderNotice::NAME, INITIAL, "before drop")).await.unwrap();
             client.receive().await.unwrap();
             assert_delivery(deliveries.try_recv().unwrap(), INITIAL, "before drop", &origin);
+            if require_token {
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                println!("initial negotiation and upgrade each called the configured provider");
+            }
 
             // End only this established socket, without a SignalR or WebSocket
             // close record. The same listener remains open for negotiation.
@@ -463,6 +539,10 @@ mod receive {
             };
             assert_delivery(deliveries.try_recv().unwrap(), AFTER_RECONNECT, "fresh after reconnect", &origin);
             println!("connection-2 negotiated and dispatched fresh {AFTER_RECONNECT} through the original client registration");
+            if require_token {
+                assert_eq!(calls.load(Ordering::SeqCst), 4);
+                println!("recovery requested fresh values for both stages; publications required no additional callback");
+            }
 
             client.close().await.unwrap();
             assert!(replacement.ended.await.unwrap());
