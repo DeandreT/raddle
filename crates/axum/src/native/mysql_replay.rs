@@ -3,7 +3,9 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::response::Response;
 use raddle_mysql::Store;
-use raddle_mysql::responses::{Error, ResponseStart};
+use raddle_mysql::responses::{
+    ClaimStart, Error, MySqlConnection, PendingResponse, ResponseClaim, ResponseStart, ResponseWork,
+};
 use raddle_postgres::http_responses::StoredResponse;
 use sha2::{Digest, Sha256};
 
@@ -13,13 +15,59 @@ use super::{Endpoint, EndpointContext, EndpointContract, Problem, ResponseKind};
 /// Opt-in InnoDB response replay for authenticated native endpoints.
 ///
 /// Requires `Idempotency-Key`. Scopes it by verified tenant and subject,
-/// registered operation name, and selected API version. Matching calls wait
-/// for the transaction, then replay its response; a changed request returns
-/// 422. A database failure or the 30-second transaction deadline returns 503.
+/// registered operation name, and selected API version. A different
+/// fingerprint under an existing key returns 422.
 #[derive(Clone)]
 pub struct MySqlReplayPolicy {
-    /// The migrated store shared by the endpoint's business writes and reply.
+    /// The migrated store containing the endpoint's business writes and reply.
     pub store: Store,
+}
+
+/// Transaction boundary for MySQL replay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MySqlReplayMode {
+    /// Claim, business writes and reply commit together. A concurrent
+    /// duplicate waits and replays the winner's reply if it commits.
+    Atomic,
+    /// Claim commits before business work. Matching unanswered requests
+    /// get 409. The reply is recorded after the business commit. Confirmed
+    /// precommit refusals release the claim; interrupted or failed recording
+    /// may leave a durable 409. There is no automatic expiry.
+    SeparateClaim,
+}
+
+pub(super) struct RegisteredMySqlReplay {
+    pub policy: MySqlReplayPolicy,
+    pub mode: MySqlReplayMode,
+}
+
+pub(super) enum MySqlWork {
+    Atomic(PendingResponse),
+    Separate {
+        work: ResponseWork,
+        claim: ResponseClaim,
+    },
+}
+
+impl MySqlWork {
+    pub fn connection(&mut self) -> &mut MySqlConnection {
+        match self {
+            Self::Atomic(work) => work.connection(),
+            Self::Separate { work, .. } => work.connection(),
+        }
+    }
+
+    async fn refuse(self) {
+        if let Self::Separate { work, claim } = self {
+            match work.rollback().await {
+                Ok(()) => release(claim).await,
+                Err(error) => {
+                    tracing::warn!(%error, "unconfirmed MySQL rollback; keeping response claim")
+                }
+            }
+        }
+    }
 }
 
 impl MySqlReplayPolicy {
@@ -38,7 +86,9 @@ impl MySqlReplayPolicy {
         }
         Ok(())
     }
+}
 
+impl RegisteredMySqlReplay {
     pub(super) async fn execute<E: Endpoint>(
         &self,
         endpoint: &E,
@@ -62,44 +112,94 @@ impl MySqlReplayPolicy {
                 .filter(|_| keys.next().is_none())
                 .and_then(|value| value.to_str().ok())
                 .ok_or_else(|| Problem::invalid("Idempotency-Key"))?;
-            match self
-                .store
-                .begin_response(principal.tenant(), &operation, key, fingerprint)
-                .await
-            {
-                Ok(ResponseStart::Replayed(bytes)) => return replayed(decode(&bytes)?),
-                Ok(ResponseStart::Pending(pending)) => context.mysql_response = Some(pending),
-                Err(Error::Mismatch) => return Err(Problem::new(StatusCode::UNPROCESSABLE_ENTITY)),
-                Err(Error::Invalid("request key")) => {
-                    return Err(Problem::invalid("Idempotency-Key"));
+            let store = &self.policy.store;
+            let tenant = principal.tenant();
+            context.mysql_response = Some(match self.mode {
+                MySqlReplayMode::Atomic => {
+                    match store.begin_response(tenant, &operation, key, fingerprint).await.map_err(claim_error)? {
+                        ResponseStart::Replayed(bytes) => return replayed(decode(&bytes)?),
+                        ResponseStart::Pending(work) => MySqlWork::Atomic(work),
+                        _ => return Err(Problem::internal()),
+                    }
                 }
-                _ => return Err(Problem::new(StatusCode::SERVICE_UNAVAILABLE)),
-            }
+                MySqlReplayMode::SeparateClaim => {
+                    match store.claim_response(tenant, &operation, key, fingerprint).await.map_err(claim_error)? {
+                        ClaimStart::Replayed(bytes) => return replayed(decode(&bytes)?),
+                        ClaimStart::Claimed(claim) => {
+                            match claim.begin_work().await {
+                                Ok(work) => MySqlWork::Separate { work, claim },
+                                Err(error) => {
+                                    release(claim).await;
+                                    return Err(claim_error(error));
+                                }
+                            }
+                        }
+                        _ => return Err(Problem::internal()),
+                    }
+                }
+            });
 
             let rendered = run_handler(endpoint, contract, input, context, &[]).await?;
             if rendered.response.status().as_u16() >= 400 {
                 return Ok(rendered.response);
             }
             let (response, stored) = capture_response(rendered.response).await?;
+            let encoded = encode(&stored)?;
             let pending = context
                 .mysql_response
                 .take()
                 .ok_or_else(Problem::internal)?;
-            pending
-                .commit(&encode(&stored)?)
-                .await
-                .map_err(|error| match error {
-                    Error::Invalid(_) => Problem::internal(),
-                    _ => Problem::new(StatusCode::SERVICE_UNAVAILABLE),
-                })?;
-            endpoint.after_commit(context).await?;
+            match pending {
+                MySqlWork::Atomic(work) => {
+                    work.commit(&encoded).await.map_err(commit_error)?;
+                    endpoint.after_commit(context).await?;
+                }
+                MySqlWork::Separate { work, claim } => {
+                    // After attempting commit, never release the claim: the
+                    // database may have committed even if the client saw an error.
+                    work.commit().await.map_err(commit_error)?;
+                    endpoint.after_commit(context).await?;
+                    if let Err(error) = claim.record(&encoded).await {
+                        tracing::error!(%error, "could not record MySQL reply after business commit");
+                    }
+                }
+            }
             Ok(response)
         })
         .await;
-        // Refusal, rendering failure or timeout drops the uncommitted claim
-        // and business work before the endpoint's finally hook.
-        context.mysql_response.take();
+        // Only a completed precommit refusal can release a separate claim.
+        // A timeout drops the work but leaves that claim unanswered.
+        if let Some(work) = context.mysql_response.take()
+            && result.is_ok()
+            && tokio::time::timeout(Duration::from_secs(5), work.refuse())
+                .await
+                .is_err()
+        {
+            tracing::warn!("MySQL response refusal cleanup timed out");
+        }
         result.map_err(|_| Problem::new(StatusCode::SERVICE_UNAVAILABLE))?
+    }
+}
+
+fn claim_error(error: Error) -> Problem {
+    match error {
+        Error::Mismatch => Problem::new(StatusCode::UNPROCESSABLE_ENTITY),
+        Error::Unanswered => Problem::new(StatusCode::CONFLICT),
+        Error::Invalid("request key") => Problem::invalid("Idempotency-Key"),
+        _ => Problem::new(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+fn commit_error(error: Error) -> Problem {
+    match error {
+        Error::Invalid(_) => Problem::internal(),
+        _ => Problem::new(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+async fn release(claim: ResponseClaim) {
+    if let Err(error) = claim.release().await {
+        tracing::warn!(%error, "could not release unanswered MySQL response claim");
     }
 }
 
@@ -125,6 +225,9 @@ fn encode(stored: &StoredResponse) -> Result<Vec<u8>, Problem> {
         bytes.extend_from_slice(&0u16.to_be_bytes());
     }
     bytes.extend_from_slice(&stored.body);
+    if bytes.len() > 1_048_576 {
+        return Err(Problem::internal());
+    }
     Ok(bytes)
 }
 

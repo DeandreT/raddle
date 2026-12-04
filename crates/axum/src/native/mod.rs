@@ -27,7 +27,7 @@ pub use endpoint::{
 };
 pub use input::{FormData, MultipartReader, RequestInput, UploadedFile};
 #[cfg(feature = "mysql-replay")]
-pub use mysql_replay::MySqlReplayPolicy;
+pub use mysql_replay::{MySqlReplayMode, MySqlReplayPolicy};
 pub use problem::{Problem, Validation};
 pub use rate::{RateAlgorithm, RateLimiter, RatePolicy};
 pub use response::{EndpointResponse, MissingResponse, Negotiation, ResourceWriter, ResponseKind};
