@@ -20,6 +20,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::{sleep, timeout};
 
+#[path = "signalr_caller_reply/post_flush.rs"]
+mod post_flush;
+
 const WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize, Serialize)]
@@ -67,6 +70,22 @@ fn queue(mode: QueueMode) -> (LocalQueue, raddle_messaging::QueueRunner) {
         parallelism: 1,
     })
     .unwrap()
+}
+
+fn register_hub(host: &mut Host, listener: TcpListener, router: Router) {
+    let listener = Mutex::new(Some(listener));
+    host.service("signalr", RestartPolicy::NEVER, move |mut service| {
+        let router = router.clone();
+        let listener = listener.try_lock().unwrap().take().unwrap();
+        async move {
+            service.set_ready(true);
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move { service.cancelled().await })
+                .await
+                .map_err(|_| ServiceFailure::Permanent)
+        }
+    })
+    .unwrap();
 }
 
 #[tokio::test]
@@ -117,19 +136,7 @@ async fn registered_handler_publishes_only_to_the_calling_connection() {
         );
         let mut host = Host::new(Duration::from_secs(5)).unwrap();
         runner.attach(&mut host, "order-queue").unwrap();
-        let listener = Mutex::new(Some(listener));
-        host.service("signalr", RestartPolicy::NEVER, move |mut service| {
-            let router = router.clone();
-            let listener = listener.try_lock().unwrap().take().unwrap();
-            async move {
-                service.set_ready(true);
-                axum::serve(listener, router)
-                    .with_graceful_shutdown(async move { service.cancelled().await })
-                    .await
-                    .map_err(|_| ServiceFailure::Permanent)
-            }
-        })
-        .unwrap();
+        register_hub(&mut host, listener, router);
         let shutdown = host.handle();
         let hosted = tokio::spawn(host.run());
 
