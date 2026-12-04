@@ -90,9 +90,20 @@ dependencies and does not require `emulator`. The vendored AMQP lifetime fix
 also applies when `host` is off.
 
 This follows the ordered, pinned behavior in [Wolverine's session listener
-configuration][asb-sessions]. The hosted listener uses the original broker
-leases. Publication, handler effects and broker settlement are separate;
-failed or uncertain settlement can cause redelivery.
+configuration][asb-sessions]. `PinnedSubscription::attach` uses the original
+broker lease. Use `attach_with_session_renewal` to set a finite renewal budget
+per grant, starting on acquisition and including idle time. The service
+schedules renewal against the broker's session deadline. While a handler is
+in flight it keeps polling that handler and awaits any outstanding renewal
+before settlement. A zero budget disables renewal. Once the budget elapses,
+no new renewal starts, and the grant keeps its last broker deadline. If an
+outstanding renewal fails or times out, the service attempt fails without
+settling the held delivery.
+
+This renews the session grant, not individual message locks. Use a broker
+that keeps held deliveries settleable under their renewed grant. Publication,
+handler effects and broker settlement are separate; failed or uncertain
+settlement can cause redelivery.
 
 [asb-sessions]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/azureservicebus/session-identifiers.md#pinning-a-listener-to-specific-session-identifiers
 
