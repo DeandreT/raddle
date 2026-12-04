@@ -1,6 +1,6 @@
 //! Error types for the client
 
-use fe2o3_amqp::link::ReceiverAttachError;
+use fe2o3_amqp::{link::ReceiverAttachError, types::definitions::ErrorCondition};
 use fe2o3_amqp_management::error::AttachError;
 
 use crate::{
@@ -26,6 +26,11 @@ impl From<SessionIdNotSet> for azure_core::Error {
         azure_core::Error::new(azure_core::error::ErrorKind::Other, value)
     }
 }
+
+/// The peer timed out accepting a next-available session.
+#[derive(Debug, thiserror::Error)]
+#[error("No session is available to accept")]
+pub struct NoSessionAvailable;
 
 /// Error with accepting next session
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +61,11 @@ impl From<AcceptNextSessionError> for azure_core::Error {
         match value {
             AcceptNextSessionError::ConnectionScopeDisposed => ClientDisposedError.into(),
             AcceptNextSessionError::ManagementLinkAttach(error) => error.into_azure_core_error(),
+            AcceptNextSessionError::ReceiverAttach(ReceiverAttachError::RemoteClosedWithError(
+                error,
+            )) if matches!(&error.condition, ErrorCondition::Custom(symbol) if symbol.as_str() == "com.microsoft:timeout") => {
+                azure_core::Error::new(azure_core::error::ErrorKind::Other, NoSessionAvailable)
+            }
             AcceptNextSessionError::ReceiverAttach(error) => error.into_azure_core_error(),
             AcceptNextSessionError::CbsAuth(error) => error.into(),
             AcceptNextSessionError::SessionIdNotSet => SessionIdNotSet.into(),

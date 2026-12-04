@@ -870,8 +870,10 @@ where
 
             // ReceiverAttachError::SndSettleModeNotSupported
             ReceiverAttachError::RcvSettleModeNotSupported
-            | ReceiverAttachError::IncomingSourceIsNone => {
-                // Just send detach immediately
+            | ReceiverAttachError::IncomingSourceIsNone
+            | ReceiverAttachError::DesiredFilterNotSupported(_) => {
+                // Keep the filter rejection, but retire the link and retain
+                // any more specific error returned in the peer's Detach.
                 let err = self
                     .send_detach(writer, true, None)
                     .await
