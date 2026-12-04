@@ -70,3 +70,18 @@ regardless of producer headers. The same `durable::Worker` can also poll the
 durable inbox of an external-table listener. Authorize each binding before
 operating on it; handler transactions do not make external network effects
 atomic.
+
+## Native saga handlers
+
+After `Store::migrate`, register typed handlers with `Worker::handle_saga`
+on the configured recipient. Supply a stable `SagaState::NAME` and a
+correlation UUID extracted from each decoded message. The trusted worker
+tenant, saga kind, and UUID identify the stored JSON state.
+
+The adapter locks an existing instance and passes its state to the handler
+(`None` for a new correlation). `SagaTransition::Save` persists the returned
+state; `Complete` removes it. The application decides which message may
+start an instance and how to handle a missing one. InnoDB state changes and
+handler SQL commit with normal inbox settlement; a refusal rolls them back
+and leaves the message in terminal custody. Network effects are outside
+this transaction.

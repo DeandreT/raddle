@@ -2,10 +2,12 @@
 
 mod dead_letters;
 mod native;
+mod saga;
 mod worker;
 
 pub use dead_letters::DeadLetter;
 pub use native::NativeDeliveryState;
+pub use saga::{SagaFuture, SagaState, SagaTransition};
 pub use worker::{HandlerFailure, HandlerFuture, Outcome, Scope, Worker};
 
 use sqlx::MySqlConnection;

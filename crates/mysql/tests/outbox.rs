@@ -5,6 +5,8 @@
 mod native;
 #[path = "outbox/recipient.rs"]
 mod recipient;
+#[path = "outbox/saga.rs"]
+mod saga;
 
 use std::time::Duration;
 
