@@ -76,3 +76,10 @@ status, body, and location when the application needs them. It is separate
 from inbox duplicate suppression or queue reply delivery. Wolverine's
 MySQL-backed HTTP path normally claims separately and records an answer
 after handler work; this native API uses one transaction for both.
+
+Adapters that opt into `Store::claim_response_with_retention` set a deadline on
+new separately committed claims. `Store::prune_http_responses(tenant, limit)`
+is an application-driven poll: one bounded InnoDB transaction per call, scoped
+to the supplied trusted tenant. It removes only rows with a stored deadline at
+or before the database clock. There is no automatic replay cleanup for this
+store, and migration does not assign deadlines to existing rows.

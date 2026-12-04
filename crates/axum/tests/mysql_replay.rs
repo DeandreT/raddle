@@ -2,6 +2,9 @@
 #![cfg(feature = "mysql-replay")]
 #![allow(clippy::unwrap_used)]
 
+#[path = "mysql_replay/retention.rs"]
+mod retention;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -90,7 +93,7 @@ impl<const ROUTE: u8> Endpoint for CreateOrder<ROUTE> {
             self.0.entered.notify_one();
             self.0.release.notified().await;
         }
-        if order.quantity == 0 {
+        if order.quantity == 0 || context.headers.contains_key("x-fixture-refuse") {
             return Err(Problem::new(StatusCode::UNPROCESSABLE_ENTITY));
         }
         context

@@ -56,6 +56,22 @@ returns `409`. Business work commits next; the reply is recorded in a third
 transaction. A confirmed precommit refusal rolls back the business writes
 before releasing the claim. Cancellation, an uncertain commit, or failure
 between commit and response recording can leave an unanswered claim. The
-adapter keeps such a claim even after a store reopen; it has no automatic
-expiration or reclaim. Unlike this mode, the default atomic registration has
-no gap between its business commit and recording the reply.
+adapter keeps such a claim even after a store reopen. The default atomic
+registration has no gap between its business commit and recording the reply.
+
+Choose `MySqlReplayMode::SeparateClaimWithRetention` to give **new** claims a
+deadline. `ResponseRetention::new` accepts whole seconds from one second to
+30 days. The deadline is set from database UTC on the first insert and is not
+extended on replay or recording. Existing rows with no stored deadline,
+including all pre-upgrade rows and fresh atomic claims, remain indefinite.
+The ordinary `SeparateClaim` option also remains indefinite.
+
+Schedule `Store::prune_http_responses(tenant, limit)` from the application for
+the configured tenant. Each call removes at most `limit` expired rows (1–1000),
+with or without replies, in one transaction. It starts no background task.
+An expired row still replays or returns `409` until a pass actually removes it.
+After removal, the same key can enroll again and cause a new business effect.
+An older handler may still finish, but its token cannot record or release the
+new owner's claim. Use a window that covers legitimate retries and handler
+duration; `409` is not a lease, and retention does not guarantee exactly-once
+business writes after cleanup.
