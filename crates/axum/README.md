@@ -43,3 +43,19 @@ the first transaction and replays its result if it commits. Changed input under
 a committed key receives 422. A precommit refusal rolls back the writes and key
 so a retry can run. A database or deadline failure returns 503; retry an
 uncertain commit with the same key and request.
+
+To opt into an immediate `409` for a matching unanswered claim, use
+`prepare_with_mysql_replay_mode` with `MySqlReplayMode::SeparateClaim`.
+It uses the same authorization, key scope, fingerprint, and response format
+as atomic replay. Run the new migration and upgrade serving instances before
+enabling this mode. Completed replies are shared across both modes.
+
+The claim commits before the handler starts. While business work is running,
+a different fingerprint returns `422` and a matching unanswered request
+returns `409`. Business work commits next; the reply is recorded in a third
+transaction. A confirmed precommit refusal rolls back the business writes
+before releasing the claim. Cancellation, an uncertain commit, or failure
+between commit and response recording can leave an unanswered claim. The
+adapter keeps such a claim even after a store reopen; it has no automatic
+expiration or reclaim. Unlike this mode, the default atomic registration has
+no gap between its business commit and recording the reply.

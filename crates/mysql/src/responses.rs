@@ -1,7 +1,10 @@
 //! Stored responses for explicitly bound application request handlers.
 
+mod claims;
+
 use std::{future::Future, pin::Pin, time::Duration};
 
+pub use claims::{ClaimStart, ResponseClaim, ResponseWork};
 use raddle::SubscriptionName;
 use sha2::{Digest, Sha256};
 pub use sqlx::MySqlConnection;
@@ -19,9 +22,12 @@ pub enum Error {
     /// A binding, key, request, or response is outside the supported bounds.
     #[error("invalid stored-response request: {0}")]
     Invalid(&'static str),
-    /// The same key already committed a response for different request content.
+    /// The same key is already bound to different request content.
     #[error("request key was used for different input")]
     Mismatch,
+    /// An independently committed claim has no recorded response yet.
+    #[error("matching request has no recorded response")]
+    Unanswered,
     /// The application refused the request; no response or effects are retained.
     #[error("request was rejected")]
     Rejected,
@@ -147,7 +153,7 @@ pub enum ResponseStart {
 
 /// Owns the InnoDB work and response claim until commit. Dropping it rolls both back.
 pub struct PendingResponse {
-    tx: Transaction<'static, MySql>,
+    work: ResponseWork,
     tenant: String,
     operation: SubscriptionName,
     key: String,
@@ -182,17 +188,9 @@ impl Store {
         key: &str,
         fingerprint: [u8; 32],
     ) -> Result<ResponseStart, Error> {
-        let mut connection = self.pool.acquire().await?;
-        connection.close_on_drop();
-        // A deadlock can end the transaction inside a handler. Keep its later
-        // DML uncommitted and require the original savepoint before commit.
-        sqlx::query("SET SESSION autocommit=0")
-            .execute(&mut *connection)
-            .await?;
-        let mut tx = Transaction::<MySql>::begin(connection, None).await?;
+        let mut tx = self.begin_response_transaction().await?;
         // The no-op duplicate update takes an exclusive row lock without
-        // replacing the original fingerprint. Only this transaction can see
-        // a claim without a response: recording the response precedes commit.
+        // replacing the original fingerprint.
         sqlx::query(
             "INSERT INTO raddle_mysql_stored_responses (tenant,operation,request_key,fingerprint)
              VALUES (?,?,?,?)
@@ -204,8 +202,8 @@ impl Store {
         .bind(fingerprint.as_slice())
         .execute(&mut *tx)
         .await?;
-        let (stored, response): (Vec<u8>, Option<Vec<u8>>) = sqlx::query_as(
-            "SELECT fingerprint,response FROM raddle_mysql_stored_responses
+        let (stored, response, separately_claimed): (Vec<u8>, Option<Vec<u8>>, bool) = sqlx::query_as(
+            "SELECT fingerprint,response,claim_token IS NOT NULL FROM raddle_mysql_stored_responses
              WHERE tenant=? AND operation=? AND request_key=? FOR UPDATE",
         )
         .bind(tenant.as_bytes())
@@ -220,16 +218,28 @@ impl Store {
             tx.rollback().await?;
             return Ok(ResponseStart::Replayed(response));
         }
+        // A deployment switching modes must not rerun a committed, unanswered claim.
+        if separately_claimed {
+            return Err(Error::Unanswered);
+        }
 
-        sqlx::query("SAVEPOINT raddle_response_handler")
-            .execute(&mut *tx)
-            .await?;
         Ok(ResponseStart::Pending(PendingResponse {
-            tx,
+            work: ResponseWork::new(tx).await?,
             tenant: tenant.into(),
             operation: operation.clone(),
             key: key.into(),
         }))
+    }
+
+    async fn begin_response_transaction(&self) -> Result<Transaction<'static, MySql>, Error> {
+        let mut connection = self.pool.acquire().await?;
+        connection.close_on_drop();
+        // A deadlock can end the transaction inside a handler. Keep its later
+        // DML uncommitted and require the original savepoint before commit.
+        sqlx::query("SET SESSION autocommit=0")
+            .execute(&mut *connection)
+            .await?;
+        Ok(Transaction::<MySql>::begin(connection, None).await?)
     }
 }
 
@@ -238,17 +248,13 @@ impl PendingResponse {
     /// session control, implicitly committing SQL, and nontransactional writes
     /// break the contract.
     pub fn connection(&mut self) -> &mut MySqlConnection {
-        &mut self.tx
+        self.work.connection()
     }
 
     /// Commits business writes and the opaque response (at most 1 MiB) together.
     pub async fn commit(mut self, response: &[u8]) -> Result<(), Error> {
-        if response.len() > MAX_PAYLOAD_BYTES {
-            return Err(Error::Invalid("response exceeds 1 MiB"));
-        }
-        sqlx::query("RELEASE SAVEPOINT raddle_response_handler")
-            .execute(&mut *self.tx)
-            .await?;
+        validate_response(response)?;
+        self.work.verify_transaction().await?;
         let recorded = sqlx::query(
             "UPDATE raddle_mysql_stored_responses SET response=?
              WHERE tenant=? AND operation=? AND request_key=? AND response IS NULL",
@@ -257,12 +263,12 @@ impl PendingResponse {
         .bind(self.tenant.as_bytes())
         .bind(self.operation.as_str().as_bytes())
         .bind(self.key.as_bytes())
-        .execute(&mut *self.tx)
+        .execute(self.work.connection())
         .await?;
         if recorded.rows_affected() != 1 {
             return Err(Error::Conflict);
         }
-        Ok(self.tx.commit().await?)
+        Ok(self.work.tx.commit().await?)
     }
 }
 
@@ -276,6 +282,13 @@ fn validate_tenant(tenant: &str) -> Result<(), Error> {
 fn validate_key(key: &str) -> Result<(), Error> {
     if key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(Error::Invalid("request key"));
+    }
+    Ok(())
+}
+
+fn validate_response(response: &[u8]) -> Result<(), Error> {
+    if response.len() > MAX_PAYLOAD_BYTES {
+        return Err(Error::Invalid("response exceeds 1 MiB"));
     }
     Ok(())
 }

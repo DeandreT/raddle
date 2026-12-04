@@ -2,14 +2,16 @@
 #![cfg(feature = "mysql-replay")]
 #![allow(clippy::unwrap_used)]
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use raddle::RuntimeBuilder;
 use raddle_axum::native::{
     BodyMode, Endpoint, EndpointContext, EndpointContract, EndpointOutput, EndpointRegistration,
-    EndpointResponse, HttpMethod, MySqlReplayPolicy, NativeApiBuilder, Problem, RequestInput,
-    ResponseKind,
+    EndpointResponse, HttpMethod, MySqlReplayMode, MySqlReplayPolicy, NativeApiBuilder, Problem,
+    RequestInput, ResponseKind,
 };
 use raddle_axum::{ApiError, Permission, Principal};
 use raddle_mysql::Store;
@@ -47,6 +49,7 @@ struct Receipt {
 
 #[derive(Default)]
 struct Gate {
+    calls: AtomicUsize,
     entered: Notify,
     duplicate_authorized: Notify,
     release: Notify,
@@ -75,6 +78,7 @@ impl<const ROUTE: u8> Endpoint for CreateOrder<ROUTE> {
         context: &mut EndpointContext,
         order: Order,
     ) -> Result<EndpointOutput<Receipt>, Problem> {
+        self.0.calls.fetch_add(1, Ordering::SeqCst);
         let tenant = context.principal().unwrap().tenant().to_owned();
         let write = sqlx::query("INSERT INTO http_orders (tenant, quantity) VALUES (?, ?)")
             .bind(&tenant)
@@ -107,6 +111,13 @@ impl<const ROUTE: u8> Endpoint for CreateOrder<ROUTE> {
     fn map_error(&self, error: Problem) -> Problem {
         error
     }
+
+    async fn after_commit(&self, context: &mut EndpointContext) -> Result<(), Problem> {
+        if context.headers.contains_key("x-fixture-fail-after-commit") {
+            return Err(Problem::new(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+        Ok(())
+    }
 }
 
 fn registration<const ROUTE: u8>(
@@ -115,6 +126,7 @@ fn registration<const ROUTE: u8>(
     gate: Arc<Gate>,
     path: &str,
     name: &str,
+    mode: MySqlReplayMode,
 ) -> EndpointRegistration<CreateOrder<ROUTE>> {
     let mut contract = EndpointContract::new(HttpMethod::Post, path, name);
     contract.body = BodyMode::Json {
@@ -122,12 +134,23 @@ fn registration<const ROUTE: u8>(
         max_bytes: 4096,
     };
     contract.responses = vec![ResponseKind::Created];
-    EndpointRegistration::prepare_with_mysql_replay(
-        runtime,
-        contract,
-        CreateOrder(gate),
-        MySqlReplayPolicy { store },
-    )
+    let policy = MySqlReplayPolicy { store };
+    if mode == MySqlReplayMode::Atomic {
+        EndpointRegistration::prepare_with_mysql_replay(
+            runtime,
+            contract,
+            CreateOrder(gate),
+            policy,
+        )
+    } else {
+        EndpointRegistration::prepare_with_mysql_replay_mode(
+            runtime,
+            contract,
+            CreateOrder(gate),
+            policy,
+            mode,
+        )
+    }
     .unwrap()
 }
 
@@ -138,7 +161,7 @@ struct Server {
 }
 
 impl Server {
-    async fn start(store: Store, gate: Arc<Gate>) -> Self {
+    async fn start(store: Store, gate: Arc<Gate>, mode: MySqlReplayMode) -> Self {
         let mut runtime = RuntimeBuilder::default();
         let order = registration::<1>(
             &mut runtime,
@@ -146,8 +169,9 @@ impl Server {
             gate.clone(),
             "/orders",
             "create-order",
+            mode,
         );
-        let quote = registration::<2>(&mut runtime, store, gate, "/quotes", "create-quote");
+        let quote = registration::<2>(&mut runtime, store, gate, "/quotes", "create-quote", mode);
         let mut builder = NativeApiBuilder::new(runtime.build(), auth);
         builder.endpoint(order).unwrap().endpoint(quote).unwrap();
         let router = builder.build().router();
@@ -217,9 +241,7 @@ async fn counts(pool: &MySqlPool) -> (i64, i64) {
     .unwrap()
 }
 
-#[tokio::test]
-#[ignore = "requires a dedicated MariaDB 13.1.2 Unix socket"]
-async fn mysql_registered_http_route_replays_original_response_after_reopen() {
+async fn database() -> (MySqlPool, MySqlConnectOptions, String) {
     let options = MySqlConnectOptions::new()
         .socket(std::env::var("RADDLE_MARIADB_SOCKET").unwrap())
         .username(&std::env::var("USER").unwrap());
@@ -249,13 +271,39 @@ async fn mysql_registered_http_route_replays_original_response_after_reopen() {
     .execute(&pool)
     .await
     .unwrap();
-    let client = reqwest::Client::builder()
+    pool.close().await;
+    (admin, options, database)
+}
+
+async fn drop_database(admin: MySqlPool, database: &str) {
+    sqlx::query(&format!("DROP DATABASE `{database}`"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+fn loopback_client() -> reqwest::Client {
+    reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(8))
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated MariaDB 13.1.2 Unix socket"]
+async fn mysql_registered_http_route_replays_original_response_after_reopen() {
+    let (admin, options, database) = database().await;
+    let pool = MySqlPool::connect_with(options.clone()).await.unwrap();
+    let client = loopback_client();
     let gate = Arc::new(Gate::default());
-    let server = Server::start(store, gate.clone()).await;
+    let server = Server::start(
+        Store::new(pool.clone()),
+        gate.clone(),
+        MySqlReplayMode::Atomic,
+    )
+    .await;
     let response = order(
         &client,
         &server,
@@ -278,7 +326,12 @@ async fn mysql_registered_http_route_replays_original_response_after_reopen() {
     pool.close().await;
 
     let pool = MySqlPool::connect_with(options).await.unwrap();
-    let server = Server::start(Store::new(pool.clone()), gate.clone()).await;
+    let server = Server::start(
+        Store::new(pool.clone()),
+        gate.clone(),
+        MySqlReplayMode::Atomic,
+    )
+    .await;
     let response = order(
         &client,
         &server,
@@ -409,9 +462,132 @@ async fn mysql_registered_http_route_replays_original_response_after_reopen() {
 
     server.close().await;
     pool.close().await;
-    sqlx::query(&format!("DROP DATABASE `{database}`"))
-        .execute(&admin)
+    drop_database(admin, &database).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a dedicated MariaDB 13.1.2 Unix socket"]
+async fn mysql_separate_claim_visible_to_http_duplicates_before_commit() {
+    let (admin, options, database) = database().await;
+    let pool = MySqlPool::connect_with(options.clone()).await.unwrap();
+    let gate = Arc::new(Gate::default());
+    let client = loopback_client();
+    let mode = MySqlReplayMode::SeparateClaim;
+    let server = Server::start(Store::new(pool.clone()), gate.clone(), mode).await;
+    let submit = |key, body| order(&client, &server, "/orders", "first", key, body);
+    let original = r#"{"quantity":7}"#;
+    let winner = tokio::spawn(submit("pending", original).send());
+    timeout(Duration::from_secs(3), gate.entered.notified())
         .await
         .unwrap();
-    admin.close().await;
+
+    let unanswered: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM raddle_mysql_stored_responses
+         WHERE request_key='pending' AND response IS NULL AND claim_token IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(unanswered, 1);
+    assert_eq!(counts(&pool).await, (0, 1));
+    let duplicate = timeout(Duration::from_secs(3), submit("pending", original).send())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    assert!(!duplicate.headers().contains_key("location"));
+    let mismatch = submit("pending", r#"{"quantity":8}"#).send().await.unwrap();
+    assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let unauthorized = order(&client, &server, "/orders", "unknown", "pending", original)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&pool).await, (0, 1));
+    println!(
+        "winner held after writing: visible unanswered claim, no visible effect; matching request 409, mismatch 422, unauthorized 401; handler calls=1"
+    );
+
+    gate.release.notify_one();
+    let first = reply(winner.await.unwrap().unwrap()).await;
+    assert_eq!(first.status, StatusCode::CREATED);
+    assert_eq!(first.location, "/orders/1");
+    assert_eq!(first.body, br#"{"id":1,"quantity":7,"tenant":"north"}"#);
+    assert_eq!(
+        reply(submit("pending", original).send().await.unwrap()).await,
+        first
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(counts(&pool).await, (1, 1));
+
+    for (path, token) in [
+        ("/orders", "other-tenant"),
+        ("/orders", "other-subject"),
+        ("/quotes", "first"),
+    ] {
+        let independent = reply(
+            order(
+                &client,
+                &server,
+                path,
+                token,
+                "pending",
+                r#"{"quantity":3}"#,
+            )
+            .send()
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(independent.status, StatusCode::CREATED);
+        assert_ne!(independent.location, first.location);
+    }
+    let refused = submit("retry", r#"{"quantity":0}"#).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(counts(&pool).await, (4, 4));
+    let retried = submit("retry", r#"{"quantity":1}"#).send().await.unwrap();
+    assert_eq!(retried.status(), StatusCode::CREATED);
+    assert_eq!(counts(&pool).await, (5, 5));
+
+    let interrupted = submit("interrupted", r#"{"quantity":2}"#)
+        .header("x-fixture-fail-after-commit", "yes")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(interrupted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(counts(&pool).await, (6, 6));
+    let calls = gate.calls.load(Ordering::SeqCst);
+    server.close().await;
+    pool.close().await;
+
+    let pool = MySqlPool::connect_with(options).await.unwrap();
+    for mode in [MySqlReplayMode::SeparateClaim, MySqlReplayMode::Atomic] {
+        let server = Server::start(Store::new(pool.clone()), gate.clone(), mode).await;
+        let pending = order(
+            &client,
+            &server,
+            "/orders",
+            "first",
+            "interrupted",
+            r#"{"quantity":2}"#,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(pending.status(), StatusCode::CONFLICT);
+        let completed = order(&client, &server, "/orders", "first", "pending", original)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply(completed).await, first);
+        assert_eq!(gate.calls.load(Ordering::SeqCst), calls);
+        server.close().await;
+    }
+    assert_eq!(counts(&pool).await, (6, 6));
+    println!(
+        "winner recorded 201 with original JSON and Location; refusal released its key; postcommit failure retained 409 across reopen in both modes"
+    );
+    pool.close().await;
+    drop_database(admin, &database).await;
 }
