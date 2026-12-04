@@ -22,3 +22,24 @@ The opt-in `raddle_axum::native` API prepares typed endpoint pipelines before th
 existing core runtime is built. See [native HTTP contracts](../../docs/http-contracts.md)
 for binding, response, policy, replay and remaining-parity boundaries. Existing
 `ApiBuilder` behavior is unchanged.
+
+### MySQL response replay
+
+Enable `mysql-replay`, migrate a `raddle_mysql::Store`, and register the
+operation with `EndpointRegistration::prepare_with_mysql_replay`. The
+authenticated endpoint requires `Idempotency-Key`. Its namespace includes the
+verified tenant and subject, the registered operation name, and the selected
+API version. The fingerprint covers method, path, raw query and body bytes.
+Use those inputs for any request differences that must distinguish retries.
+
+Use `EndpointContext::mysql_connection` for ordinary InnoDB business SQL.
+The handler's writes and its rendered status, JSON body and optional `Location`
+commit together. The stored response format is limited to 1 MiB including
+metadata. Arbitrary middleware headers, custom writers and streaming responses
+are outside the replay contract. Keys and responses do not expire automatically.
+
+Authorization runs on each attempt. An identical in-flight request waits for
+the first transaction and replays its result if it commits. Changed input under
+a committed key receives 422. A precommit refusal rolls back the writes and key
+so a retry can run. A database or deadline failure returns 503; retry an
+uncertain commit with the same key and request.
