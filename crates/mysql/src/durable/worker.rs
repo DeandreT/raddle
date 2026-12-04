@@ -5,7 +5,11 @@ use sqlx::{Connection, MySqlConnection, Row};
 use uuid::Uuid;
 
 use super::{Error, source_id};
-use crate::{Store, external_tables::bounded, outbox::NativeQueue};
+use crate::{
+    Store,
+    external_tables::bounded,
+    outbox::{self, NativeQueue},
+};
 
 /// A failure returned by a typed handler.
 #[derive(Debug, thiserror::Error)]
@@ -17,6 +21,9 @@ pub enum HandlerFailure {
     /// Roll back and leave the delivery ready. The database error is propagated.
     #[error("handler database operation failed")]
     Database(#[from] sqlx::Error),
+    /// Roll back and leave the input ready when outgoing staging fails.
+    #[error("handler outbox staging failed")]
+    Outbox(#[from] outbox::Error),
 }
 
 /// The application view of the transaction and trusted delivery binding.
@@ -25,6 +32,7 @@ pub struct Scope<'a> {
     envelope: &'a Envelope,
     tenant: &'a str,
     native_destination: Option<&'a str>,
+    staging_failed: &'a mut bool,
 }
 
 impl Scope<'_> {
@@ -34,6 +42,7 @@ impl Scope<'_> {
             envelope: self.envelope,
             tenant: self.tenant,
             native_destination: self.native_destination,
+            staging_failed: self.staging_failed,
         }
     }
 
@@ -44,6 +53,28 @@ impl Scope<'_> {
     /// are outside the custody guarantee.
     pub fn connection(&mut self) -> &mut MySqlConnection {
         self.connection
+    }
+
+    /// Stages an unchanged envelope for a provisioned native destination in
+    /// the configured tenant. Staging shares the handler's transaction and
+    /// commits with successful input settlement. Native handoff runs separately.
+    ///
+    /// Use a trusted destination alias. Failed or cancelled staging prevents
+    /// successful settlement even if the handler catches the error.
+    pub async fn stage_native(
+        &mut self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), HandlerFailure> {
+        outbox::stage_native(
+            self.connection,
+            self.staging_failed,
+            self.tenant,
+            destination,
+            envelope,
+        )
+        .await?;
+        Ok(())
     }
 
     /// The original immutable envelope, including its logical identity.
@@ -290,14 +321,20 @@ impl Worker {
         // The outer transaction owns the inbox lock. Undo the business writes
         // without releasing that lock before writing the terminal disposition.
         let mut business = tx.begin().await?;
+        let mut staging_failed = false;
         let decision = handler(Scope {
             connection: &mut business,
             envelope,
             tenant: &self.tenant,
             native_destination,
+            staging_failed: &mut staging_failed,
         })
         .await;
         match decision {
+            Ok(()) if staging_failed => {
+                business.rollback().await?;
+                Err(outbox::Error::StagingFailed.into())
+            }
             Ok(()) => {
                 // SQLx releases the savepoint here. If InnoDB had already
                 // rolled the transaction back, do not attempt settlement.
@@ -309,6 +346,7 @@ impl Worker {
                 match error {
                     HandlerFailure::Reject => Ok(Some("handler-rejected")),
                     HandlerFailure::Database(error) => Err(error.into()),
+                    HandlerFailure::Outbox(error) => Err(error.into()),
                 }
             }
         }

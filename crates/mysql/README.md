@@ -85,3 +85,16 @@ start an instance and how to handle a missing one. InnoDB state changes and
 handler SQL commit with normal inbox settlement; a refusal rolls them back
 and leaves the message in terminal custody. Network effects are outside
 this transaction.
+
+A saga handler can call `durable::Scope::stage_native(destination, &envelope)`
+to stage a follow-up for a provisioned destination in its configured tenant.
+The worker commits the saga mutation, handler SQL, outgoing rows, and input
+settlement together. If staging or settlement fails before commit, the
+transaction rolls back and the input stays ready to retry. An error or
+timeout during commit does not establish its outcome. A handler rejection
+still takes the normal terminal path with its effects and outgoing rows
+rolled back.
+
+Provide the output UUID, body, and any correlation or causation metadata on
+the envelope. Staging keeps it unchanged. A separate native handoff transfers
+the committed output, and admission and recipient execution follow separately.
