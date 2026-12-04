@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use raddle::{RegistrationError, Request, RuntimeBuilder, wire::WireMessage};
 use raddle_grpc::{Authenticated, ClientError, GrpcClient};
-use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, Node};
+use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -175,7 +175,8 @@ impl PostgresAgentPlacement {
         }
     }
 
-    /// Heartbeats this member and acquires or renews leadership. Only the
+    /// Heartbeats this member. Warm-up and serving members without the
+    /// configured leadership role do not contend. Only the
     /// elected evaluator reads the desired names and attempts placements.
     /// `rpc_timeout` bounds each call. The bearer represents this member.
     pub async fn tick(
@@ -184,6 +185,26 @@ impl PostgresAgentPlacement {
         rpc_timeout: Duration,
     ) -> Result<PostgresAgentPlacementPass, ClusterError> {
         self.cluster.heartbeat(&self.member).await?;
+        if self.member.mode() == MemberMode::Warmup {
+            return Ok(PostgresAgentPlacementPass::default());
+        }
+        let members: BTreeMap<_, _> = self
+            .cluster
+            .members(1024)
+            .await?
+            .into_iter()
+            .filter(|member| member.mode == MemberMode::Serving)
+            .map(|member| (member.instance, member.roles))
+            .collect();
+        let Some(leader_role) = self.cluster.leadership_role() else {
+            return Err(ClusterError::Invalid("unconfigured leadership"));
+        };
+        let local_roles = members
+            .get(&self.member.instance())
+            .ok_or(ClusterError::DeadMember)?;
+        if !local_roles.iter().any(|role| role == leader_role) {
+            return Ok(PostgresAgentPlacementPass::default());
+        }
         if let Some(leadership) = &self.leadership {
             match self.cluster.renew(leadership).await {
                 Ok(()) => {}
@@ -198,13 +219,6 @@ impl PostgresAgentPlacement {
             return Ok(PostgresAgentPlacementPass::default());
         };
 
-        let members: BTreeMap<_, _> = self
-            .cluster
-            .members(1024)
-            .await?
-            .into_iter()
-            .map(|member| (member.instance, member.roles))
-            .collect();
         let assignments = self.cluster.assignments(256).await?;
         let mut load = BTreeMap::<Uuid, usize>::new();
         for row in assignments
