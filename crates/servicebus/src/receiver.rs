@@ -57,6 +57,10 @@ pub(crate) enum SessionSelection<'a> {
     Next,
 }
 
+pub(crate) fn valid_session_id(id: &str) -> bool {
+    !id.is_empty() && id.encode_utf16().count() <= 128
+}
+
 /// A live lock bound to one receiver. Decoding does not settle or discard it.
 pub struct HeldMessage {
     owner: Uuid,
@@ -201,7 +205,7 @@ impl Receiver {
         if let Some(subscription) = &subscription {
             connection::validate_entity(subscription)?;
         }
-        if matches!(session, Some(SessionSelection::Named(id)) if id.is_empty() || id.encode_utf16().count() > 128)
+        if matches!(session, Some(SessionSelection::Named(id)) if !valid_session_id(id))
             || (dead && session.is_some())
         {
             return Err(Error::Invalid("invalid session"));

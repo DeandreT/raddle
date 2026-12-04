@@ -71,13 +71,20 @@ in that session. Other session services can progress independently. The sender's
 `session-id` selects a broker session; envelope headers do not choose the
 receiver's configured tenant or local route.
 
-The loops can be driven concurrently from the application task. This is
-application-owned wiring for the ordered, pinned behavior described in
-[Wolverine's session listener configuration][asb-sessions]. Configure the source
-as session-required on the broker before startup. Successful publication,
-handler execution and broker settlement are separate observations; the pattern
-does not promise exactly-once effects. Set renewal according to the broker's
-session and delivery lease rules.
+For subscriptions, enable the `raddle-servicebus` feature `host` and call
+`PinnedSubscription::attach` once per configured session before running the
+application's `Host`. The dispatch callback should capture the endpoint's
+`TrustedOrigin` and use its registered route. Return success after inline
+handling or durable custody. The broker administrator must provision the
+session-required subscription before startup. The host marks each service ready
+after it verifies the requested grant, settles successful dispatches before
+receiving the next delivery for that session, and closes the link on cooperative
+shutdown. Allow enough host grace for in-flight dispatch, settlement and close.
+
+This follows the ordered, pinned behavior in [Wolverine's session listener
+configuration][asb-sessions]. The hosted listener uses the original broker
+leases. Publication, handler effects and broker settlement are separate;
+failed or uncertain settlement can cause redelivery.
 
 [asb-sessions]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/azureservicebus/session-identifiers.md#pinning-a-listener-to-specific-session-identifiers
 
