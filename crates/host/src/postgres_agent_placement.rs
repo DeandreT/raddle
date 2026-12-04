@@ -159,6 +159,8 @@ pub struct PostgresAgentPlacement {
     leadership: Option<Lease>,
     routes: BTreeMap<String, Vec<RemotePostgresAgentStart>>,
     companions: BTreeMap<String, String>,
+    projection_stores: BTreeMap<String, String>,
+    durability_stores: BTreeMap<String, String>,
 }
 
 impl PostgresAgentPlacement {
@@ -174,6 +176,8 @@ impl PostgresAgentPlacement {
             leadership: None,
             routes: by_agent,
             companions: BTreeMap::new(),
+            projection_stores: BTreeMap::new(),
+            durability_stores: BTreeMap::new(),
         }
     }
 
@@ -196,6 +200,54 @@ impl PostgresAgentPlacement {
         Ok(())
     }
 
+    /// Associates a configured projection factory name with a store identity.
+    /// Use an application-wide stable key for the physical store, not merely
+    /// a database name that could be repeated on another server.
+    pub fn register_projection_store(&mut self, agent: &str, store: &str) -> Result<(), HostError> {
+        if self.durability_stores.contains_key(agent) {
+            return Err(HostError::Invalid(
+                "durability agent cannot count as a projection",
+            ));
+        }
+        Self::register_store(&self.cluster, &mut self.projection_stores, agent, store)
+    }
+
+    /// When this durability name is vacant, prefer the member holding the
+    /// most live registered projection leases for the same store. Ties use
+    /// member registration order (UUID breaks identical timestamps).
+    /// If that member is not eligible, fall back to the ordinary placement
+    /// rule. This does not move a live durability lease.
+    pub fn prefer_projection_store(&mut self, agent: &str, store: &str) -> Result<(), HostError> {
+        if !self.routes.contains_key(agent) || self.projection_stores.contains_key(agent) {
+            return Err(HostError::Invalid(
+                "store affinity needs a configured durability route",
+            ));
+        }
+        Self::register_store(&self.cluster, &mut self.durability_stores, agent, store)
+    }
+
+    fn register_store(
+        cluster: &Cluster,
+        registrations: &mut BTreeMap<String, String>,
+        agent: &str,
+        store: &str,
+    ) -> Result<(), HostError> {
+        if !cluster.has_application_agent(agent)
+            || store.is_empty()
+            || store.len() > 256
+            || store.chars().any(char::is_control)
+            || registrations
+                .get(agent)
+                .is_some_and(|registered| registered != store)
+        {
+            return Err(HostError::Invalid(
+                "store affinity needs a configured name and stable store identity",
+            ));
+        }
+        registrations.insert(agent.to_owned(), store.to_owned());
+        Ok(())
+    }
+
     /// Heartbeats this member. Warm-up and serving members without the
     /// configured leadership role do not contend. Only the
     /// elected evaluator reads the desired names and attempts placements.
@@ -215,15 +267,15 @@ impl PostgresAgentPlacement {
             .await?
             .into_iter()
             .filter(|member| member.mode == MemberMode::Serving)
-            .map(|member| (member.instance, member.roles))
+            .map(|member| (member.instance, member))
             .collect();
         let Some(leader_role) = self.cluster.leadership_role() else {
             return Err(ClusterError::Invalid("unconfigured leadership"));
         };
-        let local_roles = members
+        let local = members
             .get(&self.member.instance())
             .ok_or(ClusterError::DeadMember)?;
-        if !local_roles.iter().any(|role| role == leader_role) {
+        if !local.roles.iter().any(|role| role == leader_role) {
             return Ok(PostgresAgentPlacementPass::default());
         }
         if let Some(leadership) = &self.leadership {
@@ -242,12 +294,20 @@ impl PostgresAgentPlacement {
 
         let assignments = self.cluster.assignments(256).await?;
         let mut load = BTreeMap::<Uuid, usize>::new();
+        let mut projection_counts = BTreeMap::<&str, BTreeMap<Uuid, usize>>::new();
         for row in assignments
             .iter()
             .filter(|row| row.live && row.agent != LEADER_AGENT)
         {
             if let Some(owner) = row.owner {
                 *load.entry(owner).or_default() += 1;
+                if let Some(store) = self.projection_stores.get(&row.agent) {
+                    *projection_counts
+                        .entry(store)
+                        .or_default()
+                        .entry(owner)
+                        .or_default() += 1;
+                }
             }
         }
         let mut pass = PostgresAgentPlacementPass {
@@ -264,21 +324,36 @@ impl PostgresAgentPlacement {
             if self.cluster.is_agent_paused(&row.agent).await? {
                 continue;
             }
-            let preferred = self
-                .companions
-                .get(&row.agent)
-                .and_then(|companion| {
-                    assignments
+            let preferred = if let Some(store) = self.durability_stores.get(&row.agent) {
+                projection_counts.get(store.as_str()).and_then(|counts| {
+                    counts
                         .iter()
-                        .find(|row| row.live && row.agent == *companion)
+                        .filter_map(|(owner, count)| {
+                            members
+                                .get(owner)
+                                .map(|member| (*owner, *count, member.registered_at))
+                        })
+                        .min_by_key(|(owner, count, since)| {
+                            (std::cmp::Reverse(*count), *since, *owner)
+                        })
+                        .map(|(owner, _, _)| owner)
                 })
-                .and_then(|row| row.owner);
+            } else {
+                self.companions
+                    .get(&row.agent)
+                    .and_then(|companion| {
+                        assignments
+                            .iter()
+                            .find(|row| row.live && row.agent == *companion)
+                    })
+                    .and_then(|row| row.owner)
+            };
             let mut eligible: Vec<_> = routes
                 .iter_mut()
                 .filter(|route| {
                     members
                         .get(&route.destination)
-                        .is_some_and(|roles| roles.contains(&row.required_role))
+                        .is_some_and(|member| member.roles.contains(&row.required_role))
                 })
                 .collect();
             eligible.sort_by_key(|route| {
