@@ -216,9 +216,10 @@ mod tests {
         let mut raw = response(Some("current"), 200);
         raw.0.body = Body::Value(AmqpValue(Value::Map(fields)));
         let mut responses = VecDeque::from([raw]);
-        let result = correlated_response::<RenewLockResponse>(
+        let result = correlated_response::<RenewLockResponse, _>(
             &MessageId::String("current".into()),
-            async || Ok(responses.pop_front().unwrap()),
+            &mut responses,
+            async |responses| Ok(responses.pop_front().unwrap()),
         )
         .await
         .unwrap();
