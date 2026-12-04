@@ -99,3 +99,23 @@ reply to the hub. A supplied UUID, type, data, timestamp, and UUID correlation
 are mapped to the native envelope. The configured `TrustedOrigin` supplies the
 tenant and origin; remote claims and arbitrary extensions do not override it.
 Coalesced batches and hub-to-client result invocations are outside this profile.
+
+### Name an ordinary server publication operation
+
+For an application route that publishes on a different operation, configure
+its hub handle with `hub.clone().with_publication_operation("ReceivePriorityOrder")?`.
+On the receiving side set `ClientEndpoint::with_receive_operation("ReceivePriorityOrder")`
+before calling `connect_with_ingress`. Each registered client matches its own
+configured operation and contract. Custom operation names match exactly;
+the default `ReceiveMessage` still matches without regard to ASCII case.
+
+These settings do not rename the client-to-hub invocation: the stock hub
+still accepts `ReceiveMessage`, and the native client still uses that name when
+publishing to it. A custom publisher shares its hub's existing audience;
+operation names select application handlers, not who is authorized to see
+the data. An unmatched broadcast can traverse the client's socket without
+entering its registered handler. Configuration sets the operation independently
+of envelope headers.
+The special `ReceiveCoalescedMessages` target is reserved, and configured
+names here apply to ordinary single-message publications only. The batch
+wrapper does not specify the original operation for each item.
