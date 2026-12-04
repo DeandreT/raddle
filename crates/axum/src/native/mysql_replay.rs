@@ -3,6 +3,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use axum::response::Response;
 use raddle_mysql::Store;
+pub use raddle_mysql::responses::ResponseRetention;
 use raddle_mysql::responses::{
     ClaimStart, Error, MySqlConnection, PendingResponse, ResponseClaim, ResponseStart, ResponseWork,
 };
@@ -35,6 +36,9 @@ pub enum MySqlReplayMode {
     /// precommit refusals release the claim; interrupted or failed recording
     /// may leave a durable 409. There is no automatic expiry.
     SeparateClaim,
+    /// Like [`Self::SeparateClaim`], with a deadline for each new claim.
+    /// Only an application-driven prune makes that key reusable.
+    SeparateClaimWithRetention(ResponseRetention),
 }
 
 pub(super) struct RegisteredMySqlReplay {
@@ -122,8 +126,14 @@ impl RegisteredMySqlReplay {
                         _ => return Err(Problem::internal()),
                     }
                 }
-                MySqlReplayMode::SeparateClaim => {
-                    match store.claim_response(tenant, &operation, key, fingerprint).await.map_err(claim_error)? {
+                mode => {
+                    let claim = match mode {
+                        MySqlReplayMode::SeparateClaimWithRetention(retention) => {
+                            store.claim_response_with_retention(tenant, &operation, key, fingerprint, retention).await
+                        }
+                        _ => store.claim_response(tenant, &operation, key, fingerprint).await,
+                    };
+                    match claim.map_err(claim_error)? {
                         ClaimStart::Replayed(bytes) => return replayed(decode(&bytes)?),
                         ClaimStart::Claimed(claim) => {
                             match claim.begin_work().await {

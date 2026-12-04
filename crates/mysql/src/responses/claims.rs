@@ -29,6 +29,21 @@ pub struct ResponseWork {
     pub(super) tx: Transaction<'static, MySql>,
 }
 
+/// A retention window for new separately committed claims, from 1 second
+/// through 30 days in whole seconds. Never applied retroactively.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResponseRetention(u32);
+
+impl ResponseRetention {
+    /// The configured window must be a whole number of seconds.
+    pub fn new(window: Duration) -> Result<Self, Error> {
+        if !(1..=2_592_000).contains(&window.as_secs()) || window.subsec_nanos() != 0 {
+            return Err(Error::Invalid("response retention"));
+        }
+        Ok(Self(window.as_secs() as u32))
+    }
+}
+
 impl Store {
     /// Commits an unanswered claim before returning ownership to an adapter.
     /// Matching unanswered keys return [`Error::Unanswered`]; different inputs
@@ -41,6 +56,33 @@ impl Store {
         key: &str,
         fingerprint: [u8; 32],
     ) -> Result<ClaimStart, Error> {
+        self.claim_response_inner(tenant, operation, key, fingerprint, None)
+            .await
+    }
+
+    /// As [`Store::claim_response`], but assigns a DB-clock deadline at the
+    /// initial insert. Repeats, recording and restarts do not extend it.
+    /// Expiration only makes the row eligible for an explicit prune.
+    pub async fn claim_response_with_retention(
+        &self,
+        tenant: &str,
+        operation: &str,
+        key: &str,
+        fingerprint: [u8; 32],
+        retention: ResponseRetention,
+    ) -> Result<ClaimStart, Error> {
+        self.claim_response_inner(tenant, operation, key, fingerprint, Some(retention))
+            .await
+    }
+
+    async fn claim_response_inner(
+        &self,
+        tenant: &str,
+        operation: &str,
+        key: &str,
+        fingerprint: [u8; 32],
+        retention: Option<ResponseRetention>,
+    ) -> Result<ClaimStart, Error> {
         validate_tenant(tenant)?;
         let operation =
             SubscriptionName::try_new(operation).map_err(|_| Error::Invalid("operation"))?;
@@ -49,14 +91,15 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         let inserted = sqlx::query(
             "INSERT INTO raddle_mysql_stored_responses
-                 (tenant,operation,request_key,fingerprint,claim_token)
-             VALUES (?,?,?,?,?)",
+                 (tenant,operation,request_key,fingerprint,claim_token,expires_at)
+             VALUES (?,?,?,?,?,TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)))",
         )
         .bind(tenant.as_bytes())
         .bind(operation.as_str().as_bytes())
         .bind(key.as_bytes())
         .bind(fingerprint.as_slice())
-        .bind(token.as_bytes().as_slice());
+        .bind(token.as_bytes().as_slice())
+        .bind(retention.map(|window| window.0));
         match inserted.execute(&mut *tx).await {
             Ok(_) => {
                 tx.commit().await?;
@@ -88,6 +131,34 @@ impl Store {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Runs one application-scheduled expiry pass for a trusted tenant in this
+    /// store. At most `limit` (1–1000) expired answered or unanswered claims
+    /// are removed in one transaction using the database's UTC clock.
+    /// Rows without an explicit deadline are never eligible.
+    pub async fn prune_http_responses(&self, tenant: &str, limit: u32) -> Result<u64, Error> {
+        validate_tenant(tenant)?;
+        if !(1..=1000).contains(&limit) {
+            return Err(Error::Invalid("response cleanup bound"));
+        }
+        tokio::time::timeout(super::REQUEST_TIMEOUT, async {
+            let mut tx = self.pool.begin().await?;
+            let removed = sqlx::query(
+                "DELETE FROM raddle_mysql_stored_responses
+                 WHERE tenant=? AND expires_at<=UTC_TIMESTAMP(6)
+                 ORDER BY expires_at,operation,request_key LIMIT ?",
+            )
+            .bind(tenant.as_bytes())
+            .bind(limit)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+            Ok(removed)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 }
 
@@ -171,3 +242,4 @@ impl ResponseWork {
         Ok(self.tx.rollback().await?)
     }
 }
+use std::time::Duration;

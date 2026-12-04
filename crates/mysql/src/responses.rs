@@ -4,7 +4,7 @@ mod claims;
 
 use std::{future::Future, pin::Pin, time::Duration};
 
-pub use claims::{ClaimStart, ResponseClaim, ResponseWork};
+pub use claims::{ClaimStart, ResponseClaim, ResponseRetention, ResponseWork};
 use raddle::SubscriptionName;
 use sha2::{Digest, Sha256};
 pub use sqlx::MySqlConnection;
