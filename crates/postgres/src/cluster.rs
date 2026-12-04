@@ -29,6 +29,9 @@ pub enum ClusterError {
     /// Another process configured this namespace differently.
     #[error("cluster namespace configuration differs")]
     ConfigurationConflict,
+    /// An existing namespace has no durable authority for this configured agent.
+    #[error("durable cluster agent authority missing for {0}")]
+    MissingAssignment(String),
     /// The namespace has no capacity for another live member.
     #[error("cluster member capacity exhausted")]
     Capacity,
@@ -240,17 +243,31 @@ pub struct Cluster {
 impl Cluster {
     /// Initializes a namespace after the application's explicit migrations.
     /// Conflicting role, agent, budget or TTL policy is rejected, not overwritten.
+    /// An existing namespace must have durable authority for each configured
+    /// name. A missing placement is left for explicit repair.
     pub async fn connect(pool: PgPool, options: ClusterOptions) -> Result<Self, ClusterError> {
         let cluster = Self { pool, options };
         cluster.bounded(async {
             let mut tx = cluster.pool.begin().await?;
             cluster.deadlines(&mut tx).await?;
-            sqlx::query("INSERT INTO raddle_cluster_namespaces(namespace,configuration) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                .bind(&cluster.options.namespace).bind(cluster.options.configuration()).execute(&mut *tx).await?;
+            let created = sqlx::query("INSERT INTO raddle_cluster_namespaces(namespace,configuration) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(&cluster.options.namespace).bind(cluster.options.configuration()).execute(&mut *tx).await?.rows_affected() == 1;
             cluster.lock(&mut tx, false).await?;
-            for (name, role) in &cluster.options.agents {
-                sqlx::query("INSERT INTO raddle_cluster_agents(namespace,name,required_role) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-                    .bind(&cluster.options.namespace).bind(name).bind(role).execute(&mut *tx).await?;
+            if created {
+                for (name, role) in &cluster.options.agents {
+                    sqlx::query("INSERT INTO raddle_cluster_agents(namespace,name,required_role) VALUES($1,$2,$3)")
+                        .bind(&cluster.options.namespace).bind(name).bind(role).execute(&mut *tx).await?;
+                }
+            } else {
+                let names: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM raddle_cluster_agent_authority WHERE namespace=$1",
+                )
+                .bind(&cluster.options.namespace)
+                .fetch_all(&mut *tx)
+                .await?;
+                if let Some(missing) = cluster.options.agents.keys().find(|name| !names.contains(name)) {
+                    return Err(ClusterError::MissingAssignment(missing.clone()));
+                }
             }
             tx.commit().await?;
             Ok(())
@@ -305,8 +322,8 @@ impl Cluster {
         }).await
     }
 
-    /// Acquires a configured singleton or returns `None` while it is paused or
-    /// its assignment is live. Each acquisition increments its retained epoch.
+    /// Acquires a configured singleton or returns `None` when its assignment
+    /// is live, paused, or absent. Each acquisition increments its retained epoch.
     /// A dead member cannot acquire even a currently unassigned agent.
     pub async fn acquire(&self, node: &Node, agent: &str) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
@@ -331,6 +348,101 @@ impl Cluster {
     /// Acquires the reserved named leadership agent, if configured and available.
     pub async fn acquire_leadership(&self, node: &Node) -> Result<Option<Lease>, ClusterError> {
         self.acquire(node, LEADER_AGENT).await
+    }
+
+    /// Reports whether this ordinary lease's placement is absent but its
+    /// independent authority and eligible incarnation are still current.
+    /// The snapshot does not authorize repair or database work.
+    pub async fn can_repair_assignment(&self, lease: &Lease) -> Result<bool, ClusterError> {
+        self.lease_namespace(lease)?;
+        self.pausable_agent(lease.agent())?;
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            let repairable = self.lost_assignment(&mut tx, lease).await?;
+            tx.commit().await?;
+            Ok(repairable)
+        })
+        .await
+    }
+
+    /// Reclaims a missing placement for its still-eligible previous owner,
+    /// issuing a fresh fence from the independently persisted generation.
+    /// An existing placement, hold, or stale lease is never changed.
+    pub async fn repair_assignment(&self, lease: &Lease) -> Result<Option<Lease>, ClusterError> {
+        self.lease_namespace(lease)?;
+        self.pausable_agent(lease.agent())?;
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            self.lock(&mut tx, false).await?;
+            if !self.lost_assignment(&mut tx, lease).await? {
+                return Ok(None);
+            }
+            // The namespace lock serializes claims, holds and fences. Check
+            // the deadlines again when advancing the durable generation.
+            let epoch: Option<i64> = sqlx::query_scalar(
+                "UPDATE raddle_cluster_agent_authority a
+                 SET epoch=epoch+1, lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond',
+                     insert_pending=true
+                 WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$5
+                   AND NOT paused AND lease_until>clock_timestamp()
+                   AND EXISTS (SELECT 1 FROM raddle_cluster_members m
+                       WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp())
+                 RETURNING epoch",
+            )
+            .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner)
+            .bind(milliseconds(self.options.lease_ttl, 7_200_000)?)
+            .bind(lease.epoch)
+            .fetch_optional(&mut *tx).await?;
+            let Some(epoch) = epoch else { return Ok(None); };
+            self.restore_placement(&mut tx, lease.agent()).await?;
+            tx.commit().await?;
+            Ok(Some(Lease { epoch, ..lease.clone() }))
+        })
+        .await
+    }
+
+    async fn lost_assignment(
+        &self,
+        connection: &mut PgConnection,
+        lease: &Lease,
+    ) -> Result<bool, ClusterError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM raddle_cluster_agent_authority a
+                JOIN raddle_cluster_members m ON m.namespace=a.namespace AND m.instance=a.owner
+                WHERE a.namespace=$1 AND a.name=$2 AND a.owner=$3 AND a.epoch=$4 AND NOT a.paused
+                  AND a.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()
+                  AND a.required_role=ANY(m.roles)
+                  AND NOT EXISTS (SELECT 1 FROM raddle_cluster_agents p
+                      WHERE p.namespace=a.namespace AND p.name=a.name)
+            )",
+        )
+        .bind(&lease.namespace)
+        .bind(&lease.agent)
+        .bind(lease.owner)
+        .bind(lease.epoch)
+        .fetch_one(connection)
+        .await?)
+    }
+
+    async fn restore_placement(
+        &self,
+        connection: &mut PgConnection,
+        agent: &str,
+    ) -> Result<(), ClusterError> {
+        sqlx::query(
+            "INSERT INTO raddle_cluster_agents
+                 (namespace,name,required_role,owner,epoch,lease_until,paused)
+             SELECT namespace,name,required_role,owner,epoch,lease_until,paused
+             FROM raddle_cluster_agent_authority WHERE namespace=$1 AND name=$2",
+        )
+        .bind(&self.options.namespace)
+        .bind(agent)
+        .execute(connection)
+        .await?;
+        Ok(())
     }
 
     /// Persists a pause for a configured ordinary agent and revokes its lease,
@@ -371,7 +483,7 @@ impl Cluster {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
             let paused = sqlx::query_scalar(
-                "SELECT paused FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2",
+                "SELECT paused FROM raddle_cluster_agent_authority WHERE namespace=$1 AND name=$2",
             )
             .bind(&self.options.namespace)
             .bind(agent)
@@ -399,6 +511,33 @@ impl Cluster {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
             self.lock(&mut tx, false).await?;
+            // An explicit operator command may restore an unowned placement
+            // from surviving authority. The leadership check below must
+            // succeed in this transaction or all these changes roll back.
+            let restored = sqlx::query(
+                "UPDATE raddle_cluster_agent_authority a
+                 SET owner=NULL, lease_until=NULL, paused=$3, insert_pending=true
+                 WHERE namespace=$1 AND name=$2 AND ($3 OR a.paused) AND NOT EXISTS (
+                         SELECT 1 FROM raddle_cluster_agents p
+                         WHERE p.namespace=a.namespace AND p.name=a.name
+                 ) AND ($4::uuid IS NULL OR (a.epoch=$5 AND (a.paused OR (
+                     a.owner=$4 AND a.lease_until>clock_timestamp() AND EXISTS (
+                         SELECT 1 FROM raddle_cluster_members owner
+                         WHERE owner.namespace=a.namespace AND owner.instance=$4
+                             AND owner.expires_at>clock_timestamp()
+                     )
+                 ))))",
+            )
+            .bind(&self.options.namespace)
+            .bind(agent)
+            .bind(paused)
+            .bind(expected.map(Lease::owner))
+            .bind(expected.map(Lease::epoch))
+            .execute(&mut *tx)
+            .await?;
+            if restored.rows_affected() == 1 {
+                self.restore_placement(&mut tx, agent).await?;
+            }
             let changed = sqlx::query(
                 "UPDATE raddle_cluster_agents a
                  SET paused=$6, owner=CASE WHEN $6 THEN NULL ELSE a.owner END,

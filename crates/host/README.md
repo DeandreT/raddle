@@ -68,3 +68,17 @@ check (`tick`), which stops an old task after a peer takes ownership,
 panics still follow the host's ordinary failure policy; reconciliation does
 not consume retry attempts or replace that policy. This check does not repair
 a lost assignment row. One registration permits up to 255 runs.
+
+### Repairing a lost placement
+
+For an opt-in `Host::postgres_reconciled_agent`, schedule
+`tick_lost_assignment` to check a still-running task whose placement row has
+vanished. After three observations with the same current durable authority,
+the supervisor asks that run to stop and waits for it to exit. It then
+rechecks eligibility and conditionally restores the placement with a higher
+epoch before starting the retained factory. A queued request does not confirm
+repair or readiness. The old fence remains stale.
+
+An existing placement, operator hold, or expired authority prevents repair.
+Use `running_generation` to obtain a handle for the replacement if you need
+to pause it and confirm its exit; a handle for the old lease cannot pause it.

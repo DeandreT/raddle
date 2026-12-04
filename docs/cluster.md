@@ -72,8 +72,8 @@ values are validation bounds, not a real-time performance guarantee.
 `members(limit)`, `assignments(limit)` and `expire_dead(limit)` are bounded reads
 or maintenance calls, not an unbounded cluster scan. Membership pages allow at
 most 1024 rows, assignment pages at most 256. Registration removes expired
-membership rows before checking capacity; assignment rows are bounded by the
-configured set and are never pruned or recreated by this API.
+membership rows before checking capacity. Placement and authority rows are
+bounded by the configured set and ordinary maintenance never prunes them.
 
 ## Database clock, heartbeats and recovery
 
@@ -92,6 +92,36 @@ Renewal and release require the matching namespace, owner UUID, epoch, live
 membership and still-unexpired lease. Renewal does not heartbeat membership;
 applications schedule both calls explicitly. A live assignment is not reissued
 even to its current owner: retain the lease handle and renew it instead.
+
+### Missing placement rows
+
+A released placement is still present and retains its epoch. When the
+placement is physically absent, its old lease cannot fence work or be renewed,
+even if the task and member are still running. Ordinary acquisition leaves the
+row absent. A separate per-agent authority row retains the last issued epoch,
+ownership and hold, independently of placement.
+
+`Cluster::repair_assignment` requires an ordinary issued lease that matches
+the surviving authority of a still-live, role-eligible member. The placement
+must still be absent, the lease unexpired and the agent unpaused. The operation
+advances the durable epoch and inserts a placement in one transaction; it
+never modifies an existing placement. A hosted agent can schedule this check
+through `PostgresAgentReconciler::tick_lost_assignment`. An explicit leader
+pause or resume can restore an unowned placement from surviving authority
+without granting a lease. Reacquire separately after resume.
+
+Apply the authority migration with the current migrator before running the
+upgraded coordinator. It copies only existing rows and mirrors subsequent
+placement inserts and updates in the same transaction. Existing workers can
+continue their normal SQL against intact rows, but an older embedded migrator
+does not recognize the new version. If migration and application roles differ,
+grant the application role `SELECT`, `INSERT`, and `UPDATE` on the authority
+table before resuming writers; the triggers use that role's permissions.
+An older coordinator can still enroll a new namespace, but its default insert
+cannot recreate an established placement. `Cluster::connect` returns
+`MissingAssignment` when no durable authority survives for a configured name,
+including when the row was missing before the migration. Namespace
+configuration alone cannot repair that loss.
 
 `acquire_leadership` acquires the reserved `_leader` named agent defined by
 `AgentSpec::leader`. This is database-backed singleton leadership, not a separate

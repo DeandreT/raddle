@@ -9,11 +9,12 @@ use tokio::sync::watch;
 use crate::host::ServiceControl;
 use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure, ServiceState};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MissingTask {
+enum RecoveryState {
     Unavailable,
-    Waiting,
-    Requested,
+    Running(Lease),
+    Waiting(Lease),
+    RestartRequested,
+    RepairRequested,
 }
 
 /// A pause could not be persisted or the local stop could not be confirmed.
@@ -39,7 +40,7 @@ pub struct PostgresAgentHandle {
     stop: watch::Sender<bool>,
     joined: watch::Receiver<Option<Result<(), ServiceFailure>>>,
     running: Arc<AtomicBool>,
-    missing: Option<watch::Sender<MissingTask>>,
+    recovery: Option<watch::Sender<RecoveryState>>,
 }
 
 impl PostgresAgentHandle {
@@ -47,6 +48,18 @@ impl PostgresAgentHandle {
     /// This is neither readiness nor evidence that its database lease is live.
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+
+    /// Gets a handle scoped to the running generation of an opt-in registration.
+    /// After repair, older handles cannot pause the replacement generation.
+    pub fn running_generation(&self) -> Option<Self> {
+        let RecoveryState::Running(lease) = &*self.recovery.as_ref()?.borrow() else {
+            return None;
+        };
+        Some(Self {
+            lease: lease.clone(),
+            ..self.clone()
+        })
     }
 
     /// Creates a caller-ticked reconciler for this local registration. Keep it
@@ -57,6 +70,7 @@ impl PostgresAgentHandle {
             peer: None,
             stop_pending: false,
             missing_ticks: 0,
+            lost: None,
         }
     }
 
@@ -112,6 +126,7 @@ pub struct PostgresAgentReconciler {
     peer: Option<(i64, u8)>,
     stop_pending: bool,
     missing_ticks: u8,
+    lost: Option<(i64, u8)>,
 }
 
 impl PostgresAgentReconciler {
@@ -121,14 +136,17 @@ impl PostgresAgentReconciler {
     /// ready. The host revalidates the lease before calling the
     /// factory. A hold, lost assignment, or stop request prevents a restart.
     pub async fn tick_missing(&mut self) -> Result<bool, ClusterError> {
-        let Some(missing) = &self.agent.missing else {
+        let Some(recovery) = &self.agent.recovery else {
             return Ok(false);
         };
-        if *self.agent.stop.borrow() || *missing.borrow() != MissingTask::Waiting {
+        let lease = match &*recovery.borrow() {
+            RecoveryState::Waiting(lease) if !*self.agent.stop.borrow() => Some(lease.clone()),
+            _ => None,
+        };
+        let Some(lease) = lease else {
             self.missing_ticks = 0;
             return Ok(false);
-        }
-        let lease = &self.agent.lease;
+        };
         let assignments = self.agent.cluster.assignments(256).await.inspect_err(|_| {
             self.missing_ticks = 0;
         })?;
@@ -146,11 +164,61 @@ impl PostgresAgentReconciler {
             return Ok(false);
         }
         self.missing_ticks = 0;
-        Ok(missing.send_if_modified(|state| {
-            if *state != MissingTask::Waiting || *self.agent.stop.borrow() {
+        Ok(recovery.send_if_modified(|state| {
+            if !matches!(state, RecoveryState::Waiting(current) if current.epoch() == lease.epoch())
+                || *self.agent.stop.borrow()
+            {
                 return false;
             }
-            *state = MissingTask::Requested;
+            *state = RecoveryState::RestartRequested;
+            true
+        }))
+    }
+
+    /// After three consecutive observations of a missing placement with
+    /// matching durable authority, queues an owner-local repair. The supervisor
+    /// waits for the old run to exit before attempting to claim a fresh fence.
+    /// `true` means queued; observe the replacement's readiness separately.
+    pub async fn tick_lost_assignment(&mut self) -> Result<bool, ClusterError> {
+        let Some(current) = self.agent.running_generation() else {
+            self.lost = None;
+            return Ok(false);
+        };
+        if *current.stop.borrow() || !current.is_running() {
+            self.lost = None;
+            return Ok(false);
+        }
+        let lease = &current.lease;
+        let repairable = current
+            .cluster
+            .can_repair_assignment(lease)
+            .await
+            .inspect_err(|_| {
+                self.lost = None;
+            })?;
+        if !repairable {
+            self.lost = None;
+            return Ok(false);
+        }
+        let count = match self.lost {
+            Some((epoch, count)) if epoch == lease.epoch() => count + 1,
+            _ => 1,
+        };
+        self.lost = Some((lease.epoch(), count));
+        if count < 3 {
+            return Ok(false);
+        }
+        self.lost = None;
+        let Some(recovery) = &current.recovery else {
+            return Ok(false);
+        };
+        Ok(recovery.send_if_modified(|state| {
+            if !matches!(state, RecoveryState::Running(active) if active.epoch() == lease.epoch())
+                || *current.stop.borrow()
+            {
+                return false;
+            }
+            *state = RecoveryState::RepairRequested;
             true
         }))
     }
@@ -173,7 +241,12 @@ impl PostgresAgentReconciler {
             let assignments = self.agent.cluster.assignments(256).await.inspect_err(|_| {
                 self.peer = None;
             })?;
-            let lease = &self.agent.lease;
+            let current = self.agent.running_generation();
+            if self.agent.recovery.is_some() && current.is_none() {
+                self.peer = None;
+                return Ok(false);
+            }
+            let lease = &current.as_ref().unwrap_or(&self.agent).lease;
             let Some(peer) = assignments.into_iter().find(|assignment| {
                 assignment.agent == lease.agent()
                     && assignment.live
@@ -215,27 +288,27 @@ impl Drop for RunningAgent {
     }
 }
 
-struct RecoveryRegistration(watch::Sender<MissingTask>);
+struct RecoveryRegistration(watch::Sender<RecoveryState>);
 
 impl Drop for RecoveryRegistration {
     fn drop(&mut self) {
-        self.0.send_replace(MissingTask::Unavailable);
+        self.0.send_replace(RecoveryState::Unavailable);
     }
 }
 
 async fn run_agent<F, Fut>(
     mut context: ServiceContext,
     cluster: Cluster,
-    lease: Lease,
+    mut lease: Lease,
     factory: Arc<F>,
     running: Arc<AtomicBool>,
-    missing: Option<watch::Sender<MissingTask>>,
+    recovery: Option<watch::Sender<RecoveryState>>,
 ) -> Result<(), ServiceFailure>
 where
     F: Fn(ServiceContext, Lease) -> Fut,
     Fut: Future<Output = Result<(), ServiceFailure>>,
 {
-    let recovery = missing.map(RecoveryRegistration);
+    let recovery = recovery.map(RecoveryRegistration);
     loop {
         if *context.shutdown.borrow() {
             return Ok(());
@@ -248,29 +321,45 @@ where
             }
             Err(_) => return Err(ServiceFailure::Permanent),
         }
-        {
+        let Some(recovery) = &recovery else {
             running.store(true, Ordering::Release);
-            let _running = RunningAgent(running.clone());
-            let attempt = ServiceContext {
-                shutdown: context.shutdown.clone(),
-                status: context.status.clone(),
-                attempt: context.attempt,
-            };
-            factory(attempt, lease.clone()).await?;
-        }
-        let (Some(recovery), Some(next_attempt)) = (&recovery, context.attempt.checked_add(1))
-        else {
+            let _running = RunningAgent(running);
+            return factory(context, lease).await;
+        };
+        run_repairable_attempt(&mut context, &lease, factory.as_ref(), &running, recovery).await?;
+        let Some(next_attempt) = context.attempt.checked_add(1) else {
             return Ok(());
         };
+        if *context.shutdown.borrow() {
+            return Ok(());
+        }
+        let mut request = recovery.0.subscribe();
+        let waiting = recovery.0.send_if_modified(|state| {
+            if matches!(state, RecoveryState::RepairRequested) {
+                return false;
+            }
+            *state = RecoveryState::Waiting(lease.clone());
+            true
+        });
         context
             .status
             .send_modify(|status| status.state = ServiceState::Stopped);
-        let mut request = recovery.0.subscribe();
-        recovery.0.send_replace(MissingTask::Waiting);
-        tokio::select! {
-            biased;
-            _ = context.cancelled() => return Ok(()),
-            _ = request.wait_for(|state| *state == MissingTask::Requested) => {}
+        if waiting {
+            tokio::select! {
+                biased;
+                _ = context.cancelled() => return Ok(()),
+                _ = request.wait_for(|state| matches!(state, RecoveryState::RestartRequested)) => {}
+            }
+        } else {
+            recovery.0.send_replace(RecoveryState::Unavailable);
+            match cluster.repair_assignment(&lease).await {
+                Ok(Some(fresh)) => lease = fresh,
+                Ok(None) => return Ok(()),
+                Err(ClusterError::Database(_) | ClusterError::Timeout) => {
+                    return Err(ServiceFailure::Transient);
+                }
+                Err(_) => return Err(ServiceFailure::Permanent),
+            }
         }
         context.attempt = next_attempt;
         context.status.send_modify(|status| {
@@ -278,6 +367,41 @@ where
             status.state = ServiceState::Starting;
         });
     }
+}
+
+async fn run_repairable_attempt<F, Fut>(
+    context: &mut ServiceContext,
+    lease: &Lease,
+    factory: &F,
+    running: &Arc<AtomicBool>,
+    recovery: &RecoveryRegistration,
+) -> Result<(), ServiceFailure>
+where
+    F: Fn(ServiceContext, Lease) -> Fut,
+    Fut: Future<Output = Result<(), ServiceFailure>>,
+{
+    let (stop, shutdown) = watch::channel(false);
+    let attempt = ServiceContext {
+        shutdown,
+        status: context.status.clone(),
+        attempt: context.attempt,
+    };
+    let mut request = recovery.0.subscribe();
+    running.store(true, Ordering::Release);
+    let _running = RunningAgent(running.clone());
+    recovery
+        .0
+        .send_replace(RecoveryState::Running(lease.clone()));
+    let work = factory(attempt, lease.clone());
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        _ = context.cancelled() => {}
+        _ = request.wait_for(|state| matches!(state, RecoveryState::RepairRequested)) => {}
+        result = &mut work => return result,
+    }
+    stop.send_replace(true);
+    work.await
 }
 
 impl Host {
@@ -302,8 +426,9 @@ impl Host {
     }
 
     /// Registers a named agent whose factory remains available after a clean
-    /// exit. The application must schedule `PostgresAgentReconciler::tick_missing`
-    /// to request another run. Failures still use the normal host failure path.
+    /// exit. The application schedules `tick_missing` to restart under an
+    /// intact lease, or `tick_lost_assignment` to repair and replace a run
+    /// whose placement vanished. Failures still use the normal host path.
     /// At most 255 runs are allowed per registration, with fresh service
     /// contexts. A revoked or paused lease cannot start another run, and resume
     /// still requires acquiring and registering a fresh lease.
@@ -317,8 +442,8 @@ impl Host {
         F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
     {
-        let (missing, _) = watch::channel(MissingTask::Unavailable);
-        self.add_postgres_agent(cluster, lease, factory, Some(missing))
+        let (recovery, _) = watch::channel(RecoveryState::Unavailable);
+        self.add_postgres_agent(cluster, lease, factory, Some(recovery))
     }
 
     fn add_postgres_agent<F, Fut>(
@@ -326,7 +451,7 @@ impl Host {
         cluster: Cluster,
         lease: Lease,
         factory: F,
-        missing: Option<watch::Sender<MissingTask>>,
+        recovery: Option<watch::Sender<RecoveryState>>,
     ) -> Result<PostgresAgentHandle, HostError>
     where
         F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
@@ -344,7 +469,7 @@ impl Host {
             stop: stop.clone(),
             joined,
             running: running.clone(),
-            missing: missing.clone(),
+            recovery: recovery.clone(),
         };
         let factory = Arc::new(factory);
         self.add_service(
@@ -357,7 +482,7 @@ impl Host {
                     lease.clone(),
                     factory.clone(),
                     running.clone(),
-                    missing.clone(),
+                    recovery.clone(),
                 )
             },
             Some(ServiceControl {
