@@ -587,12 +587,26 @@ impl MessageBus {
         context: MessageContext,
         require_route: bool,
     ) -> Result<(), BusError> {
+        self.dispatch_from(context, require_route, None).await
+    }
+
+    async fn dispatch_from(
+        &self,
+        context: MessageContext,
+        require_route: bool,
+        buffered_parent: Option<&LocalQueue>,
+    ) -> Result<(), BusError> {
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
         );
-        self.dispatch_routes(context, self.0.resolver.routes(&key), require_route)
-            .await
+        self.dispatch_routes(
+            context,
+            self.0.resolver.routes(&key),
+            require_route,
+            buffered_parent,
+        )
+        .await
     }
 
     /// Resolves returned messages using the same route table as Send/Publish.

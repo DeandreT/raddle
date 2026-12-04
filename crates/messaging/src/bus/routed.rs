@@ -8,7 +8,7 @@ use raddle_postgres::{Delivery, DeliveryKind};
 use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
 use crate::effects::Outgoing;
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
-use crate::{Cancellation, MessageContext, QueueError, QueueMode, TrustedOrigin};
+use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
 impl BusBuilder {
     /// Freezes declared layered publication plans and explanations. No I/O or
@@ -76,13 +76,14 @@ impl MessageBus {
         }
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         let route = Route::direct(endpoint.into(), key::<M>()?, "direct");
-        self.dispatch_routes(context, &[route], true).await
+        self.dispatch_routes(context, &[route], true, None).await
     }
     pub(super) async fn dispatch_routes(
         &self,
         context: MessageContext,
         routes: &[Route],
         required: bool,
+        buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
@@ -115,8 +116,12 @@ impl MessageBus {
                 .clone();
             let result = match result {
                 Ok(envelope) => {
-                    self.admit(&route.destination, context.clone().with_envelope(envelope))
-                        .await
+                    self.admit(
+                        &route.destination,
+                        context.clone().with_envelope(envelope),
+                        buffered_parent,
+                    )
+                    .await
                 }
                 Err(error) => Err(BusError::Routing(error)),
             };
@@ -128,7 +133,12 @@ impl MessageBus {
         }
         failure.map_or(Ok(()), Err)
     }
-    async fn admit(&self, destination: &str, context: MessageContext) -> Result<(), BusError> {
+    async fn admit(
+        &self,
+        destination: &str,
+        context: MessageContext,
+        buffered_parent: Option<&LocalQueue>,
+    ) -> Result<(), BusError> {
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
@@ -156,29 +166,33 @@ impl MessageBus {
                     .unwrap_or(self.0.timeout);
                 let deadline = tokio::time::Instant::now() + timeout;
                 if queue.mode() == QueueMode::Buffered {
-                    queue
-                        .submit(async move { handler(context, deadline).await.map(drop) })
-                        .await?;
+                    let bus = self.clone();
+                    let worker = queue.clone();
+                    let job = async move {
+                        let returned = handler(context.clone(), deadline).await?;
+                        context
+                            .complete_returns(&bus, returned, None, deadline, Some(&worker))
+                            .await
+                            .map_err(|error| match error {
+                                BusError::Queue(error) => error,
+                                _ => QueueError::Handler,
+                            })
+                    };
+                    if buffered_parent.is_some_and(|parent| parent.shares_buffer(queue)) {
+                        queue.try_submit_continuation(job)?;
+                    } else {
+                        queue.submit(job).await?;
+                    }
                     return Ok(());
                 }
                 let required = context.required_response(self)?;
-                let cancellation = context.cancellation().clone();
                 let returned = queue
                     .submit_inline(handler(context.clone(), deadline))
                     .await?;
-                if !returned.is_empty() || required.is_some() {
-                    // Return dispatch uses normal admission, including on this queue.
-                    // The parent must give up its permit before a child acquires it.
-                    tokio::select! {
-                        biased;
-                        () = cancellation.cancelled() => return Err(QueueError::Cancelled.into()),
-                        _ = tokio::time::sleep_until(deadline) => {
-                            cancellation.cancel();
-                            return Err(QueueError::Handler.into());
-                        }
-                        result = context.route_returned_messages(self, returned, required) => result?,
-                    }
-                }
+                // The inline permit is released before admitting any child.
+                context
+                    .complete_returns(self, returned, required, deadline, buffered_parent)
+                    .await?;
             }
             Endpoint::Durable(store) => {
                 let mut scope = store.begin().await?;

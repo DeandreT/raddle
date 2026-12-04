@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
-use crate::{MessageContext, QueueError, QueueMode, TrustedOrigin};
+use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, TrustedOrigin};
 
 pub(super) const RESPONSE_TO: &str = "raddle-response-to";
 pub(super) const REQUIRED_RESPONSE: &str = "raddle-required-response";
@@ -35,7 +35,7 @@ impl WireMessage for MissingResponse {
     const VERSION: u32 = 1;
 }
 
-/// The ordinary wire messages produced by an inline handler. A unit, single
+/// The ordinary wire messages produced by a local handler. A unit, single
 /// message, or tuple of two or three needs no response-specific wrapper.
 pub trait ReturnedMessages<const N: usize> {
     /// Encodes the entire result before any child is sent.
@@ -94,10 +94,15 @@ impl BusBuilder {
         Ok(())
     }
 
-    /// Registers an inline handler that returns ordinary wire messages. A
-    /// requested contract goes to the validated reply route; other messages
-    /// use publication routes. Routing attempts continue after an error within
-    /// the handler deadline. Sends are not part of a durable transaction.
+    /// Registers a local handler that returns ordinary wire messages.
+    /// Inline handlers send requested results to the validated reply route.
+    /// A request for a result on a buffered binding is rejected before queue
+    /// admission. Ordinary returns use publication routes in either mode.
+    /// A buffered dispatch acknowledges admission only; its host publishes
+    /// returns when the handler runs. A return to its own full queue fails
+    /// rather than blocking the worker that needs to drain it.
+    /// Routing attempts continue after an error within the handler deadline.
+    /// Sends are not part of a durable transaction.
     pub fn handle_returning<M, F, Fut, R, const N: usize>(
         &mut self,
         endpoint: &str,
@@ -109,12 +114,6 @@ impl BusBuilder {
         Fut: std::future::Future<Output = Result<R, QueueError>> + Send + 'static,
         R: ReturnedMessages<N>,
     {
-        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline)
-        {
-            return Err(BusError::Invalid(
-                "returned messages require an inline handler",
-            ));
-        }
         self.register_handler(endpoint, move |message, context| {
             let future = handler(message, context);
             async move {
@@ -163,11 +162,36 @@ impl MessageBus {
 }
 
 impl MessageContext {
-    pub(super) async fn route_returned_messages(
+    pub(super) fn complete_returns<'a>(
+        &'a self,
+        bus: &'a MessageBus,
+        returned: Vec<Envelope>,
+        required: Option<RequiredResponse<'a>>,
+        deadline: tokio::time::Instant,
+        buffered_parent: Option<&'a LocalQueue>,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            if returned.is_empty() && required.is_none() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = self.cancellation().cancelled() => Err(QueueError::Cancelled.into()),
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.cancellation().cancel();
+                    Err(QueueError::Handler.into())
+                }
+                result = self.route_returned_messages(bus, returned, required, buffered_parent) => result,
+            }
+        })
+    }
+
+    async fn route_returned_messages(
         &self,
         bus: &MessageBus,
         returned: Vec<Envelope>,
         required: Option<RequiredResponse<'_>>,
+        buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
         let mut failure = None;
         if let Some(required) = &required
@@ -194,7 +218,8 @@ impl MessageContext {
                 Ok(message) => match response_route {
                     Some(endpoint) => publish_response(bus, endpoint, &message).await,
                     None => {
-                        Box::pin(bus.dispatch(self.clone().with_envelope(message), false)).await
+                        bus.dispatch_from(self.for_return(message), false, buffered_parent)
+                            .await
                     }
                 },
                 Err(error) => Err(error.into()),
