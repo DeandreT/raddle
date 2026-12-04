@@ -80,3 +80,12 @@ rejects attempts to grant them an ordinary or leadership lease. A serving
 worker without the leadership role can still run assigned work. This applies
 to vacancies for ordinary named agents; there is no projection-only
 placement or live rebalance in this evaluator.
+
+For related work that benefits from sharing a node, configure
+`PostgresAgentPlacement::prefer_companion` with the two registered agent
+names. When filling the target's vacancy, the evaluator prefers its
+companion's observed live owner over a less-loaded candidate, provided that
+owner still has an eligible route. If the companion has no live owner or
+the preferred owner cannot take the work, the usual load order applies.
+Existing live assignments and holds are left in place. The application
+supplies the same relationship to each candidate evaluator.

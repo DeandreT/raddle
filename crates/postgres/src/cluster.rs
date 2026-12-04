@@ -266,6 +266,11 @@ impl Cluster {
         self.options.agents.get(LEADER_AGENT).map(String::as_str)
     }
 
+    /// Whether the shared namespace configuration defines this ordinary agent.
+    pub fn has_application_agent(&self, name: &str) -> bool {
+        name != LEADER_AGENT && self.options.agents.contains_key(name)
+    }
+
     /// Initializes a namespace after the application's explicit migrations.
     /// Conflicting role, agent, budget or TTL policy is rejected, not overwritten.
     pub async fn connect(pool: PgPool, options: ClusterOptions) -> Result<Self, ClusterError> {
