@@ -72,7 +72,7 @@ cannot change the destination, method or source.
 The client negotiates HTTP v1 and selects WebSockets/Text, then starts JSON Hub
 Protocol v1. `publish` waits for a matching void hub completion; this is not
 application acknowledgment or durable custody. Call `close().await` when
-finished. Sessions do not reconnect or retry.
+finished. A failed or interrupted publish is never retried automatically.
 
 Client invocations are capped at 4 KiB (`MAX_CLIENT_INVOCATION_BYTES`), including
 the JSON wrapper and record separator. The client rejects oversized invocations
@@ -99,3 +99,18 @@ reply to the hub. A supplied UUID, type, data, timestamp, and UUID correlation
 are mapped to the native envelope. The configured `TrustedOrigin` supplies the
 tenant and origin; remote claims and arbitrary extensions do not override it.
 Coalesced batches and hub-to-client result invocations are outside this profile.
+
+To recover an established connection, opt in with
+`ClientEndpoint::with_automatic_reconnect()` before calling
+`connect_with_ingress`. Initial connection failures still return to the
+caller. Keep driving `receive()` to recover after a connection loss; it
+negotiates again at the configured URL, retaining the same local route
+and trusted origin. It makes up to four attempts, waiting 0, 2, 10, or
+30 seconds before each respective attempt, with the existing I/O deadline
+on each attempt. A hub close without `allowReconnect` ends the session.
+
+The replacement socket has a fresh negotiated identity. Publications sent
+while disconnected are not recovered, groups are not rejoined, and a failed
+invocation is not replayed. To stop, cancel any pending `receive()` and call
+`close().await` on the client. The receive future owns recovery, so dropping
+it cancels pending attempts and leaves no background retry task.
