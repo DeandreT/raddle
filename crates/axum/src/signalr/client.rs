@@ -1,9 +1,11 @@
 //! Configured SignalR client sessions for application messaging.
 
+use std::future::Future;
 use std::sync::Arc;
 #[cfg(feature = "transport-messaging")]
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use futures_util::{SinkExt, StreamExt};
 use raddle::wire::Envelope;
 #[cfg(feature = "transport-messaging")]
@@ -17,6 +19,10 @@ use tokio::net::TcpStream;
 use tokio::time::sleep;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes, protocol::WebSocketConfig};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::{HeaderValue, header::AUTHORIZATION},
+};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 use url::Url;
 use uuid::Uuid;
@@ -30,6 +36,14 @@ use super::{KEEP_ALIVE, ingress::Receiver};
 
 const MAX_NEGOTIATE_BYTES: usize = 8192;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type TokenProvider =
+    dyn Fn() -> BoxFuture<'static, Result<Option<String>, AccessTokenError>> + Send + Sync;
+
+/// The application could not supply a usable access token.
+/// Carries no credential or provider diagnostic.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("SignalR access token unavailable or invalid")]
+pub struct AccessTokenError;
 
 /// Failures at the configured endpoint. Errors after sending an invocation
 /// do not tell the application whether the remote side acted on the message.
@@ -39,6 +53,12 @@ pub enum ClientError {
     /// The endpoint must be an absolute HTTP(S) hub URL without userinfo, query or fragment.
     #[error("invalid SignalR client endpoint URL")]
     InvalidUrl,
+    /// Configured bearer tokens require HTTPS or a literal loopback HTTP endpoint.
+    #[error("SignalR access token provider requires HTTPS outside loopback")]
+    InsecureTokenEndpoint,
+    /// The provider failed or returned an invalid bearer token.
+    #[error(transparent)]
+    AccessToken(#[from] AccessTokenError),
     /// The envelope or event source cannot be represented by this SignalR profile.
     #[error(transparent)]
     Envelope(#[from] Error),
@@ -72,6 +92,7 @@ pub struct ClientEndpoint {
     url: Url,
     source: Arc<str>,
     http: reqwest::Client,
+    token_provider: Option<Arc<TokenProvider>>,
     #[cfg(feature = "transport-messaging")]
     automatic_reconnect: bool,
 }
@@ -79,7 +100,7 @@ pub struct ClientEndpoint {
 impl ClientEndpoint {
     /// Configures the exact hub URL and a stable local CloudEvents source.
     /// Redirects and ambient proxies do not change the configured destination.
-    /// The client does not send credentials during negotiation or upgrade.
+    /// The client sends no credentials unless an access token provider is set.
     pub fn new(url: &str, source: impl Into<Arc<str>>) -> Result<Self, ClientError> {
         let source = source.into();
         validate_source(&source)?;
@@ -102,9 +123,37 @@ impl ClientEndpoint {
             url,
             source,
             http,
+            token_provider: None,
             #[cfg(feature = "transport-messaging")]
             automatic_reconnect: false,
         })
+    }
+
+    /// Supplies an application-owned callback for this endpoint. The client
+    /// calls it before each negotiation request and each WebSocket upgrade,
+    /// including during reconnect. `Ok(None)` sends no authorization header.
+    /// A supplied token goes only in the `Authorization` header of those
+    /// requests; the client does not follow redirects or send tokens in URLs.
+    /// HTTPS is required except on literal HTTP loopback addresses.
+    pub fn with_access_token_provider<F, Fut>(mut self, provider: F) -> Result<Self, ClientError>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<String>, AccessTokenError>> + Send + 'static,
+    {
+        if self.url.scheme() != "https"
+            && !matches!(
+                self.url.host(),
+                Some(url::Host::Ipv4(address)) if address.is_loopback()
+            )
+            && !matches!(
+                self.url.host(),
+                Some(url::Host::Ipv6(address)) if address.is_loopback()
+            )
+        {
+            return Err(ClientError::InsecureTokenEndpoint);
+        }
+        self.token_provider = Some(Arc::new(move || Box::pin(provider())));
+        Ok(self)
     }
 
     /// Lets a registered client's [`Client::receive`] recover after an
@@ -152,6 +201,27 @@ impl ClientEndpoint {
             .map_err(|_| ClientError::TimedOut)?
     }
 
+    async fn authorization(&self) -> Result<Option<HeaderValue>, AccessTokenError> {
+        let Some(provider) = &self.token_provider else {
+            return Ok(None);
+        };
+        let Some(token) = provider().await? else {
+            return Ok(None);
+        };
+        let value = token.trim_end_matches('=');
+        if value.is_empty()
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
+        {
+            return Err(AccessTokenError);
+        }
+        let mut header =
+            HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| AccessTokenError)?;
+        header.set_sensitive(true);
+        Ok(Some(header))
+    }
+
     async fn open(&self) -> Result<Connection, ClientError> {
         let mut url = self.url.clone();
         url.path_segments_mut()
@@ -159,12 +229,11 @@ impl ClientEndpoint {
             .pop_if_empty()
             .push("negotiate");
         url.query_pairs_mut().append_pair("negotiateVersion", "1");
-        let mut response = self
-            .http
-            .post(url)
-            .send()
-            .await
-            .map_err(|_| ClientError::Negotiation)?;
+        let mut request = self.http.post(url);
+        if let Some(header) = self.authorization().await? {
+            request = request.header(AUTHORIZATION, header);
+        }
+        let mut response = request.send().await.map_err(|_| ClientError::Negotiation)?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(ClientError::Negotiation);
         }
@@ -201,11 +270,18 @@ impl ClientEndpoint {
             .map_err(|_| ClientError::InvalidUrl)?;
         url.query_pairs_mut()
             .append_pair("id", &response.connection_token);
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .map_err(|_| ClientError::Connection)?;
+        if let Some(header) = self.authorization().await? {
+            request.headers_mut().insert(AUTHORIZATION, header);
+        }
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME_BYTES))
             .max_frame_size(Some(MAX_FRAME_BYTES))
             .max_write_buffer_size(MAX_FRAME_BYTES * 2);
-        let (socket, _) = connect_async_with_config(url.as_str(), Some(config), false)
+        let (socket, _) = connect_async_with_config(request, Some(config), false)
             .await
             .map_err(|_| ClientError::Connection)?;
         let mut connection = Connection::new(socket);

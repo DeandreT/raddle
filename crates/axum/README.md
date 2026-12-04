@@ -80,10 +80,16 @@ before sending; the Raddle hub enforces the same limit on all client text
 messages, including the handshake. Server publications can use up to 1 MiB per
 text record. Remote hubs may impose their own limits.
 
-The native client does not attach credentials to HTTP negotiation or the
-WebSocket upgrade. It cannot connect directly to a hub that requires those
-credentials. `TrustedOrigin` is local dispatch identity, not authentication
-for the outbound connection.
+The default client sends no credentials. To supply an application-owned
+bearer token, configure `ClientEndpoint::with_access_token_provider` with
+an async callback returning `Result<Option<String>, AccessTokenError>`.
+It runs before each negotiation and WebSocket upgrade, including reconnect;
+`None` sends no credential. A token goes in the `Authorization` header, with
+HTTPS required outside literal loopback addresses. Neither redirects nor
+URL access tokens are supported. A callback error or rejected startup
+is returned to the application. `TrustedOrigin` still identifies local
+dispatch; the application supplies any token and the remote hub verifies it.
+The established socket makes no token-provider calls for ordinary messages.
 
 ### Receive publications from a remote hub
 
