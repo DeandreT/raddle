@@ -47,6 +47,24 @@ confirmation times out, tick again to wait for the same stop.
 
 The peer already owns the lease, so reconciliation stops only the old task
 and leaves the peer's assignment intact. It needs no leadership lease and
-does not persist an operator hold. The reconciler does not start missing tasks
-or inspect or signal a remote supervisor. `is_running` samples the local
+does not persist an operator hold. This surplus check does not start tasks or
+inspect or signal a remote supervisor. `is_running` samples the local
 application future, independently of readiness and database ownership.
+
+### Reconciling a missing local task
+
+`Host::postgres_reconciled_agent` opts a registration into retaining its factory
+after a successful task exit. Call `tick_missing` at the application's chosen
+cadence. It starts from a missing task whose original local authority is still
+live. Three consecutive observations queue one new run; the host validates
+the lease again before calling the factory. A queued start is not a running or
+ready task. Use `is_running` or the host's readiness to observe those states.
+
+The same lease must still own the name. Pause, release, expiry, or peer
+takeover prevents a restart under the old lease. Operator resume does not
+restart it; acquire and register the fresh lease separately. Unlike the surplus
+check (`tick`), which stops an old task after a peer takes ownership,
+`tick_missing` starts a new run under the same local lease. Task errors and
+panics still follow the host's ordinary failure policy; reconciliation does
+not consume retry attempts or replace that policy. This check does not repair
+a lost assignment row. One registration permits up to 255 runs.
