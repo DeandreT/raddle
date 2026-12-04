@@ -33,29 +33,46 @@ impl Scope<'_> {
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), Error> {
-        if *self.staging_failed {
-            return Err(Error::StagingFailed);
-        }
-        *self.staging_failed = true;
-        validate_destination(destination)?;
-        envelope.validate(EnvelopeLimits::default())?;
-        let inserted = sqlx::query(
-            "INSERT INTO raddle_mysql_outbox (envelope_id, envelope, tenant, destination, delivery)
-             SELECT ?, ?, tenant, destination, 'native' FROM raddle_mysql_native_queues
-             WHERE tenant=? AND destination=?",
+        stage_native(
+            self.connection,
+            self.staging_failed,
+            self.tenant,
+            destination,
+            envelope,
         )
-        .bind(envelope.id())
-        .bind(envelope.to_vec()?)
-        .bind(self.tenant.as_bytes())
-        .bind(destination.as_bytes())
-        .execute(&mut *self.connection)
-        .await?;
-        if inserted.rows_affected() == 0 {
-            return Err(Error::UnregisteredQueue);
-        }
-        *self.staging_failed = false;
-        Ok(())
+        .await
     }
+}
+
+pub(crate) async fn stage_native(
+    connection: &mut MySqlConnection,
+    staging_failed: &mut bool,
+    tenant: &str,
+    destination: &str,
+    envelope: &Envelope,
+) -> Result<(), Error> {
+    if *staging_failed {
+        return Err(Error::StagingFailed);
+    }
+    *staging_failed = true;
+    validate_destination(destination)?;
+    envelope.validate(EnvelopeLimits::default())?;
+    let inserted = sqlx::query(
+        "INSERT INTO raddle_mysql_outbox (envelope_id, envelope, tenant, destination, delivery)
+         SELECT ?, ?, tenant, destination, 'native' FROM raddle_mysql_native_queues
+         WHERE tenant=? AND destination=?",
+    )
+    .bind(envelope.id())
+    .bind(envelope.to_vec()?)
+    .bind(tenant.as_bytes())
+    .bind(destination.as_bytes())
+    .execute(connection)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(Error::UnregisteredQueue);
+    }
+    *staging_failed = false;
+    Ok(())
 }
 
 impl Store {

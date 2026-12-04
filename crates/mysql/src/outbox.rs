@@ -4,6 +4,7 @@ mod queue;
 mod transaction;
 
 pub use queue::NativeQueue;
+pub(crate) use transaction::stage_native;
 pub use transaction::{BusinessFuture, Scope};
 
 use raddle::{SubscriptionName, wire::WireError};

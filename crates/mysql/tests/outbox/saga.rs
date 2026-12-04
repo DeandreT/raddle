@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{Envelope, MySqlPool, Store, Uuid, WAIT, WireMessage, database};
 
+#[path = "saga/outbox.rs"]
+mod outbox;
+
 #[derive(Serialize, Deserialize)]
 struct Purchase(u32);
 
