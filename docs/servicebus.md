@@ -73,13 +73,21 @@ receiver's configured tenant or local route.
 
 For subscriptions, enable the `raddle-servicebus` feature `host` and call
 `PinnedSubscription::attach` once per configured session before running the
-application's `Host`. The dispatch callback should capture the endpoint's
-`TrustedOrigin` and use its registered route. Return success after inline
+application's `Host`. The application picks the topic, subscription and fixed
+session ID at registration. The dispatch callback should capture the endpoint's
+tenant in `TrustedOrigin` and use its registered route. Return success after inline
 handling or durable custody. The broker administrator must provision the
 session-required subscription before startup. The host marks each service ready
 after it verifies the requested grant, settles successful dispatches before
 receiving the next delivery for that session, and closes the link on cooperative
+shutdown. That close releases the broker grant; await `Host::run` for joined
 shutdown. Allow enough host grace for in-flight dispatch, settlement and close.
+The independent conformance fixture's administrator provisions the
+session-required subscription before the application starts.
+
+`host` is off by default. It enables optional `raddle-host` and `tracing`
+dependencies and does not require `emulator`. The vendored AMQP lifetime fix
+also applies when `host` is off.
 
 This follows the ordered, pinned behavior in [Wolverine's session listener
 configuration][asb-sessions]. The hosted listener uses the original broker
