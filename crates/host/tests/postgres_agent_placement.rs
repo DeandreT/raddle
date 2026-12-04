@@ -13,7 +13,9 @@ use raddle_host::{
 };
 use raddle_postgres::{
     Scope,
-    cluster::{AgentSpec, Assignment, Cluster, ClusterError, ClusterOptions, Lease, Node},
+    cluster::{
+        AgentSpec, Assignment, Cluster, ClusterError, ClusterOptions, Lease, MemberMode, Node,
+    },
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
@@ -37,6 +39,241 @@ async fn successor_evaluator_places_unfinished_named_work_after_incumbent_host_s
     tokio::time::timeout(Duration::from_secs(75), qualify(pool))
         .await
         .unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
+async fn warmup_member_heartbeats_but_serving_member_gets_ordinary_vacancy(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(75), qualify_warmup(pool))
+        .await
+        .unwrap();
+}
+
+async fn qualify_warmup(pool: PgPool) {
+    const WARMUP_MIGRATION: i64 = 20261204010000;
+    let migrations = sqlx::migrate!("../postgres/migrations");
+    let mut prior = sqlx::migrate!("../postgres/migrations");
+    prior.migrations = std::borrow::Cow::Owned(
+        migrations
+            .iter()
+            .filter(|m| m.version < WARMUP_MIGRATION)
+            .cloned()
+            .collect(),
+    );
+    prior.run(&pool).await.unwrap();
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = ClusterOptions::new(
+        NAMESPACE,
+        &["leader", "worker"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new("ordinary", "worker").unwrap(),
+            AgentSpec::new("steady", "worker").unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_timing(
+        Duration::from_secs(120),
+        Duration::from_secs(90),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    // A serving member can run work without being elected. Populate before
+    // migrating to prove existing registrations and leases are preserved.
+    let serving = FixtureNode::new(&pool, &options, "serving-worker", &["worker"]).await;
+    let steady = serving
+        .cluster
+        .acquire(&serving.node, "steady")
+        .await
+        .unwrap()
+        .unwrap();
+    let old_row = assignment(&serving.cluster, "steady").await;
+    migrations.run(&pool).await.unwrap();
+    assert_same_placement(&old_row, &assignment(&serving.cluster, "steady").await);
+    assert_eq!(
+        serving.cluster.members(1024).await.unwrap()[0].mode,
+        MemberMode::Serving
+    );
+    let leader = FixtureNode::new(&pool, &options, "placement-leader", &["leader"]).await;
+    let warmup = FixtureNode::with_mode(
+        &pool,
+        &options,
+        "warmup",
+        &["leader", "worker"],
+        MemberMode::Warmup,
+    )
+    .await;
+
+    let credentials = [
+        serving.node.instance(),
+        leader.node.instance(),
+        warmup.node.instance(),
+    ]
+    .map(|member| (Uuid::new_v4(), member));
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut serving_host = Host::new(Duration::from_secs(10)).unwrap();
+    let (keeping, kept) = oneshot::channel();
+    let keeping = Arc::new(Mutex::new(Some(keeping)));
+    serving_host
+        .postgres_agent(serving.cluster.clone(), steady, {
+            let (pool, cluster) = (serving.pool.clone(), serving.cluster.clone());
+            move |mut context, lease| {
+                let (pool, cluster, keeping) = (pool.clone(), cluster.clone(), keeping.clone());
+                async move {
+                    commit_effect(&pool, &cluster, &lease).await;
+                    context.set_ready(true);
+                    keeping.lock().await.take().unwrap().send(()).unwrap();
+                    context.cancelled().await;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let serving_client = serving
+        .endpoint(
+            &mut serving_host,
+            &credentials,
+            &[("ordinary", None)],
+            &started,
+        )
+        .await;
+    let worker_ticks = serving.evaluator(&mut serving_host, vec![]);
+    let mut warmup_host = Host::new(Duration::from_secs(10)).unwrap();
+    let warmup_client = warmup
+        .endpoint(
+            &mut warmup_host,
+            &credentials,
+            &[("ordinary", None)],
+            &started,
+        )
+        .await;
+    let warmup_ticks = warmup.evaluator(&mut warmup_host, vec![]);
+    let mut leader_host = Host::new(Duration::from_secs(10)).unwrap();
+    let leader_ticks = leader.evaluator(
+        &mut leader_host,
+        vec![
+            RemotePostgresAgentStart::new(warmup.node.instance(), "ordinary", warmup_client),
+            RemotePostgresAgentStart::new(serving.node.instance(), "ordinary", serving_client),
+        ],
+    );
+    let serving_host = serving.spawn(serving_host);
+    let warmup_host = warmup.spawn(warmup_host);
+    let leader_host = leader.spawn(leader_host);
+    kept.await.unwrap();
+    let healthy = assignment(&leader.cluster, "steady").await;
+
+    let before = live_member(&leader.cluster, &warmup.node).await;
+    assert_eq!(before.mode, MemberMode::Warmup);
+    assert_eq!(before.roles, ["leader", "worker"]);
+    assert!(!tick(&warmup_ticks, credentials[2].0).await.leader);
+    assert!(
+        live_member(&leader.cluster, &warmup.node)
+            .await
+            .heartbeat_at
+            > before.heartbeat_at
+    );
+    assert!(!tick(&worker_ticks, credentials[0].0).await.leader);
+    assert!(assignment(&leader.cluster, "_leader").await.owner.is_none());
+    assert!(matches!(
+        warmup.cluster.acquire_leadership(&warmup.node).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    assert!(matches!(
+        serving.cluster.acquire_leadership(&serving.node).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    eprintln!(
+        "warm-up heartbeat kept both declared roles, but neither the warm-up member nor the serving worker without the leader role took vacant leadership"
+    );
+
+    let pass = tick(&leader_ticks, credentials[1].0).await;
+    assert!(pass.leader && pass.unconfirmed.is_empty());
+    assert_eq!(pass.queued, 1);
+    let ordinary = starts.recv().await.unwrap();
+    assert_eq!(
+        (ordinary.agent(), ordinary.owner(), ordinary.epoch()),
+        ("ordinary", serving.node.instance(), 1)
+    );
+    assert_eq!(serving_host.state("ordinary"), ServiceState::Ready);
+    assert_eq!(warmup_host.state("ordinary"), ServiceState::Starting);
+    let chosen = assignment(&leader.cluster, "ordinary").await;
+    assert_eq!(
+        (chosen.owner, chosen.epoch, chosen.live),
+        (Some(ordinary.owner()), 1, true)
+    );
+    assert_eq!(tick(&leader_ticks, credentials[1].0).await.queued, 0);
+    assert!(starts.try_recv().is_err());
+    assert_same_placement(&healthy, &assignment(&leader.cluster, "steady").await);
+    assert_same_placement(&chosen, &assignment(&leader.cluster, "ordinary").await);
+    let effects: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT agent,owner FROM effects ORDER BY agent")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        effects,
+        [
+            ("ordinary".into(), serving.node.instance()),
+            ("steady".into(), serving.node.instance())
+        ]
+    );
+    eprintln!(
+        "the evaluator skipped the first-listed, idle warm-up factory; the more-loaded serving worker committed the new fenced effect with its healthy lease undisturbed"
+    );
+
+    // Boundary probe only: a historical writer lacking the mode check may
+    // not claim even a vacant placement for the warm-up incarnation.
+    serving_host.stop().await;
+    let denied = sqlx::query(
+        "UPDATE raddle_cluster_agents SET owner=$1,epoch=epoch+1,lease_until=clock_timestamp()+interval '1 minute'
+         WHERE namespace=$2 AND name='ordinary' AND owner IS NULL",
+    ).bind(warmup.node.instance()).bind(NAMESPACE).execute(&pool).await.unwrap_err();
+    assert_eq!(
+        denied.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    assert!(
+        assignment(&leader.cluster, "ordinary")
+            .await
+            .owner
+            .is_none()
+    );
+    eprintln!("the database refused a historical claim for the warm-up member");
+    warmup_host.stop().await;
+    leader_host.stop().await;
+    assert!(leader.cluster.members(1024).await.unwrap().is_empty());
+    serving.pool.close().await;
+    warmup.pool.close().await;
+    leader.pool.close().await;
+    eprintln!("all three hosts joined, members departed and pools closed");
+}
+
+async fn live_member(cluster: &Cluster, node: &Node) -> raddle_postgres::cluster::Member {
+    cluster
+        .members(1024)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|member| member.instance == node.instance())
+        .unwrap()
+}
+
+async fn commit_effect(pool: &PgPool, cluster: &Cluster, lease: &Lease) {
+    let mut scope = Scope::enroll(pool.begin().await.unwrap());
+    scope.enforce_agent(cluster, lease).await.unwrap();
+    sqlx::query("INSERT INTO effects VALUES($1,$2,$3)")
+        .bind(lease.agent())
+        .bind(lease.epoch())
+        .bind(lease.owner())
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
 }
 
 async fn qualify(pool: PgPool) {
@@ -312,6 +549,16 @@ struct FixtureNode {
 
 impl FixtureNode {
     async fn new(pool: &PgPool, options: &ClusterOptions, label: &str, roles: &[&str]) -> Self {
+        Self::with_mode(pool, options, label, roles, MemberMode::Serving).await
+    }
+
+    async fn with_mode(
+        pool: &PgPool,
+        options: &ClusterOptions,
+        label: &str,
+        roles: &[&str],
+        mode: MemberMode,
+    ) -> Self {
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with((*pool.connect_options()).clone())
@@ -320,7 +567,10 @@ impl FixtureNode {
         let cluster = Cluster::connect(pool.clone(), options.clone())
             .await
             .unwrap();
-        let node = cluster.register(label, roles).await.unwrap();
+        let node = cluster
+            .register_with_mode(label, roles, mode)
+            .await
+            .unwrap();
         Self {
             pool,
             cluster,
@@ -398,16 +648,7 @@ impl FixtureNode {
                                     _ = gate.finish.notified() => {}
                                 }
                             }
-                            let mut scope = Scope::enroll(pool.begin().await.unwrap());
-                            scope.enforce_agent(&cluster, &lease).await.unwrap();
-                            sqlx::query("INSERT INTO effects VALUES($1,$2,$3)")
-                                .bind(lease.agent())
-                                .bind(lease.epoch())
-                                .bind(lease.owner())
-                                .execute(scope.connection())
-                                .await
-                                .unwrap();
-                            scope.commit(Utc::now()).await.unwrap();
+                            commit_effect(&pool, &cluster, &lease).await;
                             context.set_ready(true);
                             started.send(lease).unwrap();
                             context.cancelled().await;

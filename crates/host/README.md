@@ -70,3 +70,13 @@ counts even if its task is still starting. An unconfirmed RPC is reconsidered
 from the database on a later pass. This fills vacancies without moving live
 assignments; the application still owns the factory lifecycle, membership
 leave after joined shutdown, and renewal of application leases.
+
+Register a rollout member with `Cluster::register_with_mode` and
+`MemberMode::Warmup` to keep it visible in membership without ordinary work
+or leadership. Its roles and endpoint registrations still describe what it
+could run after joining as a fresh serving incarnation. The scheduled
+evaluator excludes warm-up nodes before comparing load; the database also
+rejects attempts to grant them an ordinary or leadership lease. A serving
+worker without the leadership role can still run assigned work. This applies
+to vacancies for ordinary named agents; there is no projection-only
+placement or live rebalance in this evaluator.

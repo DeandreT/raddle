@@ -54,6 +54,12 @@ These handles are an API misuse boundary, not database authorization: code with
 direct SQL write access can bypass coordination. Use trusted application code
 and appropriate database privileges.
 
+Members register in serving mode by default. The additive warm-up migration
+keeps existing members serving. `register_with_mode` can create a warm-up
+incarnation that heartbeats and advertises its configured roles but cannot
+own a named assignment, including leadership. Mode is fixed for that
+incarnation. Stop and leave before registering as serving for cutover.
+
 Namespaces, roles and ordinary agent names are lowercase ASCII identifiers,
 1–64 bytes, starting with a letter and otherwise using letters, digits, `_`, `-`
 and `.`. Labels are 1–128 bytes without control characters. Policy has 1–32
