@@ -298,7 +298,7 @@ impl EndpointContract {
         Ok(vec![path])
     }
 
-    pub(crate) fn validate(&self) -> Result<(), Problem> {
+    pub(crate) fn validate(&self, replay_enabled: bool) -> Result<(), Problem> {
         self.paths()?;
         if self.name.is_empty()
             || self.name.len() > 128
@@ -402,6 +402,8 @@ impl EndpointContract {
         }
         if let Some(replay) = &self.replay {
             replay.validate()?;
+        }
+        if replay_enabled {
             if self.output_cache.is_some() {
                 return Err(Problem::invalid(
                     "output cache and response replay cannot share an endpoint",

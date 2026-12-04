@@ -72,11 +72,16 @@ impl NativeApiBuilder {
         &mut self,
         registration: EndpointRegistration<E>,
     ) -> Result<&mut Self, Problem> {
+        let replay_required = registration.replay_required();
         let EndpointRegistration {
             endpoint,
             contract,
             writers,
+            #[cfg(feature = "mysql-replay")]
+            mysql_replay,
         } = registration;
+        #[cfg(feature = "mysql-replay")]
+        let mysql_replay = mysql_replay.map(Arc::new);
         let paths = contract.paths()?;
         let url_reader = contract.versioning.as_ref().is_some_and(|config| {
             !config.neutral
@@ -157,6 +162,7 @@ impl NativeApiBuilder {
             endpoint.as_ref(),
             &contract,
             self.cookie_auth,
+            replay_required,
             &mut schemas,
             writers.as_slice(),
         );
@@ -165,6 +171,8 @@ impl NativeApiBuilder {
         let action_contract = Arc::clone(&contract);
         let cookie_auth = self.cookie_auth;
         let action: Action = Arc::new(move |request, url_version| {
+            #[cfg(feature = "mysql-replay")]
+            let mysql_replay = mysql_replay.clone();
             let (runtime, auth, contract, endpoint, writers) = (
                 runtime.clone(),
                 Arc::clone(&auth),
@@ -181,6 +189,8 @@ impl NativeApiBuilder {
                         auth,
                         url_version,
                         writers,
+                        #[cfg(feature = "mysql-replay")]
+                        mysql_replay,
                     })
                     .await
                     .map_err(|error| match error {
@@ -384,6 +394,7 @@ fn operation<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
     cookie_auth: bool,
+    replay_required: Option<bool>,
     schemas: &mut Map<String, Value>,
     writers: &[super::ResourceWriter<E::Resource>],
 ) -> Value {
@@ -478,8 +489,8 @@ fn operation<E: Endpoint>(
             metadata
         })
         .collect();
-    if contract.replay.is_some() {
-        parameters.push(json!({"name":"Idempotency-Key","in":"header","required":contract.replay.as_ref().is_some_and(|policy|policy.required),"schema":{"type":"string","minLength":1,"maxLength":128}}));
+    if let Some(required) = replay_required {
+        parameters.push(json!({"name":"Idempotency-Key","in":"header","required":required,"schema":{"type":"string","minLength":1,"maxLength":128}}));
     }
     if matches!(contract.csrf, super::CsrfPolicy::Session(_)) {
         parameters.push(
