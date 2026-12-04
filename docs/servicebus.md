@@ -132,6 +132,12 @@ one subscription PUT containing `DefaultRuleDescription` with a `$Default`
 SQL rules and paged rule reads on the ordinary Atom endpoint. Supply the
 expression from application configuration; the broker validates its SQL grammar.
 
+On Switchyard, point `management_origin` at the Atom HTTPS listener composed
+with `RuleReads` over `SubscriptionDefinitions`. Verification and reuse call
+`GET /{topic}/Subscriptions/{name}/rules?api-version=2024-05&enrich=False&$skip=0&$top=2`
+on that listener. A definitions-only listener can accept the creation PUT but
+return `501` on verification. The separate native RPC listener is not used.
+
 The client reads each definition and creates it only when missing. Existing
 definitions are checked for kind and the supported session and duplicate
 settings. The SQL option also reads back the rule collection and requires that
@@ -157,8 +163,10 @@ desired topic settings. If the parent is missing, startup returns
 must provision it before the subscriber starts. Either subscription definition
 can refer to an externally owned parent.
 
-This startup path is qualified locally against [Switchyard `f1a8860`][atom].
-The ignored `servicebus_host_topology` test selects an external fixture through
+Ordinary topology startup is qualified locally against [Switchyard
+`f1a8860`][atom]; initial SQL creation requires [Switchyard
+`1220c36f`][atom-initial-sql] or equivalent support. The ignored
+`servicebus_host_topology` and `servicebus_initial_sql_rule` tests select an external fixture through
 `RADDLE_TOPOLOGY_ATOM_URL` (HTTPS on `localhost`), `RADDLE_TOPOLOGY_CA_FILE`,
 `RADDLE_TOPOLOGY_BEARER_FILE`, and `RADDLE_TOPOLOGY_AMQP` (a numeric loopback
 address). Use an empty broker with the documented Atom definition handler and
@@ -168,6 +176,8 @@ management JWT. It does not establish managed Azure compatibility. Other
 Switchyard conformance tests keep their `c7556195` dependency; that revision
 does not expose the Atom network endpoint. This API does not create namespaces
 or provision identities.
+
+[atom-initial-sql]: https://github.com/DeandreT/switchyard/commit/1220c36f012a4d7bed1386a90e1a84b75d5b2f40
 
 [atom]: https://github.com/DeandreT/switchyard/blob/f1a8860023b24601558a90977af373cd6e7345a4/docs/atom-entity-administration.md
 
