@@ -224,6 +224,8 @@ pub struct Member {
     pub roles: Vec<String>,
     /// Whether this incarnation is serving or warming up.
     pub mode: MemberMode,
+    /// Registration time according to the database clock.
+    pub registered_at: DateTime<Utc>,
     /// Last heartbeat according to the database clock.
     pub heartbeat_at: DateTime<Utc>,
     /// Membership deadline according to the database clock.
@@ -651,7 +653,7 @@ impl Cluster {
         self.bounded(async {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
-            let rows = sqlx::query("SELECT instance,label,roles,heartbeat_at,expires_at,warmup FROM raddle_cluster_members WHERE namespace=$1 AND expires_at>clock_timestamp() ORDER BY instance LIMIT $2")
+            let rows = sqlx::query("SELECT instance,label,roles,registered_at,heartbeat_at,expires_at,warmup FROM raddle_cluster_members WHERE namespace=$1 AND expires_at>clock_timestamp() ORDER BY instance LIMIT $2")
                 .bind(&self.options.namespace).bind(i64::from(limit)).fetch_all(&mut *tx).await?;
             let members = rows.into_iter().map(|row| {
                 let mode = if row.try_get("warmup")? {
@@ -664,6 +666,7 @@ impl Cluster {
                     label: row.try_get("label")?,
                     roles: row.try_get("roles")?,
                     mode,
+                    registered_at: row.try_get("registered_at")?,
                     heartbeat_at: row.try_get("heartbeat_at")?,
                     expires_at: row.try_get("expires_at")?,
                 })

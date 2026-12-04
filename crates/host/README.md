@@ -89,3 +89,20 @@ owner still has an eligible route. If the companion has no live owner or
 the preferred owner cannot take the work, the usual load order applies.
 Existing live assignments and holds are left in place. The application
 supplies the same relationship to each candidate evaluator.
+
+For store-level vacancy affinity, register the configured projection agent
+names with `register_projection_store`, then register the durability name
+with `prefer_projection_store`. Use the same stable identity for the same
+physical store on all candidate evaluators. The application binds those
+names to its normal factories; the registration does not create a projection
+or name a member. The evaluator counts live leases for that store's declared
+projection names by member, then prefers the highest-count member if it
+has an eligible route. Ties use registration order, with UUID as the final
+tie-break. Without an eligible preference, placement uses the usual load
+order. Store affinity takes precedence over a companion preference on the
+same target.
+
+The count comes from committed live leases at the start of the pass,
+including leases whose tasks have not reached readiness. It does not count
+an uncommitted assignment planned by another family in that pass. This
+preference fills vacancies; it does not move a healthy durability owner.

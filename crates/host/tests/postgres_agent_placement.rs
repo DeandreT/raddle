@@ -5,17 +5,18 @@
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use raddle::RuntimeBuilder;
+use raddle::{RuntimeBuilder, wire::WireMessage};
 use raddle_grpc::{AuthenticationError, ClientError, GrpcBuilder, GrpcClient, Principal};
 use raddle_host::{
     Host, HostHandle, PostgresAgentPlacement, PostgresAgentPlacementPass, PostgresStartEndpoint,
     RemotePostgresAgentStart, RestartPolicy, ServiceFailure, ServiceState, StartPostgresAgent,
 };
 use raddle_postgres::{
-    Scope,
+    Scope, Store,
     cluster::{
         AgentSpec, Assignment, Cluster, ClusterError, ClusterOptions, Lease, MemberMode, Node,
     },
+    events::{EventStream, ExpectedRevision},
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
@@ -32,6 +33,329 @@ use uuid::Uuid;
 
 const NAMESPACE: &str = "agents";
 const PERMISSION: &str = "postgres-agent.start";
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
+async fn store_affinity_counts_matching_live_projections_before_load(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(75), qualify_store_affinity(pool))
+        .await
+        .unwrap();
+}
+
+async fn qualify_store_affinity(pool: PgPool) {
+    const TARGET: &str = "orders";
+    const OTHER: &str = "inventory";
+    const MAINTENANCE: &str = "orders-maintenance";
+    // Keep both declared store workloads in the coordinator database so
+    // every checkpoint and retention mutation shares its lease transaction.
+    // These fixture tenants model isolated stores; not cross-database fencing.
+    let options = ClusterOptions::new(
+        NAMESPACE,
+        &["worker"],
+        [
+            "orders-a",
+            "orders-b",
+            "orders-c",
+            "inventory-a",
+            "inventory-b",
+            MAINTENANCE,
+            "extra-load",
+        ]
+        .into_iter()
+        .map(|name| AgentSpec::new(name, "worker").unwrap())
+        .chain([AgentSpec::leader("worker").unwrap()])
+        .collect(),
+    )
+    .unwrap()
+    .with_timing(
+        Duration::from_secs(120),
+        Duration::from_secs(90),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let first = FixtureNode::new(&pool, &options, "first", &["worker"]).await;
+    let second = FixtureNode::new(&pool, &options, "second", &["worker"]).await;
+    let credentials =
+        [first.node.instance(), second.node.instance()].map(|member| (Uuid::new_v4(), member));
+    let store = Store::new(pool.clone());
+    let mut setup = store.begin().await.unwrap();
+    for tenant in [TARGET, OTHER] {
+        setup
+            .stage_idempotent(
+                "qualify",
+                tenant,
+                "retain-until-maintenance",
+                &raddle::wire::Envelope::encode(&AffinityEvent).unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    setup.commit(Utc::now()).await.unwrap();
+    let cutoff: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT clock_timestamp() + interval '1 second'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut first_host = Host::new(Duration::from_secs(10)).unwrap();
+    let mut second_host = Host::new(Duration::from_secs(10)).unwrap();
+    let projections = [
+        (
+            &first,
+            &mut first_host,
+            [
+                ("orders-a", TARGET),
+                ("inventory-a", OTHER),
+                ("inventory-b", OTHER),
+            ],
+        ),
+        (
+            &second,
+            &mut second_host,
+            [
+                ("orders-b", TARGET),
+                ("orders-c", TARGET),
+                ("extra-load", OTHER),
+            ],
+        ),
+    ];
+    let mut completions = Vec::new();
+    for (member, host, work) in projections {
+        for (agent, tenant) in work {
+            let stream = EventStream::new(tenant, Uuid::new_v4(), "affinity-counter", 1).unwrap();
+            let mut seed = store.begin().await.unwrap();
+            seed.append_messages(&stream, ExpectedRevision::NoStream, &[AffinityEvent])
+                .await
+                .unwrap();
+            seed.commit(Utc::now()).await.unwrap();
+            completions.push(register_projection(host, member, agent, stream).await);
+        }
+    }
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let first_route = register_maintenance(
+        &mut first_host,
+        &first,
+        MAINTENANCE,
+        TARGET,
+        cutoff,
+        &started,
+    );
+    let second_route = register_maintenance(
+        &mut second_host,
+        &second,
+        MAINTENANCE,
+        TARGET,
+        cutoff,
+        &started,
+    );
+    let first_client = start_endpoint(&mut first_host, &credentials, vec![first_route]).await;
+    let second_client = start_endpoint(&mut second_host, &credentials, vec![second_route]).await;
+    let mut evaluator = PostgresAgentPlacement::new(
+        first.cluster.clone(),
+        first.node.clone(),
+        vec![
+            RemotePostgresAgentStart::new(first.node.instance(), MAINTENANCE, first_client),
+            RemotePostgresAgentStart::new(second.node.instance(), MAINTENANCE, second_client),
+        ],
+    );
+    for agent in ["orders-a", "orders-b", "orders-c"] {
+        evaluator.register_projection_store(agent, TARGET).unwrap();
+    }
+    for agent in ["inventory-a", "inventory-b"] {
+        evaluator.register_projection_store(agent, OTHER).unwrap();
+    }
+    evaluator
+        .prefer_projection_store(MAINTENANCE, TARGET)
+        .unwrap();
+    let ticks = register_evaluator(&mut first_host, evaluator);
+    let first_host = first.spawn(first_host);
+    let second_host = second.spawn(second_host);
+
+    // Keep orders-c gated through placement: its committed lease counts
+    // even though the task has not projected an event yet.
+    for (_, _, entered, _) in &mut completions {
+        entered.await.unwrap();
+    }
+    let mut pending = None;
+    for (agent, resume, _, completed) in completions {
+        if agent == "orders-c" {
+            pending = Some((resume, completed));
+        } else {
+            resume.notify_one();
+            completed.await.unwrap();
+        }
+    }
+    let checkpoints: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM raddle_event_checkpoints WHERE revision=1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(checkpoints, 5);
+    assert_eq!(second_host.state("orders-c"), ServiceState::Starting);
+    let before = first.cluster.assignments(256).await.unwrap();
+    let owned = |agent: &str, owner: Uuid| {
+        before
+            .iter()
+            .any(|row| row.agent == agent && row.live && row.owner == Some(owner))
+    };
+    for agent in ["orders-a", "inventory-a", "inventory-b"] {
+        assert!(owned(agent, first.node.instance()));
+    }
+    for agent in ["orders-b", "orders-c", "extra-load"] {
+        assert!(owned(agent, second.node.instance()));
+    }
+    assert!(!assignment(&first.cluster, MAINTENANCE).await.live);
+
+    let pass = tick(&ticks, credentials[0].0).await;
+    assert!(pass.leader && pass.unconfirmed.is_empty());
+    assert_eq!(pass.queued, 1);
+    let (lease, pruned) = starts.recv().await.unwrap();
+    assert_eq!(
+        (lease.owner(), lease.epoch(), pruned),
+        (second.node.instance(), 1, 1)
+    );
+    assert_eq!(second_host.state(MAINTENANCE), ServiceState::Ready);
+    assert_eq!(first_host.state(MAINTENANCE), ServiceState::Starting);
+    let placed = assignment(&first.cluster, MAINTENANCE).await;
+    assert_eq!(
+        (placed.owner, placed.epoch, placed.live),
+        (Some(lease.owner()), 1, true)
+    );
+    let retained: Vec<String> =
+        sqlx::query_scalar("SELECT tenant FROM raddle_idempotency ORDER BY tenant")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retained, [OTHER]);
+    eprintln!(
+        "orders counts 2:1 beat the first-listed global-load tie and inventory's two unrelated votes; the selected owner committed scoped idempotency retention for orders only"
+    );
+
+    let (resume, completed) = pending.unwrap();
+    resume.notify_one();
+    completed.await.unwrap();
+    let pass = tick(&ticks, credentials[0].0).await;
+    assert_eq!(pass.queued, 0);
+    assert!(pass.unconfirmed.is_empty() && starts.try_recv().is_err());
+    let after = first.cluster.assignments(256).await.unwrap();
+    for original in before
+        .iter()
+        .filter(|row| row.live && row.agent != "_leader")
+    {
+        assert_same_placement(
+            original,
+            after
+                .iter()
+                .find(|row| row.agent == original.agent)
+                .unwrap(),
+        );
+    }
+    assert_same_placement(&placed, &assignment(&first.cluster, MAINTENANCE).await);
+    eprintln!(
+        "the gated orders projection's live lease counted before readiness; its later checkpoint committed and the next pass left every live lease in place"
+    );
+    first_host.stop().await;
+    second_host.stop().await;
+    assert!(first.cluster.members(1024).await.unwrap().is_empty());
+    first.pool.close().await;
+    second.pool.close().await;
+    eprintln!("both hosts joined, members departed and independent pools closed");
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AffinityEvent;
+
+impl WireMessage for AffinityEvent {
+    const NAME: &'static str = "affinity.counted";
+    const VERSION: u32 = 1;
+}
+
+async fn register_projection(
+    host: &mut Host,
+    member: &FixtureNode,
+    agent: &'static str,
+    stream: EventStream,
+) -> (
+    &'static str,
+    Arc<Notify>,
+    oneshot::Receiver<()>,
+    oneshot::Receiver<()>,
+) {
+    let lease = member
+        .cluster
+        .acquire(&member.node, agent)
+        .await
+        .unwrap()
+        .unwrap();
+    let resume = Arc::new(Notify::new());
+    let (enter, entered) = oneshot::channel();
+    let (complete, completed) = oneshot::channel();
+    let signals = Arc::new(Mutex::new(Some((enter, complete))));
+    host.postgres_agent(member.cluster.clone(), lease, {
+        let (pool, cluster, resume) = (member.pool.clone(), member.cluster.clone(), resume.clone());
+        move |mut context, lease| {
+            let (pool, cluster, stream) = (pool.clone(), cluster.clone(), stream.clone());
+            let (resume, signals) = (resume.clone(), signals.clone());
+            async move {
+                let (enter, complete) = signals.lock().await.take().unwrap();
+                enter.send(()).unwrap();
+                tokio::select! {
+                    _ = context.cancelled() => return Ok(()),
+                    _ = resume.notified() => {}
+                }
+                let mut scope = Scope::enroll(pool.begin().await.unwrap());
+                scope.enforce_agent(&cluster, &lease).await.unwrap();
+                let progress = scope
+                    .project_events(agent, &stream, 1, |event, _| {
+                        Box::pin(async move {
+                            assert_eq!(event.revision, 1);
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!((progress.revision, progress.applied), (1, 1));
+                scope.commit(Utc::now()).await.unwrap();
+                context.set_ready(true);
+                complete.send(()).unwrap();
+                context.cancelled().await;
+                Ok(())
+            }
+        }
+    })
+    .unwrap();
+    (agent, resume, entered, completed)
+}
+
+fn register_maintenance(
+    host: &mut Host,
+    member: &FixtureNode,
+    agent: &str,
+    tenant: &'static str,
+    cutoff: chrono::DateTime<Utc>,
+    started: &mpsc::UnboundedSender<(Lease, u64)>,
+) -> raddle_host::PostgresAgentStart {
+    let (pool, cluster, started) = (member.pool.clone(), member.cluster.clone(), started.clone());
+    host.postgres_startable_agent(
+        member.cluster.clone(),
+        member.node.clone(),
+        agent,
+        move |mut context, lease| {
+            let (pool, cluster, started) = (pool.clone(), cluster.clone(), started.clone());
+            async move {
+                let mut scope = Scope::enroll(pool.begin().await.unwrap());
+                scope.enforce_agent(&cluster, &lease).await.unwrap();
+                let pruned = scope.prune_idempotency(tenant, cutoff, 1).await.unwrap();
+                scope.commit(Utc::now()).await.unwrap();
+                context.set_ready(true);
+                started.send((lease, pruned)).unwrap();
+                context.cancelled().await;
+                Ok(())
+            }
+        },
+    )
+    .unwrap()
+}
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
@@ -787,6 +1111,16 @@ impl FixtureNode {
         factories: &[(&str, Option<Arc<StartGate>>)],
         started: &mpsc::UnboundedSender<Lease>,
     ) -> GrpcClient {
+        let routes = self.effect_factories(host, factories, started);
+        start_endpoint(host, credentials, routes).await
+    }
+
+    fn effect_factories(
+        &self,
+        host: &mut Host,
+        factories: &[(&str, Option<Arc<StartGate>>)],
+        started: &mpsc::UnboundedSender<Lease>,
+    ) -> Vec<raddle_host::PostgresAgentStart> {
         let mut routes = Vec::new();
         for (name, gate) in factories {
             let (pool, cluster, started) =
@@ -819,56 +1153,61 @@ impl FixtureNode {
                 .unwrap(),
             );
         }
-        let mut runtime = RuntimeBuilder::default();
-        PostgresStartEndpoint::new(routes)
-            .unwrap()
-            .register(&mut runtime)
-            .unwrap();
-        let credentials = credentials.to_vec();
-        let mut grpc = GrpcBuilder::new(runtime.build(), move |credential: String| {
-            let authenticated = credential.parse::<Uuid>().ok().and_then(|bearer| {
-                credentials
-                    .iter()
-                    .find(|(token, _)| *token == bearer)
-                    .map(|(_, owner)| *owner)
-            });
-            async move {
-                let owner = authenticated.ok_or(AuthenticationError::Rejected)?;
-                Ok(Principal::new(NAMESPACE, &owner.to_string(), &[PERMISSION]).unwrap())
-            }
-        });
-        grpc.request::<StartPostgresAgent>(PERMISSION).unwrap();
-        let service = grpc.build();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let listener = Arc::new(Mutex::new(Some(listener)));
-        host.service(
-            "start-endpoint",
-            RestartPolicy::NEVER,
-            move |mut context| {
-                let (listener, service) = (listener.clone(), service.clone());
-                async move {
-                    let listener = listener.lock().await.take().unwrap();
-                    Server::builder()
-                        .add_service(service)
-                        .serve_with_incoming_shutdown(
-                            TcpListenerStream::new(listener),
-                            async move {
-                                context.cancelled().await;
-                            },
-                        )
-                        .await
-                        .map_err(|_| ServiceFailure::Permanent)
-                }
-            },
-        )
-        .unwrap();
-        GrpcClient::new(
-            Endpoint::from_shared(format!("http://{addr}"))
-                .unwrap()
-                .connect_lazy(),
-        )
+        routes
     }
+}
+
+async fn start_endpoint(
+    host: &mut Host,
+    credentials: &[(Uuid, Uuid)],
+    routes: Vec<raddle_host::PostgresAgentStart>,
+) -> GrpcClient {
+    let mut runtime = RuntimeBuilder::default();
+    PostgresStartEndpoint::new(routes)
+        .unwrap()
+        .register(&mut runtime)
+        .unwrap();
+    let credentials = credentials.to_vec();
+    let mut grpc = GrpcBuilder::new(runtime.build(), move |credential: String| {
+        let authenticated = credential.parse::<Uuid>().ok().and_then(|bearer| {
+            credentials
+                .iter()
+                .find(|(token, _)| *token == bearer)
+                .map(|(_, owner)| *owner)
+        });
+        async move {
+            let owner = authenticated.ok_or(AuthenticationError::Rejected)?;
+            Ok(Principal::new(NAMESPACE, &owner.to_string(), &[PERMISSION]).unwrap())
+        }
+    });
+    grpc.request::<StartPostgresAgent>(PERMISSION).unwrap();
+    let service = grpc.build();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let listener = Arc::new(Mutex::new(Some(listener)));
+    host.service(
+        "start-endpoint",
+        RestartPolicy::NEVER,
+        move |mut context| {
+            let (listener, service) = (listener.clone(), service.clone());
+            async move {
+                let listener = listener.lock().await.take().unwrap();
+                Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                        context.cancelled().await;
+                    })
+                    .await
+                    .map_err(|_| ServiceFailure::Permanent)
+            }
+        },
+    )
+    .unwrap();
+    GrpcClient::new(
+        Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect_lazy(),
+    )
 }
 
 fn register_evaluator(host: &mut Host, evaluator: PostgresAgentPlacement) -> mpsc::Sender<Tick> {

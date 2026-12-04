@@ -34,14 +34,38 @@ impl Store {
         before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, Error> {
-        if !(1..=1000).contains(&limit) {
-            return Err(Error::Invalid("invalid retention batch"));
-        }
-        let result = sqlx::query("WITH old AS (SELECT tenant,source,key FROM raddle_idempotency i WHERE tenant=$1 AND created_at < $2 AND NOT EXISTS(SELECT 1 FROM raddle_jobs j WHERE j.tenant=i.tenant AND j.message_id=i.message_id AND j.status IN ('ready','active')) ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_idempotency i USING old WHERE i.tenant=old.tenant AND i.source=old.source AND i.key=old.key")
-            .bind(tenant).bind(before).bind(i64::from(limit)).execute(&self.pool).await?;
-        Ok(result.rows_affected())
+        prune_idempotency(&self.pool, tenant, before, limit).await
     }
+}
 
+impl Scope<'_> {
+    /// Deletes a bounded page of old idempotency records without live jobs.
+    /// The deletion shares this transaction and any enforced agent fence.
+    pub async fn prune_idempotency(
+        &mut self,
+        tenant: &str,
+        before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, Error> {
+        prune_idempotency(self.connection(), tenant, before, limit).await
+    }
+}
+
+async fn prune_idempotency<'connection>(
+    executor: impl sqlx::PgExecutor<'connection>,
+    tenant: &str,
+    before: DateTime<Utc>,
+    limit: u32,
+) -> Result<u64, Error> {
+    if !(1..=1000).contains(&limit) {
+        return Err(Error::Invalid("invalid retention batch"));
+    }
+    let result = sqlx::query("WITH old AS (SELECT tenant,source,key FROM raddle_idempotency i WHERE tenant=$1 AND created_at < $2 AND NOT EXISTS(SELECT 1 FROM raddle_jobs j WHERE j.tenant=i.tenant AND j.message_id=i.message_id AND j.status IN ('ready','active')) ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_idempotency i USING old WHERE i.tenant=old.tenant AND i.source=old.source AND i.key=old.key")
+            .bind(tenant).bind(before).bind(i64::from(limit)).execute(executor).await?;
+    Ok(result.rows_affected())
+}
+
+impl Store {
     /// Sets a finite pending-job budget. Lowering it does not delete accepted work.
     pub async fn set_capacity(&self, tenant: &str, maximum: u32) -> Result<(), Error> {
         if tenant.is_empty() || tenant.len() > 128 || !(1..=10_000_000).contains(&maximum) {
