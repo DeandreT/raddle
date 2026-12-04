@@ -238,6 +238,11 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// The configured namespace, also used to scope authenticated control routes.
+    pub fn namespace(&self) -> &str {
+        &self.options.namespace
+    }
+
     /// Initializes a namespace after the application's explicit migrations.
     /// Conflicting role, agent, budget or TTL policy is rejected, not overwritten.
     pub async fn connect(pool: PgPool, options: ClusterOptions) -> Result<Self, ClusterError> {
@@ -328,7 +333,30 @@ impl Cluster {
                 "leadership and an ordinary agent required",
             ));
         }
-        self.acquire_agent(destination, agent, Some(leadership))
+        self.acquire_agent(
+            destination,
+            agent,
+            Some((leadership.owner, leadership.epoch)),
+        )
+        .await
+    }
+
+    /// Destination-side variant for a transport-authenticated leader incarnation.
+    /// The UUID must come from the verified principal; the supplied epoch and
+    /// the principal still have to match current PostgreSQL leadership.
+    pub async fn acquire_for_start_from(
+        &self,
+        authenticated_leader: Uuid,
+        epoch: i64,
+        destination: &Node,
+        agent: &str,
+    ) -> Result<Option<Lease>, ClusterError> {
+        if epoch <= 0 || agent == LEADER_AGENT {
+            return Err(ClusterError::Invalid(
+                "leadership and an ordinary agent required",
+            ));
+        }
+        self.acquire_agent(destination, agent, Some((authenticated_leader, epoch)))
             .await
     }
 
@@ -336,7 +364,7 @@ impl Cluster {
         &self,
         node: &Node,
         agent: &str,
-        leadership: Option<&Lease>,
+        leadership: Option<(Uuid, i64)>,
     ) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
         let role = self
@@ -375,7 +403,7 @@ impl Cluster {
             )
             .bind(&node.namespace).bind(agent).bind(node.instance)
             .bind(milliseconds(self.options.lease_ttl, 7_200_000)?)
-            .bind(leadership.map(Lease::owner)).bind(leadership.map(Lease::epoch))
+            .bind(leadership.map(|(owner, _)| owner)).bind(leadership.map(|(_, epoch)| epoch))
             .fetch_one(&mut *tx).await?;
             if !authorized { return Err(ClusterError::StaleLease); }
             tx.commit().await?;

@@ -9,9 +9,9 @@ use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
 /// Clones target the same factory and share its single-command mailbox.
 #[derive(Clone)]
 pub struct PostgresAgentStart {
-    cluster: Cluster,
-    destination: Node,
-    agent: String,
+    pub(crate) cluster: Cluster,
+    pub(crate) destination: Node,
+    pub(crate) agent: String,
     start: Arc<Mutex<Option<oneshot::Sender<Lease>>>>,
 }
 
@@ -23,6 +23,17 @@ impl PostgresAgentStart {
     /// cannot claim under superseded leadership. Once committed, the agent's
     /// own lease governs startup even if the issuing leader steps down.
     pub async fn request(&self, leadership: &Lease) -> Result<bool, ClusterError> {
+        self.queue(
+            self.cluster
+                .acquire_for_start(leadership, &self.destination, &self.agent),
+        )
+        .await
+    }
+
+    pub(crate) async fn queue(
+        &self,
+        acquire: impl Future<Output = Result<Option<Lease>, ClusterError>>,
+    ) -> Result<bool, ClusterError> {
         // Reserve first so a full or closed route cannot claim a lease.
         let Ok(mut start) = self.start.try_lock() else {
             return Ok(false);
@@ -30,11 +41,7 @@ impl PostgresAgentStart {
         if start.as_ref().is_none_or(oneshot::Sender::is_closed) {
             return Ok(false);
         }
-        let Some(lease) = self
-            .cluster
-            .acquire_for_start(leadership, &self.destination, &self.agent)
-            .await?
-        else {
+        let Some(lease) = acquire.await? else {
             return Ok(false);
         };
         let Some(send) = start.take() else {
