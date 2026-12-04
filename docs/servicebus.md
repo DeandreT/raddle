@@ -93,8 +93,8 @@ The `atom-topology` feature exposes `topology::Topology` and
 validated set of ordinary queues, topics, and named subscriptions before it
 opens AMQP links or reports readiness. The plan provisions subscriptions after
 their declared topics. Queues and topics can specify a duplicate-detection
-history; subscriptions are non-session and use the broker's default match-all
-rule on creation.
+history; subscriptions are non-session. `Definition::Subscription` uses the
+broker's default match-all rule on creation.
 
 The application supplies the management HTTPS origin and a bearer credential
 issued by the management endpoint's trusted identity provider. Supply that
@@ -125,13 +125,28 @@ let admin = AtomAdministration::new(management_origin, private_ca_pem)?;
 admin.ensure(&plan, management_bearer).await?;
 ```
 
+To create a subscription with a configured SQL filter, use
+`Definition::SubscriptionWithSqlRule { topic, name, expression }`. Startup sends
+one subscription PUT containing `DefaultRuleDescription` with a `$Default`
+`SqlFilter`, without parameters or an action. The broker must support initial
+SQL rules and paged rule reads on the ordinary Atom endpoint. Supply the
+expression from application configuration; the broker validates its SQL grammar.
+
 The client reads each definition and creates it only when missing. Existing
 definitions are checked for kind and the supported session and duplicate
-settings. A mismatch returns `TopologyError::DefinitionMismatch`; the startup
-example propagates that error before opening any AMQP links. The client does
-not reconcile unrelated settings or existing subscription rules, purge
-messages, update, or delete. An interrupted or refused run can leave some
-definitions created; rerunning the same configuration checks and reuses them.
+settings. The SQL option also reads back the rule collection and requires that
+the configured `$Default` SQL filter is the only rule, on both creation and
+reuse. A mismatch returns `TopologyError::DefinitionMismatch` before startup
+opens AMQP links. The client does not update, delete, or reconcile existing
+settings or rules. An interrupted run can leave some definitions created;
+rerunning the same configuration checks and reuses them.
+
+The create operation corresponds to Wolverine V6.62.0
+[`ConfigureSubscriptionRule`][initial-sql-wolverine] for a single `$Default`
+SQL filter. Wolverine can also reconcile existing rules; this startup plan
+only checks them.
+
+[initial-sql-wolverine]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Azure/Wolverine.AzureServiceBus/Internal/AzureServiceBusSubscription.cs#L119-L149
 
 A subscriber can declare `Definition::ExternalTopic { name: "events".into() }`
 instead of `Definition::Topic` in that plan and still declare its own
@@ -139,8 +154,8 @@ instead of `Definition::Topic` in that plan and still declare its own
 creating anything. It neither creates the parent nor imposes the subscriber's
 desired topic settings. If the parent is missing, startup returns
 `TopologyError::MissingExternalTopic` naming the configured topic. The owner
-must provision it before the subscriber starts. The managed subscription
-continues to use the broker's default rule on creation.
+must provision it before the subscriber starts. Either subscription definition
+can refer to an externally owned parent.
 
 This startup path is qualified locally against [Switchyard `f1a8860`][atom].
 The ignored `servicebus_host_topology` test selects an external fixture through
