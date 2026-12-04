@@ -28,6 +28,15 @@ pub struct Scope<'a> {
 }
 
 impl Scope<'_> {
+    pub(super) fn reborrow(&mut self) -> Scope<'_> {
+        Scope {
+            connection: self.connection,
+            envelope: self.envelope,
+            tenant: self.tenant,
+            native_destination: self.native_destination,
+        }
+    }
+
     /// The transaction-bound connection for reads and writes against InnoDB.
     ///
     /// A handler must not issue transaction control, DDL or any statement
