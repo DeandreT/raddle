@@ -53,3 +53,26 @@ identical existing copy confirms custody without duplicating it; a conflicting
 copy leaves both rows in place. `NativeQueue::received` reads the committed
 envelope by identity. Handoff does not establish handler execution. This
 sender does not publish remote rows or infer routing from envelope headers.
+
+## Stored request responses
+
+After `Store::migrate`, bind `Store::request_handler` to an application-
+authorized tenant and a stable operation name. Invoke `execute(key, request)`
+with the caller's idempotency key (1–128 printable ASCII bytes without
+spaces) and exact request bytes. The registered handler receives those
+bytes and the InnoDB transaction connection. Its business writes and
+returned response bytes commit together. Requests and responses are each
+limited to 1 MiB.
+
+The same tenant, operation, key, and request replay that response without
+running the handler. A different request under that key is rejected. A
+refused handler rolls back its claim, effects, and result; the caller can
+retry. The key and result are durable and do not expire automatically.
+Concurrent calls wait within the 30-second request deadline. If a commit's
+outcome is uncertain, retry with the same key and request.
+
+This API returns opaque response bytes to the application. It can encode
+status, body, and location when the application needs them. It is separate
+from inbox duplicate suppression or queue reply delivery. Wolverine's
+MySQL-backed HTTP path normally claims separately and records an answer
+after handler work; this native API uses one transaction for both.
