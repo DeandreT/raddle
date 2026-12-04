@@ -5,11 +5,15 @@
 
 mod external_tables;
 mod host;
+#[cfg(feature = "mysql-response-cleanup")]
+mod mysql;
 mod postgres;
 mod service;
 
 pub use external_tables::postgres_external_table;
 pub use host::{Host, HostError, HostHandle, Snapshot};
+#[cfg(feature = "mysql-response-cleanup")]
+pub use mysql::{MySqlResponseCleanup, mysql_response_cleanup};
 pub use postgres::{PollSettings, postgres_outbox, postgres_worker};
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,

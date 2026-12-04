@@ -81,5 +81,6 @@ Adapters that opt into `Store::claim_response_with_retention` set a deadline on
 new separately committed claims. `Store::prune_http_responses(tenant, limit)`
 is an application-driven poll: one bounded InnoDB transaction per call, scoped
 to the supplied trusted tenant. It removes only rows with a stored deadline at
-or before the database clock. There is no automatic replay cleanup for this
-store, and migration does not assign deadlines to existing rows.
+or before the database clock. Migration does not assign deadlines to existing
+rows. For automatic cleanup, explicitly enroll the configured store using
+[`raddle-host`'s MySQL response cleanup service](../host/README.md#mysql-http-response-cleanup).

@@ -139,21 +139,36 @@ impl Store {
     /// Rows without an explicit deadline are never eligible.
     pub async fn prune_http_responses(&self, tenant: &str, limit: u32) -> Result<u64, Error> {
         validate_tenant(tenant)?;
+        self.prune_response_batch(Some(tenant), limit).await
+    }
+
+    /// Retires one batch of expired HTTP response claims across all tenants
+    /// of this explicitly authorized store. This does not open other stores
+    /// or affect rows without saved deadlines. Accepts a limit of 1–1000.
+    pub async fn prune_store_http_responses(&self, limit: u32) -> Result<u64, Error> {
+        self.prune_response_batch(None, limit).await
+    }
+
+    async fn prune_response_batch(&self, tenant: Option<&str>, limit: u32) -> Result<u64, Error> {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Invalid("response cleanup bound"));
         }
         tokio::time::timeout(super::REQUEST_TIMEOUT, async {
             let mut tx = self.pool.begin().await?;
-            let removed = sqlx::query(
-                "DELETE FROM raddle_mysql_stored_responses
-                 WHERE tenant=? AND expires_at<=UTC_TIMESTAMP(6)
-                 ORDER BY expires_at,operation,request_key LIMIT ?",
-            )
-            .bind(tenant.as_bytes())
-            .bind(limit)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+            let delete = match tenant {
+                Some(tenant) => sqlx::query(
+                    "DELETE FROM raddle_mysql_stored_responses
+                     WHERE tenant=? AND expires_at<=UTC_TIMESTAMP(6)
+                     ORDER BY expires_at,operation,request_key LIMIT ?",
+                )
+                .bind(tenant.as_bytes()),
+                None => sqlx::query(
+                    "DELETE FROM raddle_mysql_stored_responses
+                     WHERE expires_at<=UTC_TIMESTAMP(6)
+                     ORDER BY expires_at,tenant,operation,request_key LIMIT ?",
+                ),
+            };
+            let removed = delete.bind(limit).execute(&mut *tx).await?.rows_affected();
             tx.commit().await?;
             Ok(removed)
         })
