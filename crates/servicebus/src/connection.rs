@@ -170,7 +170,8 @@ impl Connection {
     /// Acquires the next available session on a configured queue or subscription.
     ///
     /// The broker selects and exclusively locks the session. Inspect the grant
-    /// with [`Receiver::session_id`]. Dead-letter sources cannot acquire sessions.
+    /// with [`Receiver::session_id`]. A peer timeout waiting for a grant returns
+    /// [`Error::NoSessionAvailable`]. Dead-letter sources cannot acquire sessions.
     pub async fn next_session_receiver(
         &self,
         source: Source,

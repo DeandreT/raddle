@@ -107,6 +107,20 @@ settlement can cause redelivery.
 
 [asb-sessions]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/azureservicebus/session-identifiers.md#pinning-a-listener-to-specific-session-identifiers
 
+For broker-selected sessions, register `NextSessionSubscription::attach`
+with the `host` feature. The broker administrator provisions the session-required
+subscription. The application supplies the topic, subscription, idle timeout,
+and its own trusted origin; it supplies no session IDs. Each service accepts
+one next-available session, dispatches and settles one message at a time, and
+closes the grant when the session goes idle before asking for another. An empty
+accept backs off and retries. Broker selection does not guarantee fairness or
+change the endpoint's tenant. The listener uses the original session lease.
+This corresponds to one [Wolverine session processor][asb-next-session] with
+`SessionIds` empty and an explicit `SessionIdleTimeout`; `RequireSessions`
+without a processor configuration instead uses Wolverine's own accept-next loop.
+
+[asb-next-session]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Azure/Wolverine.AzureServiceBus/AzureServiceBusSubscriptionListenerConfiguration.cs#L83-L103
+
 ## Native acknowledgments
 
 `Connection::native_ack_receiver` opens an ordinary queue or subscription for

@@ -6,7 +6,7 @@ use std::time::Duration;
 use azure_core::date::OffsetDateTime;
 use raddle::wire::Envelope;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::connection::validate_entity;
 use crate::receiver::valid_session_id;
@@ -75,8 +75,7 @@ impl PinnedSubscription {
         if validate_entity(&self.topic).is_err()
             || validate_entity(&self.subscription).is_err()
             || !valid_session_id(&self.session_id)
-            || self.operation_timeout.is_zero()
-            || self.operation_timeout > Duration::from_secs(60)
+            || !valid_wait(self.operation_timeout)
             || Instant::now()
                 .checked_add(maximum_renewal_duration)
                 .is_none()
@@ -122,56 +121,190 @@ impl PinnedSubscription {
         };
 
         let processed = if receiver.session_id() == Some(self.session_id.as_str()) {
-            self.process(
-                &mut context,
-                &mut receiver,
+            SessionHandling {
+                operation_timeout: self.operation_timeout,
                 maximum_renewal_duration,
-                dispatch,
-            )
+                idle_timeout: None,
+            }
+            .process(&mut context, &mut receiver, dispatch)
             .await
         } else {
             Err(ServiceFailure::Permanent)
         };
         context.set_ready(false);
-        let closed = match timeout(self.operation_timeout, receiver.close()).await {
-            Ok(Ok(())) => Ok(()),
-            _ => Err(ServiceFailure::Transient),
-        };
-        processed.and(closed)
+        processed.and(close(receiver, self.operation_timeout).await)
+    }
+}
+
+/// One hosted receiver for broker-selected sessions on an existing subscription.
+#[derive(Clone, Debug)]
+pub struct NextSessionSubscription {
+    /// Existing topic.
+    pub topic: String,
+    /// Existing session-required subscription.
+    pub subscription: String,
+    /// How long to wait for the next delivery in the current session before
+    /// closing its link and accepting another session. Must be in `(0, 60s]`.
+    pub session_idle_timeout: Duration,
+    /// Deadline per attach, settlement or close. Must be in `(0, 60s]`.
+    pub operation_timeout: Duration,
+}
+
+impl NextSessionSubscription {
+    /// Registers a host service with one active session and one delivery at a
+    /// time. The broker selects every session. An empty accept is retried after
+    /// a short delay; other acquisition failures follow the host restart policy.
+    ///
+    /// Bind `dispatch` to a configured endpoint and trusted origin; session IDs
+    /// do not select tenants. Success means inline handling or durable admission
+    /// has finished. The service uses the original lease. Shutdown drains
+    /// active work within the host grace period and awaits link close.
+    pub fn attach<H, F>(
+        self,
+        host: &mut Host,
+        name: &str,
+        policy: RestartPolicy,
+        connection: Connection,
+        dispatch: H,
+    ) -> Result<(), HostError>
+    where
+        H: Fn(Envelope) -> F + Send + Sync + 'static,
+        F: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
+        if validate_entity(&self.topic).is_err()
+            || validate_entity(&self.subscription).is_err()
+            || !valid_wait(self.session_idle_timeout)
+            || !valid_wait(self.operation_timeout)
+        {
+            return Err(HostError::Invalid(
+                "invalid next-session Service Bus subscription",
+            ));
+        }
+        let service = Arc::new(self);
+        let dispatch = Arc::new(dispatch);
+        host.service(name, policy, move |context| {
+            let (service, dispatch, connection) =
+                (service.clone(), dispatch.clone(), connection.clone());
+            async move { service.run(context, &connection, &*dispatch).await }
+        })
     }
 
-    async fn process<H, F>(
+    async fn run<H, F>(
         &self,
-        context: &mut ServiceContext,
-        receiver: &mut Receiver,
-        maximum_renewal_duration: Duration,
+        mut context: ServiceContext,
+        connection: &Connection,
         dispatch: &H,
     ) -> Result<(), ServiceFailure>
     where
         H: Fn(Envelope) -> F,
         F: Future<Output = Result<(), ServiceFailure>>,
     {
+        let source = Source::Subscription {
+            topic: self.topic.clone(),
+            subscription: self.subscription.clone(),
+        };
+        let handling = SessionHandling {
+            operation_timeout: self.operation_timeout,
+            maximum_renewal_duration: Duration::ZERO,
+            idle_timeout: Some(self.session_idle_timeout),
+        };
+        let stop = context.shutdown();
+        while !*stop.borrow() {
+            // Let a bounded accept resolve during shutdown so a late grant
+            // can still be closed by the service that acquired it.
+            let mut receiver = match timeout(
+                self.operation_timeout,
+                connection.next_session_receiver(source.clone(), 0),
+            )
+            .await
+            .map_err(|_| ServiceFailure::Transient)?
+            {
+                Ok(receiver) => receiver,
+                Err(Error::NoSessionAvailable) => {
+                    tracing::event!(name: "next_session_unavailable", tracing::Level::DEBUG, {});
+                    tokio::select! {
+                        biased;
+                        () = context.cancelled() => return Ok(()),
+                        () = sleep(Duration::from_millis(250)) => continue,
+                    }
+                }
+                Err(error) => return Err(transport_failure(error)),
+            };
+            let session_id = receiver.session_id().map(str::to_owned);
+            let processed = handling
+                .process(&mut context, &mut receiver, dispatch)
+                .await;
+            context.set_ready(false);
+            processed.and(close(receiver, self.operation_timeout).await)?;
+            tracing::event!(
+                name: "next_session_released",
+                tracing::Level::DEBUG,
+                session_id
+            );
+        }
+        Ok(())
+    }
+}
+
+struct SessionHandling {
+    operation_timeout: Duration,
+    maximum_renewal_duration: Duration,
+    idle_timeout: Option<Duration>,
+}
+
+impl SessionHandling {
+    async fn process<H, F>(
+        &self,
+        context: &mut ServiceContext,
+        receiver: &mut Receiver,
+        dispatch: &H,
+    ) -> Result<(), ServiceFailure>
+    where
+        H: Fn(Envelope) -> F,
+        F: Future<Output = Result<(), ServiceFailure>>,
+    {
+        let stop = context.shutdown();
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let session_id = receiver.session_id().ok_or(ServiceFailure::Permanent)?;
         let locked_until = receiver
             .session_locked_until()
             .ok_or(ServiceFailure::Permanent)?;
-        let mut renewal = if maximum_renewal_duration.is_zero() {
+        let mut renewal = if self.maximum_renewal_duration.is_zero() {
             None
         } else {
-            Some(Renewals::new(locked_until, maximum_renewal_duration)?)
+            Some(Renewals::new(locked_until, self.maximum_renewal_duration)?)
         };
         context.set_ready(true);
-        tracing::event!(
-            name: "pinned_session_granted",
-            tracing::Level::DEBUG,
-            session_id = self.session_id.as_str(),
-            locked_until_unix_ms = unix_millis(locked_until)
-        );
-        let stop = context.shutdown();
+        if self.idle_timeout.is_some() {
+            tracing::event!(
+                name: "next_session_granted",
+                tracing::Level::DEBUG,
+                session_id,
+                locked_until_unix_ms = unix_millis(locked_until)
+            );
+        } else {
+            tracing::event!(
+                name: "pinned_session_granted",
+                tracing::Level::DEBUG,
+                session_id,
+                locked_until_unix_ms = unix_millis(locked_until)
+            );
+        }
+        let mut idle_end = self.idle_timeout.map(|idle| Instant::now() + idle);
         loop {
             if *stop.borrow() {
                 return Ok(());
             }
             let mut wait = Duration::from_secs(1);
+            if let Some(end) = idle_end {
+                let remaining = end.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(());
+                }
+                wait = wait.min(remaining);
+            }
             if let Some(renewals) = &mut renewal
                 && let Some(next) = renewals.next()
             {
@@ -204,13 +337,35 @@ impl PinnedSubscription {
                 .await
                 .map_err(|_| ServiceFailure::Transient)?
                 .map_err(transport_failure)?;
-            tracing::event!(
-                name: "pinned_delivery_settled",
-                tracing::Level::DEBUG,
-                session_id = self.session_id.as_str(),
-                message_id = %id
-            );
+            let session_id = receiver.session_id();
+            if let Some(idle) = self.idle_timeout {
+                idle_end = Some(Instant::now() + idle);
+                tracing::event!(
+                    name: "next_delivery_settled",
+                    tracing::Level::DEBUG,
+                    session_id,
+                    message_id = %id
+                );
+            } else {
+                tracing::event!(
+                    name: "pinned_delivery_settled",
+                    tracing::Level::DEBUG,
+                    session_id,
+                    message_id = %id
+                );
+            }
         }
+    }
+}
+
+fn valid_wait(wait: Duration) -> bool {
+    !wait.is_zero() && wait <= Duration::from_secs(60)
+}
+
+async fn close(receiver: Receiver, deadline: Duration) -> Result<(), ServiceFailure> {
+    match timeout(deadline, receiver.close()).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(ServiceFailure::Transient),
     }
 }
 
@@ -304,6 +459,6 @@ fn unix_millis(until: OffsetDateTime) -> i64 {
 fn transport_failure(error: Error) -> ServiceFailure {
     match error {
         Error::Invalid(_) | Error::Closed => ServiceFailure::Permanent,
-        Error::Service => ServiceFailure::Transient,
+        Error::Service | Error::NoSessionAvailable => ServiceFailure::Transient,
     }
 }

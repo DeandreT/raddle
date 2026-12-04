@@ -17,7 +17,7 @@ pub(super) const SUBSCRIPTION: &str = "fulfillment";
 pub(super) const WAIT: Duration = Duration::from_secs(6);
 
 #[derive(Serialize, Deserialize)]
-struct Order(u32);
+pub(super) struct Order(pub(super) u32);
 
 impl WireMessage for Order {
     const NAME: &'static str = "fixture.pinned-order";
@@ -26,10 +26,12 @@ impl WireMessage for Order {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Event {
+    Unavailable,
     Grant(&'static str),
     Started(&'static str, Uuid, u32),
     Effect(&'static str, Uuid, u32),
     Settled(&'static str, Uuid),
+    Released(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -123,18 +125,25 @@ where
         if event.metadata().target() != "raddle_servicebus::host" {
             return;
         }
+        let name = event.metadata().name();
+        if name == "next_session_unavailable" {
+            let _ = self.0.send(Event::Unavailable);
+            return;
+        }
         let mut fields = BrokerFields::default();
         event.record(&mut fields);
         let Some(session) = fields.session else {
             return;
         };
-        let name = event.metadata().name();
         if let Some(deadline) = fields.deadline {
             (self.1)(name, session, deadline);
         }
         let observed = match (name, fields.id) {
-            ("pinned_session_granted", _) => Event::Grant(session),
-            ("pinned_delivery_settled", Some(id)) => Event::Settled(session, id),
+            ("pinned_session_granted" | "next_session_granted", _) => Event::Grant(session),
+            ("pinned_delivery_settled" | "next_delivery_settled", Some(id)) => {
+                Event::Settled(session, id)
+            }
+            ("next_session_released", _) => Event::Released(session),
             _ => return,
         };
         let _ = self.0.send(observed);
