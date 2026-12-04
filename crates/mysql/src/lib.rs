@@ -1,7 +1,8 @@
-//! SQLx MySQL-protocol external-table custody and transactional outbox.
+//! SQLx MySQL-protocol external-table custody, outbox, and stored responses.
 
 pub mod external_tables;
 pub mod outbox;
+pub mod responses;
 
 use sqlx::MySqlPool;
 
