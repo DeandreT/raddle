@@ -49,6 +49,188 @@ async fn warmup_member_heartbeats_but_serving_member_gets_ordinary_vacancy(pool:
         .unwrap();
 }
 
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
+async fn vacancy_prefers_live_companion_over_less_loaded_eligible_member(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(75), qualify_affinity(pool))
+        .await
+        .unwrap();
+}
+
+async fn qualify_affinity(pool: PgPool) {
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = ClusterOptions::new(
+        NAMESPACE,
+        &["leader", "worker"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new("projection", "worker").unwrap(),
+            AgentSpec::new("durability", "worker").unwrap(),
+            AgentSpec::new("separate", "worker").unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_timing(
+        Duration::from_secs(120),
+        Duration::from_secs(90),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let a = FixtureNode::new(&pool, &options, "worker-a", &["leader", "worker"]).await;
+    let b = FixtureNode::new(&pool, &options, "worker-b", &["leader", "worker"]).await;
+    let (left, right) = tokio::join!(
+        a.cluster.acquire(&a.node, "projection"),
+        b.cluster.acquire(&b.node, "projection"),
+    );
+    let (first, second, companion) = match (left.unwrap(), right.unwrap()) {
+        (Some(lease), None) => (a, b, lease),
+        (None, Some(lease)) => (b, a, lease),
+        _ => panic!("ordinary acquisition must produce exactly one companion owner"),
+    };
+    let credentials =
+        [first.node.instance(), second.node.instance()].map(|member| (Uuid::new_v4(), member));
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let durability_gate = Arc::new(StartGate::default());
+    let separate_gate = Arc::new(StartGate::default());
+    let mut first_host = Host::new(Duration::from_secs(10)).unwrap();
+    let first_client = first
+        .endpoint(
+            &mut first_host,
+            &credentials,
+            &[("durability", Some(durability_gate.clone()))],
+            &started,
+        )
+        .await;
+    let mut second_host = Host::new(Duration::from_secs(10)).unwrap();
+    let second_client = second
+        .endpoint(
+            &mut second_host,
+            &credentials,
+            &[
+                ("durability", Some(durability_gate.clone())),
+                ("separate", Some(separate_gate.clone())),
+            ],
+            &started,
+        )
+        .await;
+    first_host
+        .postgres_agent(first.cluster.clone(), companion, {
+            let (pool, cluster, started) =
+                (first.pool.clone(), first.cluster.clone(), started.clone());
+            move |mut context, lease| {
+                let (pool, cluster, started) = (pool.clone(), cluster.clone(), started.clone());
+                async move {
+                    commit_effect(&pool, &cluster, &lease).await;
+                    context.set_ready(true);
+                    started.send(lease).unwrap();
+                    context.cancelled().await;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let mut evaluator = PostgresAgentPlacement::new(
+        first.cluster.clone(),
+        first.node.clone(),
+        vec![
+            RemotePostgresAgentStart::new(
+                second.node.instance(),
+                "durability",
+                second_client.clone(),
+            ),
+            RemotePostgresAgentStart::new(first.node.instance(), "durability", first_client),
+            RemotePostgresAgentStart::new(second.node.instance(), "separate", second_client),
+        ],
+    );
+    evaluator
+        .prefer_companion("durability", "projection")
+        .unwrap();
+    evaluator
+        .prefer_companion("separate", "projection")
+        .unwrap();
+    let ticks = register_evaluator(&mut first_host, evaluator);
+    let first_host = first.spawn(first_host);
+    let second_host = second.spawn(second_host);
+
+    // The existing companion is real hosted work. The vacant destination
+    // is chosen by the evaluator, with both factories registered.
+    let projection = starts.recv().await.unwrap();
+    assert_eq!(
+        (projection.agent(), projection.owner()),
+        ("projection", first.node.instance())
+    );
+    let companion_before = assignment(&first.cluster, "projection").await;
+    assert!(companion_before.live);
+    assert!(!assignment(&first.cluster, "durability").await.live);
+    assert!(starts.try_recv().is_err());
+    assert_eq!(first_host.state("projection"), ServiceState::Ready);
+    eprintln!(
+        "the existing companion committed before evaluating the vacancy; both destination factories were registered"
+    );
+    let pass = tick(&ticks, credentials[0].0).await;
+    assert!(pass.leader && pass.unconfirmed.is_empty());
+    assert_eq!(pass.queued, 2);
+    // Business scopes intentionally fail fast on namespace lock overlap.
+    // Open their gates after dispatch, then let each actual task commit.
+    durability_gate.entered.notified().await;
+    separate_gate.entered.notified().await;
+    durability_gate.finish.notify_one();
+    let durability = starts.recv().await.unwrap();
+    assert_eq!(
+        (durability.agent(), durability.owner(), durability.epoch()),
+        ("durability", projection.owner(), 1)
+    );
+    assert_eq!(first_host.state("durability"), ServiceState::Ready);
+    assert_eq!(second_host.state("durability"), ServiceState::Starting);
+    separate_gate.finish.notify_one();
+    let separate = starts.recv().await.unwrap();
+    assert_eq!(
+        (separate.agent(), separate.owner()),
+        ("separate", second.node.instance())
+    );
+    assert_eq!(second_host.state("separate"), ServiceState::Ready);
+    let chosen = assignment(&first.cluster, "durability").await;
+    assert_eq!(
+        (chosen.owner, chosen.epoch, chosen.live),
+        (Some(projection.owner()), 1, true)
+    );
+    assert_eq!(tick(&ticks, credentials[0].0).await.queued, 0);
+    assert!(starts.try_recv().is_err());
+    assert_same_placement(
+        &companion_before,
+        &assignment(&first.cluster, "projection").await,
+    );
+    assert_same_placement(&chosen, &assignment(&first.cluster, "durability").await);
+    let effects: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT agent,owner FROM effects ORDER BY agent")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        effects,
+        [
+            ("durability".into(), projection.owner()),
+            ("projection".into(), projection.owner()),
+            ("separate".into(), second.node.instance()),
+        ]
+    );
+    eprintln!(
+        "affinity beat load for the vacancy with two eligible routes, but did not bypass the separate agent's route allowlist; all fenced writes committed and the repeat pass was idle"
+    );
+
+    first_host.stop().await;
+    second_host.stop().await;
+    assert!(first.cluster.members(1024).await.unwrap().is_empty());
+    first.pool.close().await;
+    second.pool.close().await;
+    eprintln!("both hosts joined, members departed and independent pools closed");
+}
+
 async fn qualify_warmup(pool: PgPool) {
     const WARMUP_MIGRATION: i64 = 20261204010000;
     let migrations = sqlx::migrate!("../postgres/migrations");
@@ -595,29 +777,7 @@ impl FixtureNode {
     ) -> mpsc::Sender<Tick> {
         let evaluator =
             PostgresAgentPlacement::new(self.cluster.clone(), self.node.clone(), routes);
-        let (ticks, commands) = mpsc::channel::<Tick>(1);
-        let work = Arc::new(Mutex::new(Some((evaluator, commands))));
-        host.service("placement", RestartPolicy::NEVER, move |mut context| {
-            let work = work.clone();
-            async move {
-                let (mut evaluator, mut commands) = work.lock().await.take().unwrap();
-                loop {
-                    let tick = tokio::select! {
-                        _ = context.cancelled() => break,
-                        tick = commands.recv() => tick,
-                    };
-                    let Some(tick) = tick else { break };
-                    let outcome = evaluator
-                        .tick(&tick.bearer.to_string(), Duration::from_secs(3))
-                        .await
-                        .unwrap();
-                    tick.reply.send(outcome).unwrap();
-                }
-                Ok(())
-            }
-        })
-        .unwrap();
-        ticks
+        register_evaluator(host, evaluator)
     }
 
     async fn endpoint(
@@ -709,4 +869,30 @@ impl FixtureNode {
                 .connect_lazy(),
         )
     }
+}
+
+fn register_evaluator(host: &mut Host, evaluator: PostgresAgentPlacement) -> mpsc::Sender<Tick> {
+    let (ticks, commands) = mpsc::channel::<Tick>(1);
+    let work = Arc::new(Mutex::new(Some((evaluator, commands))));
+    host.service("placement", RestartPolicy::NEVER, move |mut context| {
+        let work = work.clone();
+        async move {
+            let (mut evaluator, mut commands) = work.lock().await.take().unwrap();
+            loop {
+                let tick = tokio::select! {
+                    _ = context.cancelled() => break,
+                    tick = commands.recv() => tick,
+                };
+                let Some(tick) = tick else { break };
+                let outcome = evaluator
+                    .tick(&tick.bearer.to_string(), Duration::from_secs(3))
+                    .await
+                    .unwrap();
+                tick.reply.send(outcome).unwrap();
+            }
+            Ok(())
+        }
+    })
+    .unwrap();
+    ticks
 }
