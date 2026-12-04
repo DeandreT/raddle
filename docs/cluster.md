@@ -93,6 +93,19 @@ membership and still-unexpired lease. Renewal does not heartbeat membership;
 applications schedule both calls explicitly. A live assignment is not reissued
 even to its current owner: retain the lease handle and renew it instead.
 
+An absent assignment row in an existing namespace is storage damage. It is
+different from a released row, which retains its epoch, or a paused row, which
+also retains the hold. With the row absent, a task may still be running, but
+its lease cannot fence work or be renewed. Acquisition leaves the row absent,
+and `Cluster::connect` returns `MissingAssignment` rather than creating a fresh
+row with epoch zero. Namespace configuration supplies the name and role; it
+does not supply the last issued epoch or pause state needed for safe repair.
+
+With an intact released row, an eligible node can acquire a higher epoch
+through `Cluster::acquire`. An application handing off its own local task can
+join the old registration and start a fresh registration with that new lease.
+The previous lease remains stale even if the same incarnation acquires again.
+
 `acquire_leadership` acquires the reserved `_leader` named agent defined by
 `AgentSpec::leader`. This is database-backed singleton leadership, not a separate
 consensus election or a claim of availability without the database.

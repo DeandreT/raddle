@@ -29,6 +29,9 @@ pub enum ClusterError {
     /// Another process configured this namespace differently.
     #[error("cluster namespace configuration differs")]
     ConfigurationConflict,
+    /// An existing namespace lost the row that stores this agent's fence and pause.
+    #[error("cluster assignment row missing for {0}")]
+    MissingAssignment(String),
     /// The namespace has no capacity for another live member.
     #[error("cluster member capacity exhausted")]
     Capacity,
@@ -240,17 +243,31 @@ pub struct Cluster {
 impl Cluster {
     /// Initializes a namespace after the application's explicit migrations.
     /// Conflicting role, agent, budget or TTL policy is rejected, not overwritten.
+    /// Reopening a namespace with a missing assignment fails rather than
+    /// resetting an issued epoch or forgetting an operator pause.
     pub async fn connect(pool: PgPool, options: ClusterOptions) -> Result<Self, ClusterError> {
         let cluster = Self { pool, options };
         cluster.bounded(async {
             let mut tx = cluster.pool.begin().await?;
             cluster.deadlines(&mut tx).await?;
-            sqlx::query("INSERT INTO raddle_cluster_namespaces(namespace,configuration) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                .bind(&cluster.options.namespace).bind(cluster.options.configuration()).execute(&mut *tx).await?;
+            let created = sqlx::query("INSERT INTO raddle_cluster_namespaces(namespace,configuration) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(&cluster.options.namespace).bind(cluster.options.configuration()).execute(&mut *tx).await?.rows_affected() == 1;
             cluster.lock(&mut tx, false).await?;
-            for (name, role) in &cluster.options.agents {
-                sqlx::query("INSERT INTO raddle_cluster_agents(namespace,name,required_role) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-                    .bind(&cluster.options.namespace).bind(name).bind(role).execute(&mut *tx).await?;
+            if created {
+                for (name, role) in &cluster.options.agents {
+                    sqlx::query("INSERT INTO raddle_cluster_agents(namespace,name,required_role) VALUES($1,$2,$3)")
+                        .bind(&cluster.options.namespace).bind(name).bind(role).execute(&mut *tx).await?;
+                }
+            } else {
+                let names: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM raddle_cluster_agents WHERE namespace=$1",
+                )
+                .bind(&cluster.options.namespace)
+                .fetch_all(&mut *tx)
+                .await?;
+                if let Some(missing) = cluster.options.agents.keys().find(|name| !names.contains(name)) {
+                    return Err(ClusterError::MissingAssignment(missing.clone()));
+                }
             }
             tx.commit().await?;
             Ok(())
@@ -305,8 +322,8 @@ impl Cluster {
         }).await
     }
 
-    /// Acquires a configured singleton or returns `None` while it is paused or
-    /// its assignment is live. Each acquisition increments its retained epoch.
+    /// Acquires a configured singleton or returns `None` when its assignment
+    /// is live, paused, or absent. Each acquisition increments its retained epoch.
     /// A dead member cannot acquire even a currently unassigned agent.
     pub async fn acquire(&self, node: &Node, agent: &str) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
