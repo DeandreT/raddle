@@ -68,7 +68,9 @@ The ordinary `SeparateClaim` option also remains indefinite.
 
 Schedule `Store::prune_http_responses(tenant, limit)` from the application for
 the configured tenant. Each call removes at most `limit` expired rows (1–1000),
-with or without replies, in one transaction. It starts no background task.
+with or without replies, in one transaction. For automatic store-wide cleanup,
+explicitly enroll the store with
+[`raddle-host`](../host/README.md#mysql-http-response-cleanup).
 An expired row still replays or returns `409` until a pass actually removes it.
 After removal, the same key can enroll again and cause a new business effect.
 An older handler may still finish, but its token cannot record or release the

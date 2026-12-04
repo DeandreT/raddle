@@ -8,13 +8,21 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+mysql-response-cleanup = ["dep:raddle-mysql"]
+
 [dependencies]
 raddle.workspace = true
+raddle-mysql = { path = "../mysql", version = "0.1.0", optional = true }
 raddle-postgres.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 
 [dev-dependencies]
+axum.workspace = true
+raddle-axum = { path = "../axum", version = "0.1.0", features = ["mysql-replay"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
 serde.workspace = true
@@ -22,7 +30,7 @@ uuid.workspace = true
 url.workspace = true
 raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
 lapin = { version = "4.12.3", default-features = false, features = ["tokio"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["net", "rt-multi-thread"] }
 
 [lints]
 workspace = true
