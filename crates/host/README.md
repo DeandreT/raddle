@@ -50,3 +50,23 @@ factories, transport commands to remote processes, rebalance existing work,
 or renew leases. A committed assignment can outlive a lost start delivery;
 its lease is still subject to expiry. Register a fresh factory for another
 run after the original registration exits.
+
+### Evaluating named placements over gRPC
+
+With `postgres-agent-grpc`, put the named factory handles for one member in
+`PostgresStartEndpoint` and register `StartPostgresAgent` on the existing
+`GrpcBuilder` with a dedicated permission. Bind verified principals to the
+cluster namespace and the authenticating member's incarnation UUID. Configure
+authenticated channels to known endpoint incarnations. The request can address
+only a name registered there; PostgreSQL checks the authenticated leader and
+its epoch in the same transaction as the destination claim.
+
+Poll `PostgresAgentPlacement::tick` on the application's cadence from eligible
+members. The evaluator heartbeats and acquires or renews leadership. The leader
+reads configured assignments and live members from PostgreSQL. For each unheld,
+unplaced name with configured routes, it chooses an eligible endpoint with the
+fewest live assignments, using route order to break ties. A live assignment
+counts even if its task is still starting. An unconfirmed RPC is reconsidered
+from the database on a later pass. This fills vacancies without moving live
+assignments; the application still owns the factory lifecycle, membership
+leave after joined shutdown, and renewal of application leases.

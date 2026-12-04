@@ -7,6 +7,8 @@ mod external_tables;
 mod host;
 mod postgres;
 mod postgres_agent;
+#[cfg(feature = "postgres-agent-grpc")]
+mod postgres_agent_placement;
 mod postgres_agent_start;
 mod service;
 
@@ -14,6 +16,11 @@ pub use external_tables::postgres_external_table;
 pub use host::{Host, HostError, HostHandle, Snapshot};
 pub use postgres::{PollSettings, postgres_outbox, postgres_worker};
 pub use postgres_agent::{PostgresAgentHandle, PostgresAgentStopError};
+#[cfg(feature = "postgres-agent-grpc")]
+pub use postgres_agent_placement::{
+    PostgresAgentPlacement, PostgresAgentPlacementPass, PostgresStartEndpoint,
+    RemotePostgresAgentStart, StartPostgresAgent, StartRequestRefused,
+};
 pub use postgres_agent_start::PostgresAgentStart;
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,
