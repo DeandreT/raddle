@@ -9,6 +9,8 @@ mod nats;
 mod postgres;
 #[cfg(feature = "s3")]
 mod s3;
+#[cfg(feature = "sqlserver")]
+mod sqlserver;
 #[cfg(feature = "tcp")]
 pub mod tcp;
 
@@ -24,6 +26,8 @@ pub use nats::{Nats, NatsScan, NatsSweep};
 pub use postgres::Postgres;
 #[cfg(feature = "s3")]
 pub use s3::{S3, S3Sweep};
+#[cfg(feature = "sqlserver")]
+pub use sqlserver::SqlServer;
 pub use token::{Authority, Tenant, Token};
 
 /// Classifies failures without exposing the payload, storage key, or credentials.
