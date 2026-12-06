@@ -8,8 +8,9 @@ use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_host::{Host, PollSettings, RestartPolicy, postgres_inbox_recovery};
 use raddle_postgres::{
     CoordinatedExclusiveRecoveryState as State, CoordinatedExclusiveRecoveryStore, Delivery,
-    DeliveryKind, ExclusiveRecoveryStore, HandlerFailure, JobStatus, RetryPolicy, Store, Worker,
-    cluster::{AgentSpec, Cluster, ClusterOptions},
+    DeliveryKind, Error, ExclusiveRecoveryStore, HandlerFailure, JobStatus, RetryPolicy, Store,
+    Worker,
+    cluster::{AgentSpec, Cluster, ClusterError, ClusterOptions},
     recover_coordinated_exclusive_stores, recover_exclusive_stores,
 };
 use serde::{Deserialize, Serialize};
@@ -210,7 +211,12 @@ async fn coordinated_sweep_recovers_only_where_each_binding_owns_its_store() {
     assert!(matches!(
         &report[..],
         [
-            ("unavailable", State::Failed(Error::Cluster(_))),
+            (
+                "unavailable",
+                State::Failed(Error::Cluster(ClusterError::Database(
+                    sqlx::Error::PoolClosed
+                ))),
+            ),
             ("primary", State::Standby),
             ("ancillary", State::Owned),
         ]
