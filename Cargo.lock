@@ -3378,6 +3378,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "raddle-memory"
+version = "0.1.0"
+dependencies = [
+ "raddle",
+ "serde",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "raddle-messaging"
 version = "0.1.0"
 dependencies = [
