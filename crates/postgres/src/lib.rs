@@ -9,6 +9,7 @@ pub mod events;
 pub mod external_tables;
 pub mod http_responses;
 mod job;
+pub mod native_queue;
 pub mod operations;
 pub mod recurring;
 mod saga;
