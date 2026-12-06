@@ -1,0 +1,285 @@
+//! Explicit native request metadata flowing into a committed event and delivery.
+#![allow(clippy::unwrap_used)]
+
+use std::time::Duration;
+
+use axum::http::{HeaderMap, StatusCode, header};
+use chrono::Utc;
+use raddle::RuntimeBuilder;
+use raddle::wire::{Envelope, WireMessage};
+use raddle_axum::native::{
+    BindingPolicy, BodyMode, Endpoint, EndpointContext, EndpointContract, EndpointOutput,
+    EndpointRegistration, EndpointResponse, HttpMethod, NativeApiBuilder, Problem, ReplayMode,
+    ReplayPolicy, ReplayScope, RequestInput, ResponseKind,
+};
+use raddle_axum::{ApiError, Permission, Principal};
+use raddle_postgres::events::{EventStream, ExpectedRevision};
+use raddle_postgres::{Delivery, DeliveryKind, Store};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const CORRELATION: &str = "x-correlation-id";
+
+#[derive(Deserialize, Serialize)]
+struct Reserve {
+    stream: Uuid,
+    seats: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Reserved {
+    actor: String,
+    seats: u32,
+}
+
+impl WireMessage for Reserved {
+    const NAME: &'static str = "fixture.http-reserved";
+    const VERSION: u32 = 1;
+}
+
+#[derive(Deserialize, Serialize)]
+struct Confirm(u32);
+
+impl WireMessage for Confirm {
+    const NAME: &'static str = "fixture.http-confirm";
+    const VERSION: u32 = 1;
+}
+
+fn authenticate(headers: &HeaderMap) -> Result<Principal, ApiError> {
+    match headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("Bearer fixture-writer") => {
+            Principal::try_new("account-a", "member-a", [Permission::Invoke])
+        }
+        _ => Err(ApiError::unauthorized()),
+    }
+}
+
+fn internal(_: impl std::error::Error) -> Problem {
+    Problem::new(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+struct RecordReservation;
+
+impl Endpoint for RecordReservation {
+    type Input = (Reserve, Uuid);
+    type Resource = ();
+    type Error = Problem;
+
+    async fn bind(&self, request: &mut RequestInput) -> Result<Self::Input, Problem> {
+        let correlation = request
+            .parameters
+            .header_optional(CORRELATION, None)?
+            .filter(|id: &Uuid| !id.is_nil())
+            .ok_or_else(|| Problem::new(StatusCode::BAD_REQUEST))?;
+        let body = request
+            .json()
+            .await?
+            .ok_or_else(|| Problem::new(StatusCode::BAD_REQUEST))?;
+        Ok((body, correlation))
+    }
+
+    async fn handle(
+        &self,
+        context: &mut EndpointContext,
+        (reservation, correlation): Self::Input,
+    ) -> Result<EndpointOutput<()>, Problem> {
+        let principal = context
+            .principal()
+            .ok_or_else(|| Problem::new(StatusCode::UNAUTHORIZED))?;
+        let (tenant, actor) = (
+            principal.tenant().to_owned(),
+            principal.subject().to_owned(),
+        );
+        let stream =
+            EventStream::new(&tenant, reservation.stream, "reservations", 1).map_err(internal)?;
+        let event = Envelope::encode(&Reserved {
+            actor: actor.clone(),
+            seats: reservation.seats,
+        })
+        .and_then(|envelope| envelope.correlated(correlation, Uuid::new_v4()))
+        .map_err(internal)?;
+        let follow_up = Envelope::encode(&Confirm(reservation.seats))
+            .and_then(|envelope| envelope.correlated(correlation, event.id()))
+            .map_err(internal)?;
+        let scope = context.scope()?;
+        scope
+            .append_events(&stream, ExpectedRevision::NoStream, &[event])
+            .await
+            .map_err(internal)?;
+        scope
+            .stage(
+                &actor,
+                &tenant,
+                &follow_up,
+                &[Delivery::new(DeliveryKind::Local, "confirm", Utc::now())],
+            )
+            .await
+            .map_err(internal)?;
+        Ok(EndpointResponse::Empty.into())
+    }
+
+    fn map_error(&self, error: Problem) -> Problem {
+        error
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn http_persists_verified_user_and_explicit_correlation_on_one_commit(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    let mut contract = EndpointContract::new(HttpMethod::Post, "/reserve", "reserve");
+    contract.body = BodyMode::Json {
+        optional: false,
+        max_bytes: 1024,
+    };
+    contract.header_policy = BindingPolicy::Strict;
+    contract.responses = vec![ResponseKind::Empty];
+    contract.replay = Some(ReplayPolicy {
+        store: store.clone(),
+        scope: ReplayScope {
+            tenant: true,
+            user: true,
+            endpoint: true,
+        },
+        mode: ReplayMode::SameTransaction,
+        required: true,
+        ttl: Duration::from_secs(60),
+    });
+    let mut runtime = RuntimeBuilder::default();
+    let endpoint =
+        EndpointRegistration::prepare(&mut runtime, contract, RecordReservation).unwrap();
+    let mut api = NativeApiBuilder::new(runtime.build(), authenticate);
+    api.endpoint(endpoint).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, api.build().router())
+            .with_graceful_shutdown(async {
+                let _ = shutdown.await;
+            })
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let reservation = Reserve {
+        stream: Uuid::new_v4(),
+        seats: 5,
+    };
+    let correlation = Uuid::new_v4();
+    let post = || {
+        client
+            .post(format!("http://{address}/reserve"))
+            .header("Idempotency-Key", "reservation")
+            .header("x-user", "spoofed-user")
+            .header("x-tenant", "spoofed-tenant")
+            .json(&reservation)
+    };
+    assert_eq!(
+        post()
+            .header(CORRELATION, correlation.to_string())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post()
+            .bearer_auth("fixture-writer")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post()
+            .bearer_auth("fixture-writer")
+            .header(CORRELATION, "invalid")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post()
+            .bearer_auth("fixture-writer")
+            .header(CORRELATION, correlation.to_string())
+            .header(CORRELATION, Uuid::new_v4().to_string())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    for _ in 0..2 {
+        let response = post()
+            .bearer_auth("fixture-writer")
+            .header(CORRELATION, correlation.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(response.bytes().await.unwrap().is_empty());
+    }
+    let mut scope = store.begin().await.unwrap();
+    let stream = EventStream::new("account-a", reservation.stream, "reservations", 1).unwrap();
+    let records = scope.load_events(&stream, 0, 4).await.unwrap();
+    let [record] = records.as_slice() else {
+        panic!("expected one committed event")
+    };
+    let event = record.envelope.decode::<Reserved>().unwrap();
+    assert_eq!(event.actor, "member-a");
+    assert_eq!(event.seats, 5);
+    assert_eq!(record.envelope.correlation_id(), Some(correlation));
+    assert!(record.envelope.causation_id().is_some());
+    let spoofed =
+        EventStream::new("spoofed-tenant", reservation.stream, "reservations", 1).unwrap();
+    assert!(scope.load_events(&spoofed, 0, 4).await.unwrap().is_empty());
+    scope.rollback().await.unwrap();
+    let jobs = sqlx::query_as::<_, (String, String, Vec<u8>)>(
+        "SELECT tenant, source, envelope FROM raddle_jobs WHERE destination='confirm'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [(tenant, source, bytes)] = jobs.as_slice() else {
+        panic!("expected one committed delivery")
+    };
+    assert_eq!(tenant, "account-a");
+    assert_eq!(source, "member-a");
+    let follow_up = Envelope::from_slice(bytes, Default::default()).unwrap();
+    assert_eq!(follow_up.decode::<Confirm>().unwrap().0, 5);
+    assert_eq!(follow_up.correlation_id(), Some(correlation));
+    assert_eq!(follow_up.causation_id(), Some(record.envelope.id()));
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    pool.close().await;
+}
