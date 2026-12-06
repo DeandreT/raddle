@@ -14,6 +14,8 @@ use uuid::Uuid;
 use crate::{Error, Scope, Store};
 
 mod rebuild;
+mod versioned_views;
+pub use versioned_views::ProjectionVersion;
 mod relay;
 pub use relay::{EventRelay, EventRelayMappings};
 
