@@ -161,6 +161,8 @@ pub struct EndpointContract {
     pub accepts: Option<String>,
     /// Explicit anonymous override. Authentication is required by default.
     pub anonymous: bool,
+    /// Effective tenant selection and membership policy.
+    pub tenancy: super::Tenancy,
     /// Opt-in session-bound antiforgery enforcement.
     pub csrf: CsrfPolicy,
     /// Optional output caching, distinct from conditional GET and response headers.
@@ -240,6 +242,7 @@ impl EndpointContract {
             negotiation: Negotiation::Loose,
             accepts: None,
             anonymous: false,
+            tenancy: super::Tenancy::Principal,
             csrf: CsrfPolicy::Disabled,
             output_cache: None,
             conditional_json: false,
