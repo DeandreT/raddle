@@ -22,7 +22,9 @@ thiserror.workspace = true
 [dev-dependencies]
 prost = "0.14.4"
 chrono.workspace = true
+raddle-host.workspace = true
 raddle-postgres.workspace = true
+raddle-testkit = { workspace = true, features = ["host-fixtures"] }
 sqlx.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

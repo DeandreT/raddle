@@ -9,6 +9,11 @@ confirmation after acceptance. Exhausting a script rejects subsequent sends;
 it never silently makes them successful. The shared custody contract checks
 deduplication, tenant separation, and immutable-content conflicts.
 
+Enable `host-fixtures` to run an application-owned host under a test deadline.
+`host_fixture::with_host` waits for the caller's explicit readiness check, runs
+the case, and joins host shutdown. `wait_for_state` observes a service's
+readiness, connection or failure states through its own watch channel.
+
 - [Qualification and fuzzing procedures](https://github.com/DeandreT/raddle/blob/main/docs/qualification.md)
 - [Clock and fault-script examples](https://github.com/DeandreT/raddle/blob/main/crates/testkit/tests/faults.rs)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)

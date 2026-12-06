@@ -2,6 +2,8 @@
 
 mod clock;
 pub mod conformance;
+#[cfg(feature = "host-fixtures")]
+pub mod host_fixture;
 mod transport;
 
 pub use clock::{ClockError, ManualClock};

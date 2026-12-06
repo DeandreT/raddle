@@ -3537,6 +3537,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-host",
  "raddle-testkit",
  "serde",
  "serde_json",
@@ -3555,8 +3556,10 @@ dependencies = [
  "chrono",
  "prost",
  "raddle",
+ "raddle-host",
  "raddle-postgres",
  "raddle-serialization",
+ "raddle-testkit",
  "serde",
  "sqlx",
  "thiserror 2.0.21",
@@ -3570,6 +3573,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-host",
  "serde",
  "thiserror 2.0.21",
  "tokio",
