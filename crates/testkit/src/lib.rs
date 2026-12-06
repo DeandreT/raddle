@@ -1,5 +1,7 @@
 //! Deterministic fault injection without background tasks, sleeps, or real brokers.
 
+#[cfg(feature = "scenarios")]
+mod case_events;
 mod clock;
 pub mod conformance;
 #[cfg(feature = "event-model")]

@@ -1,11 +1,15 @@
 //! Bounded arrange, act, and assert phases around an application-owned fixture.
 
+use std::collections::BTreeMap;
+use std::fmt::Debug;
 use std::future::Future;
 use std::time::Duration;
 
 use raddle::wire::Envelope;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
+
+pub use crate::case_events::{CaseEvent, CaseEvents, CaseEventsError};
 
 /// Phase in which a scenario reached its deadline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +34,50 @@ impl Checks {
         if !condition {
             self.failures.push(description.into());
         }
+    }
+
+    /// Compares an unordered collection by key, including duplicate counts.
+    ///
+    /// Only keys appear in the failure, in their `Ord` order. Values and their
+    /// iteration order are not compared; choose a composite key if needed.
+    pub fn keys<T, K>(
+        &mut self,
+        description: &str,
+        actual: impl IntoIterator<Item = T>,
+        key: impl FnMut(T) -> K,
+        expected: impl IntoIterator<Item = K>,
+    ) where
+        K: Debug + Ord,
+    {
+        let mut difference = BTreeMap::<K, (usize, usize)>::new();
+        for key in actual.into_iter().map(key) {
+            difference.entry(key).or_default().0 += 1;
+        }
+        for key in expected {
+            difference.entry(key).or_default().1 += 1;
+        }
+        for (key, (actual, expected)) in difference {
+            if actual != expected {
+                self.failures.push(format!(
+                    "{description}: key {key:?}: expected {expected}, observed {actual}"
+                ));
+            }
+        }
+    }
+
+    /// Requires a refusal of the expected kind without formatting the reply or error.
+    pub fn refused<T, E>(
+        &mut self,
+        description: &str,
+        result: &Result<T, E>,
+        matches: impl FnOnce(&E) -> bool,
+    ) {
+        let reason = match result {
+            Ok(_) => "succeeded instead of refusing",
+            Err(error) if matches(error) => return,
+            Err(_) => "refused with a different error",
+        };
+        self.failures.push(format!("{description}: {reason}"));
     }
 
     /// Requires an explicit correlation, distinguishing absence from mismatch.
