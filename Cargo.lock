@@ -3958,6 +3958,7 @@ dependencies = [
  "mime",
  "percent-encoding",
  "raddle",
+ "raddle-azure-blob",
  "raddle-crypto",
  "raddle-tcp",
  "serde",

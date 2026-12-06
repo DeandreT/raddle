@@ -3,6 +3,8 @@
 mod filesystem;
 mod token;
 
+#[cfg(feature = "azure-blob")]
+mod azure_blob;
 #[cfg(feature = "nats")]
 mod nats;
 #[cfg(feature = "postgres")]
@@ -17,6 +19,8 @@ use std::future::Future;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+#[cfg(feature = "azure-blob")]
+pub use azure_blob::AzureBlob;
 pub use filesystem::{Filesystem, Sweep, SweepProgress};
 #[cfg(feature = "nats")]
 pub use nats::{Nats, NatsScan, NatsSweep};

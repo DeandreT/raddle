@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+azure-blob = ["dep:raddle-azure-blob"]
 message-data = ["dep:flate2", "dep:percent-encoding", "dep:url"]
 nats = ["dep:async-nats", "dep:futures-util", "tokio/io-util", "tokio/time"]
 postgres = ["dep:sqlx", "tokio/time"]
@@ -29,6 +30,7 @@ futures-util = { workspace = true, optional = true }
 hmac = "0.12"
 mime = "0.3"
 raddle.workspace = true
+raddle-azure-blob = { path = "../azure-blob", version = "0.1.0", optional = true }
 raddle-tcp = { path = "../tcp", version = "0.1.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
