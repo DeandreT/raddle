@@ -6,11 +6,13 @@
 mod clock;
 mod execution;
 mod model;
+mod outgoing_maintenance;
 mod scope;
 mod store;
 mod worker;
 
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
+pub use outgoing_maintenance::OutgoingMaintenance;
 pub use scope::Scope;
 pub use store::Store;
 pub use worker::{HandlerFuture, OutboxWorker, Worker};
