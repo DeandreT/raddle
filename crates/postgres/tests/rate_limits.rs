@@ -125,3 +125,24 @@ async fn independent_pools_share_weighted_counts_and_preserve_the_next_window(po
         Err(RateLimitError::Database(_))
     ));
 }
+
+#[sqlx::test]
+#[ignore = "requires a task-owned PostgreSQL fixture"]
+async fn quota_clock_reads_database_time_and_refuses_a_closed_pool(pool: PgPool) {
+    let store = RateLimitStore::new(pool.clone());
+    let before: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let sampled = store.now().await.unwrap();
+    let after: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(before <= sampled && sampled <= after);
+    pool.close().await;
+    assert!(matches!(
+        store.now().await,
+        Err(RateLimitError::Database(_))
+    ));
+}

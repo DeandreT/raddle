@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use raddle_policies::FixedWindowAcquisition;
 use sqlx::PgPool;
 
+mod clock;
+
 const TICKS_PER_SECOND: i64 = 10_000_000;
 const UTC_ORIGIN_TO_UNIX: i64 = 62_135_596_800;
 
@@ -22,6 +24,9 @@ pub enum RateLimitError {
     /// The database did not confirm the acquisition.
     #[error("PostgreSQL quota operation failed")]
     Database(#[from] sqlx::Error),
+    /// The database clock did not respond within its deadline.
+    #[error("PostgreSQL quota clock read timed out")]
+    Timeout,
     /// The database returned a count outside the supported range.
     #[error("invalid PostgreSQL quota count")]
     InvalidCount,
