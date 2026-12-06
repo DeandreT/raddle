@@ -148,6 +148,11 @@ impl CircuitBreaker {
     pub fn samples(&self) -> usize {
         self.samples.len()
     }
+    /// Cooldown deadline while the circuit is tripped, including while a
+    /// half-open probe is pending. A successful probe clears the deadline.
+    pub fn paused_until(&self) -> Option<Duration> {
+        self.paused_until
+    }
     /// Releases an interrupted probe without success/failure observation.
     pub fn cancel_probe(&mut self) {
         self.probing = false;

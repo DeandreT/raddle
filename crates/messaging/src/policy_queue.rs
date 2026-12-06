@@ -49,6 +49,7 @@ pub struct PolicyQueue {
     sender: mpsc::Sender<Command>,
     capacity: Arc<Semaphore>,
     state: Arc<StdMutex<Vec<MemoryDelivery>>>,
+    circuit_reports: watch::Receiver<Option<Duration>>,
     identities: SharedIdentities,
 }
 impl PolicyQueue {
@@ -89,6 +90,13 @@ impl PolicyQueue {
     /// Retained delivery states with redacted envelope Debug.
     pub fn deliveries(&self) -> Result<Vec<MemoryDelivery>, DriverError> {
         Ok(self.state.lock().map_err(|_| DriverError::Custody)?.clone())
+    }
+    /// Observes only the receive circuit, independently of ordinary pause and
+    /// quota policy. A value is a cooldown deadline on the runner's monotonic
+    /// clock. `None` means no trip. A tripped circuit keeps its deadline until
+    /// a probe succeeds; the observation source closes when the runner exits.
+    pub fn watch_circuit_pause(&self) -> watch::Receiver<Option<Duration>> {
+        self.circuit_reports.clone()
     }
     /// Operator retry only for the specified dead letter, never its siblings.
     pub async fn retry_dead_letter(&self, id: Uuid) -> Result<(), DriverError> {
@@ -254,6 +262,7 @@ impl PolicyQueueBuilder {
             endpoint = endpoint.with_quotas(quotas);
         }
         let (sender, receiver) = mpsc::channel(self.capacity);
+        let (circuit_status, circuit_reports) = watch::channel(None);
         let state = Arc::new(StdMutex::new(Vec::new()));
         let identities = Arc::new(StdMutex::new(BTreeMap::new()));
         let queue = PolicyQueue {
@@ -261,6 +270,7 @@ impl PolicyQueueBuilder {
             sender,
             capacity: Arc::new(Semaphore::new(self.capacity)),
             state: Arc::clone(&state),
+            circuit_reports,
             identities: Arc::clone(&identities),
         };
         let runner = PolicyQueueRunner {
@@ -270,6 +280,7 @@ impl PolicyQueueBuilder {
             receiver,
             contexts: BTreeMap::new(),
             state,
+            circuit_status,
             unknown: self.unknown,
             identities,
         };
@@ -290,6 +301,7 @@ pub struct PolicyQueueRunner {
     receiver: mpsc::Receiver<Command>,
     contexts: BTreeMap<Uuid, (MessageContext, OwnedSemaphorePermit)>,
     state: Arc<StdMutex<Vec<MemoryDelivery>>>,
+    circuit_status: watch::Sender<Option<Duration>>,
     unknown: UnknownMessageHandler,
     identities: SharedIdentities,
 }
@@ -366,6 +378,9 @@ impl PolicyQueueRunner {
     }
     fn snapshot(&self) -> Result<(), DriverError> {
         *self.state.lock().map_err(|_| DriverError::Custody)? = self.queue.deliveries().to_vec();
+        let pause = self.queue.circuit_pause_until();
+        self.circuit_status
+            .send_if_modified(|last| std::mem::replace(last, pause) != pause);
         Ok(())
     }
     async fn once(
