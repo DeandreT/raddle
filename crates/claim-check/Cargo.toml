@@ -9,12 +9,16 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+message-data = ["dep:flate2", "dep:percent-encoding", "dep:url"]
 nats = ["dep:async-nats", "dep:futures-util", "tokio/io-util", "tokio/time"]
 postgres = ["dep:sqlx", "tokio/time"]
 s3 = ["dep:aws-sdk-s3", "tokio/io-util", "tokio/time"]
 tcp = ["dep:raddle-tcp", "tokio/time"]
 
 [dependencies]
+flate2 = { version = "1", optional = true }
+percent-encoding = { version = "2", optional = true }
+url = { workspace = true, optional = true }
 async-nats = { version = "0.52", optional = true, default-features = false, features = ["jetstream", "object-store", "ring", "server_2_10"] }
 aws-sdk-s3 = { version = "1.163", optional = true, default-features = false, features = ["http-1x", "rt-tokio", "rustls", "default-https-client"] }
 base64 = "0.22"
