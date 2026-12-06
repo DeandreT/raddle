@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use uuid::Uuid;
@@ -65,6 +67,9 @@ impl DeliveryKind {
 pub enum FailureDisposition {
     /// Retry with bounded exponential backoff.
     Retry,
+    /// Retry after an explicit number of milliseconds, subject to the same
+    /// delivery attempt and expiry limits.
+    RetryAfter(NonZeroU32),
     /// Dead-letter immediately.
     Reject,
 }

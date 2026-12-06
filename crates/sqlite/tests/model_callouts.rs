@@ -1,15 +1,16 @@
 //! Real SQLite inbox and answer routing with only the model replaced.
 #![allow(clippy::unwrap_used)]
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use chrono::Utc;
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_sqlite::callouts::testing::{ScriptStep, ScriptedProvider};
 use raddle_sqlite::callouts::{
-    CalloutHandler, ModelCallout, ModelDefaults, ModelOptions, ModelTextResult,
+    CALLOUT_QUEUE, CalloutHandler, ModelCallout, ModelDefaults, ModelOptions, ModelTextResult,
 };
-use raddle_sqlite::{FailureDisposition, Scope, Store, Worker};
+use raddle_sqlite::{DeliveryKind, FailureDisposition, Scope, Store, Worker};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -61,6 +62,84 @@ async fn record_result(route: &str, scope: &mut Scope<'_>) -> Result<(), Failure
         .await
         .unwrap();
     Ok(())
+}
+
+#[tokio::test]
+async fn provider_cooldown_is_persisted_and_respected_by_ordinary_sqlite_claims() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("provider-cooldown.sqlite");
+    let store = Store::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let mut scope = store.begin().await.unwrap();
+    let callout = ModelCallout::ask_text("retry after provider cooldown");
+    let job = enqueue(&mut scope, &Envelope::encode(&callout).unwrap()).await;
+    scope.commit(Utc::now()).await.unwrap();
+
+    let provider =
+        ScriptedProvider::new([ScriptStep::Fail, ScriptStep::Answer("recovered".into())]);
+    let budget = Duration::from_secs(5);
+    let delay = NonZeroU32::new(2000).unwrap();
+    let new_worker = |store: Store| {
+        let mut worker = Worker::try_new(store, budget).unwrap();
+        let mut handler = CalloutHandler::new(provider.clone(), ModelDefaults::default())
+            .with_provider_retry_cooldown(delay);
+        handler.route_text(TEXT_RESULTS).unwrap();
+        handler.register(&mut worker).unwrap();
+        worker
+    };
+    let worker = new_worker(store.clone());
+    let before = Utc::now().timestamp_millis();
+    assert!(worker.run_once().await.unwrap());
+    let after = Utc::now().timestamp_millis();
+    assert_job(&store, job, "ready", 1).await;
+    assert_eq!(provider.take_requests().await.len(), 1);
+    drop(worker);
+    store.close().await;
+
+    let store = Store::open(&path).await.unwrap();
+    let mut inspection = store.begin().await.unwrap();
+    let due: i64 = sqlx::query_scalar("SELECT available_at FROM raddle_jobs WHERE id = ?")
+        .bind(job.to_string())
+        .fetch_one(inspection.connection())
+        .await
+        .unwrap();
+    inspection.rollback().await.unwrap();
+    let delay = i64::from(delay.get());
+    assert!((before + delay..=after + delay).contains(&due));
+    let early = chrono::DateTime::from_timestamp_millis(due - 1000).unwrap();
+    assert!(
+        store
+            .claim_for(DeliveryKind::Local, CALLOUT_QUEUE, 1, budget, early)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let due = chrono::DateTime::from_timestamp_millis(due + 1).unwrap();
+    tokio::time::sleep((due - Utc::now()).to_std().unwrap_or_default()).await;
+    let worker = new_worker(store.clone());
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, job, "completed", 2).await;
+    assert_eq!(provider.take_requests().await.len(), 1);
+    let mut results = Worker::try_new(store.clone(), budget).unwrap();
+    results
+        .handle(
+            TEXT_RESULTS,
+            Codecs::default(),
+            |result: ModelTextResult, _| {
+                Box::pin(async move {
+                    assert_eq!(result.text, "recovered");
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+    assert!(results.run_once().await.unwrap());
+    assert!(!results.run_once().await.unwrap());
+    drop(results);
+    drop(worker);
+    store.close().await;
+    fixture.close().unwrap();
 }
 
 #[tokio::test]
