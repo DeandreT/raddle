@@ -24,6 +24,7 @@ use tokio::{
     net::TcpListener,
     sync::{Mutex, Notify, mpsc, oneshot},
     task::JoinHandle,
+    time::timeout,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
@@ -38,6 +39,10 @@ const RELINQUISH: &str = "postgres-agent.relinquish";
 
 #[path = "postgres_agent_placement/cohort.rs"]
 mod cohort;
+#[path = "postgres_agent_placement/observation.rs"]
+mod observation;
+
+use observation::PlacementTrace;
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
@@ -1018,7 +1023,12 @@ async fn qualify_warmup(pool: PgPool) {
             > before.heartbeat_at
     );
     assert!(!tick(&worker_ticks, credentials[0].0).await.leader);
-    assert!(assignment(&leader.cluster, "_leader").await.owner.is_none());
+    let mut trace = PlacementTrace::default();
+    let observation_timeout = Duration::from_secs(5);
+    trace
+        .expect_leader("empty leadership", &serving, (None, 0), observation_timeout)
+        .await
+        .unwrap();
     assert!(matches!(
         warmup.cluster.acquire_leadership(&warmup.node).await,
         Err(ClusterError::Invalid(_))
@@ -1027,6 +1037,19 @@ async fn qualify_warmup(pool: PgPool) {
         serving.cluster.acquire_leadership(&serving.node).await,
         Err(ClusterError::Invalid(_))
     ));
+    let failure = trace
+        .expect_leader(
+            "warm-up candidate rejected",
+            &leader,
+            (Some(warmup.node.instance()), 1),
+            observation_timeout,
+        )
+        .await
+        .unwrap_err();
+    assert!(failure.contains("1 empty leadership"));
+    assert!(failure.contains("2 warm-up candidate rejected"));
+    assert!(failure.contains("_leader: owner=None epoch=0 live=false"));
+    assert!(failure.contains("leadership did not match"));
     eprintln!(
         "warm-up heartbeat kept both declared roles, but neither the warm-up member nor the serving worker without the leader role took vacant leadership"
     );
@@ -1034,6 +1057,16 @@ async fn qualify_warmup(pool: PgPool) {
     let pass = tick(&leader_ticks, credentials[1].0).await;
     assert!(pass.leader && pass.unconfirmed.is_empty());
     assert_eq!(pass.queued, 1);
+    trace
+        .expect_leader(
+            "eligible member elected",
+            &warmup,
+            (Some(leader.node.instance()), 1),
+            observation_timeout,
+        )
+        .await
+        .unwrap();
+    eprintln!("{}", trace.transcript());
     let ordinary = starts.recv().await.unwrap();
     assert_eq!(
         (ordinary.agent(), ordinary.owner(), ordinary.epoch()),
@@ -1194,6 +1227,8 @@ async fn qualify(pool: PgPool) {
     let incumbent_host = old.spawn(incumbent_host);
     let successor_host = successor.spawn(successor_host);
     let peer_host = peer.spawn(peer_host);
+    let mut trace = PlacementTrace::default();
+    let observation_timeout = Duration::from_secs(5);
 
     // A recognized member's credentials cannot stand in for the elected one.
     let refused = tick(&old_ticks, credentials[2].0).await;
@@ -1204,6 +1239,7 @@ async fn qualify(pool: PgPool) {
             matches!(error, ClientError::Rpc(status) if status.code() == Code::FailedPrecondition)
         );
     }
+    trace.note("START refused: peer credential is not the elected incumbent");
     assert!(starts.try_recv().is_err());
     assert!(!assignment(&old.cluster, "pending").await.live);
     assert!(!assignment(&old.cluster, "recover").await.live);
@@ -1226,7 +1262,40 @@ async fn qualify(pool: PgPool) {
     assert_eq!(incumbent_host.state("recover"), ServiceState::Ready);
     assert!(starts.try_recv().is_err());
     assert!(!tick(&next_ticks, credentials[1].0).await.leader);
-    let previous_leader = assignment(&successor.cluster, "_leader").await;
+    let previous_leader = trace
+        .expect_leader(
+            "incumbent observed",
+            &successor,
+            (Some(old.node.instance()), 1),
+            observation_timeout,
+        )
+        .await
+        .unwrap();
+    // Pause only the disposable fixture's assignment reads to exercise a real
+    // observation deadline, even though the hosts themselves remain live.
+    let mut blocked = pool.begin().await.unwrap();
+    timeout(
+        observation_timeout,
+        sqlx::query("LOCK TABLE raddle_cluster_agents IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocked),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let failure = trace
+        .expect_leader(
+            "peer observation blocked",
+            &peer,
+            (Some(old.node.instance()), 1),
+            Duration::from_millis(60),
+        )
+        .await
+        .unwrap_err();
+    blocked.rollback().await.unwrap();
+    assert!(failure.contains("1 START refused"));
+    assert!(failure.contains("2 incumbent observed"));
+    assert!(failure.contains("3 peer observation blocked"));
+    assert!(failure.contains("observation exceeded 60ms"));
     eprintln!(
         "incumbent evaluation queued two starts: recover was ready on the incumbent and pending held a lease on the successor candidate without readiness"
     );
@@ -1248,20 +1317,30 @@ async fn qualify(pool: PgPool) {
         (released.owner, released.epoch, released.live),
         (None, 1, false)
     );
+    trace
+        .expect_leader(
+            "incumbent departed",
+            &successor,
+            (None, previous_leader.epoch),
+            observation_timeout,
+        )
+        .await
+        .unwrap();
     eprintln!("incumbent host joined and departed normally while its remote start was still gated");
 
     let pass = tick(&next_ticks, credentials[1].0).await;
     assert!(pass.leader && pass.unconfirmed.is_empty());
     assert_eq!(pass.queued, 1);
-    let leader = assignment(&successor.cluster, "_leader").await;
-    assert_eq!(
-        (leader.owner, leader.epoch, leader.live),
-        (
-            Some(successor.node.instance()),
-            previous_leader.epoch + 1,
-            true
+    trace
+        .expect_leader(
+            "successor elected",
+            &peer,
+            (Some(successor.node.instance()), previous_leader.epoch + 1),
+            observation_timeout,
         )
-    );
+        .await
+        .unwrap();
+    eprintln!("{}", trace.transcript());
     let recovered = starts.recv().await.unwrap();
     assert_eq!(
         (recovered.agent(), recovered.owner(), recovered.epoch()),
