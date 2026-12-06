@@ -89,7 +89,7 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(kind, None, limit, lease, now).await
+        self.claim_inner(kind, None, limit, lease, now, None).await
     }
 
     /// Claims only one named endpoint. Other queues' leases and retry state are
@@ -104,7 +104,7 @@ impl Store {
     ) -> Result<Vec<Claim>, Error> {
         raddle::SubscriptionName::try_new(destination)
             .map_err(|_| Error::Invalid("invalid destination alias"))?;
-        self.claim_inner(kind, Some(&[destination]), limit, lease, now)
+        self.claim_inner(kind, Some(&[destination]), limit, lease, now, None)
             .await
     }
 
@@ -115,8 +115,42 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(DeliveryKind::Local, Some(destinations), limit, lease, now)
-            .await
+        self.claim_inner(
+            DeliveryKind::Local,
+            Some(destinations),
+            limit,
+            lease,
+            now,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn claim_remote_receipt(
+        &self,
+        tenant: &str,
+        destination: &str,
+        jobs: &[Uuid],
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Claim>, Error> {
+        raddle::SubscriptionName::try_new(destination)
+            .map_err(|_| Error::Invalid("invalid destination alias"))?;
+        if tenant.is_empty() || tenant.len() > 128 || jobs.len() > 256 {
+            return Err(Error::Invalid("invalid receipt claim scope"));
+        }
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.claim_inner(
+            DeliveryKind::Remote,
+            Some(&[destination]),
+            jobs.len() as u32,
+            lease,
+            now,
+            Some((tenant, jobs)),
+        )
+        .await
     }
 
     async fn claim_inner(
@@ -126,6 +160,7 @@ impl Store {
         limit: u32,
         lease: Duration,
         now: DateTime<Utc>,
+        receipt: Option<(&str, &[Uuid])>,
     ) -> Result<Vec<Claim>, Error> {
         if kind == DeliveryKind::ExclusiveInbox {
             return Err(Error::Invalid("exclusive inbox requires a listener"));
@@ -140,12 +175,48 @@ impl Store {
                 chrono::Duration::from_std(lease).map_err(|_| Error::Invalid("invalid lease"))?,
             )
             .ok_or(Error::Invalid("lease timestamp overflow"))?;
+        let (tenant, jobs) =
+            receipt.map_or((None, None), |(tenant, jobs)| (Some(tenant), Some(jobs)));
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("WITH expired AS (SELECT id FROM raddle_jobs WHERE kind=$1 AND ($3::text[] IS NULL OR destination=ANY($3)) AND (expires_at <= $2 OR attempts >= max_attempts) AND (status='ready' OR (status='active' AND lease_until <= $2)) FOR UPDATE SKIP LOCKED) UPDATE raddle_jobs j SET status='dead',last_error=CASE WHEN j.expires_at <= $2 THEN 'expired' ELSE 'attempts-exhausted' END,owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id")
-            .bind(kind.as_str()).bind(now).bind(destinations).execute(&mut *transaction).await?;
+        sqlx::query(
+            "WITH expired AS (
+                SELECT id FROM raddle_jobs
+                WHERE kind=$1 AND ($3::text[] IS NULL OR destination=ANY($3))
+                    AND ($4::text IS NULL OR tenant=$4) AND ($5::uuid[] IS NULL OR id=ANY($5))
+                    AND (expires_at <= $2 OR attempts >= max_attempts)
+                    AND (status='ready' OR (status='active' AND lease_until <= $2))
+                FOR UPDATE SKIP LOCKED
+             )
+             UPDATE raddle_jobs j SET status='dead',
+                last_error=CASE WHEN j.expires_at <= $2 THEN 'expired' ELSE 'attempts-exhausted' END,
+                owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id",
+        )
+        .bind(kind.as_str()).bind(now).bind(destinations).bind(tenant).bind(jobs)
+        .execute(&mut *transaction).await?;
         let rows = sqlx::query(
-            "WITH candidates AS (SELECT j.id FROM raddle_jobs j WHERE j.kind=$1 AND ($6::text[] IS NULL OR j.destination=ANY($6)) AND j.available_at <= $2 AND j.attempts < j.max_attempts AND (j.expires_at IS NULL OR j.expires_at > $2) AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2)) AND NOT EXISTS (SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')) ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,generation=generation+1,attempts=attempts+1 FROM candidates c WHERE j.id=c.id RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts"
-        ).bind(kind.as_str()).bind(now).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(until).bind(destinations).fetch_all(&mut *transaction).await?;
+            "WITH candidates AS (
+                SELECT j.id FROM raddle_jobs j
+                WHERE j.kind=$1 AND ($6::text[] IS NULL OR j.destination=ANY($6))
+                    AND ($7::text IS NULL OR j.tenant=$7) AND ($8::uuid[] IS NULL OR j.id=ANY($8))
+                    AND j.available_at <= $2 AND j.attempts < j.max_attempts
+                    AND (j.expires_at IS NULL OR j.expires_at > $2)
+                    AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM raddle_jobs previous
+                        WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind
+                            AND previous.destination=j.destination AND previous.partition_key=j.partition_key
+                            AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')
+                    )
+                ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED
+             )
+             UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,
+                generation=generation+1,attempts=attempts+1
+             FROM candidates c WHERE j.id=c.id
+             RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts",
+        )
+        .bind(kind.as_str()).bind(now).bind(i64::from(limit)).bind(Uuid::new_v4())
+        .bind(until).bind(destinations).bind(tenant).bind(jobs)
+        .fetch_all(&mut *transaction).await?;
         let claims = rows.iter().map(Claim::from_row).collect::<Result<_, _>>()?;
         transaction.commit().await?;
         Ok(claims)

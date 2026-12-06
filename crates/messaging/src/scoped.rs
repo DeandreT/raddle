@@ -491,7 +491,7 @@ where
 }
 
 /// Confirmed outbox flush using the existing worker and real fenced job settlement.
-/// One bounded send pass is attempted per destination. Pending/failing jobs remain
+/// Only commit receipt jobs are attempted, in bounded groups per destination. Pending/failing jobs remain
 /// recoverable; no parent retry is manufactured and AfterCommit is not called early.
 pub struct ConfirmedFlush<T> {
     store: Store,
@@ -512,16 +512,19 @@ impl<T: raddle::transport::Transport + 'static> Flush for ConfirmedFlush<T> {
         receipt: &'a CommitReceipt,
     ) -> BoxFuture<'a, Result<(), PostCommitError>> {
         Box::pin(async move {
-            let destinations: std::collections::BTreeSet<_> = receipt
-                .remote
-                .iter()
-                .map(|(_, destination)| destination)
-                .collect();
-            for destination in destinations {
-                self.worker
-                    .run_once_for(destination, 256)
-                    .await
-                    .map_err(|_| PostCommitError::Flush)?;
+            let mut destinations =
+                std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+            for (id, destination) in &receipt.remote {
+                destinations.entry(destination).or_default().insert(*id);
+            }
+            for (destination, jobs) in destinations {
+                let jobs = jobs.into_iter().collect::<Vec<_>>();
+                for page in jobs.chunks(256) {
+                    self.worker
+                        .run_once_for_receipt(&receipt.tenant, destination, page)
+                        .await
+                        .map_err(|_| PostCommitError::Flush)?;
+                }
             }
             for (id, _) in &receipt.remote {
                 if !self
