@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 
 use super::endpoint::NativeCall;
 use super::{
-    BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpMethod, MissingResponse,
-    Problem, ResponseKind, VersionReader,
+    BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpMethod, MissingEntity,
+    MissingResponse, Problem, ResponseKind, VersionReader,
 };
 use crate::{Api, Authenticator};
 
@@ -94,6 +94,7 @@ impl NativeApiBuilder {
             endpoint,
             mut contract,
             writers,
+            required_entity,
         } = registration;
         if contract.missing == MissingResponse::Inherit {
             let missing = if contract.method.supports_empty_missing()
@@ -187,18 +188,20 @@ impl NativeApiBuilder {
             self.cookie_auth,
             &mut schemas,
             writers.as_slice(),
+            required_entity.as_ref().map(|required| required.on_missing),
         );
         let runtime = self.runtime.clone();
         let auth = Arc::clone(&self.auth);
         let action_contract = Arc::clone(&contract);
         let cookie_auth = self.cookie_auth;
         let action: Action = Arc::new(move |request, url_version| {
-            let (runtime, auth, contract, endpoint, writers) = (
+            let (runtime, auth, contract, endpoint, writers, required_entity) = (
                 runtime.clone(),
                 Arc::clone(&auth),
                 Arc::clone(&action_contract),
                 Arc::clone(&endpoint),
                 Arc::clone(&writers),
+                required_entity.clone(),
             );
             Box::pin(async move {
                 let mut response = runtime
@@ -209,6 +212,7 @@ impl NativeApiBuilder {
                         auth,
                         url_version,
                         writers,
+                        required_entity,
                     })
                     .await
                     .map_err(|error| match error {
@@ -414,6 +418,7 @@ fn operation<E: Endpoint>(
     cookie_auth: bool,
     schemas: &mut Map<String, Value>,
     writers: &[super::ResourceWriter<E::Resource>],
+    missing_entity: Option<MissingEntity>,
 ) -> Value {
     let schema = crate::specification::schema::<E::Resource>(
         &format!("Resource_{}", contract.name),
@@ -470,6 +475,11 @@ fn operation<E: Endpoint>(
     }
     for writer in writers {
         responses["200"]["content"][writer.media_type] = json!({"schema":{"type":"string"}});
+    }
+    if missing_entity == Some(MissingEntity::NoContent) {
+        responses
+            .entry("204")
+            .or_insert_with(|| json!({"description":"Required entity not found"}));
     }
     if matches!(contract.negotiation, super::Negotiation::Strict) {
         responses.insert(

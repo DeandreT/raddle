@@ -19,8 +19,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    CsrfPolicy, EndpointContract, EndpointResponse, MissingResponse, Problem, RequestInput,
-    ResourceWriter, Validation,
+    CsrfPolicy, EndpointContract, EndpointResponse, MissingEntity, MissingResponse, Problem,
+    RequestInput, ResourceWriter, Validation,
 };
 use crate::{Authenticator, Permission, Principal};
 
@@ -247,7 +247,18 @@ pub struct EndpointRegistration<E: Endpoint> {
     pub(crate) endpoint: Arc<E>,
     pub(crate) contract: Arc<EndpointContract>,
     pub(crate) writers: Arc<Vec<ResourceWriter<E::Resource>>>,
+    pub(crate) required_entity: Option<Arc<RequiredEntity<E::Input>>>,
 }
+
+type EntityLookup<I> = dyn for<'a> Fn(&'a mut EndpointContext, &'a mut I) -> BoxFuture<'a, Result<bool, Problem>>
+    + Send
+    + Sync;
+
+pub(crate) struct RequiredEntity<I> {
+    pub on_missing: MissingEntity,
+    lookup: Box<EntityLookup<I>>,
+}
+
 impl<E: Endpoint> EndpointRegistration<E> {
     /// Validates before registration. One endpoint type owns one runtime pipeline;
     /// use distinct newtypes for independent definitions of the same business code.
@@ -296,7 +307,37 @@ impl<E: Endpoint> EndpointRegistration<E> {
             endpoint: Arc::new(endpoint),
             contract: Arc::new(contract),
             writers: Arc::new(writers),
+            required_entity: None,
         })
+    }
+
+    /// Registers one required lookup after resource authorization and before
+    /// validation, response replay, caching, or the handler. Return `false`
+    /// for absence, `Err` for a lookup failure, or `true` after putting the
+    /// loaded data in the bound input. The lookup runs on every request and
+    /// owns its storage access; no business transaction has been opened yet.
+    pub fn require_entity(
+        mut self,
+        on_missing: MissingEntity,
+        lookup: impl for<'a> Fn(
+            &'a mut EndpointContext,
+            &'a mut E::Input,
+        ) -> BoxFuture<'a, Result<bool, Problem>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, Problem> {
+        if self.required_entity.is_some()
+            || (on_missing == MissingEntity::NoContent
+                && !self.contract.method.supports_empty_missing())
+        {
+            return Err(Problem::invalid("required entity policy"));
+        }
+        self.required_entity = Some(Arc::new(RequiredEntity {
+            on_missing,
+            lookup: Box::new(lookup),
+        }));
+        Ok(self)
     }
 }
 
@@ -307,6 +348,7 @@ pub(crate) struct NativeCall<E: Endpoint> {
     pub auth: Arc<dyn Authenticator>,
     pub url_version: Option<String>,
     pub writers: Arc<Vec<ResourceWriter<E::Resource>>>,
+    pub required_entity: Option<Arc<RequiredEntity<E::Input>>>,
 }
 impl<E: Endpoint> Request for NativeCall<E> {
     type Reply = Response;
@@ -321,6 +363,7 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         auth,
         url_version,
         writers,
+        required_entity,
     } = call;
     let (mut parts, body) = request.into_parts();
     let captures = Path::<BTreeMap<String, String>>::from_request_parts(&mut parts, &())
@@ -352,6 +395,7 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         &mut input,
         &mut context,
         writers.as_slice(),
+        required_entity.as_deref(),
     )
     .await;
     let mut response = match result {
@@ -377,6 +421,7 @@ async fn execute_inner<E: Endpoint>(
     input: &mut RequestInput,
     context: &mut EndpointContext,
     writers: &[ResourceWriter<E::Resource>],
+    required_entity: Option<&RequiredEntity<E::Input>>,
 ) -> Result<Response, Problem> {
     if contract.anonymous {
         context.principal = auth.authenticate(input.parameters.headers()).ok();
@@ -434,9 +479,14 @@ async fn execute_inner<E: Endpoint>(
         None
     };
     endpoint.before_bind(input).await?;
-    let bound = endpoint.bind(input).await?;
+    let mut bound = endpoint.bind(input).await?;
     // This check cannot be bypassed by output-cache hits or response replay.
     endpoint.authorize(context, &bound).await?;
+    if let Some(required) = required_entity
+        && !(required.lookup)(context, &mut bound).await?
+    {
+        return Ok(required.on_missing.response());
+    }
     if let Validation::Reject(problem) = endpoint.validate(context, &bound).await {
         return Err(problem);
     }

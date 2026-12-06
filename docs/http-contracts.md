@@ -115,8 +115,12 @@ preserves the application's status/body. A missing resource uses the explicit
 then the `NativeApiBuilder` application default (404 unless configured).
 An explicit `MissingResponse::NoContent` is legal only for GET/QUERY. An
 application-wide 204 affects only those methods; explicit `NotFound` can opt out.
-Required entity loading remains separate application authorization/binding
-behavior, not an automatic persistence integration.
+An endpoint can opt in to `EndpointRegistration::require_entity` with an explicit
+store lookup. It runs after authorization and before validation, caching, replay,
+or the handler. An absent entity short-circuits with its own empty 404, read-only
+204, or Problem Details 400/404; a lookup error remains a failure. The lookup uses
+verified identity from `EndpointContext` and can put its result in the bound input
+without a second load. It owns its storage access before any replay/business scope.
 
 `EndpointOutput` separates the primary response from secondary `EndpointEffect`s;
 `(response, effects).into()` never serializes a tuple as the resource. Effects run
@@ -246,7 +250,7 @@ this durable contract reference.
 | HTTP-06–08 | Aliases/defaults/nullable/scalar/collection query/header bindings and schemas; `route_ids_aliases_collections_defaults_typed_headers_and_named_problems` | Closed explicit native binding subset; automatic record/property/middleware inference remains partial |
 | HTTP-09–12 | One-reader typed mixed-source binding, buffered form/files and shared incremental cursor; `native_uploads` | Partial: automatic model/service construction, temp-file buffering policies and every disconnect edge remain |
 | HTTP-13–15 | Optional/required Serde JSON over real HTTP/1 and HTTP/2; `optional_json_transport_presence_over_chunked_http1_and_real_http2` | Partial: exhaustive HTTP/2 empty-stream distinctions; .NET serializer identities/overrides remain open |
-| HTTP-16–17 | Typed primary response/effects, Location/status/text/empty/missing/started behavior, registration/type/application missing-policy precedence | Partial: required-store-loader integration remains |
+| HTTP-16–17 | Typed primary response/effects, Location/status/text/empty/missing/started behavior, missing-policy precedence and explicit required-store lookup | Native contract qualified independently of managed loader identities |
 | HTTP-18–19 | Actual writer branches and exact request-media dispatch; native socket negotiation/media tests | Closed configured native subset; arbitrary user writer metadata remains explicit |
 | HTTP-20 | No invented ReadsAttribute consumer | Declaration-only in pinned standard HTTP, not an automatic native reader requirement; later runtime negative counterpart remains distinct from explicit reading/media dispatch |
 | HTTP-21–22 | Verified identities/Invoke/resource authorization, explicit anonymous flag, real sessions/header CSRF; `native_policies` | Partial: global/named claims policies, async auth and .NET middleware identity remain |
