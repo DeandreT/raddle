@@ -127,7 +127,7 @@ async fn unavailable_main_registry_refuses_routes_until_reopened_without_touchin
     registry_pool.close().await;
     tenant.close().await;
     for database in [master_name, tenant_name] {
-        sqlx::query(&format!("DROP DATABASE \"{database}\""))
+        sqlx::query(&format!("DROP DATABASE \"{database}\" WITH (FORCE)"))
             .execute(&admin)
             .await
             .unwrap();
