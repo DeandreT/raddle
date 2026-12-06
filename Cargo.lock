@@ -4225,6 +4225,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-host",
  "raddle-testkit",
  "serde",
  "serde_json",
