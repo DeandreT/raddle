@@ -26,6 +26,7 @@ use crate::{ApiError, Authenticator, ErrorCode, Permission, Principal};
 pub const PUSH_PATH: &str = "/_raddle/pubsub/push";
 /// Maximum wrapped JSON body size. The resulting envelope has the normal 1 MiB limit.
 pub const MAX_PUSH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BATCH_ITEMS: usize = 8;
 
 /// Immutable broker message data available to a subscription's typed mapper.
 /// Attributes and ordering keys are publisher inputs, never credentials.
@@ -35,6 +36,7 @@ pub struct PushMessage {
     data: Vec<u8>,
     attributes: BTreeMap<String, String>,
     ordering_key: String,
+    delivery_attempt: Option<u32>,
 }
 
 impl PushMessage {
@@ -62,9 +64,15 @@ impl PushMessage {
     pub fn ordering_key(&self) -> &str {
         &self.ordering_key
     }
+
+    /// Positive delivery attempt reported by the verified push sender, when
+    /// included. This is delivery metadata; durable worker attempts are separate.
+    pub fn delivery_attempt(&self) -> Option<u32> {
+        self.delivery_attempt
+    }
 }
 
-type Map = dyn Fn(&PushMessage, Uuid) -> Result<Envelope, ApiError> + Send + Sync;
+type Map = dyn Fn(&PushMessage, Uuid) -> Result<Vec<Envelope>, ApiError> + Send + Sync;
 
 struct Subscription {
     tenant: String,
@@ -132,6 +140,66 @@ impl PubsubPush {
         destination: &str,
         map: impl Fn(&PushMessage) -> Result<M, ApiError> + Send + Sync + 'static,
     ) -> Result<&mut Self, ApiError> {
+        self.register::<M>(
+            resource,
+            tenant,
+            subject,
+            destination,
+            move |message, id| {
+                let typed = map(message)?;
+                let envelope = Envelope::with_identity(id, message.published_at(), &typed)
+                    .map_err(|_| ApiError::invalid())?;
+                Ok(vec![envelope])
+            },
+        )
+    }
+
+    /// Registers an application-owned batch format on an exact subscription.
+    /// One wrapped Pub/Sub message may carry one through eight local jobs.
+    /// All jobs and the HTTP receipt commit in one transaction. The mapper must
+    /// preserve item order and content across delivery attempts.
+    pub fn subscribe_batch_with<M: WireMessage>(
+        &mut self,
+        resource: &str,
+        tenant: &str,
+        subject: &str,
+        destination: &str,
+        map: impl Fn(&PushMessage) -> Result<Vec<M>, ApiError> + Send + Sync + 'static,
+    ) -> Result<&mut Self, ApiError> {
+        self.register::<M>(
+            resource,
+            tenant,
+            subject,
+            destination,
+            move |message, id| {
+                let items = map(message)?;
+                if !(1..=MAX_BATCH_ITEMS).contains(&items.len()) {
+                    return Err(ApiError::invalid());
+                }
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        Envelope::with_identity(
+                            batch_identity(id, index),
+                            message.published_at(),
+                            item,
+                        )
+                        .map_err(|_| ApiError::invalid())
+                    })
+                    .collect()
+            },
+        )
+    }
+
+    fn register<M: WireMessage>(
+        &mut self,
+        resource: &str,
+        tenant: &str,
+        subject: &str,
+        destination: &str,
+        map: impl Fn(&PushMessage, Uuid) -> Result<Vec<Envelope>, ApiError> + Send + Sync + 'static,
+    ) -> Result<&mut Self, ApiError> {
         Principal::try_new(tenant, subject, []).map_err(|_| ApiError::invalid())?;
         if !valid_subscription(resource)
             || SubscriptionName::try_new(destination).is_err()
@@ -150,11 +218,7 @@ impl PubsubPush {
                 subject: subject.into(),
                 destination: destination.into(),
                 source,
-                map: Box::new(move |message, id| {
-                    let typed = map(message)?;
-                    Envelope::with_identity(id, message.published_at(), &typed)
-                        .map_err(|_| ApiError::invalid())
-                }),
+                map: Box::new(map),
             },
         );
         Ok(self)
@@ -188,11 +252,14 @@ enum DeliveryAttempt {
 }
 
 impl DeliveryAttempt {
-    fn positive(&self) -> bool {
-        match self {
-            Self::Number(attempt) => *attempt > 0,
-            Self::Text(attempt) => attempt.parse::<u32>().is_ok_and(|attempt| attempt > 0),
-        }
+    fn positive(self) -> Result<u32, ApiError> {
+        let attempt = match self {
+            Self::Number(attempt) => attempt,
+            Self::Text(attempt) => attempt.parse().map_err(|_| ApiError::invalid())?,
+        };
+        (attempt > 0)
+            .then_some(attempt)
+            .ok_or_else(ApiError::invalid)
     }
 }
 
@@ -214,7 +281,7 @@ struct WrappedMessage {
 }
 
 impl WrappedMessage {
-    fn decode(self) -> Result<PushMessage, ApiError> {
+    fn decode(self, delivery_attempt: Option<u32>) -> Result<PushMessage, ApiError> {
         let id = aliases(self.message_id, self.alternate_id)?;
         if id.is_empty()
             || id.len() > 128
@@ -241,6 +308,7 @@ impl WrappedMessage {
             data,
             attributes: self.attributes,
             ordering_key: self.ordering_key,
+            delivery_attempt,
         })
     }
 }
@@ -305,14 +373,11 @@ async fn receive(
                 binding.tenant == principal.tenant() && binding.subject == principal.subject()
             })
             .ok_or_else(ApiError::forbidden)?;
-        if push
+        let attempt = push
             .delivery_attempt
-            .as_ref()
-            .is_some_and(|attempt| !attempt.positive())
-        {
-            return Err(ApiError::invalid());
-        }
-        let message = push.message.decode()?;
+            .map(DeliveryAttempt::positive)
+            .transpose()?;
+        let message = push.message.decode(attempt)?;
         if Instant::now() >= deadline {
             return Err(ApiError::unavailable());
         }
@@ -366,20 +431,27 @@ async fn settle(
         _ => return Err(ApiError::unavailable()),
     };
     let id = message_identity(&binding.source, message.id());
-    let envelope = (binding.map)(message, id)?;
+    let envelopes = (binding.map)(message, id)?;
     let mut delivery = Delivery::new(DeliveryKind::Local, &binding.destination, now);
     if !message.ordering_key().is_empty() {
         let digest = Sha256::digest(message.ordering_key().as_bytes());
         delivery.partition_key = Some(format!("{}:{digest:x}", binding.source));
     }
-    scope
-        .stage_received(&binding.source, principal.tenant(), &envelope, &[delivery])
-        .await
-        .map_err(|error| match error {
-            StoreError::IdentityConflict => conflict(),
-            StoreError::Wire(_) => ApiError::invalid(),
-            _ => ApiError::unavailable(),
-        })?;
+    for envelope in &envelopes {
+        scope
+            .stage_received(
+                &binding.source,
+                principal.tenant(),
+                envelope,
+                std::slice::from_ref(&delivery),
+            )
+            .await
+            .map_err(|error| match error {
+                StoreError::IdentityConflict => conflict(),
+                StoreError::Wire(_) => ApiError::invalid(),
+                _ => ApiError::unavailable(),
+            })?;
+    }
     http_responses::complete(
         &mut scope,
         &claim,
@@ -403,6 +475,18 @@ fn message_identity(source: &str, id: &str) -> Uuid {
     hash.update(b"raddle.pubsub.push.v1\0");
     hash.update(source.as_bytes());
     hash.update(id.as_bytes());
+    identity_from_hash(hash)
+}
+
+fn batch_identity(carrier: Uuid, index: usize) -> Uuid {
+    let mut hash = Sha256::new();
+    hash.update(b"raddle.pubsub.push.batch.v1\0");
+    hash.update(carrier.as_bytes());
+    hash.update((index as u64).to_be_bytes());
+    identity_from_hash(hash)
+}
+
+fn identity_from_hash(hash: Sha256) -> Uuid {
     let mut identity = [0; 16];
     identity.copy_from_slice(&hash.finalize()[..16]);
     identity[6] = (identity[6] & 0x0f) | 0x80;
