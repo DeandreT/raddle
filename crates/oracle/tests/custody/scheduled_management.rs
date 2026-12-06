@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use oracle::{Connection, Version};
-use raddle::wire::Envelope;
-use raddle_oracle::{Admission, DeliveryKey, Error, InboxState, Scope, Store, inbox::InboxWorker};
+use raddle::wire::{Envelope, WireMessage};
+use raddle_oracle::{
+    Admission, DeliveryKey, Error, InboxState, ScheduledFilter, Scope, Store, inbox::InboxWorker,
+};
 
 use super::{Message, key, scheduled_incoming::oracle_now, session_args};
 
@@ -19,6 +21,128 @@ async fn refuses_management(store: &Store, key: &DeliveryKey, due_at: DateTime<U
             .unwrap()
     );
     assert!(!store.cancel_scheduled_incoming(key.clone()).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a fresh authorized Oracle OCI schema"]
+async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_isolation() {
+    let (user, password, descriptor, pdb) = session_args();
+    let observer = Connection::connect(&user, &password, &descriptor)
+        .map_err(Error::from)
+        .unwrap();
+    observer
+        .set_call_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let scope: (String, String, String) = observer
+        .query_row_as(
+            "SELECT SYS_CONTEXT('USERENV','SESSION_USER'), SYS_CONTEXT('USERENV','CON_NAME'),
+                SYS_CONTEXT('USERENV','ISDBA') FROM dual",
+            &[],
+        )
+        .map_err(Error::from)
+        .unwrap();
+    assert_eq!(scope, (user.clone(), pdb, "FALSE".into()));
+    let store = Store::new(user, password, descriptor, 2).unwrap();
+    store.initialize().await.unwrap();
+    store.initialize_scheduled_incoming().await.unwrap();
+    let future = oracle_now(&observer) + TimeDelta::hours(1);
+    let alias = key("shop", "orders", uuid::Uuid::new_v4())
+        .destination()
+        .clone();
+    let matching = Envelope::encode(&Message("first".into()))
+        .unwrap()
+        .with_header("saga-id".into(), "Case-Saga".into())
+        .unwrap();
+    let matching_key = key("shop", "orders", matching.id());
+    let other_tenant = key("peer", "orders", matching.id());
+    let other_destination = key("shop", "review", matching.id());
+    for key in [&matching_key, &other_tenant, &other_destination] {
+        assert_eq!(
+            store
+                .schedule_incoming(key.clone(), matching.clone(), future)
+                .await
+                .unwrap(),
+            Admission::Accepted
+        );
+    }
+    let lower = Envelope::encode(&Message("not a match".into()))
+        .unwrap()
+        .with_header("saga-id".into(), "case-saga".into())
+        .unwrap();
+    let lower_key = key("shop", "orders", lower.id());
+    store
+        .schedule_incoming(lower_key.clone(), lower, future + TimeDelta::seconds(1))
+        .await
+        .unwrap();
+    let second = Envelope::encode(&Message("later match".into()))
+        .unwrap()
+        .with_header("saga-id".into(), "Case-Saga".into())
+        .unwrap();
+    let second_key = key("shop", "orders", second.id());
+    store
+        .schedule_incoming(second_key.clone(), second, future + TimeDelta::seconds(2))
+        .await
+        .unwrap();
+    let filter = || ScheduledFilter {
+        contract: Some(Message::NAME.into()),
+        saga: Some("Case-Saga".into()),
+    };
+    let first = store
+        .scheduled_incoming_page("shop".into(), alias.clone(), filter(), 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(first.matched, 2);
+    assert_eq!(first.bookings[0].key, matching_key);
+    assert_eq!(first.bookings[0].due_at, future);
+    assert_eq!(first.bookings[0].contract, Message::NAME);
+    assert_eq!(first.bookings[0].saga.as_deref(), Some("Case-Saga"));
+    let next = store
+        .scheduled_incoming_page(
+            "shop".into(),
+            alias.clone(),
+            filter(),
+            first.next_offset.unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.matched, 2);
+    assert_eq!(next.bookings[0].key, second_key);
+    assert!(next.next_offset.is_none());
+    let beyond = store
+        .scheduled_incoming_page("shop".into(), alias.clone(), filter(), 3, 1)
+        .await
+        .unwrap();
+    assert_eq!(beyond.matched, 2);
+    assert!(beyond.bookings.is_empty());
+    let summary = store
+        .summarize_scheduled_incoming("shop".into(), alias.clone())
+        .await
+        .unwrap();
+    assert_eq!(summary, vec![(Message::NAME.to_owned(), 3)]);
+    assert!(matches!(
+        store
+            .cancel_scheduled_matching("shop".into(), alias.clone(), ScheduledFilter::default())
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        store
+            .cancel_scheduled_matching("shop".into(), alias.clone(), filter())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .cancel_scheduled_matching("shop".into(), alias, filter())
+            .await
+            .unwrap(),
+        0
+    );
+    for key in [lower_key, other_tenant, other_destination] {
+        assert!(store.scheduled_incoming_at(key).await.unwrap().is_some());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
