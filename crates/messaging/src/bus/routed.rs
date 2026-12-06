@@ -5,7 +5,7 @@ use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
 
-use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
+use super::{BusBuilder, BusError, BusMode, Endpoint, MessageBus, key};
 use crate::effects::Outgoing;
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, MessageContext, TrustedOrigin};
@@ -92,6 +92,11 @@ impl MessageBus {
         let mut prepared = BTreeMap::new();
         let mut failure = None;
         for route in routes {
+            if self.0.mode == BusMode::Serverless
+                && !matches!(self.0.endpoints[&route.destination], Endpoint::Remote(_))
+            {
+                continue;
+            }
             let result = prepared
                 .entry(route.path_key())
                 .or_insert_with(|| {
@@ -170,7 +175,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
-        self.0.require_messaging()?;
+        self.0.require_managed_durability()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         self.envelope_intents(envelope, context, required)
     }

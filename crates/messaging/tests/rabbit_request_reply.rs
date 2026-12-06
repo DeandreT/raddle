@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::FutureExt;
-use lapin::options::QueueDeleteOptions;
+use lapin::options::{QueueDeclareOptions, QueueDeleteOptions};
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Request, RuntimeBuilder};
 use raddle_messaging::{
-    BusBuilder, BusError, InvokeError, InvokeOptions, MessageContext, RemoteResponder,
-    ReplyHubInvoker, TrustedOrigin,
+    BusBuilder, BusError, InvokeError, InvokeOptions, LocalQueue, MessageContext, QueueMode,
+    QueueSettings, RemoteResponder, ReplyHubInvoker, TrustedOrigin,
 };
 use raddle_rabbitmq::{Connection, Queue, Route, Topology};
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,17 @@ impl Request for Query {
     type Reply = Reply;
     type Error = DomainError;
 }
+#[derive(Serialize, Deserialize)]
+struct LocalQuery(u32);
+impl WireMessage for LocalQuery {
+    const NAME: &'static str = "test.rabbit-local-query";
+    const VERSION: u32 = 1;
+}
+impl Request for LocalQuery {
+    type Reply = Reply;
+    type Error = DomainError;
+}
+
 fn origin(source: &str, tenant: &str) -> TrustedOrigin {
     TrustedOrigin::authenticated(tenant, source, None).unwrap()
 }
@@ -46,6 +57,122 @@ fn route(alias: &str, queue: &str) -> Route {
         exchange: String::new(),
         routing_key: queue.into(),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable RabbitMQ via RADDLE_RABBITMQ_TEST_URI"]
+async fn plain_serverless_confirms_broker_send_without_a_reply_listener_or_local_queue() {
+    let uri = std::env::var("RADDLE_RABBITMQ_TEST_URI").unwrap();
+    let connection = Connection::connect(&uri).await.unwrap();
+    let requests = format!("raddle-serverless-{}", uuid::Uuid::new_v4());
+    connection
+        .declare_topology(
+            &Topology::new(
+                [],
+                [Queue {
+                    name: requests.clone(),
+                    durable: true,
+                }],
+                [],
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let raw = lapin::Connection::connect(&uri, lapin::ConnectionProperties::default())
+        .await
+        .unwrap();
+    let inspection = raw.create_channel().await.unwrap();
+    let passive = QueueDeclareOptions {
+        passive: true,
+        durable: true,
+        ..Default::default()
+    };
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(|LocalQuery(value): LocalQuery| async move { Ok(Reply(value + 1)) })
+        .unwrap();
+    let mut builder = BusBuilder::serverless(runtime.build());
+    let (local, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    builder.local("local", local.clone()).unwrap();
+    builder
+        .handle::<Query, _, _>("local", |_, _| async {
+            panic!("serverless enqueued local work")
+        })
+        .unwrap();
+    builder.route::<Query>("local").unwrap();
+    builder
+        .remote(
+            "rpc-peer",
+            connection
+                .publisher([route("rpc-peer", &requests)])
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+    builder.route::<Query>("rpc-peer").unwrap();
+    builder.remote_invoker(
+        Arc::new(
+            ReplyHubInvoker::new(
+                connection
+                    .publisher([route("rpc-peer", &requests)])
+                    .await
+                    .unwrap(),
+                4,
+                "rpc-replies",
+                [("rpc-peer".into(), "peer-auth".into())],
+            )
+            .unwrap(),
+        ),
+        true,
+    );
+    let bus = builder.build();
+    assert_eq!(
+        bus.invoke(LocalQuery(41), origin("serverless", "tenant"))
+            .await
+            .unwrap()
+            .0,
+        42
+    );
+    assert!(matches!(
+        bus.invoke(Query(1), origin("serverless", "tenant")).await,
+        Err(InvokeError::Bus(BusError::RemoteDisabled))
+    ));
+    let empty = inspection
+        .queue_declare(&requests, passive, Default::default())
+        .await
+        .unwrap();
+    assert_eq!((empty.message_count(), empty.consumer_count()), (0, 0));
+    bus.publish(&Query(42), origin("serverless", "tenant"))
+        .await
+        .unwrap();
+    let queued = inspection
+        .queue_declare(&requests, passive, Default::default())
+        .await
+        .unwrap();
+    assert_eq!((queued.message_count(), queued.consumer_count()), (1, 0));
+    assert_eq!(local.snapshot().buffered, 0);
+    let mut receiver = connection.receiver(&requests, 1).await.unwrap();
+    let mut received = receiver
+        .receive(Duration::from_secs(10))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.decode().unwrap().decode::<Query>().unwrap().0, 42);
+    received.complete().await.unwrap();
+    receiver.close().await.unwrap();
+    drop(bus);
+    inspection
+        .queue_delete(&requests, QueueDeleteOptions::default())
+        .await
+        .unwrap();
+    raw.close(200, "fixture complete".into()).await.unwrap();
+    connection.close().await.unwrap();
 }
 
 #[tokio::test]
