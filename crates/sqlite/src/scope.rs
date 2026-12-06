@@ -10,6 +10,9 @@ use crate::clock::Clock;
 use crate::execution::Execution;
 use crate::{Claim, Delivery, Error};
 
+mod documents;
+pub use documents::Documents;
+
 enum ScopeTransaction<'connection> {
     Enrolled(Transaction<'connection, Sqlite>),
     Execution(Execution),

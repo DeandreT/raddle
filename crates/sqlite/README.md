@@ -20,6 +20,12 @@ Repeat the command with the same file: the balance remains 25 and the second run
 reports `processed=false`. The example's fixed message identity and routing
 snapshot deliberately model redelivery; do not reuse them for different input.
 
+`Documents` loads typed required or optional values within an existing SQLite
+scope. Submit one or more `raddle::storage::StorageAction` decisions to persist
+changes in the same transaction as application writes and messages. A worker
+scope enforces its custody tenant. `Store` updates existing documents; use
+`Upsert` explicitly to allow insertion.
+
 - [Backend guarantees and qualification](https://github.com/DeandreT/raddle/blob/main/docs/adapters.md)
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)

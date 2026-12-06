@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use futures_util::stream::{Stream, StreamExt};
+pub use raddle::storage::StorageAction;
 use raddle::wire::Envelope;
 use raddle_postgres::{Delivery, Scope};
 
@@ -102,25 +103,6 @@ impl<S: Send + 'static> Effect<S> {
             Box::pin(async move { repository.apply(action, resources, scope, context).await })
         })
     }
-}
-
-/// Pure typed storage decisions. `Store` means update-existing, not implicit upsert.
-/// A repository must implement `Upsert` separately or reject it explicitly.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub enum StorageAction<T> {
-    /// Require absence.
-    Insert(T),
-    /// Require an existing record.
-    Update(T),
-    /// Store/update an existing record (never silently reinterpret as upsert).
-    Store(T),
-    /// Explicit insert-or-update, if supported by this repository.
-    Upsert(T),
-    /// Delete the supplied record identity.
-    Delete(T),
-    /// Do not perform storage I/O.
-    Nothing,
 }
 
 /// Typed repository boundary; implementations use only the enrolled SQL session.

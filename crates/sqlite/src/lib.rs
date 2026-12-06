@@ -11,6 +11,6 @@ mod store;
 mod worker;
 
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
-pub use scope::Scope;
+pub use scope::{Documents, Scope};
 pub use store::Store;
 pub use worker::{HandlerFuture, OutboxWorker, Worker};
