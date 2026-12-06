@@ -8,6 +8,7 @@ mod config;
 mod consumer_config;
 mod context;
 mod error;
+mod failure;
 mod offsets;
 mod publisher;
 mod receiver;
@@ -19,6 +20,7 @@ pub use consumer_config::{
     CommitStrategy, ConfigurationWarning, ConsumerSettings, Membership, ResolvedConsumerConfig,
 };
 pub use error::Error;
+pub use failure::{Failure, FailureHandoff};
 pub use publisher::{Publication, Publisher};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
