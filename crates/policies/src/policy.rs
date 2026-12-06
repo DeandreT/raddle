@@ -140,6 +140,7 @@ impl Jitter {
 pub struct Plan {
     steps: Vec<Step>,
     tail: Tail,
+    terminal_pause: Option<Duration>,
     jitter: Jitter,
 }
 impl Plan {
@@ -165,6 +166,7 @@ impl Plan {
         Ok(Self {
             steps,
             tail,
+            terminal_pause: None,
             jitter,
         })
     }
@@ -178,7 +180,10 @@ impl Plan {
             .and_then(|i| self.steps.get(i))
             .copied()
             .unwrap_or_else(|| match self.tail {
-                Tail::Terminal(action) => Step::new(action),
+                Tail::Terminal(action) => Step {
+                    action,
+                    pause: self.terminal_pause,
+                },
                 Tail::Repeat(step) => step,
             });
         step.action = match step.action {
@@ -213,7 +218,8 @@ impl PolicySet {
     /// Projects configured handling policy onto a transport that has no
     /// original to requeue. On this endpoint the first requeue-shaped slot
     /// discards the message; later slots cannot be reached for that message.
-    /// Local scheduling remains available. Returns whether to warn at startup.
+    /// Local scheduling and an accompanying endpoint pause remain available.
+    /// Returns whether to warn at startup.
     pub fn discard_requeues(&mut self) -> bool {
         let mut changed = false;
         for rule in self
@@ -228,8 +234,15 @@ impl PolicySet {
                 .iter()
                 .position(|step| step.action == Action::Requeue)
             {
+                plan.terminal_pause = plan.steps[index].pause;
                 plan.steps.truncate(index);
-            } else if !matches!(plan.tail, Tail::Repeat(step) if step.action == Action::Requeue) {
+            } else if let Tail::Repeat(Step {
+                action: Action::Requeue,
+                pause,
+            }) = plan.tail
+            {
+                plan.terminal_pause = pause;
+            } else {
                 continue;
             }
             plan.tail = Tail::Terminal(Action::Discard);

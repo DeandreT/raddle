@@ -90,6 +90,7 @@ same reader from a `Host::service`:
   that inbox; the worker owns scheduled retries and stored dead letters.
   Inbox admission failure is reported separately and stops the reader.
 - Requeue-shaped rules warn at configuration and drop the affected delivery.
+  An accompanying local pause delays further handling on the same attachment.
   Neither hosted path writes a Pulsar retry or dead-letter topic or advances a
   named cursor. A terminal failure without a durable store is not retained.
 

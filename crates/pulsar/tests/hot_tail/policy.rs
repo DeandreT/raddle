@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use super::{
     Duration, Envelope, Event, Fixture, InitialPosition, LIVE, Transport, Uuid, WAIT, expect_live,
-    sleep, timeout,
+    timeout,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -123,8 +123,14 @@ async fn volatile_policies_continue_on_the_same_reader() {
     let mut policies = PolicySet::default();
     let terminal = PolicyTail::Terminal(Action::DeadLetter);
     let cool = Duration::from_millis(220);
+    let pause = Duration::from_millis(360);
     let delay = Duration::from_millis(1300);
-    set_rule(&mut policies, 1, vec![Step::new(Action::Requeue)], terminal);
+    set_rule(
+        &mut policies,
+        1,
+        vec![Step::new(Action::Requeue); 2],
+        terminal,
+    );
     set_rule(
         &mut policies,
         2,
@@ -134,15 +140,22 @@ async fn volatile_policies_continue_on_the_same_reader() {
     set_rule(
         &mut policies,
         3,
-        vec![Step::new(Action::Requeue).pausing(Duration::from_secs(5))],
+        vec![Step::new(Action::Requeue).pausing(pause)],
         terminal,
     );
-    set_rule(
-        &mut policies,
-        4,
-        vec![Step::new(Action::Immediate); 2],
-        terminal,
-    );
+    policies.global(Rule {
+        filter: ErrorFilter::predicate(|error| {
+            error
+                .downcast_ref::<Boom>()
+                .is_some_and(|error| error.0 == 4)
+        }),
+        plan: Plan::new(
+            vec![Step::new(Action::Immediate); 2],
+            terminal,
+            Jitter::None,
+        )
+        .unwrap(),
+    });
     set_rule(
         &mut policies,
         5,
@@ -230,7 +243,10 @@ async fn volatile_policies_continue_on_the_same_reader() {
         }
         let valid = Envelope::encode(&Event(value + 20)).unwrap();
         publisher.publish("orders", &valid).await.unwrap();
-        expect(&mut effects, value + 20, &valid, 1).await;
+        let successor = expect(&mut effects, value + 20, &valid, 1).await;
+        if value == 3 {
+            assert!(successor >= first + pause);
+        }
         if value == 6 {
             assert!(expect(&mut effects, value, failed, 2).await >= first + delay);
         }
@@ -380,7 +396,7 @@ async fn durable_policy_stores_fault_and_scheduled_work_on_the_same_reader() {
             let dead = store
                 .search_dead_letters(
                     &tenant,
-                    DeadLetterQuery {
+                    &DeadLetterQuery {
                         limit: 10,
                         after: 0,
                         destination: Some("live-orders".into()),
