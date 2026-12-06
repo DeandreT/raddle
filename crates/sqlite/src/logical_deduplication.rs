@@ -3,6 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
+use uuid::Uuid;
 
 use crate::Error;
 
@@ -88,6 +89,7 @@ impl LogicalDeduplicationMode {
         connection: &mut SqliteConnection,
         logical_id: &str,
         window: TimeDelta,
+        envelope: Uuid,
     ) -> Result<bool, Error> {
         let expires_at = Utc::now()
             .checked_add_signed(window)
@@ -96,22 +98,38 @@ impl LogicalDeduplicationMode {
             Self::CompareByHash => Some(Sha256::digest(logical_id.as_bytes())),
             Self::CompareByString => None,
         };
-        let insert = match &hash {
-            Some(hash) => sqlx::query(
-                "INSERT INTO raddle_logical_deduplication_hashed (id_hash,logical_id,expires_at)
-                 VALUES (?,?,?) ON CONFLICT(id_hash) DO NOTHING",
-            )
-            .bind(&hash[..]),
-            None => sqlx::query(
-                "INSERT INTO raddle_logical_deduplication (logical_id,expires_at)
-                 VALUES (?,?) ON CONFLICT(logical_id) DO NOTHING",
-            ),
+        let table = self.claim_table();
+        let key = self.key_column();
+        let (columns, values) = match self {
+            Self::CompareByHash => ("id_hash,logical_id,expires_at", "?,?,?"),
+            Self::CompareByString => ("logical_id,expires_at", "?,?"),
         };
-        let result = insert
-            .bind(logical_id)
-            .bind(expires_at.timestamp_micros())
-            .execute(connection)
-            .await?;
+        let has_owner = self.has_owner(connection).await?;
+        // An abandoned reservation remains recoverable until this business
+        // transaction commits. A committed claim refuses even the same envelope.
+        let conflict = if has_owner {
+            format!(
+                "DO UPDATE SET envelope_id=NULL, expires_at=max({table}.expires_at, excluded.expires_at)
+                 WHERE {table}.envelope_id=?"
+            )
+        } else {
+            "DO NOTHING".into()
+        };
+        let sql = format!(
+            "INSERT INTO {table} ({columns}) VALUES ({values}) ON CONFLICT({key}) {conflict}"
+        );
+        let insert = sqlx::query(&sql);
+        let insert = match &hash {
+            Some(hash) => insert.bind(&hash[..]),
+            None => insert,
+        };
+        let insert = insert.bind(logical_id).bind(expires_at.timestamp_micros());
+        let insert = if has_owner {
+            insert.bind(envelope.as_bytes().as_slice())
+        } else {
+            insert
+        };
+        let result = insert.execute(connection).await?;
         Ok(result.rows_affected() == 1)
     }
 

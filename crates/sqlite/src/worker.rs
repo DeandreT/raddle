@@ -53,7 +53,7 @@ impl Registration {
                 None => Cow::Borrowed(id.as_str()),
             };
             if !mode
-                .try_claim(scope.connection(), &id, logical.window)
+                .try_claim(scope.connection(), &id, logical.window, envelope.id())
                 .await?
             {
                 // Consume this inbox delivery without executing business work.
@@ -112,7 +112,9 @@ impl Worker {
     /// derived by suffixing the key; changing the registration's scope or
     /// stable name does not move claims made under its old configuration.
     ///
-    /// The claim commits with this SQLite execution; failure rolls it back.
+    /// The claim commits with this SQLite execution. When ownership has been
+    /// provisioned, the worker can finish an independent reservation for this
+    /// exact envelope. Rollback leaves that reservation available for retry.
     /// A duplicate completes its inbox job without invoking the handler.
     /// An expired claim still refuses repeats until explicitly reaped.
     pub fn handle_deduplicated<M, F>(

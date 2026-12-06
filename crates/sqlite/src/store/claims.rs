@@ -12,7 +12,7 @@ impl Store {
     pub async fn enable_logical_claim_recovery(&self) -> Result<(), Error> {
         let table = self.logical_deduplication_mode.claim_table();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !has_owner(&mut tx, table).await? {
+        if !self.logical_deduplication_mode.has_owner(&mut tx).await? {
             sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN envelope_id BLOB"))
                 .execute(&mut *tx)
                 .await?;
@@ -44,7 +44,7 @@ impl Store {
             }
         };
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let owns = has_owner(&mut tx, table).await?;
+        let owns = mode.has_owner(&mut tx).await?;
         let sql = if owns {
             format!(
                 "INSERT INTO {table}({columns},envelope_id) VALUES({values},?)
@@ -107,7 +107,7 @@ impl Store {
         let mode = self.logical_deduplication_mode;
         let table = mode.claim_table();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let owns = has_owner(&mut tx, table).await?;
+        let owns = mode.has_owner(&mut tx).await?;
         if !owns && owner.is_some() {
             tx.rollback().await?;
             return Ok(false);
@@ -133,28 +133,28 @@ impl Store {
 }
 
 impl LogicalDeduplicationMode {
-    fn claim_table(self) -> &'static str {
+    pub(crate) fn claim_table(self) -> &'static str {
         match self {
             Self::CompareByHash => "raddle_logical_deduplication_hashed",
             Self::CompareByString => "raddle_logical_deduplication",
         }
     }
 
-    fn key_column(self) -> &'static str {
+    pub(crate) fn key_column(self) -> &'static str {
         match self {
             Self::CompareByHash => "id_hash",
             Self::CompareByString => "logical_id",
         }
     }
-}
 
-async fn has_owner(connection: &mut SqliteConnection, table: &str) -> Result<bool, Error> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='envelope_id')",
-    )
-    .bind(table)
-    .fetch_one(connection)
-    .await?)
+    pub(crate) async fn has_owner(self, connection: &mut SqliteConnection) -> Result<bool, Error> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='envelope_id')",
+        )
+        .bind(self.claim_table())
+        .fetch_one(connection)
+        .await?)
+    }
 }
 
 fn validate_id(id: &str) -> Result<(), Error> {
