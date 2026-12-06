@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use pulsar::{Pulsar, TokioExecutor, consumer::ConsumerOptions};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_pulsar::{
-    Connection, Failure, InitialPosition, RetryDelivery, RetryLetters, RetryReceiver,
+    Connection, Error, Failure, InitialPosition, RetryDelivery, RetryLetters, RetryReceiver,
     RetrySubscription, Topic,
 };
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,28 @@ async fn next(receiver: &mut RetryReceiver) -> RetryDelivery<'_> {
     receiver.receive(WAIT).await.unwrap().unwrap()
 }
 
+async fn apply_message_limit(client: &reqwest::Client, endpoint: &url::Url, bytes: u32) {
+    client
+        .post(endpoint.clone())
+        .json(&bytes)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let actual: u32 = client
+        .get(endpoint.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(actual, bytes);
+}
+
 #[tokio::test]
 #[ignore = "requires a disposable loopback Pulsar broker with strict delayed delivery"]
 async fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_copy() {
@@ -38,6 +60,14 @@ async fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_cop
     assert_eq!(parsed.host_str(), Some("127.0.0.1"));
     let namespace = std::env::var("RADDLE_PULSAR_TEST_NAMESPACE").unwrap();
     assert!(namespace.starts_with("public/raddle-native-fixture-"));
+    let admin = url::Url::parse(&std::env::var("RADDLE_PULSAR_TEST_ADMIN_URL").unwrap()).unwrap();
+    assert_eq!(admin.scheme(), "http");
+    assert_eq!(admin.host_str(), Some("127.0.0.1"));
+    let management = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
     let connection = Connection::connect(&uri).await.unwrap();
     let observer = Pulsar::builder(&uri, TokioExecutor).build().await.unwrap();
     for mode in [RetrySubscription::Shared, RetrySubscription::KeyShared] {
@@ -65,6 +95,15 @@ async fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_cop
             .build::<Vec<u8>>()
             .await
             .unwrap();
+        let deny_terminal = mode == RetrySubscription::Shared;
+        let limit = admin
+            .join(&format!(
+                "/admin/v2/persistent/{namespace}/dead-{suffix}/maxMessageSize"
+            ))
+            .unwrap();
+        if deny_terminal {
+            apply_message_limit(&management, &limit, 64).await;
+        }
         let failed = Envelope::encode(&Work(11)).unwrap();
         let sibling = Envelope::encode(&Work(19)).unwrap();
         let failed_at = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
@@ -119,7 +158,28 @@ async fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_cop
         assert_eq!(last.attempt().unwrap(), 3);
         assert_eq!(last.message().decode().unwrap().id(), failed.id());
         assert!(second_at.elapsed() >= DELAYS[1]);
-        let terminal = last.fail(cause()).await.unwrap();
+        let terminal = if deny_terminal {
+            let retry_id = last.message().message_id();
+            assert!(matches!(last.fail(cause()).await, Err(Error::Broker)));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(400), inspect.next())
+                    .await
+                    .is_err()
+            );
+            receiver.close().await.unwrap();
+            apply_message_limit(&management, &limit, 64 * 1024).await;
+            receiver = open().await.unwrap();
+            let retained = next(&mut receiver).await;
+            assert_eq!(retained.attempt().unwrap(), 3);
+            assert_eq!(retained.message().message_id(), retry_id);
+            assert_eq!(retained.message().decode().unwrap().id(), failed.id());
+            println!(
+                "terminal broker refused oversized copy; reopened the same unsettled retry ID after repair"
+            );
+            retained.fail(cause()).await.unwrap()
+        } else {
+            last.fail(cause()).await.unwrap()
+        };
         assert_eq!(terminal.next_attempt, None);
         assert!(terminal.source_ack_queued);
         let copy = tokio::time::timeout(WAIT, inspect.next())
