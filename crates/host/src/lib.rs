@@ -6,6 +6,7 @@
 mod external_tables;
 mod host;
 mod postgres;
+mod recurring_timer;
 mod service;
 
 pub use external_tables::postgres_external_table;
