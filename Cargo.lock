@@ -3606,6 +3606,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "raddle-policies",
+ "sha2",
  "thiserror 2.0.21",
  "tiberius",
  "tokio",

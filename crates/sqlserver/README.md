@@ -10,3 +10,7 @@ Use a connection with no active transaction. Treat database errors and timeouts
 as an unknown result: no permit is returned, and blindly retrying can count
 the quantity again. The store is a persistence API for callers that coordinate
 their own dispatch and scheduling.
+`logical_claims::Claims` uses an explicitly selected SQL Server schema and
+comparison mode. Provision that mode once. Logical reservations can be
+looked up, renewed by the same original envelope, released by their owner,
+or reaped after the retention deadline.
