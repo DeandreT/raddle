@@ -6,6 +6,9 @@
 #[allow(dead_code)]
 mod telemetry;
 
+#[path = "scoped_socket/saga_response_only.rs"]
+mod saga_response_only;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -151,10 +154,10 @@ impl ScopedHandler<Change> for SagaHandler {
     }
 }
 
-struct SagaRpc {
+struct SagaRpc<H: ScopedHandler<Change>> {
     grpc: TypedGrpc,
     bus: MessageBus,
-    registration: ScopedRegistration<Change, SagaHandler>,
+    registration: ScopedRegistration<Change, H>,
     keyed_mappings: Arc<AtomicUsize>,
 }
 
@@ -175,7 +178,7 @@ fn decode_change(sensor: String) -> Result<Change, Rejection> {
 }
 
 #[tonic::async_trait]
-impl telemetry_server::Telemetry for SagaRpc {
+impl<H: ScopedHandler<Change, Reply = Reading>> telemetry_server::Telemetry for SagaRpc<H> {
     type ReadStream = raddle_grpc::GrpcStream<Reading>;
     type ExchangeStream = raddle_grpc::GrpcStream<Reading>;
 
