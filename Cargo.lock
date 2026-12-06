@@ -3936,6 +3936,7 @@ dependencies = [
  "matchit",
  "multer",
  "raddle",
+ "raddle-host",
  "raddle-messaging",
  "raddle-postgres",
  "reqwest",
