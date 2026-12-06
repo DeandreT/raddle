@@ -185,7 +185,7 @@ impl DurableEndpoint {
                 context = context.with_bus(bus.clone());
             }
             // Never drop this future on shutdown: it owns rollback and Finally.
-            let result = handler(scope, context, deadline).await;
+            let result = handler(scope, context, deadline, &claim).await;
             drop(permit);
             if matches!(&result, Err(AttemptFailure::Cancelled))
                 && matches!(

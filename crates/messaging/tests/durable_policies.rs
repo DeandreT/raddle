@@ -28,6 +28,8 @@ use uuid::Uuid;
 mod commit_rejection;
 #[path = "durable_policies/completion_schema.rs"]
 mod completion_schema;
+#[path = "durable_policies/exception_hooks.rs"]
+mod exception_hooks;
 #[path = "durable_policies/policy_clock.rs"]
 mod policy_clock;
 #[path = "durable_policies/recovery_fences.rs"]

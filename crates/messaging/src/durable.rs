@@ -10,7 +10,7 @@ use raddle_postgres::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolic
 use tokio::sync::{Mutex, watch};
 
 use crate::scoped::{self, Failure, Flush, ScopedHandler};
-use crate::{BoxFuture, Cancellation, MessageContext, TrustedOrigin};
+use crate::{BoxFuture, Cancellation, ExceptionHooks, MessageContext, TrustedOrigin};
 
 type Handler = Box<
     dyn Fn(Scope<'static>, MessageContext) -> BoxFuture<'static, Result<(), FailureDisposition>>
@@ -18,11 +18,12 @@ type Handler = Box<
         + Sync,
 >;
 type PolicyHandler = Box<
-    dyn Fn(
+    dyn for<'a> Fn(
             Scope<'static>,
             MessageContext,
             tokio::time::Instant,
-        ) -> BoxFuture<'static, Result<(), crate::policy::AttemptFailure>>
+            &'a Claim,
+        ) -> BoxFuture<'a, Result<(), crate::policy::AttemptFailure>>
         + Send
         + Sync,
 >;
@@ -180,6 +181,37 @@ impl DurableEndpoint {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
+        self.register_policy::<M, H>(handler, flush, replay, None)
+    }
+
+    /// Registers the typed handler and its ordered, post-rollback exception
+    /// hooks. A successful match completes the original durable delivery with
+    /// its returned outgoing intents before any retry rule is considered.
+    pub fn handle_policy_with_exception_hooks<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        hooks: ExceptionHooks<H::Error>,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
+        self.register_policy::<M, H>(handler, flush, replay, Some(Arc::new(hooks)))
+    }
+
+    fn register_policy<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        hooks: Option<Arc<ExceptionHooks<H::Error>>>,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
         let key = (M::NAME.to_owned(), M::VERSION);
         raddle::routing::WireMessageType::of::<M>()
             .map_err(|_| Error::Invalid("invalid wire contract"))?;
@@ -190,17 +222,26 @@ impl DurableEndpoint {
         {
             return Err(Error::Invalid("missing policies or duplicate handler"));
         }
+        let store = self.store.clone();
         self.policy_handlers.insert(
             key,
             (
-                Box::new(move |scope, context, deadline| {
+                Box::new(move |scope, context, deadline, claim| {
                     let handler = Arc::clone(&handler);
                     let flush = Arc::clone(&flush);
+                    let recovery = hooks.clone().map(|hooks| (hooks, store.clone(), context.clone(), Arc::clone(&flush)));
                     Box::pin(async move {
-                        scoped::run_strict::<M, H>(handler, scope, context, deadline, flush)
+                        let result = scoped::run_strict::<M, H>(handler, scope, context, deadline, flush)
                             .await
-                            .map(|_| ())
-                            .map_err(crate::policy::AttemptFailure::scoped)
+                            .map(|_| ());
+                        if let (Err(Failure::Handler(error)), Some((hooks, store, context, flush))) = (&result, recovery)
+                            && hooks.recover(error, &store, claim, &context, deadline, flush)
+                                .await
+                                .map_err(crate::policy::AttemptFailure::scoped)?
+                        {
+                            return Ok(());
+                        }
+                        result.map_err(crate::policy::AttemptFailure::scoped)
                     })
                 }),
                 replay,
