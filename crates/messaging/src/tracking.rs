@@ -63,8 +63,8 @@ pub enum ActivityKind {
     Failed,
     /// The handler pipeline returned an explicit cancellation.
     Cancelled,
-    /// A PostgreSQL endpoint policy committed a retry to the queue tail.
-    /// The delivery can be due immediately or at a future time.
+    /// An endpoint policy placed a retry back in its queue. The delivery can be
+    /// due immediately or at a future time; memory queues do not persist it.
     RetryScheduled,
 }
 

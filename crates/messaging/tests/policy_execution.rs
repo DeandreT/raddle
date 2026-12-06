@@ -9,6 +9,7 @@ use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
+use raddle_messaging::tracking::{ActivityKind, WaitError};
 use raddle_messaging::{
     BusBuilder, EndpointPolicies, MessageContext, PolicyQueue, PolicyQueueBuilder, TrustedOrigin,
 };
@@ -158,30 +159,65 @@ async fn message_rule_precedes_endpoint_and_global_and_scheduled_counter_survive
     .unwrap();
     builder
         .handle::<Work, TypedFailure, _, _>(
-            |_, _| async { Err(TypedFailure) },
+            |work, _| async move {
+                if work.0 == 0 {
+                    Err(TypedFailure)
+                } else {
+                    Ok(())
+                }
+            },
             ReplaySafety::Idempotent,
         )
         .unwrap();
     let (queue, runner) = builder.build().unwrap();
-    queue
-        .submit(MessageContext::new(
-            origin(),
-            Envelope::encode(&Work(0)).unwrap(),
-            Utc::now(),
-        ))
-        .await
-        .unwrap();
+    let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+    bus.policy_queue(queue.clone()).unwrap();
+    bus.route::<Work>("orders").unwrap();
+    let bus = bus.build();
+    let session = bus.track_activity().unwrap();
+    bus.send(&Work(0), origin()).await.unwrap();
     let mut host = Host::new(Duration::from_secs(2)).unwrap();
     runner.attach(&mut host, "orders").unwrap();
     let handle = host.handle();
     let task = tokio::spawn(host.run());
     let states = wait(&queue, |s| s.len() == 1 && s[0].attempts.handling == 1).await;
     assert_eq!(states[0].status, MemoryStatus::Ready);
+    let id = states[0].envelope.id();
+    let retry_history = session.history();
+    assert_eq!(retry_history.records.len(), 2);
+    let retry = &retry_history.records[1];
+    assert_eq!(retry.kind, ActivityKind::RetryScheduled);
+    assert_eq!(retry.message_id, id);
+    assert_eq!(retry.delivery_id, None);
+    assert!(matches!(
+        session
+            .wait_for_message::<Work>(Duration::from_millis(10))
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
     tokio::time::advance(Duration::from_secs(19)).await;
     assert_eq!(queue.deliveries().unwrap()[0].attempts.handling, 1);
     tokio::time::advance(Duration::from_secs(2)).await;
     let states = wait(&queue, |s| s[0].status == MemoryStatus::Discarded).await;
     assert_eq!(states[0].attempts.handling, 2);
+    let failure = session
+        .wait_for_message::<Work>(Duration::from_millis(10))
+        .await
+        .unwrap();
+    assert_eq!(failure.kind, ActivityKind::Failed);
+    assert_eq!(failure.message_id, id);
+    drop(session);
+
+    let session = bus.track_activity().unwrap();
+    bus.send(&Work(1), origin()).await.unwrap();
+    let success = session
+        .wait_for_message::<Work>(Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(success.kind, ActivityKind::Succeeded);
+    let states = queue.deliveries().unwrap();
+    assert_eq!(states[1].status, MemoryStatus::Completed);
+    assert_eq!(success.message_id, states[1].envelope.id());
     handle.shutdown();
     task.await.unwrap().unwrap();
 }
