@@ -1,13 +1,21 @@
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use oracle::{Connection, Version};
+use oracle::{Connection, Version, sql_type::OracleType};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_oracle::{
     Admission, DeliveryKey, Error, InboxState, ScheduledFilter, Scope, Store, inbox::InboxWorker,
 };
 
 use super::{Message, key, scheduled_incoming::oracle_now, session_args};
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OtherMessage;
+
+impl WireMessage for OtherMessage {
+    const NAME: &'static str = "oracle.other-fixture";
+    const VERSION: u32 = 1;
+}
 
 async fn refuses_management(store: &Store, key: &DeliveryKey, due_at: DateTime<Utc>) {
     assert_eq!(
@@ -83,6 +91,80 @@ async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_is
         .schedule_incoming(second_key.clone(), second, future + TimeDelta::seconds(2))
         .await
         .unwrap();
+    let other_contract = Envelope::encode(&OtherMessage)
+        .unwrap()
+        .with_header("saga-id".into(), "Case-Saga".into())
+        .unwrap();
+    let other_contract_key = key("shop", "orders", other_contract.id());
+    store
+        .schedule_incoming(
+            other_contract_key.clone(),
+            other_contract,
+            future + TimeDelta::seconds(3),
+        )
+        .await
+        .unwrap();
+    let long_saga = format!("{}é", "x".repeat(2046));
+    let long = Envelope::encode(&Message("long saga name".into()))
+        .unwrap()
+        .with_header("saga-id".into(), long_saga.clone())
+        .unwrap();
+    let long_key = key("shop", "orders", long.id());
+    store
+        .schedule_incoming(long_key.clone(), long, future + TimeDelta::seconds(4))
+        .await
+        .unwrap();
+    let pending = Envelope::encode(&Message("immediate, with matching metadata".into()))
+        .unwrap()
+        .with_header("saga-id".into(), "Case-Saga".into())
+        .unwrap();
+    let pending_key = key("shop", "orders", pending.id());
+    assert_eq!(
+        store.admit(pending_key.clone(), pending).await.unwrap(),
+        Admission::Accepted
+    );
+
+    let unfiltered = store
+        .scheduled_incoming_page(
+            "shop".into(),
+            alias.clone(),
+            ScheduledFilter::default(),
+            0,
+            8,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unfiltered.matched, 5);
+    assert_eq!(unfiltered.bookings[0].contract, Message::NAME);
+    assert_eq!(unfiltered.bookings[0].saga.as_deref(), Some("Case-Saga"));
+
+    // Same BLOB and JSON path as the public query. Report whether the old
+    // inferred binding and an explicitly typed binding match the stored bytes.
+    let saga = "Case-Saga";
+    let comparison: (i32, i32) = observer
+        .query_row_as_named(
+            r#"SELECT
+                CASE WHEN RAWTOHEX(JSON_VALUE(envelope FORMAT JSON, '$.headers."saga-id"'))
+                    = RAWTOHEX(:inferred) THEN 1 ELSE 0 END,
+                CASE WHEN RAWTOHEX(JSON_VALUE(envelope FORMAT JSON, '$.headers."saga-id"'))
+                    = RAWTOHEX(:typed) THEN 1 ELSE 0 END
+            FROM raddle_custody WHERE tenant_key=:tenant AND destination_key=:route
+                AND message_id=:id AND lane='I' AND state='S'"#,
+            &[
+                ("inferred", &saga),
+                ("typed", &(&saga, &OracleType::Varchar2(2048))),
+                ("tenant", &b"shop".as_slice()),
+                ("route", &b"orders".as_slice()),
+                ("id", &matching_key.message_id().as_bytes().as_slice()),
+            ],
+        )
+        .unwrap();
+    println!(
+        "oracle_scheduled_metadata_raw_comparison inferred={} varchar2={}",
+        comparison.0, comparison.1
+    );
+    assert_eq!(comparison.1, 1);
+
     let filter = || ScheduledFilter {
         contract: Some(Message::NAME.into()),
         saga: Some("Case-Saga".into()),
@@ -119,7 +201,23 @@ async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_is
         .summarize_scheduled_incoming("shop".into(), alias.clone())
         .await
         .unwrap();
-    assert_eq!(summary, vec![(Message::NAME.to_owned(), 3)]);
+    assert_eq!(
+        summary,
+        vec![
+            (Message::NAME.to_owned(), 4),
+            (OtherMessage::NAME.to_owned(), 1)
+        ]
+    );
+    let long_filter = ScheduledFilter {
+        contract: None,
+        saga: Some(long_saga),
+    };
+    let long_page = store
+        .scheduled_incoming_page("shop".into(), alias.clone(), long_filter, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(long_page.matched, 1);
+    assert_eq!(long_page.bookings[0].key, long_key);
     assert!(matches!(
         store
             .cancel_scheduled_matching("shop".into(), alias.clone(), ScheduledFilter::default())
@@ -140,9 +238,19 @@ async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_is
             .unwrap(),
         0
     );
-    for key in [lower_key, other_tenant, other_destination] {
+    for key in [
+        lower_key,
+        other_tenant,
+        other_destination,
+        other_contract_key,
+        long_key,
+    ] {
         assert!(store.scheduled_incoming_at(key).await.unwrap().is_some());
     }
+    assert_eq!(
+        store.incoming_state(pending_key).await.unwrap(),
+        Some(InboxState::Pending)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

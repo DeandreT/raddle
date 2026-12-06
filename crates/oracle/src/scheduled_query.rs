@@ -1,4 +1,5 @@
 use chrono::{DateTime, FixedOffset, Utc};
+use oracle::sql_type::OracleType;
 use raddle::SubscriptionName;
 use uuid::Uuid;
 
@@ -11,6 +12,11 @@ const SAGA: &str =
     "JSON_VALUE(envelope FORMAT JSON, '$.headers.\"saga-id\"' RETURNING VARCHAR2(2048))";
 const BINDING: &str =
     "tenant_key=:tenant AND destination_key=:destination AND lane='I' AND state='S'";
+// The Oracle driver normally binds Rust strings as NVARCHAR2. RAWTOHEX
+// compares the underlying bytes, so bind filters in the same character set
+// and SQL type (VARCHAR2) as the extracted JSON metadata.
+const CONTRACT_BIND: OracleType = OracleType::Varchar2(128);
+const SAGA_BIND: OracleType = OracleType::Varchar2(2048);
 
 /// Optional exact wire metadata filters, intersected within the configured binding.
 #[derive(Default)]
@@ -83,8 +89,8 @@ impl Store {
                 &[
                     ("tenant", &tenant_bytes),
                     ("destination", &destination_bytes),
-                    ("contract", &filter.contract),
-                    ("saga", &filter.saga),
+                    ("contract", &(&filter.contract, &CONTRACT_BIND)),
+                    ("saga", &(&filter.saga, &SAGA_BIND)),
                     ("offset_rows", &offset),
                     ("page_size", &limit),
                 ],
@@ -164,8 +170,8 @@ impl Store {
                     &[
                         ("tenant", &tenant.as_bytes()),
                         ("destination", &destination.as_str().as_bytes()),
-                        ("contract", &filter.contract),
-                        ("saga", &filter.saga),
+                        ("contract", &(&filter.contract, &CONTRACT_BIND)),
+                        ("saga", &(&filter.saga, &SAGA_BIND)),
                     ],
                 )?;
                 Ok(changed.row_count()?)
@@ -184,7 +190,7 @@ type PageRow = (
 );
 
 fn criteria() -> String {
-    // Compare exact UTF-8 metadata even when the database session uses
+    // Compare exact metadata bytes even when the database session uses
     // linguistic string comparison. Neither metadata field authorizes scope.
     format!(
         "{BINDING}
