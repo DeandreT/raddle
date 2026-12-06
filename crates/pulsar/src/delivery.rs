@@ -6,7 +6,7 @@ use raddle::wire::{Envelope, WireError};
 use tokio::time::timeout;
 
 use crate::connection::OPERATION_TIMEOUT;
-use crate::{Error, ReplayMessageId};
+use crate::{Error, NativeDelivery, NativeSchema, ReplayMessageId, native};
 
 /// Receiver retaining the broker's named subscription on each topic.
 pub struct Receiver {
@@ -72,6 +72,71 @@ impl HeldMessage<'_> {
     /// Decodes the canonical envelope using Raddle's default wire bounds.
     pub fn decode(&self) -> Result<Envelope, WireError> {
         Envelope::from_slice(&self.message.payload.data, Default::default())
+    }
+
+    /// Returns bounded raw payload, native key, and schema metadata.
+    pub fn native(&self) -> Result<NativeDelivery<'_>, WireError> {
+        let payload = &self.message.payload.data;
+        let metadata = self.message.metadata();
+        let properties = &metadata.properties;
+        if !native::bounded(
+            payload,
+            self.partition_key(),
+            properties
+                .iter()
+                .map(|p| (p.key.as_str(), p.value.as_str())),
+        ) || metadata
+            .schema_version
+            .as_ref()
+            .is_some_and(|version| version.len() > 128)
+        {
+            return Err(WireError::Invalid("Pulsar native limits"));
+        }
+        Ok(NativeDelivery {
+            payload,
+            partition_key: self.partition_key(),
+            partition_key_is_base64: metadata.partition_key_b64_encoded.unwrap_or(false),
+            schema_version: metadata.schema_version.as_deref(),
+            producer: &metadata.producer_name,
+            properties,
+        })
+    }
+
+    /// Resolves the schema at this message's version and broker-delivered topic.
+    /// Returns `None` for untyped messages; does not substitute the latest schema.
+    pub async fn native_schema(&mut self) -> Result<Option<NativeSchema>, Error> {
+        let Some(version) = self
+            .native()
+            .map_err(|_| Error::Invalid("invalid native delivery"))?
+            .schema_version
+        else {
+            return Ok(None);
+        };
+        let version = version.to_vec();
+        let schema = timeout(
+            OPERATION_TIMEOUT,
+            self.consumer.get_schema(&self.message.topic, Some(version)),
+        )
+        .await
+        .map_err(|_| Error::Broker)?
+        .map_err(|_| Error::Broker)?;
+        if schema
+            .as_ref()
+            .is_some_and(|schema| schema.schema_data.len() > native::MAX_SCHEMA_BYTES)
+        {
+            return Err(Error::Invalid("Pulsar native schema limit"));
+        }
+        Ok(schema)
+    }
+
+    /// Applies an explicit foreign-data mapper without settling the delivery.
+    pub fn decode_with(
+        &self,
+        mapper: impl FnOnce(NativeDelivery<'_>) -> Result<Envelope, WireError>,
+    ) -> Result<Envelope, WireError> {
+        let envelope = mapper(self.native()?)?;
+        envelope.validate(Default::default())?;
+        Ok(envelope)
     }
 
     /// Queues an individual Pulsar ACK after the caller commits its work.
