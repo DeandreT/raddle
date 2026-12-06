@@ -20,6 +20,8 @@ pub mod inbox;
 pub mod native_queue;
 pub mod outbox;
 mod scheduled;
+mod scheduled_query;
+pub use scheduled_query::{ScheduledBooking, ScheduledFilter, ScheduledPage};
 mod scope;
 pub use dead_letters::{DeadLetter, DeadLetterRecord};
 pub use scope::{Bind, QueryRow, Scope};
