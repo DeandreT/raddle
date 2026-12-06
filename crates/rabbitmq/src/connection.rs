@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use lapin::{BasicProperties, Channel, Confirmation, ConnectionProperties, Consum
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 
+use crate::topology::{prefixed_name, validate_name};
 use crate::{Error, HeldMessage, ManagedResource, Topology};
 
 /// A configured remote route; queue routing may use the empty default exchange.
@@ -28,13 +30,36 @@ pub struct Route {
 #[derive(Clone)]
 pub struct Connection {
     inner: Arc<lapin::Connection>,
+    prefix: Option<String>,
 }
 impl Connection {
+    /// Returns a view of this connection that prepends `prefix-` to logical
+    /// queue and exchange names. Ordinary binding/routing keys are unchanged;
+    /// a routing key on the default exchange is a queue name.
+    ///
+    /// Set distinct compatible prefixes for applications sharing a virtual
+    /// host. A prefix is a naming convention, not a broker permission.
+    pub fn with_identifier_prefix(&self, prefix: &str) -> Result<Self, Error> {
+        validate_name(prefix)?;
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            prefix: Some(prefix.into()),
+        })
+    }
+
+    fn resource_name<'a>(&self, name: &'a str) -> Result<Cow<'a, str>, Error> {
+        match &self.prefix {
+            Some(prefix) => Ok(Cow::Owned(prefixed_name(prefix, name)?)),
+            None => Ok(Cow::Borrowed(name)),
+        }
+    }
+
     /// Explicitly declares a fully validated application-owned topology.
     /// Compatible redeclaration is idempotent; incompatible existing broker
     /// properties fail. Broker failures may leave a partial plan: declarations
     /// are not transactional and are never rolled back or deleted implicitly.
     pub async fn declare_topology(&self, topology: &Topology) -> Result<(), Error> {
+        let topology = topology.in_prefix(self.prefix.as_deref())?;
         let channel = self
             .inner
             .create_channel()
@@ -60,15 +85,20 @@ impl Connection {
         if !topology.manages(resource) {
             return Err(Error::Invalid("resource is not managed by this topology"));
         }
+        // Reject projected name collisions even if setup was never called.
+        topology.in_prefix(self.prefix.as_deref())?;
+        let name = self.resource_name(match resource {
+            ManagedResource::Queue(name) | ManagedResource::Exchange(name) => name,
+        })?;
         let channel = self
             .inner
             .create_channel()
             .await
             .map_err(|_| Error::Broker)?;
         let removed = match resource {
-            ManagedResource::Queue(name) => channel
+            ManagedResource::Queue(_) => channel
                 .queue_delete(
-                    name.into(),
+                    name.as_ref().into(),
                     QueueDeleteOptions {
                         if_empty: true,
                         if_unused: true,
@@ -77,10 +107,10 @@ impl Connection {
                 )
                 .await
                 .map(|_| ()),
-            ManagedResource::Exchange(name) => {
+            ManagedResource::Exchange(_) => {
                 channel
                     .exchange_delete(
-                        name.into(),
+                        name.as_ref().into(),
                         ExchangeDeleteOptions {
                             if_unused: true,
                             ..Default::default()
@@ -103,6 +133,7 @@ impl Connection {
                 .map_err(|_| Error::Broker)?;
         Ok(Self {
             inner: Arc::new(inner),
+            prefix: None,
         })
     }
     /// Enables publisher confirms on a dedicated channel and freezes named routes.
@@ -111,7 +142,7 @@ impl Connection {
         routes: impl IntoIterator<Item = Route>,
     ) -> Result<Publisher, Error> {
         let mut configured = HashMap::new();
-        for route in routes.into_iter().take(257) {
+        for mut route in routes.into_iter().take(257) {
             raddle::SubscriptionName::try_new(route.alias.clone())
                 .map_err(|_| Error::Invalid("invalid route alias"))?;
             if route.exchange.len() > 255
@@ -119,6 +150,13 @@ impl Connection {
                 || configured.len() >= 256
             {
                 return Err(Error::Invalid("route exceeds limits"));
+            }
+            if let Some(prefix) = &self.prefix {
+                if route.exchange.is_empty() {
+                    route.routing_key = prefixed_name(prefix, &route.routing_key)?;
+                } else {
+                    route.exchange = prefixed_name(prefix, &route.exchange)?;
+                }
             }
             if configured.insert(route.alias.clone(), route).is_some() {
                 return Err(Error::Invalid("duplicate route alias"));
@@ -147,6 +185,7 @@ impl Connection {
         if queue.is_empty() || queue.len() > 255 || !(1..=256).contains(&prefetch) {
             return Err(Error::Invalid("invalid consumer bounds"));
         }
+        let queue = self.resource_name(queue)?;
         let channel = self
             .inner
             .create_channel()
@@ -159,7 +198,7 @@ impl Connection {
         let tag = format!("raddle-{}", uuid::Uuid::new_v4());
         let consumer = channel
             .basic_consume(
-                queue.into(),
+                queue.as_ref().into(),
                 tag.clone().into(),
                 BasicConsumeOptions::default(),
                 FieldTable::default(),

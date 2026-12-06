@@ -40,6 +40,216 @@ fn binding(exchange: &str, queue: &str, key: &str) -> Binding {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable same-vhost RabbitMQ fixture"]
+async fn identifier_prefix_scopes_routes_bindings_dead_letters_and_idle_removal()
+-> Result<(), Box<dyn Error>> {
+    let admin = Connection::connect(&std::env::var("RADDLE_RABBITMQ_TEST_URI")?).await?;
+    let application = Connection::connect(&std::env::var("RADDLE_RABBITMQ_APP_URI")?).await?;
+    let left = application.with_identifier_prefix("raddle-owned-left")?;
+    let right = application.with_identifier_prefix("raddle-owned-right")?;
+    let external = Topology::new(
+        [exchange("operator-dlx", ExchangeKind::Direct)],
+        [queue("incoming"), queue("operator-dead")],
+        [binding("operator-dlx", "operator-dead", "terminal")],
+    )?;
+    admin.declare_topology(&external).await?;
+    let plan = Topology::new_with_options(
+        [
+            exchange("orders", ExchangeKind::Topic),
+            exchange("work", ExchangeKind::Direct),
+            exchange("local-dlx", ExchangeKind::Direct),
+        ],
+        [
+            queue("incoming"),
+            queue("dead"),
+            queue("external-source"),
+            queue("default-source"),
+        ],
+        [
+            binding("work", "incoming", "order.created"),
+            binding("local-dlx", "dead", "terminal"),
+        ],
+        TopologyOptions {
+            exchange_bindings: vec![ExchangeBinding {
+                source: "orders".into(),
+                destination: "work".into(),
+                routing_key: "order.*".into(),
+            }],
+            queues: [
+                (
+                    "incoming".into(),
+                    QueueOptions {
+                        dead_letter: Some(DeadLetter {
+                            exchange: "local-dlx".into(),
+                            routing_key: Some("terminal".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "external-source".into(),
+                    QueueOptions {
+                        dead_letter: Some(DeadLetter {
+                            exchange: "operator-dlx".into(),
+                            routing_key: Some("terminal".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "default-source".into(),
+                    QueueOptions {
+                        dead_letter: Some(DeadLetter {
+                            exchange: "".into(),
+                            routing_key: Some("dead".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            external_exchanges: vec!["operator-dlx".into()],
+            ..Default::default()
+        },
+    )?;
+    let collision = Topology::new_with_options(
+        [],
+        [queue("incoming")],
+        [],
+        TopologyOptions {
+            external_queues: vec!["raddle-owned-left-incoming".into()],
+            ..Default::default()
+        },
+    )?;
+    assert!(matches!(
+        left.declare_topology(&collision).await,
+        Err(raddle_rabbitmq::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        left.remove_idle(&collision, ManagedResource::Queue("incoming"))
+            .await,
+        Err(raddle_rabbitmq::Error::Invalid(_))
+    ));
+    left.declare_topology(&plan).await?;
+    left.declare_topology(&plan).await?;
+    right.declare_topology(&plan).await?;
+    let routes = || {
+        [
+            Route {
+                alias: "event".into(),
+                exchange: "orders".into(),
+                routing_key: "order.created".into(),
+            },
+            Route {
+                alias: "direct".into(),
+                exchange: "".into(),
+                routing_key: "incoming".into(),
+            },
+            Route {
+                alias: "external".into(),
+                exchange: "".into(),
+                routing_key: "external-source".into(),
+            },
+            Route {
+                alias: "default".into(),
+                exchange: "".into(),
+                routing_key: "default-source".into(),
+            },
+        ]
+    };
+    let left_sender = left.publisher(routes()).await?;
+    let right_sender = right.publisher(routes()).await?;
+    let mut left_listener = left.receiver("incoming", 1).await?;
+    let mut right_listener = right.receiver("incoming", 1).await?;
+    let mut left_dead = left.receiver("dead", 1).await?;
+    let mut external_source = left.receiver("external-source", 1).await?;
+    let mut default_source = left.receiver("default-source", 1).await?;
+    let mut operator_dead = admin.receiver("operator-dead", 1).await?;
+    let mut sentinel = admin.receiver("incoming", 1).await?;
+    let [this_order, external_order, sibling_order, default_order] =
+        [(); 4].map(|()| Envelope::encode(&Probe).unwrap());
+    let wait = Duration::from_secs(5);
+    let quiet = Duration::from_millis(250);
+
+    left_sender.publish("event", &this_order).await?;
+    let mut held = left_listener
+        .receive(wait)
+        .await?
+        .ok_or("prefixed binding missed")?;
+    assert_eq!(held.decode()?.id(), this_order.id());
+    held.reject(Requeue::No).await?;
+    let mut moved = left_dead
+        .receive(wait)
+        .await?
+        .ok_or("prefixed DLX missed")?;
+    assert_eq!(moved.decode()?.id(), this_order.id());
+    moved.complete().await?;
+    assert!(right_listener.receive(quiet).await?.is_none());
+    assert!(sentinel.receive(quiet).await?.is_none());
+
+    left_sender.publish("default", &default_order).await?;
+    let mut held = default_source
+        .receive(wait)
+        .await?
+        .ok_or("default DLX source missed")?;
+    held.reject(Requeue::No).await?;
+    let mut moved = left_dead
+        .receive(wait)
+        .await?
+        .ok_or("default DLX queue name missed")?;
+    assert_eq!(moved.decode()?.id(), default_order.id());
+    moved.complete().await?;
+
+    left_sender.publish("external", &external_order).await?;
+    let mut held = external_source
+        .receive(wait)
+        .await?
+        .ok_or("prefixed default route missed")?;
+    held.reject(Requeue::No).await?;
+    let mut moved = operator_dead
+        .receive(wait)
+        .await?
+        .ok_or("literal external DLX missed")?;
+    assert_eq!(moved.decode()?.id(), external_order.id());
+    moved.complete().await?;
+    assert!(matches!(
+        left.remove_idle(&plan, ManagedResource::Exchange("operator-dlx"))
+            .await,
+        Err(raddle_rabbitmq::Error::Invalid(_))
+    ));
+
+    left_listener.close().await?;
+    left.remove_idle(&plan, ManagedResource::Queue("incoming"))
+        .await?;
+    assert!(matches!(
+        left_sender.publish("direct", &this_order).await,
+        Err(TransportError::Rejected)
+    ));
+    right_sender.publish("direct", &sibling_order).await?;
+    let mut remaining = right_listener
+        .receive(wait)
+        .await?
+        .ok_or("sibling queue removed")?;
+    assert_eq!(remaining.decode()?.id(), sibling_order.id());
+    remaining.complete().await?;
+    assert!(sentinel.receive(quiet).await?.is_none());
+    right_listener.close().await?;
+    left_dead.close().await?;
+    external_source.close().await?;
+    default_source.close().await?;
+    operator_dead.close().await?;
+    sentinel.close().await?;
+    left_sender.close().await?;
+    right_sender.close().await?;
+    application.close().await?;
+    admin.close().await?;
+    println!(
+        "same logical plan in two prefixes routed, dead-lettered and removed only within the selected prefix; literal operator resources survived"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires one disposable RabbitMQ with two separately authorized loopback vhosts"]
 async fn same_names_in_two_vhosts_keep_delivery_and_reopen_isolated() -> Result<(), Box<dyn Error>>
 {
