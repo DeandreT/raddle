@@ -165,6 +165,9 @@ pub struct EndpointContract {
     pub csrf: CsrfPolicy,
     /// Optional output caching, distinct from conditional GET and response headers.
     pub output_cache: Option<OutputCachePolicy>,
+    /// Revalidate a finite JSON GET using an ETag over the emitted bytes.
+    /// The handler still runs and the response is always private.
+    pub conditional_json: bool,
     /// Optional response-cache headers.
     pub response_cache: Option<ResponseCache>,
     /// Optional named partitioned rate policy; None is an explicit exemption.
@@ -239,6 +242,7 @@ impl EndpointContract {
             anonymous: false,
             csrf: CsrfPolicy::Disabled,
             output_cache: None,
+            conditional_json: false,
             response_cache: None,
             rate: None,
             versioning: None,
@@ -425,6 +429,19 @@ impl EndpointContract {
             if !matches!(self.method, HttpMethod::Get | HttpMethod::Head) {
                 return Err(Problem::invalid("output cache method"));
             }
+        }
+        if self.conditional_json
+            && (self.method != HttpMethod::Get
+                || self.output_cache.is_some()
+                || self.response_cache.is_some()
+                || self.replay.is_some()
+                || !(self.responses.contains(&ResponseKind::Json)
+                    || (self.responses.contains(&ResponseKind::Started)
+                        && self.response_metadata.get("200").is_some_and(|response| {
+                            response["content"].get("application/json").is_some()
+                        }))))
+        {
+            return Err(Problem::invalid("conditional JSON response policy"));
         }
         if let Some(cache) = &self.response_cache {
             cache.validate()?;
