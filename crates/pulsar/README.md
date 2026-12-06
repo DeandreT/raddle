@@ -1,5 +1,14 @@
 # raddle-pulsar
 
+For an opt-in native dead-letter budget on a durable Shared or Key_Shared
+subscription, use `Connection::receiver_with_dead_letters`. After a caller
+requests native redelivery enough times, the Pulsar client copies the original
+bytes to the configured DLQ and waits for the send receipt before ACKing the
+source. Use a distinct DLQ in the same namespace with separate access control.
+Attempts use the broker's redelivery count; the budget does not persist a
+separate application attempt counter. A copy and a source ACK are separate.
+This policy does not add scheduled retry tiers or handler exception headers.
+
 Publish canonical Raddle envelopes with a broker send receipt. Configure a
 publisher with one application alias and a fully qualified
 `persistent://tenant/namespace/topic` name. A receiver uses the same topic,

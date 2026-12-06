@@ -5,9 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use raddle::transport::Transport;
 use raddle::wire::{Envelope, WireMessage};
-use raddle_pulsar::{Connection, Error, InitialPosition, Receiver, Topic};
+use raddle_pulsar::{
+    Connection, DeadLetterPolicy, Error, InitialPosition, Receiver, RetrySubscription, Topic,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -214,4 +217,141 @@ async fn shared_native_retry_redelivers_the_same_broker_id_without_republish() {
     println!(
         "Shared NAK preserved broker ID and did not republish; Exclusive refused it with custody intact"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable loopback Pulsar broker and namespace"]
+async fn opted_shared_and_key_shared_dlqs_keep_the_original_identity() {
+    for mode in [RetrySubscription::Shared, RetrySubscription::KeyShared] {
+        let (broker, topic, stats) = fixture("native-dlq");
+        let (namespace, _) = topic.as_str().rsplit_once('/').unwrap();
+        let dead =
+            Topic::try_new(&format!("{namespace}/dead-{}", Uuid::new_v4().simple())).unwrap();
+        let policy = DeadLetterPolicy::new(dead.clone(), 2).unwrap();
+        assert!(DeadLetterPolicy::new(dead.clone(), 0).is_err());
+        let connection = Connection::connect(&broker).await.unwrap();
+        let own_topic = DeadLetterPolicy::new(topic.clone(), 2).unwrap();
+        assert!(matches!(
+            connection
+                .receiver_with_dead_letters(
+                    &topic,
+                    "invalid",
+                    InitialPosition::Earliest,
+                    mode,
+                    &own_topic
+                )
+                .await,
+            Err(Error::Invalid(_))
+        ));
+        let other = Topic::try_new("persistent://outside/unrelated/dead").unwrap();
+        let other_namespace = DeadLetterPolicy::new(other, 2).unwrap();
+        assert!(matches!(
+            connection
+                .receiver_with_dead_letters(
+                    &topic,
+                    "invalid",
+                    InitialPosition::Earliest,
+                    mode,
+                    &other_namespace
+                )
+                .await,
+            Err(Error::Invalid(_))
+        ));
+
+        // Keep a durable observer subscription before publishing any copies.
+        let observer = pulsar::Pulsar::builder(&broker, pulsar::TokioExecutor)
+            .build()
+            .await
+            .unwrap();
+        let open_observer = || {
+            observer
+                .consumer()
+                .with_topic(dead.as_str())
+                .with_subscription("inspect")
+                .with_options(
+                    pulsar::consumer::ConsumerOptions::default()
+                        .durable(true)
+                        .with_initial_position(pulsar::consumer::InitialPosition::Earliest),
+                )
+                .build::<Vec<u8>>()
+        };
+        open_observer().await.unwrap().close().await.unwrap();
+        let mut probe = connection
+            .receiver(&dead, "proof", InitialPosition::Earliest)
+            .await
+            .unwrap();
+        let mut receiver = connection
+            .receiver_with_dead_letters(&topic, "workers", InitialPosition::Earliest, mode, &policy)
+            .await
+            .unwrap();
+        let publisher = connection.publisher("letters", &topic).await.unwrap();
+        let failed = Envelope::encode(&Letter(4)).unwrap();
+        publisher
+            .publish_keyed("letters", &failed, "failed-key")
+            .await
+            .unwrap();
+        let original = receiver.receive(WAIT).await.unwrap().unwrap();
+        let native_id = original.message_id();
+        assert_eq!(original.decode().unwrap().id(), failed.id());
+        original.retry().await.unwrap();
+        let retry = receiver.receive(WAIT).await.unwrap().unwrap();
+        assert_eq!(retry.message_id(), native_id);
+        assert_eq!(retry.decode().unwrap().id(), failed.id());
+        retry.retry().await.unwrap();
+        let forwarded = probe.receive(WAIT).await.unwrap().unwrap();
+        assert_eq!(forwarded.decode().unwrap().id(), failed.id());
+        forwarded.complete().await.unwrap();
+        probe.close().await.unwrap();
+
+        let neighbor = Envelope::encode(&Letter(5)).unwrap();
+        publisher
+            .publish_keyed("letters", &neighbor, "independent-key")
+            .await
+            .unwrap();
+        let held = receiver.receive(WAIT).await.unwrap().unwrap();
+        assert_eq!(held.decode().unwrap().id(), neighbor.id());
+        held.complete().await.unwrap();
+        receiver.close().await.unwrap();
+
+        let mut inspect = open_observer().await.unwrap();
+        let copy = tokio::time::timeout(WAIT, inspect.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.payload.data, failed.to_vec().unwrap());
+        assert_eq!(copy.metadata().partition_key.as_deref(), Some("failed-key"));
+        assert!(
+            copy.metadata()
+                .properties
+                .iter()
+                .any(|property| property.key == "REAL_TOPIC" && property.value == topic.as_str())
+        );
+        inspect.ack(&copy).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), inspect.next())
+                .await
+                .is_err()
+        );
+        inspect.close().await.unwrap();
+        let mut resumed = connection
+            .receiver_with_dead_letters(&topic, "workers", InitialPosition::Latest, mode, &policy)
+            .await
+            .unwrap();
+        assert!(
+            resumed
+                .receive(Duration::from_millis(400))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        resumed.close().await.unwrap();
+        let counters = broker_stats(&stats).await;
+        assert_eq!(counters["msgInCounter"], 2);
+        assert_eq!(counters["subscriptions"]["workers"]["msgBacklog"], 0);
+        publisher.close().await.unwrap();
+        println!(
+            "{mode:?}: native retry preserved broker ID, then one DLQ copy with original bytes/key; neighbor acknowledged; source and DLQ reopened"
+        );
+    }
 }
