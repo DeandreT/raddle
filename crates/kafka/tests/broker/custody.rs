@@ -14,7 +14,15 @@ use uuid::Uuid;
 use super::{config, name, next, route, settings};
 
 pub(super) async fn committed(group: &str, topic: &Topic, partition: i32) -> Option<i64> {
-    let mut config = config();
+    committed_with(config(), group, topic, partition).await
+}
+
+pub(super) async fn committed_with(
+    mut config: rdkafka::ClientConfig,
+    group: &str,
+    topic: &Topic,
+    partition: i32,
+) -> Option<i64> {
     config
         .set("group.id", group)
         .set("enable.auto.commit", "false")

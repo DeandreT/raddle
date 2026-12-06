@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 #[path = "broker/custody.rs"]
 mod custody;
+#[path = "broker/failure_acl.rs"]
+mod failure_acl;
 #[path = "broker/failure_handoff.rs"]
 mod failure_handoff;
 #[path = "broker/membership.rs"]
