@@ -286,7 +286,23 @@ impl Worker {
                 )
                 .await
                 {
-                    Ok(Ok(Ok(()))) => scope.commit(Utc::now()).await,
+                    Ok(Ok(Ok(()))) => match scope.commit(Utc::now()).await {
+                        // This commit result follows a successful rollback, so
+                        // only this claim needs failure settlement. A rollback
+                        // or settlement database error must still propagate.
+                        Err(Error::RollbackOnly) => {
+                            self.store
+                                .fail(
+                                    &claim,
+                                    FailureDisposition::Retry,
+                                    self.policy,
+                                    "rollback-only",
+                                    Utc::now(),
+                                )
+                                .await
+                        }
+                        result => result,
+                    },
                     Ok(Err(error)) => {
                         scope.rollback().await?;
                         Err(error)
