@@ -4,12 +4,14 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use futures_util::future::BoxFuture;
 use raddle::wire::{Envelope, EnvelopeLimits, WireMessage};
 use raddle::{ExecutionError, Runtime};
+#[cfg(feature = "transport-cloudevents")]
+use raddle_serialization::cloudevents::Mapper;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
@@ -25,6 +27,9 @@ pub(super) mod client;
 pub const INVOKE_PATH: &str = "/_raddle/invoke";
 /// One canonical Raddle envelope, used for requests, replies and failure acknowledgments.
 pub const INVOKE_CONTENT_TYPE: &str = "application/vnd.raddle.envelope+json";
+/// Optional structured CloudEvents request media type for inline invocation.
+#[cfg(feature = "transport-cloudevents")]
+pub const CLOUD_EVENT_CONTENT_TYPE: &str = "application/cloudevents+json";
 const REPLY_CONTRACT: &str = "raddle-reply-contract";
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +59,8 @@ pub struct InvokeIngress {
     operations: BTreeMap<(&'static str, u32), Operation>,
     capacity: usize,
     timeout: Duration,
+    #[cfg(feature = "transport-cloudevents")]
+    cloud_events: Option<Mapper>,
 }
 
 impl InvokeIngress {
@@ -64,6 +71,8 @@ impl InvokeIngress {
             operations: BTreeMap::new(),
             capacity: 32,
             timeout: Duration::from_secs(15),
+            #[cfg(feature = "transport-cloudevents")]
+            cloud_events: None,
         }
     }
 
@@ -77,6 +86,51 @@ impl InvokeIngress {
         self.capacity = capacity;
         self.timeout = timeout;
         Ok(self)
+    }
+
+    /// Enables structured CloudEvents requests through an explicit mapper.
+    /// The receiver still authenticates the HTTP caller independently, checks
+    /// the allowed operation and reply, and sends a native response envelope.
+    #[cfg(feature = "transport-cloudevents")]
+    #[must_use]
+    pub fn with_cloud_events(mut self, mapper: Mapper) -> Self {
+        self.cloud_events = Some(mapper);
+        self
+    }
+
+    fn request_media(&self, headers: &HeaderMap) -> Result<&'static str, ApiError> {
+        #[cfg(feature = "transport-cloudevents")]
+        if self.cloud_events.is_some()
+            && headers
+                .get(header::CONTENT_TYPE)
+                .is_some_and(|value| value == CLOUD_EVENT_CONTENT_TYPE)
+        {
+            require_media(headers, CLOUD_EVENT_CONTENT_TYPE)?;
+            return Ok(CLOUD_EVENT_CONTENT_TYPE);
+        }
+        require_media(headers, INVOKE_CONTENT_TYPE)?;
+        Ok(INVOKE_CONTENT_TYPE)
+    }
+
+    fn decode_request(
+        &self,
+        _media: &str,
+        bytes: &[u8],
+        limits: EnvelopeLimits,
+    ) -> Result<Envelope, ApiError> {
+        #[cfg(feature = "transport-cloudevents")]
+        if _media == CLOUD_EVENT_CONTENT_TYPE {
+            let mapper = self.cloud_events.as_ref().ok_or_else(ApiError::invalid)?;
+            let event = mapper
+                .decode_structured(CLOUD_EVENT_CONTENT_TYPE, bytes)
+                .map_err(|_| ApiError::invalid())?;
+            event
+                .envelope
+                .validate(limits)
+                .map_err(|_| ApiError::invalid())?;
+            return Ok(event.envelope);
+        }
+        Envelope::from_slice(bytes, limits).map_err(|_| ApiError::invalid())
     }
 
     /// Executes the existing `Authenticated<M>` runtime request handler inline.
@@ -193,7 +247,7 @@ async fn invoke(
 ) -> Result<Response, ApiError> {
     let deadline = Instant::now() + state.0.timeout;
     let principal = authenticate(state.0.auth.as_ref(), request.headers())?;
-    require_media(request.headers(), INVOKE_CONTENT_TYPE)?;
+    let media = state.0.request_media(request.headers())?;
     let mut contracts = request.headers().get_all(REPLY_CONTRACT).iter();
     let reply = contracts
         .next()
@@ -208,7 +262,7 @@ async fn invoke(
     timeout_at(deadline, async {
         let limits = EnvelopeLimits::default();
         let body = read_body(request.into_body(), limits.max_bytes).await?;
-        let envelope = Envelope::from_slice(&body, limits).map_err(|_| ApiError::invalid())?;
+        let envelope = state.0.decode_request(media, &body, limits)?;
         let operation = state
             .0
             .operations

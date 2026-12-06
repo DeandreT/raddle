@@ -3270,6 +3270,7 @@ dependencies = [
  "raddle-host",
  "raddle-messaging",
  "raddle-postgres",
+ "raddle-serialization",
  "raddle-sqlite",
  "raddle-tcp",
  "reqwest",
