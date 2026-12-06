@@ -259,10 +259,16 @@ async fn replacement_of_static_classic_member_preserves_its_uncommitted_original
     );
     assert_eq!(committed(&group, &topic, 0).await, Some(2));
     let old_close = original.shutdown().await;
-    assert!(matches!(
-        old_close,
-        Ok(()) | Err(Error::Uncertain | Error::Stale | Error::ReceiverFenced)
-    ));
+    // librdkafka may reject a graceful queue close on the already-fenced
+    // client. shutdown still joins the native cleanup worker in that case.
+    assert!(
+        matches!(
+            old_close,
+            Ok(()) | Err(Error::Native | Error::Uncertain | Error::Stale | Error::ReceiverFenced)
+        ),
+        "{old_close:?}"
+    );
+    assert_eq!(committed(&group, &topic, 0).await, Some(2));
     replacement.shutdown().await.unwrap();
     tokio::task::spawn_blocking(move || drop(producer))
         .await
@@ -270,6 +276,6 @@ async fn replacement_of_static_classic_member_preserves_its_uncommitted_original
     admin.delete_managed(&spec).await.unwrap();
     admin.shutdown().await.unwrap();
     println!(
-        "broker observed one static instance; old member settlement {stale:?}; offset stayed absent until replacement recovered both originals and committed 2"
+        "broker observed one static instance; old member settlement {stale:?}, shutdown {old_close:?}; offset stayed absent until replacement recovered both originals and committed 2"
     );
 }
