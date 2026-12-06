@@ -16,3 +16,8 @@ The application bus also supports caller-polled typed output streams and
 input-stream aggregation. Both require local registration and never fall back to
 remote routing. See [local streaming](../../docs/local-streaming.md) for source
 ownership, backpressure, cancellation and timeout boundaries.
+
+`MessageBus::broadcast_local` delivers a typed event only on the current node.
+It uses the node's configured local routes or invokes typed runtime subscribers
+directly when those routes are absent. Plain serverless uses direct invocation;
+mediator-only mode refuses broadcasts.

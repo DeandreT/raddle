@@ -22,7 +22,7 @@ pub mod scoped;
 
 pub use bus::ScopedRegistration;
 pub use bus::{BusBuilder, BusError, InvokeError, InvokeOptions, MessageBus, RemoteInvoker};
-pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
+pub use bus::{InputStream, LocalBroadcast, LocalStream, StreamError, StreamOptions};
 #[cfg(feature = "serialization-rpc")]
 pub use codec_rpc::SelectedRpc;
 pub use context::{Cancellation, HeaderError, MessageContext, TrustedOrigin};

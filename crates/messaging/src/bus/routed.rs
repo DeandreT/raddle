@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
+use raddle::{Event, PublishReport};
 use raddle_postgres::{Delivery, DeliveryKind};
 
 use super::{BusBuilder, BusError, BusMode, Endpoint, MessageBus, key};
@@ -58,6 +59,39 @@ impl BusBuilder {
 }
 
 impl MessageBus {
+    /// Broadcasts only to receivers on this node. Managed buses use their normal
+    /// local routes, with their usual custody semantics. If there are no local
+    /// routes, or in plain serverless mode, the typed runtime invokes its local
+    /// event subscribers directly. Mediator-only buses refuse broadcasts.
+    pub async fn broadcast_local<M: Event + WireMessage>(
+        &self,
+        message: M,
+        origin: TrustedOrigin,
+    ) -> Result<LocalBroadcast<M::Error>, BusError> {
+        self.0.require_messaging()?;
+        let key = key::<M>()?;
+        if self.0.mode != BusMode::Serverless {
+            let local: Vec<_> = self
+                .0
+                .resolver
+                .routes(&key)
+                .iter()
+                .filter(|route| {
+                    !matches!(self.0.endpoints[&route.destination], Endpoint::Remote(_))
+                })
+                .cloned()
+                .collect();
+            if !local.is_empty() {
+                let context = MessageContext::new(origin, Envelope::encode(&message)?, Utc::now());
+                self.dispatch_routes(context, &local, true).await?;
+                return Ok(LocalBroadcast::Admitted);
+            }
+        }
+        Ok(LocalBroadcast::Invoked(
+            self.0.runtime.publish(message).await,
+        ))
+    }
+
     /// Frozen publication plan and exact legacy invocation view. This executes
     /// neither discovery nor conversion callbacks and promises no handler success.
     pub fn explain<M: WireMessage>(&self) -> Result<RoutingExplanation, BusError> {
@@ -217,4 +251,15 @@ impl MessageBus {
         }
         Ok(outputs)
     }
+}
+
+/// The local outcome of a broadcast. Queued handlers still run under their
+/// endpoint's normal execution policy.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LocalBroadcast<E> {
+    /// The configured local endpoints accepted the event.
+    Admitted,
+    /// The typed runtime completed local invocation (possibly with no subscribers).
+    Invoked(PublishReport<E>),
 }
