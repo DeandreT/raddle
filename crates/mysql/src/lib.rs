@@ -1,0 +1,28 @@
+//! SQLx MySQL-protocol custody for explicitly configured external tables.
+
+pub mod external_tables;
+
+use sqlx::MySqlPool;
+
+/// Framework-owned storage on a caller-configured database pool.
+#[derive(Clone)]
+pub struct Store {
+    pool: MySqlPool,
+}
+
+impl Store {
+    /// Uses the pool's configured default database for custody tables.
+    pub fn new(pool: MySqlPool) -> Self {
+        Self { pool }
+    }
+
+    /// Applies the framework schema explicitly. MySQL-family DDL may commit
+    /// implicitly; SQLx records failed migrations rather than assuming rollback.
+    pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
+        // SQLx migration locks are session-scoped. Never return a connection
+        // carrying a lock to the pool if this future is cancelled.
+        let mut connection = self.pool.acquire().await?;
+        connection.close_on_drop();
+        sqlx::migrate!().run_direct(&mut *connection).await
+    }
+}
