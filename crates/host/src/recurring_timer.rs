@@ -2,10 +2,37 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use raddle_postgres::CronSchedule;
+use tracing::Instrument;
 
 use crate::{Host, HostError, RestartPolicy, ServiceFailure};
 
 impl Host {
+    /// Runs a local cron timer that publishes each occurrence directly.
+    ///
+    /// The callback waits only for normal publication admission. Subscribers run
+    /// on their configured queues and can overlap later firings. A publication
+    /// error is logged, and the timer continues at the next future cron instant.
+    pub fn cron_timer_publish<F, Fut, E>(
+        &mut self,
+        name: &str,
+        schedule: CronSchedule,
+        publish: F,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), E>> + Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+    {
+        self.local_cron_timer(name, schedule, move |due| {
+            let publication = publish(due);
+            async move {
+                if let Err(error) = publication.await {
+                    tracing::warn!(%error, "recurring publication failed");
+                }
+            }
+        })
+    }
+
     /// Runs a local cron timer and waits for each invocation to finish.
     ///
     /// Occurrences due while the invocation runs are skipped. The first
@@ -24,10 +51,25 @@ impl Host {
         F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.local_cron_timer(name, schedule, invoke)
+    }
+
+    fn local_cron_timer<F, Fut>(
+        &mut self,
+        name: &str,
+        schedule: CronSchedule,
+        dispatch: F,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let schedule = Arc::new(schedule);
-        let invoke = Arc::new(invoke);
+        let dispatch = Arc::new(dispatch);
+        let schedule_name: Arc<str> = Arc::from(name);
         self.service(name, RestartPolicy::NEVER, move |mut context| {
-            let (schedule, invoke) = (schedule.clone(), invoke.clone());
+            let (schedule, dispatch) = (schedule.clone(), dispatch.clone());
+            let schedule_name = schedule_name.clone();
             async move {
                 let mut after = Utc::now();
                 context.set_ready(true);
@@ -44,7 +86,13 @@ impl Host {
                         () = context.cancelled() => return Ok(()),
                         () = tokio::time::sleep(delay) => {}
                     }
-                    invoke(due).await;
+                    let occurrence = tracing::info_span!(
+                        parent: None,
+                        "raddle.recurring.occurrence",
+                        schedule.name = %schedule_name,
+                        schedule.occurrence = %due,
+                    );
+                    async { dispatch(due).await }.instrument(occurrence).await;
                     after = Utc::now().max(due);
                 }
                 Ok(())
