@@ -107,6 +107,20 @@ pub enum DeliveryExpiration {
     Within(Duration),
 }
 
+/// Changes to unauthenticated application headers. `None` removes a header.
+pub type HeaderChanges = BTreeMap<String, Option<String>>;
+
+/// Explicit metadata for an outgoing publication or returned intent.
+#[derive(Clone, Debug, Default)]
+pub struct DeliveryOptions {
+    /// A deadline that overrides message and subscriber defaults.
+    pub expiration: Option<DeliveryExpiration>,
+    /// Overrides applied after configured header rules.
+    pub headers: HeaderChanges,
+}
+
+type HeaderRule = Arc<dyn Fn(&Envelope) -> Result<HeaderChanges, WireError> + Send + Sync>;
+
 /// Public request/reply transport adapter. Implementations correlate and clean up
 /// late replies, authenticate responders, and return `RemoteFailure` for a negative
 /// acknowledgement. Dropping this future must release its response registration.
@@ -181,6 +195,8 @@ pub struct BusBuilder {
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
     message_expirations: BTreeMap<Key, TimeDelta>,
     subscriber_expirations: BTreeMap<String, TimeDelta>,
+    subscriber_header_rules: BTreeMap<String, Vec<HeaderRule>>,
+    message_header_rules: BTreeMap<Key, Vec<HeaderRule>>,
 }
 
 impl BusBuilder {
@@ -204,6 +220,8 @@ impl BusBuilder {
             endpoint_timeouts: BTreeMap::new(),
             message_expirations: BTreeMap::new(),
             subscriber_expirations: BTreeMap::new(),
+            subscriber_header_rules: BTreeMap::new(),
+            message_header_rules: BTreeMap::new(),
         }
     }
     fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
@@ -279,6 +297,36 @@ impl BusBuilder {
         }
         self.subscriber_expirations
             .insert(name.to_owned(), delivery_delta(ttl)?);
+        Ok(())
+    }
+
+    /// Appends a pure outgoing application-header rule for a configured
+    /// subscriber. It runs before message rules and explicit call overrides.
+    pub fn subscriber_header_rule(
+        &mut self,
+        name: &str,
+        rule: impl Fn(&Envelope) -> Result<HeaderChanges, WireError> + Send + Sync + 'static,
+    ) -> Result<(), BusError> {
+        if !self.endpoints.contains_key(name) {
+            return Err(BusError::Invalid("unknown header-rule subscriber"));
+        }
+        self.subscriber_header_rules
+            .entry(name.into())
+            .or_default()
+            .push(Arc::new(rule));
+        Ok(())
+    }
+
+    /// Appends a pure outgoing application-header rule for this exact message
+    /// contract and version. A projected route uses the projected contract.
+    pub fn message_header_rule<M: WireMessage>(
+        &mut self,
+        rule: impl Fn(&Envelope) -> Result<HeaderChanges, WireError> + Send + Sync + 'static,
+    ) -> Result<(), BusError> {
+        self.message_header_rules
+            .entry(key::<M>()?)
+            .or_default()
+            .push(Arc::new(rule));
         Ok(())
     }
     /// Allowlists one application header for outgoing correlation propagation.
@@ -583,8 +631,8 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
-        let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        self.dispatch(context, true).await
+        self.send_with_options(message, origin, &DeliveryOptions::default())
+            .await
     }
     /// Sends with an explicit expiry. Expired work does not enter a handler.
     /// This supports buffered/inline local queues and PostgreSQL durable inboxes.
@@ -594,9 +642,26 @@ impl MessageBus {
         origin: TrustedOrigin,
         expiration: DeliveryExpiration,
     ) -> Result<(), BusError> {
+        self.send_with_options(
+            message,
+            origin,
+            &DeliveryOptions {
+                expiration: Some(expiration),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Enqueues a routed message with explicit outgoing metadata.
+    pub async fn send_with_options<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        options: &DeliveryOptions,
+    ) -> Result<(), BusError> {
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        self.dispatch_with_expiration(context, true, Some(expiration))
-            .await
+        self.dispatch_with_options(context, true, options).await
     }
     /// Same application routing as Send; no subscriber is a successful no-op.
     pub async fn publish<M: WireMessage>(
@@ -604,8 +669,8 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
-        let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        self.dispatch(context, false).await
+        self.publish_with_options(message, origin, &DeliveryOptions::default())
+            .await
     }
     /// Publishes with the same explicit deadline for each subscriber.
     pub async fn publish_expiring<M: WireMessage>(
@@ -614,9 +679,26 @@ impl MessageBus {
         origin: TrustedOrigin,
         expiration: DeliveryExpiration,
     ) -> Result<(), BusError> {
+        self.publish_with_options(
+            message,
+            origin,
+            &DeliveryOptions {
+                expiration: Some(expiration),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Publishes with explicit outgoing metadata; no subscriber is a no-op.
+    pub async fn publish_with_options<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        options: &DeliveryOptions,
+    ) -> Result<(), BusError> {
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        self.dispatch_with_expiration(context, false, Some(expiration))
-            .await
+        self.dispatch_with_options(context, false, options).await
     }
 
     /// Dispatches an ingress/contextual envelope. Trusted identity remains separate.
@@ -627,25 +709,25 @@ impl MessageBus {
         context: MessageContext,
         require_route: bool,
     ) -> Result<(), BusError> {
-        self.dispatch_with_expiration(context, require_route, None)
+        self.dispatch_with_options(context, require_route, &DeliveryOptions::default())
             .await
     }
 
-    async fn dispatch_with_expiration(
+    async fn dispatch_with_options(
         &self,
         context: MessageContext,
         require_route: bool,
-        expiration: Option<DeliveryExpiration>,
+        options: &DeliveryOptions,
     ) -> Result<(), BusError> {
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
         );
-        self.dispatch_routes_with_expiration(
+        self.dispatch_routes_with_options(
             context,
             self.0.resolver.routes(&key),
             require_route,
-            expiration,
+            options,
         )
         .await
     }

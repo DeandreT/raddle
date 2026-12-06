@@ -22,7 +22,8 @@ pub mod scoped;
 
 pub use bus::ScopedRegistration;
 pub use bus::{
-    BusBuilder, BusError, DeliveryExpiration, InvokeError, InvokeOptions, MessageBus, RemoteInvoker,
+    BusBuilder, BusError, DeliveryExpiration, DeliveryOptions, HeaderChanges, InvokeError,
+    InvokeOptions, MessageBus, RemoteInvoker,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
 #[cfg(feature = "serialization-rpc")]
