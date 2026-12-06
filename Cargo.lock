@@ -3351,6 +3351,7 @@ dependencies = [
  "raddle",
  "raddle-postgres",
  "raddle-rabbitmq",
+ "raddle-testkit",
  "serde",
  "sqlx",
  "thiserror 2.0.21",

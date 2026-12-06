@@ -15,6 +15,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 
 [dev-dependencies]
+raddle-testkit.workspace = true
 sqlx.workspace = true
 chrono.workspace = true
 serde.workspace = true
