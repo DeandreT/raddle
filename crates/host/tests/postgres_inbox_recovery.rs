@@ -7,8 +7,10 @@ use chrono::{DateTime, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_host::{Host, PollSettings, RestartPolicy, postgres_inbox_recovery};
 use raddle_postgres::{
-    Delivery, DeliveryKind, ExclusiveRecoveryStore, HandlerFailure, JobStatus, RetryPolicy, Store,
-    Worker, recover_exclusive_stores,
+    CoordinatedExclusiveRecoveryState as State, CoordinatedExclusiveRecoveryStore, Delivery,
+    DeliveryKind, ExclusiveRecoveryStore, HandlerFailure, JobStatus, RetryPolicy, Store, Worker,
+    cluster::{AgentSpec, Cluster, ClusterOptions},
+    recover_coordinated_exclusive_stores, recover_exclusive_stores,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -119,6 +121,151 @@ async fn connect(variable: &str) -> PgPool {
         .connect(&std::env::var(variable).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires two empty disposable databases via DATABASE_URL and RADDLE_SECOND_DATABASE_URL"]
+async fn coordinated_sweep_recovers_only_where_each_binding_owns_its_store() {
+    let primary = connect("DATABASE_URL").await;
+    let ancillary = connect("RADDLE_SECOND_DATABASE_URL").await;
+    let broken = connect("DATABASE_URL").await;
+    let (one, primary_neighbor, primary_job) = seed(&primary, 10, 1, 1).await;
+    let (two, ancillary_neighbor, ancillary_job) = seed(&ancillary, 110, 1, 1).await;
+    let options = ClusterOptions::new(
+        "listener-sweep",
+        &["worker"],
+        vec![AgentSpec::exclusive_inbox("orders", "worker").unwrap()],
+    )
+    .unwrap();
+    let first_cluster = Cluster::connect(primary.clone(), options.clone())
+        .await
+        .unwrap();
+    let next_cluster = Cluster::connect(ancillary.clone(), options.clone())
+        .await
+        .unwrap();
+    let failed_cluster = Cluster::connect(broken.clone(), options).await.unwrap();
+    let first = first_cluster.register("owner", &["worker"]).await.unwrap();
+    let next = next_cluster.register("owner", &["worker"]).await.unwrap();
+    let peer = first_cluster.register("peer", &["worker"]).await.unwrap();
+    let failed = failed_cluster
+        .register("failed", &["worker"])
+        .await
+        .unwrap();
+    let agent = first_cluster
+        .assignments(1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .agent;
+    let peer_lease = first_cluster.acquire(&peer, &agent).await.unwrap().unwrap();
+    let mut first_listener = worker(&one, "primary", None)
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap()
+        .coordinated(first_cluster.clone(), first.clone())
+        .unwrap();
+    let mut next_listener = worker(&two, "ancillary", None)
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap()
+        .coordinated(next_cluster.clone(), next.clone())
+        .unwrap();
+    let mut failed_listener = worker(&Store::new(broken.clone()), "unavailable", None)
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap()
+        .coordinated(failed_cluster, failed.clone())
+        .unwrap();
+    broken.close().await;
+    let next_heartbeat = next_cluster.members(1).await.unwrap()[0].heartbeat_at;
+    let mut stores = [
+        CoordinatedExclusiveRecoveryStore {
+            name: "unavailable",
+            inbox: &mut failed_listener,
+        },
+        CoordinatedExclusiveRecoveryStore {
+            name: "primary",
+            inbox: &mut first_listener,
+        },
+        CoordinatedExclusiveRecoveryStore {
+            name: "ancillary",
+            inbox: &mut next_listener,
+        },
+    ];
+    let latched = recover_coordinated_exclusive_stores(&mut stores, 1, false)
+        .await
+        .unwrap();
+    assert!(
+        latched
+            .iter()
+            .all(|(_, state)| matches!(state, State::Latched))
+    );
+    assert_eq!(
+        next_cluster.members(1).await.unwrap()[0].heartbeat_at,
+        next_heartbeat
+    );
+    assert!(effects(&primary).await.is_empty() && effects(&ancillary).await.is_empty());
+
+    let report = recover_coordinated_exclusive_stores(&mut stores, 1, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &report[..],
+        [
+            ("unavailable", State::Failed(Error::Cluster(_))),
+            ("primary", State::Standby),
+            ("ancillary", State::Owned),
+        ]
+    ));
+    assert!(effects(&primary).await.is_empty());
+    assert_eq!(
+        effects(&ancillary).await,
+        [(130, "orders".into(), "ancillary".into())]
+    );
+    let ancillary_epoch = next_cluster.assignments(1).await.unwrap()[0].epoch;
+
+    first_cluster.leave(&peer).await.unwrap();
+    let report = recover_coordinated_exclusive_stores(&mut stores, 1, true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        &report[1..],
+        [("primary", State::Owned), ("ancillary", State::Owned)]
+    ));
+    let replacement = first_cluster.assignments(1).await.unwrap().pop().unwrap();
+    assert_eq!(
+        (replacement.owner, replacement.epoch),
+        (Some(first.instance()), peer_lease.epoch() + 1)
+    );
+    assert_eq!(
+        next_cluster.assignments(1).await.unwrap()[0].epoch,
+        ancillary_epoch
+    );
+    assert_eq!(
+        effects(&primary).await,
+        [(30, "orders".into(), "primary".into())]
+    );
+    assert_eq!(
+        effects(&ancillary).await,
+        [(130, "orders".into(), "ancillary".into())]
+    );
+    for (store, job, neighbor) in [
+        (&one, primary_job, primary_neighbor),
+        (&two, ancillary_job, ancillary_neighbor),
+    ] {
+        let done = store.inspect(TENANT, job).await.unwrap().unwrap();
+        let untouched = store.inspect(TENANT, neighbor).await.unwrap().unwrap();
+        assert_eq!((done.status, done.attempts), (JobStatus::Completed, 1));
+        assert_eq!(
+            (untouched.status, untouched.attempts),
+            (JobStatus::Ready, 0)
+        );
+    }
+    first_listener.deactivate().await.unwrap();
+    next_listener.deactivate().await.unwrap();
+    first_cluster.leave(&failed).await.unwrap();
+    first_cluster.leave(&first).await.unwrap();
+    next_cluster.leave(&next).await.unwrap();
+    primary.close().await;
+    ancillary.close().await;
 }
 
 #[tokio::test]

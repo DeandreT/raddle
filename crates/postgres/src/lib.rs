@@ -32,7 +32,8 @@ pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture
 pub use scope::Scope;
 pub use store::Store;
 pub use worker::{
-    CoordinatedExclusiveInbox, ExclusiveInbox, ExclusiveRecoveryOutcome, ExclusiveRecoveryStore,
-    HandlerFailure, HandlerFuture, InboxRecoveryCount, InboxRecoveryPlan, OutboxWorker, Worker,
-    recover_exclusive_stores,
+    CoordinatedExclusiveInbox, CoordinatedExclusiveRecoveryState,
+    CoordinatedExclusiveRecoveryStore, ExclusiveInbox, ExclusiveRecoveryOutcome,
+    ExclusiveRecoveryStore, HandlerFailure, HandlerFuture, InboxRecoveryCount, InboxRecoveryPlan,
+    OutboxWorker, Worker, recover_coordinated_exclusive_stores, recover_exclusive_stores,
 };

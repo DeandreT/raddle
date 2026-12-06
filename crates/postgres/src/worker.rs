@@ -14,8 +14,9 @@ use crate::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, 
 mod exclusive_inbox;
 mod inbox_recovery;
 pub use exclusive_inbox::{
-    CoordinatedExclusiveInbox, ExclusiveInbox, ExclusiveRecoveryOutcome, ExclusiveRecoveryStore,
-    recover_exclusive_stores,
+    CoordinatedExclusiveInbox, CoordinatedExclusiveRecoveryState,
+    CoordinatedExclusiveRecoveryStore, ExclusiveInbox, ExclusiveRecoveryOutcome,
+    ExclusiveRecoveryStore, recover_coordinated_exclusive_stores, recover_exclusive_stores,
 };
 pub use inbox_recovery::{InboxRecoveryCount, InboxRecoveryPlan};
 

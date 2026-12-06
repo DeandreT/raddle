@@ -44,31 +44,19 @@ pub struct ExclusiveRecoveryOutcome<'a> {
 
 /// Sweeps the current stores for one accepting Solo listener. Each store gets
 /// a page of at most `limit` jobs and settles them with its own worker. A
-/// latched circuit touches no stores. For a distributed listener, use a
-/// coordinated binding in each independently fenced store instead.
+/// latched circuit touches no stores. Use [`recover_coordinated_exclusive_stores`]
+/// for bindings that hold a distributed assignment in each store.
 pub async fn recover_exclusive_stores<'a>(
     stores: &mut [ExclusiveRecoveryStore<'a>],
     limit: u32,
     accepting: bool,
 ) -> Result<Vec<ExclusiveRecoveryOutcome<'a>>, Error> {
-    if !(1..=256).contains(&limit) {
-        return Err(Error::Invalid("invalid exclusive inbox sweep bound"));
-    }
-    let Some(first) = stores.first() else {
-        return Ok(Vec::new());
-    };
-    let destination = &first.inbox.destination;
-    let mut names = BTreeSet::new();
-    for binding in &*stores {
-        if raddle::SubscriptionName::try_new(binding.name).is_err()
-            || !names.insert(binding.name)
-            || &binding.inbox.destination != destination
-        {
-            return Err(Error::Invalid(
-                "invalid store registration for exclusive listener",
-            ));
-        }
-    }
+    validate_sweep(
+        limit,
+        stores
+            .iter()
+            .map(|binding| (binding.name, binding.inbox.destination.as_str())),
+    )?;
     let mut outcomes = Vec::with_capacity(stores.len());
     for binding in stores {
         let mut outcome = ExclusiveRecoveryOutcome {
@@ -91,6 +79,81 @@ pub async fn recover_exclusive_stores<'a>(
         outcomes.push(outcome);
     }
     Ok(outcomes)
+}
+
+/// A store-local assignment and inbox belonging to a coordinated listener.
+pub struct CoordinatedExclusiveRecoveryStore<'a> {
+    /// Unique label used in the sweep report.
+    pub name: &'a str,
+    /// This store's binding, including its own membership and lease.
+    pub inbox: &'a mut CoordinatedExclusiveInbox,
+}
+
+/// What a coordinated sweep observed in one store.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CoordinatedExclusiveRecoveryState {
+    /// Listener circuit was latched; the store was untouched.
+    Latched,
+    /// The local binding does not own a live assignment in the store.
+    Standby,
+    /// The local binding owns the assignment and finished its bounded poll.
+    Owned,
+    /// This store could not finish its poll; other stores were still checked.
+    Failed(Error),
+}
+
+/// Polls a coordinated listener across its current stores. Each independent
+/// binding heartbeats, obtains its own fence, releases up to `release_limit`
+/// abandoned jobs and dispatches at most one dormant job. A latched circuit
+/// performs no database calls. Store failures do not stop the remainder.
+pub async fn recover_coordinated_exclusive_stores<'a>(
+    stores: &mut [CoordinatedExclusiveRecoveryStore<'a>],
+    release_limit: u32,
+    accepting: bool,
+) -> Result<Vec<(&'a str, CoordinatedExclusiveRecoveryState)>, Error> {
+    validate_sweep(
+        release_limit,
+        stores
+            .iter()
+            .map(|binding| (binding.name, binding.inbox.inbox.destination.as_str())),
+    )?;
+    let mut outcomes = Vec::with_capacity(stores.len());
+    for binding in stores {
+        let state = if accepting {
+            match binding.inbox.poll(release_limit).await {
+                Ok(true) => CoordinatedExclusiveRecoveryState::Owned,
+                Ok(false) => CoordinatedExclusiveRecoveryState::Standby,
+                Err(error) => CoordinatedExclusiveRecoveryState::Failed(error),
+            }
+        } else {
+            CoordinatedExclusiveRecoveryState::Latched
+        };
+        outcomes.push((binding.name, state));
+    }
+    Ok(outcomes)
+}
+
+fn validate_sweep<'a>(
+    limit: u32,
+    stores: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Error> {
+    if !(1..=256).contains(&limit) {
+        return Err(Error::Invalid("invalid exclusive inbox sweep bound"));
+    }
+    let mut names = BTreeSet::new();
+    let mut destination = None;
+    for (name, bound) in stores {
+        if raddle::SubscriptionName::try_new(name).is_err()
+            || !names.insert(name)
+            || *destination.get_or_insert(bound) != bound
+        {
+            return Err(Error::Invalid(
+                "invalid store registration for exclusive listener",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Host-driven listener assigned to one live PostgreSQL cluster member.
