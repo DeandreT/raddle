@@ -4305,8 +4305,11 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-postgres",
  "serde",
  "serde_json",
+ "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "uuid",
