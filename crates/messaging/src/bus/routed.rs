@@ -10,6 +10,25 @@ use crate::effects::Outgoing;
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
+/// A trusted ingress bound to one registered receiving endpoint.
+#[derive(Clone)]
+pub struct ReceivingEndpoint {
+    bus: MessageBus,
+    destination: String,
+    origin: TrustedOrigin,
+}
+
+impl ReceivingEndpoint {
+    /// Admits an existing envelope through the endpoint's normal handling or
+    /// custody path. Admission to a buffered or durable endpoint is not handler
+    /// completion. The envelope is preserved and publication routes are bypassed.
+    pub async fn dispatch(&self, envelope: Envelope) -> Result<(), BusError> {
+        let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
+            .with_bus(self.bus.clone());
+        self.bus.admit(&self.destination, context, None).await
+    }
+}
+
 impl BusBuilder {
     /// Freezes declared layered publication plans and explanations. No I/O or
     /// tasks start here. Legacy route/handler registrations remain explicit pins;
@@ -58,6 +77,26 @@ impl BusBuilder {
 }
 
 impl MessageBus {
+    /// Binds an authenticated transport to an existing local, policy or durable
+    /// endpoint. A remote publication endpoint is never an ingress destination.
+    pub fn receiving_endpoint(
+        &self,
+        destination: &str,
+        origin: TrustedOrigin,
+    ) -> Result<ReceivingEndpoint, BusError> {
+        if !matches!(
+            self.0.endpoints.get(destination),
+            Some(Endpoint::Local(_) | Endpoint::Policy(_) | Endpoint::Durable(_))
+        ) {
+            return Err(BusError::Invalid("not a receiving endpoint"));
+        }
+        Ok(ReceivingEndpoint {
+            bus: self.clone(),
+            destination: destination.to_owned(),
+            origin,
+        })
+    }
+
     /// Frozen publication plan and exact legacy invocation view. This executes
     /// neither discovery nor conversion callbacks and promises no handler success.
     pub fn explain<M: WireMessage>(&self) -> Result<RoutingExplanation, BusError> {

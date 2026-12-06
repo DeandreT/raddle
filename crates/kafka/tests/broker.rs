@@ -22,6 +22,9 @@ mod custody;
 mod failure_handoff;
 #[path = "broker/membership.rs"]
 mod membership;
+#[cfg(feature = "replay")]
+#[path = "broker/replay.rs"]
+mod replay;
 #[path = "broker/transactions.rs"]
 mod transactions;
 
