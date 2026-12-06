@@ -24,6 +24,8 @@ mod failure_acl;
 mod failure_handoff;
 #[path = "broker/membership.rs"]
 mod membership;
+#[path = "broker/quorum.rs"]
+mod quorum;
 #[cfg(feature = "replay")]
 #[path = "broker/replay.rs"]
 mod replay;
