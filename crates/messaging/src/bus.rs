@@ -672,6 +672,25 @@ impl MessageBus {
         self.deadline::<M>()
     }
 
+    /// Resolves the authenticated tenant's PostgreSQL store and runs a scoped
+    /// handler there. The application selects the module; envelope headers do
+    /// not select a store. A failed lookup never falls back to another tenant.
+    pub async fn execute_tenant<M, H>(
+        &self,
+        handler: Arc<H>,
+        context: MessageContext,
+        registry: &raddle_postgres::tenancy::Registry,
+        module: Option<&raddle::SubscriptionName>,
+        flush: Arc<dyn Flush>,
+    ) -> Result<Committed<H::Reply>, Failure<H::Error>>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
+        let store = registry.resolve(context.origin().tenant(), module).await?;
+        self.execute::<M, H>(handler, context, store, flush).await
+    }
+
     /// Executes a typed scoped handler under host ownership. Dropping the caller
     /// signals cancellation; the host still drives Finally and async disposal.
     /// The result distinguishes a committed root from a later flush/callback error.

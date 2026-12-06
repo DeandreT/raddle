@@ -16,6 +16,7 @@ mod saga;
 pub mod saga_dispatch;
 mod scope;
 mod store;
+pub mod tenancy;
 mod worker;
 
 pub use conversation::{
