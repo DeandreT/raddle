@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use sqlx::{Acquire, PgConnection, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
 
@@ -19,6 +21,76 @@ pub struct ExclusiveInbox {
     tenant: String,
     destination: String,
     accepting: bool,
+}
+
+/// One of the current stores served by the same Solo listener.
+pub struct ExclusiveRecoveryStore<'a> {
+    /// Unique label used in the sweep report.
+    pub name: &'a str,
+    /// Listener binding with this store's own worker, tenant and custody.
+    pub inbox: &'a mut ExclusiveInbox,
+}
+
+/// What one store observed during a listener-owned sweep.
+#[derive(Debug)]
+pub struct ExclusiveRecoveryOutcome<'a> {
+    /// The store named by the caller.
+    pub name: &'a str,
+    /// Observed claims and terminalized rows before any subsequent error.
+    pub processed: u32,
+    /// The failure for this store, if any. Later stores are still swept.
+    pub error: Option<Error>,
+}
+
+/// Sweeps the current stores for one accepting Solo listener. Each store gets
+/// a page of at most `limit` jobs and settles them with its own worker. A
+/// latched circuit touches no stores. For a distributed listener, use a
+/// coordinated binding in each independently fenced store instead.
+pub async fn recover_exclusive_stores<'a>(
+    stores: &mut [ExclusiveRecoveryStore<'a>],
+    limit: u32,
+    accepting: bool,
+) -> Result<Vec<ExclusiveRecoveryOutcome<'a>>, Error> {
+    if !(1..=256).contains(&limit) {
+        return Err(Error::Invalid("invalid exclusive inbox sweep bound"));
+    }
+    let Some(first) = stores.first() else {
+        return Ok(Vec::new());
+    };
+    let destination = &first.inbox.destination;
+    let mut names = BTreeSet::new();
+    for binding in &*stores {
+        if raddle::SubscriptionName::try_new(binding.name).is_err()
+            || !names.insert(binding.name)
+            || &binding.inbox.destination != destination
+        {
+            return Err(Error::Invalid(
+                "invalid store registration for exclusive listener",
+            ));
+        }
+    }
+    let mut outcomes = Vec::with_capacity(stores.len());
+    for binding in stores {
+        let mut outcome = ExclusiveRecoveryOutcome {
+            name: binding.name,
+            processed: 0,
+            error: None,
+        };
+        if accepting {
+            for _ in 0..limit {
+                match binding.inbox.run_once().await {
+                    Ok(true) => outcome.processed += 1,
+                    Ok(false) => break,
+                    Err(error) => {
+                        outcome.error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
 }
 
 /// Host-driven listener assigned to one live PostgreSQL cluster member.

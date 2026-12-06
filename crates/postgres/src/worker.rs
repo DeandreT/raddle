@@ -13,7 +13,10 @@ use crate::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, 
 
 mod exclusive_inbox;
 mod inbox_recovery;
-pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
+pub use exclusive_inbox::{
+    CoordinatedExclusiveInbox, ExclusiveInbox, ExclusiveRecoveryOutcome, ExclusiveRecoveryStore,
+    recover_exclusive_stores,
+};
 pub use inbox_recovery::{InboxRecoveryCount, InboxRecoveryPlan};
 
 type Assignment<'a> = Option<(&'a Cluster, &'a Lease)>;

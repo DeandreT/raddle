@@ -7,7 +7,8 @@ use chrono::{DateTime, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_host::{Host, PollSettings, RestartPolicy, postgres_inbox_recovery};
 use raddle_postgres::{
-    Delivery, DeliveryKind, HandlerFailure, JobStatus, RetryPolicy, Store, Worker,
+    Delivery, DeliveryKind, ExclusiveRecoveryStore, HandlerFailure, JobStatus, RetryPolicy, Store,
+    Worker, recover_exclusive_stores,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -118,6 +119,90 @@ async fn connect(variable: &str) -> PgPool {
         .connect(&std::env::var(variable).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires two empty disposable databases via DATABASE_URL and RADDLE_SECOND_DATABASE_URL"]
+async fn solo_listener_sweeps_its_own_rows_in_each_store_despite_one_store_failure() {
+    let primary = connect("DATABASE_URL").await;
+    let ancillary = connect("RADDLE_SECOND_DATABASE_URL").await;
+    let unavailable = connect("DATABASE_URL").await;
+    let (first, first_ordinary, first_job) = seed(&primary, 10, 1, 1).await;
+    let (second, second_ordinary, second_job) = seed(&ancillary, 110, 1, 1).await;
+    let mut primary_inbox = worker(&first, "solo", None)
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap();
+    let mut ancillary_inbox = worker(&second, "solo", None)
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap();
+    let mut unavailable_inbox = worker(&Store::new(unavailable.clone()), "solo", None)
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap();
+    unavailable.close().await;
+
+    let mut stores = [
+        ExclusiveRecoveryStore {
+            name: "unavailable",
+            inbox: &mut unavailable_inbox,
+        },
+        ExclusiveRecoveryStore {
+            name: "primary",
+            inbox: &mut primary_inbox,
+        },
+        ExclusiveRecoveryStore {
+            name: "ancillary",
+            inbox: &mut ancillary_inbox,
+        },
+    ];
+    let latched = recover_exclusive_stores(&mut stores, 1, false)
+        .await
+        .unwrap();
+    assert!(
+        latched
+            .iter()
+            .all(|store| store.processed == 0 && store.error.is_none())
+    );
+    assert!(effects(&primary).await.is_empty());
+    assert!(effects(&ancillary).await.is_empty());
+
+    let reports = recover_exclusive_stores(&mut stores, 1, true)
+        .await
+        .unwrap();
+    assert_eq!((reports[0].name, reports[0].processed), ("unavailable", 0));
+    assert!(matches!(
+        reports[0].error,
+        Some(raddle_postgres::Error::Database(sqlx::Error::PoolClosed))
+    ));
+    for (report, name) in reports[1..].iter().zip(["primary", "ancillary"]) {
+        assert_eq!((report.name, report.processed), (name, 1));
+        assert!(report.error.is_none());
+    }
+    let next = recover_exclusive_stores(&mut stores, 1, true)
+        .await
+        .unwrap();
+    assert_eq!((next[1].processed, next[2].processed), (0, 0));
+    assert_eq!(
+        effects(&primary).await,
+        [(30, "orders".into(), "solo".into())]
+    );
+    assert_eq!(
+        effects(&ancillary).await,
+        [(130, "orders".into(), "solo".into())]
+    );
+    for (store, own, ordinary) in [
+        (&first, first_job, first_ordinary),
+        (&second, second_job, second_ordinary),
+    ] {
+        let row = store.inspect(TENANT, own).await.unwrap().unwrap();
+        let neighbor = store.inspect(TENANT, ordinary).await.unwrap().unwrap();
+        assert_eq!((row.status, row.attempts), (JobStatus::Completed, 1));
+        assert_eq!((neighbor.status, neighbor.attempts), (JobStatus::Ready, 0));
+    }
+    primary.close().await;
+    ancillary.close().await;
+    eprintln!(
+        "latched sweep touched no database; an unavailable first store did not stop each healthy store from settling its own exclusive row"
+    );
 }
 
 #[tokio::test]
