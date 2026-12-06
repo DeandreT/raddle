@@ -1,9 +1,13 @@
 //! Atomic transfer from an application-owned table in the same SQLite file.
 
 use std::collections::HashMap;
+#[cfg(feature = "host")]
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle::wire::{Envelope, WireMessage};
+#[cfg(feature = "host")]
+use raddle_host::{ServiceContext, ServiceFailure};
 use uuid::Uuid;
 
 use crate::{Delivery, DeliveryKind, Error, Store};
@@ -133,6 +137,43 @@ impl Listener {
         let mut scope = self.store.begin().await?;
         sqlx::query(&ddl).execute(scope.connection()).await?;
         scope.commit(Utc::now()).await
+    }
+
+    /// Polls an existing source as a regular Host service. The caller must
+    /// provision owned sources explicitly before startup. Invalid source
+    /// rows stay in the table; the cursor advances to healthy neighbors and
+    /// wraps to retry corrected rows.
+    #[cfg(feature = "host")]
+    pub async fn run_hosted(
+        &self,
+        interval: Duration,
+        batch: u16,
+        mut context: ServiceContext,
+    ) -> Result<(), ServiceFailure> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&interval)
+            || !(1..=32).contains(&batch)
+        {
+            return Err(ServiceFailure::Permanent);
+        }
+        let shutdown = context.shutdown();
+        let mut after = None;
+        while !*shutdown.borrow() {
+            match self.poll_once(after.as_deref(), batch).await {
+                Ok(report) => {
+                    after = report.next_after;
+                    context.set_ready(true);
+                }
+                Err(Error::Capacity) => context.set_ready(false),
+                Err(Error::Database(_)) => return Err(ServiceFailure::Transient),
+                Err(_) => return Err(ServiceFailure::Permanent),
+            }
+            tokio::select! {
+                biased;
+                () = context.cancelled() => return Ok(()),
+                () = tokio::time::sleep(interval) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Reads one page in primary-key order and moves valid rows atomically.

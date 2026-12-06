@@ -1,6 +1,10 @@
 //! Same-file transfer and handler replay from actual SQLite external tables.
 #![allow(clippy::unwrap_used)]
 
+#[cfg(feature = "host")]
+#[path = "external_tables/hosted.rs"]
+mod hosted;
+
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
