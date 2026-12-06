@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
+use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::Error;
@@ -14,6 +15,8 @@ pub enum DeliveryKind {
     Local,
     /// An outbox destination alias.
     Remote,
+    /// A durable inbox addressed to an explicitly configured exclusive listener.
+    ExclusiveInbox,
 }
 
 /// Whether a failed attempt can run again.
@@ -31,6 +34,7 @@ impl DeliveryKind {
         match self {
             Self::Local => "local",
             Self::Remote => "remote",
+            Self::ExclusiveInbox => "exclusive-inbox",
         }
     }
 }
@@ -138,6 +142,20 @@ impl std::fmt::Debug for Claim {
 }
 
 impl Claim {
+    pub(crate) fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            owner: row.try_get("owner")?,
+            generation: row.try_get("generation")?,
+            envelope: row.try_get("envelope")?,
+            tenant: row.try_get("tenant")?,
+            source: row.try_get("source")?,
+            destination: row.try_get("destination")?,
+            attempts: row.try_get("attempts")?,
+            max_attempts: row.try_get("max_attempts")?,
+        })
+    }
+
     /// Delivery identity, distinct from message identity during fan-out.
     pub fn id(&self) -> Uuid {
         self.id
