@@ -18,6 +18,9 @@ use url::Url;
 
 use crate::Error;
 
+#[cfg(feature = "s3")]
+pub use crate::s3::SharedS3;
+
 /// An application-selected inbound repository, independent of message metadata.
 pub enum Repository<'a> {
     /// Interprets `urn:file` keys within a configured filesystem root or S3 bucket.
@@ -67,6 +70,17 @@ impl Reference {
     pub fn read(&self, source: impl Read, max_bytes: usize) -> Result<Vec<u8>, Error> {
         validate_limit(max_bytes)?;
         let stored = read_bounded(source, max_bytes, Error::Uncertain)?;
+        self.materialize(stored, max_bytes)
+    }
+
+    pub(crate) fn file_key(&self) -> Option<&str> {
+        self.file_key.then_some(self.key())
+    }
+
+    pub(crate) fn materialize(&self, stored: Vec<u8>, max_bytes: usize) -> Result<Vec<u8>, Error> {
+        if stored.len() > max_bytes {
+            return Err(Error::Rejected);
+        }
         if self
             .key
             .get(self.key.len().saturating_sub(3)..)
@@ -99,10 +113,11 @@ impl SharedFilesystem {
     /// Call on a blocking executor when used by an async receiver.
     pub fn load(&self, reference: &Reference, max_bytes: usize) -> Result<Vec<u8>, Error> {
         validate_limit(max_bytes)?;
-        if !reference.file_key {
-            return Err(Error::Rejected);
-        }
-        let mut path = reference.key.split('/').peekable();
+        let mut path = reference
+            .file_key()
+            .ok_or(Error::Rejected)?
+            .split('/')
+            .peekable();
         let mut directory = self.0.try_clone().map_err(io_error)?;
         while let Some(segment) = path.next() {
             if path.peek().is_none() {
@@ -232,7 +247,7 @@ fn map_address(address: &str, repository: Repository<'_>) -> Result<Reference, E
     Ok(Reference { key, file_key })
 }
 
-fn validate_limit(max_bytes: usize) -> Result<(), Error> {
+pub(crate) fn validate_limit(max_bytes: usize) -> Result<(), Error> {
     if !(1..=64 * 1024 * 1024).contains(&max_bytes) {
         return Err(Error::Invalid);
     }
