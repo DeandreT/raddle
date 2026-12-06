@@ -132,9 +132,10 @@ impl DurableEndpoint {
 
     /// Binds the same frozen application routes used for durable admission.
     /// Handlers can return `context.returned(...)` instead of assembling aliases.
-    /// Active tracking sessions also observe ordinary registered handlers on
-    /// this endpoint: entry, committed completion, and persisted rejection.
-    /// A retry-classified failure does not satisfy a typed wait.
+    /// Active tracking sessions observe registered handlers on this endpoint:
+    /// entry, committed completion, and persisted terminal failure. Policy
+    /// retries committed to the queue tail are visible but do not satisfy a
+    /// typed wait.
     pub fn message_bus(&mut self, bus: crate::MessageBus) {
         self.bus = Some(bus);
     }

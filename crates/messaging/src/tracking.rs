@@ -59,10 +59,13 @@ pub enum ActivityKind {
     Received,
     /// The buffered handler finished successfully or the durable scope committed.
     Succeeded,
-    /// The buffered handler failed or a durable rejection was persisted.
+    /// The buffered handler failed or a durable terminal failure was persisted.
     Failed,
     /// The handler pipeline returned an explicit cancellation.
     Cancelled,
+    /// A PostgreSQL endpoint policy committed a retry to the queue tail.
+    /// The delivery can be due immediately or at a future time.
+    RetryScheduled,
 }
 
 /// Payload-free activity observed at a bus.
@@ -157,8 +160,9 @@ impl TrackedSession {
 
     /// Waits for the first success or failure with `M`'s exact contract and
     /// version at the bus that started this session, including outcomes already
-    /// recorded in this session. Receipt and explicit cancellation do not satisfy
-    /// the wait. Timeout does not stop the session or cancel application work.
+    /// recorded in this session. Receipt, explicit cancellation, and scheduled
+    /// retries do not satisfy the wait. Timeout does not stop the session or
+    /// cancel application work.
     pub async fn wait_for_message<M: WireMessage>(
         &self,
         timeout: Duration,

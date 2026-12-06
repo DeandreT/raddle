@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
+use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
 use raddle_messaging::effects::HandlerOutput;
@@ -13,7 +14,8 @@ use raddle_messaging::scoped::{
     CommitReceipt, Completion, Failure, Flush, LocalOnlyFlush, Phase, PostCommitError,
     ScopedHandler,
 };
-use raddle_messaging::{BoxFuture, DurableEndpoint, EndpointPolicies, MessageContext};
+use raddle_messaging::tracking::{ActivityKind, WaitError};
+use raddle_messaging::{BoxFuture, BusBuilder, DurableEndpoint, EndpointPolicies, MessageContext};
 use raddle_policies::{
     Action, CircuitBreaker, CircuitOptions, ErrorFilter, Jitter, Plan, PolicySet, ReplaySafety,
     Rule, Step, Tail,
@@ -307,6 +309,76 @@ async fn schema(pool: &PgPool) {
         .execute(pool)
         .await
         .unwrap();
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn tracking_reports_committed_policy_retry_separately_from_terminal_outcomes(pool: PgPool) {
+    schema(&pool).await;
+    let store = Store::new(pool.clone());
+    let bus = BusBuilder::new(RuntimeBuilder::default().build()).build();
+    let mut endpoint = endpoint(
+        &store,
+        "tracked-policy",
+        1,
+        Arc::new(Handler::new(7)),
+        policies(Action::Schedule(Duration::from_secs(3))),
+        Arc::new(LocalOnlyFlush),
+    );
+    endpoint.message_bus(bus.clone());
+    let wait = Duration::from_millis(20);
+    let session = bus.track_activity().unwrap();
+    let id = stage(&store, "tracked-policy", 7).await;
+    assert_eq!(endpoint.run_once().await.unwrap(), 1);
+    let job = store.inspect("tenant", id).await.unwrap().unwrap();
+    assert_eq!(job.status, JobStatus::Ready);
+    let due: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT available_at FROM raddle_jobs WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(due > Utc::now());
+    assert_eq!(endpoint.run_once().await.unwrap(), 0);
+    assert!(matches!(
+        session.wait_for_message::<Work>(wait).await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    let history = session.history();
+    assert_eq!(history.records.len(), 2);
+    assert_eq!(history.records[0].kind, ActivityKind::Received);
+    let retry = &history.records[1];
+    assert_eq!(retry.kind, ActivityKind::RetryScheduled);
+    assert_eq!(retry.delivery_id, Some(id));
+
+    tokio::time::sleep((due - Utc::now()).to_std().unwrap_or_default()).await;
+    assert_eq!(endpoint.run_once().await.unwrap(), 1);
+    let failure = session.wait_for_message::<Work>(wait).await.unwrap();
+    assert_eq!(failure.kind, ActivityKind::Failed);
+    assert_eq!(failure.message_id, retry.message_id);
+    assert_eq!(failure.delivery_id, retry.delivery_id);
+    assert_eq!(session.history().records.len(), 4);
+    assert_eq!(
+        store.inspect("tenant", id).await.unwrap().unwrap().status,
+        JobStatus::Dead
+    );
+    drop(session);
+
+    let session = bus.track_activity().unwrap();
+    let id = stage(&store, "tracked-policy", 8).await;
+    assert_eq!(endpoint.run_once().await.unwrap(), 1);
+    let success = session.wait_for_message::<Work>(wait).await.unwrap();
+    assert_eq!(success.kind, ActivityKind::Succeeded);
+    assert_eq!(success.delivery_id, Some(id));
+    assert_eq!(
+        store.inspect("tenant", id).await.unwrap().unwrap().status,
+        JobStatus::Completed
+    );
+    let committed: Vec<i32> = sqlx::query_scalar("SELECT id FROM business")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(committed, [8]);
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]

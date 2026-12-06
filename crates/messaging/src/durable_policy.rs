@@ -11,6 +11,7 @@ use tokio::sync::watch;
 
 use crate::durable::ClaimOutcome;
 use crate::policy::{AttemptFailure, Permit};
+use crate::tracking::ActivityKind;
 use crate::{Cancellation, DurableEndpoint, EndpointPolicies, MessageContext, TrustedOrigin};
 
 struct Driver<'a> {
@@ -184,6 +185,10 @@ impl DurableEndpoint {
             if let Some(bus) = &self.bus {
                 context = context.with_bus(bus.clone());
             }
+            let observation = self.bus.as_ref().and_then(|bus| {
+                bus.activity_tracker()
+                    .received(&self.name, &context, Some(claim.id()))
+            });
             // Never drop this future on shutdown: it owns rollback and Finally.
             let result = handler(scope, context, deadline).await;
             drop(permit);
@@ -206,6 +211,9 @@ impl DurableEndpoint {
                 Ok(()) => {
                     // A committed root remains successful even if shutdown raced
                     // its commit or post-commit flush. No parent replay.
+                    if let Some(observation) = observation {
+                        observation.outcome(ActivityKind::Succeeded);
+                    }
                     policies
                         .record(self.started.elapsed(), None)
                         .await
@@ -236,7 +244,13 @@ impl DurableEndpoint {
                 }
                 Err(AttemptFailure::InvalidInput) => {
                     policies.cancel_probe().await;
-                    return terminal(&mut driver).await;
+                    let outcome = terminal(&mut driver).await?;
+                    if matches!(outcome, ClaimOutcome::Quarantined)
+                        && let Some(observation) = observation
+                    {
+                        observation.outcome(ActivityKind::Failed);
+                    }
+                    return Ok(outcome);
                 }
                 Err(AttemptFailure::Application(error)) => {
                     if shutdown.is_cancelled() {
@@ -282,6 +296,18 @@ impl DurableEndpoint {
                             tokio::task::yield_now().await;
                         }
                         Ok(Transition::Retain) => return Ok(ClaimOutcome::Recoverable),
+                        Ok(Transition::QueueAt(_)) => {
+                            if let Some(observation) = observation {
+                                observation.outcome(ActivityKind::RetryScheduled);
+                            }
+                            return Ok(ClaimOutcome::FailureRecorded);
+                        }
+                        Ok(Transition::Discard | Transition::DeadLetter { .. }) => {
+                            if let Some(observation) = observation {
+                                observation.outcome(ActivityKind::Failed);
+                            }
+                            return Ok(ClaimOutcome::FailureRecorded);
+                        }
                         Ok(_) => return Ok(ClaimOutcome::FailureRecorded),
                         Err(_) => return driver.outcome(),
                     }
