@@ -208,6 +208,20 @@ impl MessageContext {
             .intents(message, self, required)
     }
 
+    /// Resolves returned branches with explicit metadata overrides applied
+    /// after propagation and configured outgoing header rules.
+    pub fn returned_many_with_options<M: raddle::wire::WireMessage>(
+        &self,
+        message: &M,
+        required: bool,
+        options: &crate::DeliveryOptions,
+    ) -> Result<Vec<crate::effects::Outgoing>, crate::BusError> {
+        self.bus
+            .as_ref()
+            .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
+            .intents_with_options(message, self, required, options)
+    }
+
     pub(crate) fn with_envelope(mut self, envelope: Envelope) -> Self {
         self.envelope = envelope;
         self

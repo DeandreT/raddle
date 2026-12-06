@@ -28,6 +28,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
+#[path = "routing_durable/outgoing_headers.rs"]
+mod outgoing_headers;
+
 #[derive(Serialize, Deserialize)]
 struct Root(i32);
 impl WireMessage for Root {

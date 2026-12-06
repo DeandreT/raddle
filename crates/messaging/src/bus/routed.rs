@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
 
-use super::{BusBuilder, BusError, DeliveryExpiration, Endpoint, MessageBus, delivery_delta, key};
+use super::{
+    BusBuilder, BusError, DeliveryExpiration, DeliveryOptions, Endpoint, HeaderChanges, MessageBus,
+    delivery_delta, key,
+};
 use crate::effects::Outgoing;
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, MessageContext, TrustedOrigin};
@@ -84,16 +88,16 @@ impl MessageBus {
         routes: &[Route],
         required: bool,
     ) -> Result<(), BusError> {
-        self.dispatch_routes_with_expiration(context, routes, required, None)
+        self.dispatch_routes_with_options(context, routes, required, &DeliveryOptions::default())
             .await
     }
 
-    pub(super) async fn dispatch_routes_with_expiration(
+    pub(super) async fn dispatch_routes_with_options(
         &self,
         context: MessageContext,
         routes: &[Route],
         required: bool,
-        expiration: Option<DeliveryExpiration>,
+        options: &DeliveryOptions,
     ) -> Result<(), BusError> {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
@@ -107,17 +111,21 @@ impl MessageBus {
                 .or_insert_with(|| {
                     route.prepare(context.envelope(), context.origin(), &self.0.propagated)
                 })
-                .clone();
+                .clone()
+                .map_err(BusError::Routing)
+                .and_then(|envelope| {
+                    self.outgoing_headers(&route.destination, envelope, &options.headers)
+                });
             let result = match result {
                 Ok(envelope) => {
                     self.admit(
                         &route.destination,
                         context.clone().with_envelope(envelope),
-                        expiration,
+                        options.expiration,
                     )
                     .await
                 }
-                Err(error) => Err(BusError::Routing(error)),
+                Err(error) => Err(error),
             };
             if let Err(error) = result
                 && failure.is_none()
@@ -126,6 +134,28 @@ impl MessageBus {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    fn outgoing_headers(
+        &self,
+        destination: &str,
+        mut envelope: Envelope,
+        overrides: &HeaderChanges,
+    ) -> Result<Envelope, BusError> {
+        let key = (envelope.contract().to_owned(), envelope.version());
+        let subscriber = self
+            .0
+            .subscriber_header_rules
+            .get(destination)
+            .into_iter()
+            .flatten();
+        let message = self.0.message_header_rules.get(&key).into_iter().flatten();
+        for rule in subscriber.chain(message) {
+            let changes = catch_unwind(AssertUnwindSafe(|| rule(&envelope)))
+                .map_err(|_| BusError::Invalid("outgoing header rule panicked"))??;
+            envelope = apply_header_changes(envelope, &changes)?;
+        }
+        apply_header_changes(envelope, overrides)
     }
     fn expires_at(
         &self,
@@ -240,14 +270,35 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
+        self.intents_with_options(message, context, required, &DeliveryOptions::default())
+    }
+
+    /// Resolves returned effects with per-publication outgoing metadata.
+    pub fn intents_with_options<M: WireMessage>(
+        &self,
+        message: &M,
+        context: &MessageContext,
+        required: bool,
+        options: &DeliveryOptions,
+    ) -> Result<Vec<Outgoing>, BusError> {
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
-        self.envelope_intents(envelope, context, required)
+        self.envelope_intents_with_options(envelope, context, required, options)
     }
     pub(super) fn envelope_intents(
         &self,
         envelope: Envelope,
         context: &MessageContext,
         required: bool,
+    ) -> Result<Vec<Outgoing>, BusError> {
+        self.envelope_intents_with_options(envelope, context, required, &DeliveryOptions::default())
+    }
+
+    fn envelope_intents_with_options(
+        &self,
+        envelope: Envelope,
+        context: &MessageContext,
+        required: bool,
+        options: &DeliveryOptions,
     ) -> Result<Vec<Outgoing>, BusError> {
         let key = (envelope.contract().to_owned(), envelope.version());
         let routes = self.0.resolver.routes(&key);
@@ -256,6 +307,7 @@ impl MessageBus {
         }
         let mut outputs: Vec<Outgoing> = Vec::new();
         let mut prepared = BTreeMap::new();
+        let mut grouped = BTreeMap::new();
         for route in routes {
             let kind = match &self.0.endpoints[&route.destination] {
                 Endpoint::Local(_) | Endpoint::Policy(_) => return Err(BusError::NonAtomicRoute),
@@ -263,32 +315,49 @@ impl MessageBus {
                 Endpoint::Remote(_) => DeliveryKind::Remote,
             };
             let path = route.path_key();
-            let index = if let Some(index) = prepared.get(&path) {
-                *index
-            } else {
-                let output = route.prepare(&envelope, context.origin(), &self.0.propagated)?;
-                let index = outputs.len();
-                outputs.push(Outgoing {
-                    envelope: output,
-                    deliveries: Vec::new(),
-                });
-                prepared.insert(path, index);
-                index
-            };
-            let pending = &mut outputs[index];
-            let output_key = (
-                pending.envelope.contract().to_owned(),
-                pending.envelope.version(),
-            );
+            let projected = prepared
+                .entry(path.clone())
+                .or_insert_with(|| route.prepare(&envelope, context.origin(), &self.0.propagated))
+                .clone()?;
+            let outgoing =
+                self.outgoing_headers(&route.destination, projected, &options.headers)?;
+            let output_key = (outgoing.contract().to_owned(), outgoing.version());
             let mut delivery = Delivery::new(kind, &route.destination, context.now());
             delivery.expires_at = self.expires_at(
                 &route.destination,
                 &output_key,
-                pending.envelope.created_at(),
-                None,
+                outgoing.created_at(),
+                options.expiration,
             )?;
-            pending.deliveries.push(delivery);
+            // Project each path once. Share its payload across destinations only
+            // when their final outgoing headers also match.
+            let index = *grouped
+                .entry((path, outgoing.headers().clone()))
+                .or_insert_with(|| {
+                    let index = outputs.len();
+                    outputs.push(Outgoing {
+                        envelope: outgoing,
+                        deliveries: Vec::new(),
+                    });
+                    index
+                });
+            outputs[index].deliveries.push(delivery);
         }
         Ok(outputs)
     }
+}
+
+fn apply_header_changes(envelope: Envelope, changes: &HeaderChanges) -> Result<Envelope, BusError> {
+    if changes.is_empty() {
+        return Ok(envelope);
+    }
+    let mut headers = envelope.headers().clone();
+    for (name, value) in changes {
+        if let Some(value) = value {
+            headers.insert(name.clone(), value.clone());
+        } else {
+            headers.remove(name);
+        }
+    }
+    Ok(envelope.with_headers(headers)?)
 }

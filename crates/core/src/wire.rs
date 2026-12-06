@@ -304,6 +304,14 @@ impl Envelope {
         &self.headers
     }
 
+    /// Replaces application headers and validates the resulting envelope.
+    /// It cannot change the payload or any identity field.
+    pub fn with_headers(mut self, headers: BTreeMap<String, String>) -> Result<Self, WireError> {
+        self.headers = headers;
+        self.validate(EnvelopeLimits::default())?;
+        Ok(self)
+    }
+
     /// Decodes an exact matching contract without implicit schema conversion.
     pub fn decode<M: WireMessage>(&self) -> Result<M, WireError> {
         if self.contract != M::NAME || self.version != M::VERSION {
