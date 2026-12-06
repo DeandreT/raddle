@@ -90,3 +90,40 @@ small PostgreSQL event persistence and projection facility, not a complete event
 database product: it does not supply snapshots, event retention/deletion,
 automatic projection deployment, cross-stream atomic projection ordering, or
 exactly-once external delivery. Outbox transport remains at-least-once.
+
+## Registered event relay
+
+Register a named relay for one trusted `EventStream`, one selected `WireMessage`
+event type, and one configured remote outbox alias:
+
+```rust,ignore
+let relay = store.register_event_relay(
+    "order-notices",
+    stream,
+    Codecs::default(),
+    "orders-out",
+    |event: OrderPlaced| Ok(OrderNotice { order_id: event.order_id }),
+)?;
+let progress = relay.run_once(128).await?;
+```
+
+`run_once` scans a bounded page in stream revision order. A nonmatching event
+is not mapped or forwarded, and the checkpoint advances past it on success,
+even when the whole page is filtered out. `progress.applied` counts all events
+scanned in the page. A matching event uses the configured `Codecs`; a conversion,
+mapping, or staging error rolls back the entire page and its checkpoint.
+
+The relay name is the outgoing source and, together with tenant and stream UUID,
+the checkpoint key. Reserve that key for this relay. Re-register the same name,
+tenant and stream after restart to resume. Each mapped message gets its own
+envelope UUID; the original event UUID is its causation ID, and the original
+correlation ID is retained (or defaults to the event UUID). The configured
+stream supplies the tenant. The normal outbox publishes the committed message
+and retains its outgoing identity on transport retries.
+
+The host calls `run_once` and decides when to retry. Registration does not
+start a hosted service, elect an owner, or provide rebuild and rewind behavior.
+This is the single-stream analogue of the selected forwarding and transactional
+checkpoint behavior in Wolverine V6.62.0's [`PublishEventsToWolverine`][relay].
+
+[relay]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.Marten/WolverineOptionsMartenExtensions.cs#L533-L551
