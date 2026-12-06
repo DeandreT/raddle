@@ -38,6 +38,10 @@ The provider deadline defaults to two minutes and can be lowered or raised
 with `with_provider_timeout`; the worker deadline still applies. An optional
 `with_prompt_limit` rejects the composed user prompt before invoking the
 provider. It counts UTF-16 code units including serialized context.
+Providers that report usage can implement `complete_with_usage`. Supply the
+same `TokenBudget` to this process's callout handlers to refuse new calls
+after reported usage reaches its limit. Missing usage is not estimated, and
+already-running calls can exceed the remaining allowance.
 Provider errors and timeouts follow the existing SQLite retry policy; an
 unregistered response type or malformed structured answer dead-letters
 without a result. A provider request is an external effect: if execution

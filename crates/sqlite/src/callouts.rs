@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Delivery, DeliveryKind, Error, FailureDisposition, Scope, Worker};
 
+mod budget;
 pub mod testing;
+pub use budget::TokenBudget;
 
 /// Dedicated local queue for all model callouts.
 pub const CALLOUT_QUEUE: &str = "llm-callouts";
@@ -150,6 +152,23 @@ pub struct ModelRequest {
     pub response_schema: Option<Schema>,
 }
 
+/// Provider answer with optional reported token usage.
+#[non_exhaustive]
+pub struct ModelCompletion {
+    /// Raw plain-text or structured JSON answer.
+    pub text: String,
+    /// Actual total tokens reported by the provider, when available.
+    pub total_tokens: Option<u64>,
+}
+
+impl ModelCompletion {
+    /// Creates an answer from the provider and its reported total token count.
+    /// Use `None` if the provider did not supply usage.
+    pub fn new(text: String, total_tokens: Option<u64>) -> Self {
+        Self { text, total_tokens }
+    }
+}
+
 /// Application-owned adapter for a single model completion. Return plain text
 /// or the structured answer as JSON text. Provider errors follow the worker's
 /// retry policy. The future must yield cooperatively and may be dropped on
@@ -163,6 +182,19 @@ pub trait ModelProvider: Send + Sync + 'static {
         &self,
         request: ModelRequest,
     ) -> impl Future<Output = Result<String, Self::Error>> + Send;
+
+    /// Returns provider usage with the answer when supported. Existing providers
+    /// without usage reporting keep their original behavior.
+    fn complete_with_usage(
+        &self,
+        request: ModelRequest,
+    ) -> impl Future<Output = Result<ModelCompletion, Self::Error>> + Send {
+        async move {
+            self.complete(request)
+                .await
+                .map(|text| ModelCompletion::new(text, None))
+        }
+    }
 }
 
 struct ResultRoute {
@@ -178,6 +210,7 @@ pub struct CalloutHandler<P> {
     routes: HashMap<Option<ResponseContract>, ResultRoute>,
     prompt_limit: Option<NonZeroUsize>,
     provider_timeout: Duration,
+    token_budget: Option<TokenBudget>,
 }
 
 impl<P: ModelProvider> CalloutHandler<P> {
@@ -189,6 +222,7 @@ impl<P: ModelProvider> CalloutHandler<P> {
             routes: HashMap::new(),
             prompt_limit: None,
             provider_timeout: Duration::from_secs(120),
+            token_budget: None,
         }
     }
 
@@ -209,6 +243,14 @@ impl<P: ModelProvider> CalloutHandler<P> {
         }
         self.provider_timeout = timeout;
         Ok(self)
+    }
+
+    /// Refuses a callout once the shared process-local window has reached its
+    /// limit. Clone and reuse the same budget across this node's handlers.
+    #[must_use]
+    pub fn with_token_budget(mut self, budget: TokenBudget) -> Self {
+        self.token_budget = Some(budget);
+        self
     }
 
     /// Binds a structured response type and its JSON schema to a separate
@@ -297,6 +339,13 @@ impl<P: ModelProvider> CalloutHandler<P> {
         {
             return Err(FailureDisposition::Reject);
         }
+        if self
+            .token_budget
+            .as_ref()
+            .is_some_and(TokenBudget::is_exhausted)
+        {
+            return Err(FailureDisposition::Reject);
+        }
         let request = ModelRequest {
             prompt,
             system_prompt: callout
@@ -313,11 +362,17 @@ impl<P: ModelProvider> CalloutHandler<P> {
             max_output_tokens: callout.options.max_output_tokens,
             response_schema: route.schema.clone(),
         };
-        let answer = tokio::time::timeout(self.provider_timeout, self.provider.complete(request))
-            .await
-            .map_err(|_| FailureDisposition::Retry)?
-            .map_err(|_| FailureDisposition::Retry)?;
-        let result = (route.bind)(callout, answer)
+        let answer = tokio::time::timeout(
+            self.provider_timeout,
+            self.provider.complete_with_usage(request),
+        )
+        .await
+        .map_err(|_| FailureDisposition::Retry)?
+        .map_err(|_| FailureDisposition::Retry)?;
+        if let (Some(budget), Some(total)) = (&self.token_budget, answer.total_tokens) {
+            budget.record(total);
+        }
+        let result = (route.bind)(callout, answer.text)
             .and_then(|envelope| {
                 envelope.correlated(
                     incoming.correlation_id().unwrap_or(incoming.id()),
