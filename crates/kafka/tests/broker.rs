@@ -24,6 +24,8 @@ mod failure_handoff;
 mod membership;
 #[path = "broker/retry_tiers.rs"]
 mod retry_tiers;
+#[path = "broker/tenant_failure.rs"]
+mod tenant_failure;
 #[path = "broker/transactions.rs"]
 mod transactions;
 
