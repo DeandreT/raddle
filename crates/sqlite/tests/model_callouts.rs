@@ -149,6 +149,109 @@ async fn token_window_is_shared_and_expires_reported_usage_even_after_refused_an
     store.close().await;
 }
 
+#[cfg(feature = "model-callout-metrics")]
+#[tokio::test]
+async fn sqlite_exports_only_reported_tokens_with_callout_and_response_labels() {
+    use opentelemetry::KeyValue;
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
+    use raddle_sqlite::callouts::ModelCompletion;
+
+    let exporter = InMemoryMetricExporter::default();
+    let reader = PeriodicReader::builder(exporter.clone())
+        .with_interval(Duration::from_secs(3600))
+        .build();
+    let meters = SdkMeterProvider::builder().with_reader(reader).build();
+    let fixture = tempfile::tempdir().unwrap();
+    let store = Store::open(fixture.path().join("usage.sqlite"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let mut scope = store.begin().await.unwrap();
+    let mut rejected = ModelCallout::ask::<Triage>("prompt contents").unwrap();
+    rejected.tag = Some("incident-triage".into());
+    rejected.options.model_id = Some("requested-model".into());
+    let rejected = enqueue(&mut scope, &Envelope::encode(&rejected).unwrap()).await;
+    let unreported = ModelCallout::ask_text("prompt with no usage receipt");
+    let unreported = enqueue(&mut scope, &Envelope::encode(&unreported).unwrap()).await;
+    let mut reported = ModelCallout::ask_text("prompt with total only");
+    reported.tag = Some("operator-notes".into());
+    let reported = enqueue(&mut scope, &Envelope::encode(&reported).unwrap()).await;
+    scope.commit(Utc::now()).await.unwrap();
+
+    let mut completion = ModelCompletion::new("not JSON".into(), Some(9));
+    completion.input_tokens = Some(6);
+    completion.output_tokens = Some(2);
+    completion.model_id = Some("actual-model".into());
+    let provider = ScriptedProvider::new([
+        ScriptStep::Completion(completion),
+        ScriptStep::Answer("unreported".into()),
+        ScriptStep::AnswerWithUsage {
+            answer: "total only".into(),
+            total_tokens: 4,
+        },
+    ]);
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    let mut handler = CalloutHandler::new(provider, ModelDefaults::default())
+        .with_usage_metrics(&meters.meter("raddle.ai"));
+    handler.route::<Triage>(TYPED_RESULTS).unwrap();
+    handler.route_text(TEXT_RESULTS).unwrap();
+    handler.register(&mut worker).unwrap();
+    for (job, status) in [
+        (rejected, "dead"),
+        (unreported, "completed"),
+        (reported, "completed"),
+    ] {
+        assert!(worker.run_once().await.unwrap());
+        assert_job(&store, job, status, 1).await;
+    }
+
+    meters.force_flush().unwrap();
+    let snapshots = exporter.get_finished_metrics().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    let scope = snapshots[0].scope_metrics().next().unwrap();
+    assert_eq!(scope.scope().name(), "raddle.ai");
+    let metrics = scope.metrics().collect::<Vec<_>>();
+    assert_eq!(metrics.len(), 3);
+    for (name, expected) in [
+        ("input_tokens", 6),
+        ("output_tokens", 2),
+        ("total_tokens", 9),
+    ] {
+        let metric = metrics
+            .iter()
+            .find(|metric| metric.name() == format!("raddle.ai.callout.{name}"))
+            .unwrap();
+        assert_eq!(metric.unit(), "{token}");
+        let AggregatedMetrics::U64(MetricData::Sum(counter)) = metric.data() else {
+            panic!("expected a monotonic token counter");
+        };
+        assert!(counter.is_monotonic());
+        let points = counter.data_points().collect::<Vec<_>>();
+        let measured = points
+            .iter()
+            .find(|point| point.value() == expected)
+            .unwrap();
+        let tags = measured.attributes().cloned().collect::<Vec<_>>();
+        assert_eq!(tags.len(), 2);
+        assert!(tags.contains(&KeyValue::new("raddle.ai.tag", "incident-triage")));
+        assert!(tags.contains(&KeyValue::new("gen_ai.response.model", "actual-model")));
+        if name == "total_tokens" {
+            assert_eq!(points.len(), 2);
+            let reported = points.iter().find(|point| point.value() == 4).unwrap();
+            let tags = reported.attributes().cloned().collect::<Vec<_>>();
+            assert_eq!(tags.len(), 2);
+            assert!(tags.contains(&KeyValue::new("raddle.ai.tag", "operator-notes")));
+            assert!(tags.contains(&KeyValue::new("gen_ai.response.model", "unspecified")));
+        } else {
+            assert_eq!(points.len(), 1);
+        }
+    }
+    meters.shutdown().unwrap();
+    store.close().await;
+}
+
 #[tokio::test]
 async fn prompt_limit_and_provider_deadline_preserve_durable_failure_disposition() {
     let fixture = tempfile::tempdir().unwrap();

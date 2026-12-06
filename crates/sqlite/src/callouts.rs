@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::{Delivery, DeliveryKind, Error, FailureDisposition, Scope, Worker};
 
 mod budget;
+#[cfg(feature = "model-callout-metrics")]
+mod metrics;
 pub mod testing;
 pub use budget::TokenBudget;
 
@@ -159,13 +161,25 @@ pub struct ModelCompletion {
     pub text: String,
     /// Actual total tokens reported by the provider, when available.
     pub total_tokens: Option<u64>,
+    /// Input tokens reported by the provider, when available.
+    pub input_tokens: Option<u64>,
+    /// Output tokens reported by the provider, when available.
+    pub output_tokens: Option<u64>,
+    /// Model identifier returned by the provider, which may differ from the request.
+    pub model_id: Option<String>,
 }
 
 impl ModelCompletion {
     /// Creates an answer from the provider and its reported total token count.
     /// Use `None` if the provider did not supply usage.
     pub fn new(text: String, total_tokens: Option<u64>) -> Self {
-        Self { text, total_tokens }
+        Self {
+            text,
+            total_tokens,
+            input_tokens: None,
+            output_tokens: None,
+            model_id: None,
+        }
     }
 }
 
@@ -211,6 +225,8 @@ pub struct CalloutHandler<P> {
     prompt_limit: Option<NonZeroUsize>,
     provider_timeout: Duration,
     token_budget: Option<TokenBudget>,
+    #[cfg(feature = "model-callout-metrics")]
+    metrics: Option<metrics::UsageMetrics>,
 }
 
 impl<P: ModelProvider> CalloutHandler<P> {
@@ -223,6 +239,8 @@ impl<P: ModelProvider> CalloutHandler<P> {
             prompt_limit: None,
             provider_timeout: Duration::from_secs(120),
             token_budget: None,
+            #[cfg(feature = "model-callout-metrics")]
+            metrics: None,
         }
     }
 
@@ -250,6 +268,15 @@ impl<P: ModelProvider> CalloutHandler<P> {
     #[must_use]
     pub fn with_token_budget(mut self, budget: TokenBudget) -> Self {
         self.token_budget = Some(budget);
+        self
+    }
+
+    /// Records provider-reported token usage on an application-supplied meter.
+    /// Use callout tags suitable for metrics; prompts and answers are not recorded.
+    #[cfg(feature = "model-callout-metrics")]
+    #[must_use]
+    pub fn with_usage_metrics(mut self, meter: &opentelemetry::metrics::Meter) -> Self {
+        self.metrics = Some(metrics::UsageMetrics::new(meter));
         self
     }
 
@@ -371,6 +398,10 @@ impl<P: ModelProvider> CalloutHandler<P> {
         .map_err(|_| FailureDisposition::Retry)?;
         if let (Some(budget), Some(total)) = (&self.token_budget, answer.total_tokens) {
             budget.record(total);
+        }
+        #[cfg(feature = "model-callout-metrics")]
+        if let Some(metrics) = &self.metrics {
+            metrics.record(callout.tag.as_deref(), &answer);
         }
         let result = (route.bind)(callout, answer.text)
             .and_then(|envelope| {

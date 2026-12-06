@@ -42,6 +42,11 @@ Providers that report usage can implement `complete_with_usage`. Supply the
 same `TokenBudget` to this process's callout handlers to refuse new calls
 after reported usage reaches its limit. Missing usage is not estimated, and
 already-running calls can exceed the remaining allowance.
+With the separate `model-callout-metrics` feature, pass a meter to
+`with_usage_metrics` to export reported input, output, and total token
+counters. They are labeled by callout tag and reported model ID, including
+usage from replies that fail schema binding. Missing usage is not estimated.
+Choose tags appropriate for a metric label.
 Provider errors and timeouts follow the existing SQLite retry policy; an
 unregistered response type or malformed structured answer dead-letters
 without a result. A provider request is an external effect: if execution
