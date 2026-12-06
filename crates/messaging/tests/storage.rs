@@ -7,12 +7,13 @@ use std::time::Duration;
 
 use chrono::Utc;
 use raddle::RuntimeBuilder;
+use raddle::SubscriptionName;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
 use raddle_messaging::effects::{
-    Effect, EffectError, Effects, HandlerOutput, Storage, StorageAction,
+    Effect, EffectError, Effects, HandlerOutput, PostgresDocuments, Storage, StorageAction,
 };
-use raddle_messaging::scoped::{Failure, LocalOnlyFlush, ScopedHandler};
+use raddle_messaging::scoped::{Failure, LocalOnlyFlush, Phase, ScopedHandler};
 use raddle_messaging::{
     BoxFuture, BusBuilder, LocalQueue, MessageContext, QueueMode, QueueSettings, TrustedOrigin,
 };
@@ -215,6 +216,197 @@ async fn returned_storage_unit_of_work_distinguishes_store_update_upsert_delete_
         [(1, 70)]
     );
     assert_eq!(repository.0.load(Ordering::SeqCst), 8); // Nothing never calls the storage adapter
+    shutdown.shutdown();
+    task.await.unwrap().unwrap();
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Document {
+    external_reference: String,
+    amount: i32,
+}
+
+struct DocumentHandler {
+    documents: Arc<PostgresDocuments<Document>>,
+    expected: Option<i32>,
+    required: bool,
+    actions: Vec<StorageAction<Document>>,
+    handled: Arc<AtomicUsize>,
+}
+
+impl ScopedHandler<Save> for DocumentHandler {
+    type Resources = Option<Document>;
+    type Reply = ();
+    type Error = EffectError;
+
+    fn create<'a>(
+        &'a self,
+        scope: &'a mut Scope<'static>,
+        context: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<Self::Resources, Self::Error>> {
+        Box::pin(async move {
+            if self.required {
+                self.documents
+                    .require(scope, context, "shared")
+                    .await
+                    .map(Some)
+            } else {
+                self.documents.load(scope, context, "shared").await
+            }
+        })
+    }
+
+    fn phase<'a>(
+        &'a self,
+        phase: Phase,
+        _: &'a Save,
+        resource: &'a mut Self::Resources,
+        _: &'a mut Scope<'static>,
+        _: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<(), Self::Error>> {
+        if phase == Phase::Before {
+            assert_eq!(resource.as_ref().map(|doc| doc.amount), self.expected);
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn handle<'a>(
+        &'a self,
+        _: &'a Save,
+        resource: &'a mut Self::Resources,
+        _: &'a mut Scope<'static>,
+        _: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<HandlerOutput<(), Self::Resources>, Self::Error>> {
+        Box::pin(async move {
+            assert_eq!(resource.as_ref().map(|doc| doc.amount), self.expected);
+            self.handled.fetch_add(1, Ordering::SeqCst);
+            let effects = self
+                .actions
+                .iter()
+                .cloned()
+                .map(|action| Effect::storage(action, Arc::clone(&self.documents)))
+                .collect::<Vec<_>>();
+            Ok(HandlerOutput {
+                reply: (),
+                effects: Effects::returned((None::<Effect<_>>, effects))?,
+            })
+        })
+    }
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn postgres_documents_enroll_loaded_state_and_returned_actions_in_trusted_tenant(
+    pool: PgPool,
+) {
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 8,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut host = Host::new(Duration::from_secs(5)).unwrap();
+    runner.attach(&mut host, "documents").unwrap();
+    let shutdown = host.handle();
+    let task = tokio::spawn(host.run());
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.execution_queue(queue).unwrap();
+    let bus = builder.build();
+    let collection = SubscriptionName::try_new("test-documents").unwrap();
+    let repository = Arc::new(PostgresDocuments::new(collection, |doc: &Document| {
+        &doc.external_reference
+    }));
+    let handled = Arc::new(AtomicUsize::new(0));
+    let record = |amount| Document {
+        external_reference: "shared".into(),
+        amount,
+    };
+    let absent = |amount| Document {
+        external_reference: "absent".into(),
+        amount,
+    };
+    let phases = [
+        (
+            "north",
+            None,
+            false,
+            vec![StorageAction::Nothing, StorageAction::Insert(record(10))],
+        ),
+        (
+            "south",
+            None,
+            false,
+            vec![StorageAction::Upsert(record(75))],
+        ),
+        (
+            "north",
+            Some(10),
+            true,
+            vec![
+                StorageAction::Update(record(20)),
+                StorageAction::Store(absent(99)),
+            ],
+        ),
+        (
+            "north",
+            Some(10),
+            true,
+            vec![StorageAction::Store(record(30))],
+        ),
+        (
+            "south",
+            Some(75),
+            true,
+            vec![StorageAction::Delete(record(0))],
+        ),
+        ("south", None, true, vec![]),
+        ("north", Some(30), true, vec![]),
+    ];
+    for (phase, (tenant, expected, required, actions)) in phases.into_iter().enumerate() {
+        let context = MessageContext::new(
+            TrustedOrigin::authenticated(tenant, "documents", None).unwrap(),
+            Envelope::encode(&Save)
+                .unwrap()
+                .with_header("tenant".into(), "forged".into())
+                .unwrap(),
+            Utc::now(),
+        );
+        let result = bus
+            .execute::<Save, _>(
+                Arc::new(DocumentHandler {
+                    documents: Arc::clone(&repository),
+                    expected,
+                    required,
+                    actions,
+                    handled: Arc::clone(&handled),
+                }),
+                context,
+                Store::new(pool.clone()),
+                Arc::new(LocalOnlyFlush),
+            )
+            .await;
+        match phase {
+            2 => assert!(matches!(
+                result,
+                Err(Failure::Effect(EffectError::Failed(
+                    "required document is missing"
+                )))
+            )),
+            5 => assert!(matches!(
+                result,
+                Err(Failure::Handler(EffectError::Failed(
+                    "required document is missing"
+                )))
+            )),
+            _ => assert!(result.unwrap().post_commit.is_ok()),
+        }
+    }
+    assert_eq!(handled.load(Ordering::SeqCst), 6);
+    let tenants: Vec<String> = sqlx::query_scalar("SELECT tenant FROM raddle_documents")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(tenants, ["north"]);
     shutdown.shutdown();
     task.await.unwrap().unwrap();
 }

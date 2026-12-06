@@ -8,6 +8,9 @@ use raddle_postgres::{Delivery, Scope};
 
 use crate::{BoxFuture, MessageContext};
 
+mod postgres_documents;
+pub use postgres_documents::PostgresDocuments;
+
 /// An outgoing intent resolved before commit. Every delivery must use durable custody.
 #[derive(Clone, Debug)]
 pub struct Outgoing {
