@@ -277,12 +277,6 @@ impl<E: Endpoint> EndpointRegistration<E> {
         runtime
             .handle(|call: NativeCall<E>| async move { execute(call).await })
             .map_err(|_| Problem::invalid("duplicate endpoint type"))?;
-        if contract.query_policy == super::BindingPolicy::Lenient {
-            tracing::warn!(
-                endpoint = contract.name,
-                "native HTTP query parsing uses explicit 6.x leniency"
-            );
-        }
         Ok(Self {
             endpoint: Arc::new(endpoint),
             contract: Arc::new(contract),

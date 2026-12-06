@@ -259,6 +259,19 @@ impl NativeApiBuilder {
     /// Produces routes and an offline OpenAPI 3.1 document without binding sockets
     /// or connecting to databases. QUERY is carried as an explicit extension.
     pub fn build(mut self) -> Api {
+        if self.routes.values().flatten().any(|entry| {
+            entry.contract.query_policy == super::BindingPolicy::Lenient
+                && entry
+                    .contract
+                    .parameters
+                    .iter()
+                    .any(super::Parameter::uses_query_parser)
+        }) {
+            tracing::warn!(
+                target: "raddle_axum::native::query_binding",
+                "lenient query binding uses scalar defaults and skips malformed collection elements; configure Strict to reject malformed values"
+            );
+        }
         let mut router = Router::new();
         for (path, entries) in self.routes {
             let entries = Arc::new(entries);
