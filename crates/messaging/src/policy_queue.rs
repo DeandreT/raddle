@@ -299,7 +299,7 @@ impl PolicyQueueRunner {
     /// than being acknowledged. Forced Host grace expiry cannot promise cleanup.
     pub fn attach(self, host: &mut Host, name: &str) -> Result<(), HostError> {
         let runner = Arc::new(Mutex::new(Some(self)));
-        host.service(name, RestartPolicy::NEVER, move |mut context| {
+        host.messaging_service(name, RestartPolicy::NEVER, move |mut context| {
             let runner = Arc::clone(&runner);
             async move {
                 let mut runner = runner.lock().await.take().ok_or(ServiceFailure::Permanent)?;

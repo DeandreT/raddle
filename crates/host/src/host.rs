@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::{Id, JoinSet};
 
-use crate::{PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status};
+use crate::{
+    PanicPolicy, RestartPolicy, RuntimeMode, ServiceContext, ServiceFailure, ServiceState, Status,
+};
 
 type ServiceFuture = Pin<Box<dyn Future<Output = Result<(), ServiceFailure>> + Send>>;
 type Factory = Arc<dyn Fn(ServiceContext) -> ServiceFuture + Send + Sync>;
@@ -19,6 +21,14 @@ pub enum HostError {
     /// Rejected before starting any service.
     #[error("invalid host configuration: {0}")]
     Invalid(&'static str),
+    /// A framework-managed service was refused before registration.
+    #[error("{service_kind} services are disabled in {mode:?} mode")]
+    ModeDisallows {
+        /// Configured host mode.
+        mode: RuntimeMode,
+        /// Kind of service that could not be registered.
+        service_kind: &'static str,
+    },
     /// A permanent failure, panic, or exhausted restart budget stopped the host.
     #[error("service {name} failed: {failure:?}")]
     ServiceFailed {
@@ -55,12 +65,18 @@ pub struct Snapshot {
 /// Control and observation without ownership of service tasks.
 #[derive(Clone)]
 pub struct HostHandle {
+    mode: RuntimeMode,
     shutdown: watch::Sender<bool>,
     running: watch::Receiver<bool>,
     services: watch::Receiver<Vec<watch::Receiver<Status>>>,
 }
 
 impl HostHandle {
+    /// The host's immutable messaging policy.
+    pub fn mode(&self) -> RuntimeMode {
+        self.mode
+    }
+
     /// Requests cooperative shutdown; callers must still await `Host::run`.
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
@@ -88,6 +104,7 @@ impl HostHandle {
 
 /// Owns at most 256 service factories. No tasks start during registration.
 pub struct Host {
+    mode: RuntimeMode,
     services: Vec<Service>,
     grace: Duration,
     shutdown: watch::Sender<bool>,
@@ -96,12 +113,18 @@ pub struct Host {
 }
 
 impl Host {
-    /// Sets a finite cooperative grace period in 1ms..=300s.
+    /// Creates a balanced host with a cooperative grace period in 1ms..=300s.
     pub fn new(grace: Duration) -> Result<Self, HostError> {
+        Self::with_mode(RuntimeMode::Balanced, grace)
+    }
+
+    /// Applies the chosen policy before any service is configured or started.
+    pub fn with_mode(mode: RuntimeMode, grace: Duration) -> Result<Self, HostError> {
         if !(Duration::from_millis(1)..=Duration::from_secs(300)).contains(&grace) {
             return Err(HostError::Invalid("invalid shutdown grace period"));
         }
         Ok(Self {
+            mode,
             services: Vec::new(),
             grace,
             shutdown: watch::channel(false).0,
@@ -110,7 +133,52 @@ impl Host {
         })
     }
 
-    /// Registers a unique validated name and restartable factory.
+    /// The host's immutable messaging policy.
+    pub fn mode(&self) -> RuntimeMode {
+        self.mode
+    }
+
+    /// Registers a local queue, listener or other managed messaging service.
+    pub fn messaging_service<F, Fut>(
+        &mut self,
+        name: &str,
+        policy: RestartPolicy,
+        factory: F,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
+        if !self.mode.starts_messaging_services() {
+            return Err(HostError::ModeDisallows {
+                mode: self.mode,
+                service_kind: "managed messaging",
+            });
+        }
+        self.service(name, policy, factory)
+    }
+
+    /// Registers a service that requires distributed node or agent coordination.
+    pub fn cluster_service<F, Fut>(
+        &mut self,
+        name: &str,
+        policy: RestartPolicy,
+        factory: F,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
+        if !self.mode.starts_cluster_services() {
+            return Err(HostError::ModeDisallows {
+                mode: self.mode,
+                service_kind: "cluster",
+            });
+        }
+        self.service(name, policy, factory)
+    }
+
+    /// Registers an application service under a unique validated name.
     /// Each call to the factory receives a fresh not-ready context.
     pub fn service<F, Fut>(
         &mut self,
@@ -149,6 +217,7 @@ impl Host {
     /// Creates a control handle which also observes subsequently added services.
     pub fn handle(&self) -> HostHandle {
         HostHandle {
+            mode: self.mode,
             shutdown: self.shutdown.clone(),
             running: self.running.subscribe(),
             services: self.observers.subscribe(),
@@ -176,7 +245,14 @@ impl Host {
         let mut tasks = JoinSet::new();
         let mut owners = HashMap::new();
         for (index, service) in self.services.iter().enumerate() {
-            let id = spawn(&mut tasks, service, shutdown.clone(), 1, Duration::ZERO);
+            let id = spawn(
+                &mut tasks,
+                service,
+                shutdown.clone(),
+                self.mode,
+                1,
+                Duration::ZERO,
+            );
             owners.insert(id, index);
         }
         let mut failure = None;
@@ -203,7 +279,7 @@ impl Host {
                         || (reason == ServiceFailure::Panicked && service.policy.panics == PanicPolicy::Restart);
                     if retryable && attempt <= service.policy.maximum {
                         service.status.send_modify(|s| s.state = ServiceState::Backoff);
-                        let id = spawn(&mut tasks, service, shutdown.clone(), attempt + 1, service.policy.delay(attempt));
+                        let id = spawn(&mut tasks, service, shutdown.clone(), self.mode, attempt + 1, service.policy.delay(attempt));
                         owners.insert(id, index);
                     } else {
                         service.status.send_modify(|s| s.state = ServiceState::Failed);
@@ -269,6 +345,7 @@ fn spawn(
     tasks: &mut JoinSet<Result<(), ServiceFailure>>,
     service: &Service,
     shutdown: watch::Receiver<bool>,
+    mode: RuntimeMode,
     attempt: u8,
     delay: Duration,
 ) -> Id {
@@ -281,6 +358,7 @@ fn spawn(
         };
     });
     let context = ServiceContext {
+        mode,
         shutdown,
         status: service.status.clone(),
         attempt,

@@ -1,9 +1,37 @@
 use std::time::Duration;
 
 use raddle::transport::Transport;
-use raddle_postgres::{OutboxWorker, Worker};
+use raddle_postgres::{DurabilityStore, DurabilityStoresReport, OutboxWorker, Worker};
 
-use crate::{HostError, ServiceContext, ServiceFailure};
+use crate::{HostError, HostHandle, RuntimeMode, ServiceContext, ServiceFailure};
+
+/// Refusal to start a durability pass, or invalid pass configuration.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HostDurabilityError {
+    /// No store was touched because the host does not allow manual recovery.
+    #[error("a durability pass requires ServerlessWithOutbox mode (configured: {0:?})")]
+    Mode(RuntimeMode),
+    /// The stores or bounds were invalid.
+    #[error(transparent)]
+    Store(#[from] raddle_postgres::Error),
+}
+
+impl HostHandle {
+    /// Explicitly runs the configured PostgreSQL stores within one shared budget.
+    /// Available only in `ServerlessWithOutbox`; no hosted worker is started.
+    pub async fn run_durability_pass<'a, T: Transport>(
+        &self,
+        stores: &[DurabilityStore<'a, T>],
+        batch_size: u32,
+        max_duration: Duration,
+    ) -> Result<DurabilityStoresReport<'a>, HostDurabilityError> {
+        if self.mode() != RuntimeMode::ServerlessWithOutbox {
+            return Err(HostDurabilityError::Mode(self.mode()));
+        }
+        Ok(raddle_postgres::run_durability_stores(stores, batch_size, max_duration).await?)
+    }
+}
 
 /// Validated bounded PostgreSQL polling settings.
 #[derive(Clone, Copy, Debug)]
@@ -34,6 +62,9 @@ pub async fn postgres_worker(
     settings: PollSettings,
     context: ServiceContext,
 ) -> Result<(), ServiceFailure> {
+    if !context.mode().starts_messaging_services() {
+        return Err(ServiceFailure::Permanent);
+    }
     if *context.shutdown().borrow() {
         return Ok(());
     }
@@ -54,6 +85,9 @@ pub async fn postgres_outbox<T: Transport>(
     settings: PollSettings,
     mut context: ServiceContext,
 ) -> Result<(), ServiceFailure> {
+    if !context.mode().starts_messaging_services() {
+        return Err(ServiceFailure::Permanent);
+    }
     loop {
         if *context.shutdown().borrow() {
             return Ok(());

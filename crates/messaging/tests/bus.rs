@@ -10,7 +10,7 @@ use chrono::Utc;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Request, RuntimeBuilder};
-use raddle_host::Host;
+use raddle_host::{Host, HostError, RuntimeMode};
 use raddle_messaging::{
     BoxFuture, BusBuilder, BusError, InvokeError, InvokeOptions, LocalQueue, MessageContext,
     QueueError, QueueMode, QueueSettings, RemoteInvoker, TrustedOrigin,
@@ -61,6 +61,28 @@ impl RemoteInvoker for NeverReplies {
         _: &'a str,
     ) -> BoxFuture<'a, Result<Envelope, BusError>> {
         Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn local_queue_runner_respects_host_mode_at_registration() {
+    for mode in [
+        RuntimeMode::MediatorOnly,
+        RuntimeMode::Serverless,
+        RuntimeMode::ServerlessWithOutbox,
+    ] {
+        let mut host = Host::with_mode(mode, Duration::from_secs(1)).unwrap();
+        let (_, runner) = LocalQueue::new(QueueSettings {
+            mode: QueueMode::Buffered,
+            capacity: 4,
+            parallelism: 1,
+        })
+        .unwrap();
+        assert!(matches!(
+            runner.attach(&mut host, "local"),
+            Err(HostError::ModeDisallows { mode: actual, .. }) if actual == mode
+        ));
+        assert!(host.handle().snapshot().services.is_empty());
     }
 }
 

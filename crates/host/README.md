@@ -13,6 +13,18 @@ shutdown. Service code must yield and must not detach its own work.
 See [application hosting](https://github.com/DeandreT/raddle/blob/main/docs/hosting.md) and the
 [PostgreSQL example](examples/postgres_host.rs). MIT licensed.
 
+### Runtime modes
+
+`Host::new` defaults to `RuntimeMode::Balanced`. Use `Host::with_mode` to
+choose another policy. `Solo` admits managed messaging without cluster
+services. `MediatorOnly` and both serverless modes refuse managed messaging
+and cluster services. Application services registered through `Host::service`
+can run in any mode.
+
+`HostHandle::run_durability_pass` is available in `ServerlessWithOutbox`.
+It runs the explicitly supplied PostgreSQL stores within one shared time
+budget without starting a listener or background worker.
+
 ### PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
