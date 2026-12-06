@@ -1,6 +1,8 @@
 //! Actual loopback AMQP compatibility with an immutable Switchyard revision.
 
 mod common;
+#[path = "support/persistent_restart.rs"]
+mod persistent_restart;
 
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
