@@ -10,6 +10,8 @@ pub mod event_model;
 pub mod host_fixture;
 #[cfg(feature = "tracked-http")]
 pub mod http;
+#[cfg(feature = "scenarios")]
+pub mod projection;
 #[cfg(feature = "scripted-requests")]
 mod requests;
 #[cfg(feature = "scenarios")]
