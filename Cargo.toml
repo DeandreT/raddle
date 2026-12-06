@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/postgres", "crates/axum", "crates/sqlite", "crates/rabbitmq", "crates/servicebus", "crates/testkit", "crates/host", "crates/admin", "crates/grpc", "crates/messaging", "crates/policies", "crates/crypto", "crates/tcp", "crates/nats", "crates/redis", "crates/mqtt", "crates/kafka", "crates/batching", "crates/serialization", "crates/mysql", "crates/claim-check"]
+members = ["crates/core", "crates/postgres", "crates/axum", "crates/sqlite", "crates/rabbitmq", "crates/servicebus", "crates/testkit", "crates/host", "crates/admin", "crates/grpc", "crates/messaging", "crates/policies", "crates/crypto", "crates/tcp", "crates/nats", "crates/redis", "crates/mqtt", "crates/kafka", "crates/batching", "crates/serialization", "crates/mysql", "crates/claim-check", "crates/sqs", "crates/sns"]
 resolver = "3"
 exclude = ["conformance", "vendor/azservicebus", "vendor/fe2o3-amqp", "vendor/fe2o3-amqp-management", "vendor/fe2o3-amqp-cbs", "fuzz"]
 
@@ -39,6 +39,8 @@ axum = { version = "0.8", features = ["json"] }
 schemars = { version = "1.0", features = ["uuid1"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+aws-sdk-sqs = "1.123"
+aws-sdk-sns = "1.125"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
