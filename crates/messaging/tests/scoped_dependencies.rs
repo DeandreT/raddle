@@ -40,6 +40,8 @@ impl WireMessage for Work {
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Wire(#[from] raddle::wire::WireError),
+    #[error(transparent)]
     Header(#[from] HeaderError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
@@ -416,4 +418,131 @@ async fn typed_dependencies_follow_their_invocation_through_load_failure_and_cle
         .unwrap();
     assert_eq!(handled, [(1, 21)]);
     assert_eq!(processed, handled);
+}
+
+struct LoadBefore(AtomicUsize);
+
+impl ScopedHandler<Work> for LoadBefore {
+    type Resources = Option<i32>;
+    type Reply = i32;
+    type Error = TestError;
+
+    fn create<'a>(
+        &'a self,
+        scope: &'a mut Scope<'static>,
+        context: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<Self::Resources, TestError>> {
+        Box::pin(async move {
+            let Work(id) = context.envelope().decode()?;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(
+                sqlx::query_scalar("SELECT value FROM entities WHERE tenant=$1 AND id=$2")
+                    .bind(context.origin().tenant())
+                    .bind(id)
+                    .fetch_optional(scope.connection())
+                    .await?,
+            )
+        })
+    }
+
+    fn phase<'a>(
+        &'a self,
+        phase: Phase,
+        _: &'a Work,
+        loaded: &'a mut Self::Resources,
+        _: &'a mut Scope<'static>,
+        _: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<(), TestError>> {
+        Box::pin(async move {
+            if matches!(phase, Phase::Before) {
+                let value = loaded.as_mut().ok_or(TestError::Rejected)?;
+                *value += 1;
+            }
+            Ok(())
+        })
+    }
+
+    fn handle<'a>(
+        &'a self,
+        work: &'a Work,
+        loaded: &'a mut Self::Resources,
+        scope: &'a mut Scope<'static>,
+        context: &'a MessageContext,
+    ) -> HandleFuture<'a, i32, Self::Resources, TestError> {
+        Box::pin(async move {
+            let updated = loaded.unwrap();
+            sqlx::query("UPDATE entities SET value=$3 WHERE tenant=$1 AND id=$2")
+                .bind(context.origin().tenant())
+                .bind(work.0)
+                .bind(updated)
+                .execute(scope.connection())
+                .await?;
+            Ok(HandlerOutput::reply(updated))
+        })
+    }
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn before_can_use_the_once_loaded_entity_and_prevent_missing_handler_entry(pool: PgPool) {
+    sqlx::raw_sql(
+        "CREATE TABLE entities(tenant text, id integer, value integer NOT NULL,
+                               PRIMARY KEY(tenant,id));
+         INSERT INTO entities VALUES ('trusted',1,7), ('untrusted',1,90), ('untrusted',2,91);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let settings = QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 4,
+        parallelism: 1,
+    };
+    let (execution, runner) = LocalQueue::new(settings).unwrap();
+    let mut host = Host::new(WAIT).unwrap();
+    runner.attach(&mut host, "invocations").unwrap();
+    let stop = host.handle();
+    let run = tokio::spawn(host.run());
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.execution_queue(execution).unwrap();
+    builder.message_timeout::<Work>(WAIT).unwrap();
+    let bus = builder.build();
+    let handler = Arc::new(LoadBefore(AtomicUsize::new(0)));
+    let store = Store::new(pool.clone());
+    let success = bus
+        .execute::<Work, _>(
+            handler.clone(),
+            context(1, None),
+            store.clone(),
+            Arc::new(LocalOnlyFlush),
+        )
+        .await
+        .unwrap();
+    assert_eq!(success.reply, 8);
+    success.post_commit.unwrap();
+    let absent = bus
+        .execute::<Work, _>(
+            handler.clone(),
+            context(2, None),
+            store,
+            Arc::new(LocalOnlyFlush),
+        )
+        .await;
+    assert!(matches!(absent, Err(Failure::Handler(TestError::Rejected))));
+    assert_eq!(handler.0.load(Ordering::SeqCst), 2);
+    let values: Vec<(String, i32, i32)> =
+        sqlx::query_as("SELECT tenant,id,value FROM entities ORDER BY tenant,id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        values,
+        [
+            ("trusted".into(), 1, 8),
+            ("untrusted".into(), 1, 90),
+            ("untrusted".into(), 2, 91)
+        ]
+    );
+    stop.shutdown();
+    timeout(WAIT, run).await.unwrap().unwrap().unwrap();
 }
