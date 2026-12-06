@@ -15,6 +15,7 @@ mod rate;
 mod response;
 mod router;
 mod session;
+mod tenant;
 mod version;
 
 pub use authentication::AuthenticationFailure;
@@ -31,4 +32,5 @@ pub use rate::{RateAlgorithm, RateLimiter, RatePolicy};
 pub use response::{EndpointResponse, MissingResponse, Negotiation, ResourceWriter, ResponseKind};
 pub use router::NativeApiBuilder;
 pub use session::{CookieSession, CookieSessions, CsrfPolicy};
+pub use tenant::{Tenancy, TenantAccess, TenantRequest, TenantResolution, TenantSource};
 pub use version::{ApiVersion, VersionReader, Versioning};

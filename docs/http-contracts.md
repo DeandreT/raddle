@@ -45,6 +45,16 @@ unless `anonymous` is explicitly selected. Raw tenant hints never grant identity
 replay**, so a cached response cannot bypass revoked resource access. Anonymous
 handlers still receive no fabricated principal.
 
+Native routes keep the verified principal's tenant unless they explicitly
+select `Tenancy::Required`, `Optional`, or `Disabled`. Required and optional
+routes evaluate their configured sources in order and ask the application to
+authorize the first present tenant for the verified caller. A missing required
+tenant is 400; the application can distinguish unknown (404) from denied
+membership (403). `EndpointContext::tenant()` is the authorized tenant for
+outgoing messages and store operations; `principal()` remains the original
+authenticated identity. Authenticated output caches and tenant-scoped replay
+partition by the effective tenant.
+
 The legacy `ApiBuilder` is separate and unchanged: its bearer-only authentication,
 scalar binding, malformed-route 400, JSON strings, conditional GET and durable 202
 acceptance are not silently switched to native defaults.
@@ -183,8 +193,8 @@ Session storage is in-process, not distributed login/identity infrastructure.
 ## Persisted response replay and crash boundaries
 
 `ReplayPolicy` is separate from durable 202 message acceptance. At least one
-tenant/user/endpoint dimension must be selected. Tenant/user values come only from
-the verified principal; endpoint identity is the stable registration name plus its
+tenant/user/endpoint dimension must be selected. Tenant/user values come from
+authorized tenancy and the verified principal; endpoint identity is the stable registration name plus its
 resolved version, never a raw caller-supplied version/tenant hint. Keys
 are bounded. Fingerprints SHA-256 exact length-framed method/path/raw-query/body
 bytes, not a normalized DTO. Missing required key is 400; in-flight is 409; changed

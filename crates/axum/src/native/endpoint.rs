@@ -149,6 +149,7 @@ impl<R> From<(EndpointResponse<R>, Vec<EndpointEffect>)> for EndpointOutput<R> {
 /// Per-call context. Trusted identity is separate from untrusted binding values.
 pub struct EndpointContext {
     principal: Option<Principal>,
+    tenant: Option<String>,
     /// Validated selected native API version, separate from raw caller headers.
     pub api_version: Option<String>,
     /// Original URI including raw query.
@@ -170,6 +171,12 @@ impl EndpointContext {
     pub fn principal(&self) -> Option<&Principal> {
         self.principal.as_ref()
     }
+    /// Effective authorized tenant for application storage and outgoing work.
+    /// The authenticated principal remains unchanged and can have a different
+    /// home tenant. Non-tenanted calls always return `None`.
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
     /// The exact enrolled replay/business transaction, never a hidden second scope.
     pub fn scope(&mut self) -> Result<&mut Scope<'static>, Problem> {
         self.scope
@@ -178,11 +185,11 @@ impl EndpointContext {
     }
 }
 
-/// Selected nonzero replay identity dimensions. Values always come from the
-/// verified principal and stable endpoint name, never caller-selected tenant hints.
+/// Selected nonzero replay identity dimensions. Values come from authorized
+/// tenancy, the verified principal and the stable endpoint name.
 #[derive(Clone, Copy, Debug)]
 pub struct ReplayScope {
-    /// Include verified tenant.
+    /// Include the effective authorized tenant.
     pub tenant: bool,
     /// Include verified subject.
     pub user: bool,
@@ -277,6 +284,15 @@ impl<E: Endpoint> EndpointRegistration<E> {
         {
             return Err(Problem::invalid("unsupported replay response"));
         }
+        if let Some(replay) = &contract.replay
+            && match contract.tenancy {
+                super::Tenancy::Principal => false,
+                super::Tenancy::Disabled => replay.scope.tenant,
+                super::Tenancy::Required(_) | super::Tenancy::Optional(_) => !replay.scope.tenant,
+            }
+        {
+            return Err(Problem::invalid("replay tenant scope"));
+        }
         runtime
             .handle(|call: NativeCall<E>| async move { execute(call).await })
             .map_err(|_| Problem::invalid("duplicate endpoint type"))?;
@@ -331,6 +347,7 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         .flatten();
     let mut context = EndpointContext {
         principal: None,
+        tenant: None,
         api_version: selected.clone(),
         uri: input.uri.clone(),
         headers: input.parameters.headers().clone(),
@@ -392,6 +409,14 @@ async fn execute_inner<E: Endpoint>(
     if let CsrfPolicy::Session(sessions) = &contract.csrf {
         sessions.check_csrf(input.parameters.headers(), context.principal())?;
     }
+    context.tenant = contract
+        .tenancy
+        .select(super::TenantRequest {
+            parameters: &input.parameters,
+            uri: &input.uri,
+            principal: context.principal(),
+        })
+        .await?;
     context.lifecycle_started = true;
     for parameter in &contract.parameters {
         if !parameter.required {
@@ -448,6 +473,7 @@ async fn execute_inner<E: Endpoint>(
                     ),
                     input,
                     context.principal(),
+                    context.tenant(),
                 )
                 .map(|key| (policy, key))
         })
@@ -517,12 +543,10 @@ async fn start_replay(
         };
     };
     let tenant = if policy.scope.tenant {
-        Some(
-            context
-                .principal()
-                .ok_or_else(|| Problem::new(StatusCode::UNAUTHORIZED))?
-                .tenant(),
-        )
+        if context.principal().is_none() {
+            return Err(Problem::new(StatusCode::UNAUTHORIZED));
+        }
+        Some(context.tenant().ok_or_else(super::tenant::missing)?)
     } else {
         None
     };
