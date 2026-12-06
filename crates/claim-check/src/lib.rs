@@ -98,3 +98,5 @@ pub trait Store: Send + Sync {
         token: &Token,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
+#[cfg(feature = "message-data")]
+pub mod message_data;
