@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -129,6 +130,8 @@ pub struct Claim {
     pub(crate) destination: String,
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
+    pub(crate) grouping_mode: Option<crate::grouping::Mode>,
+    pub(crate) slot: Option<Arc<crate::grouping::Reservation>>,
 }
 
 impl std::fmt::Debug for Claim {
@@ -142,7 +145,11 @@ impl std::fmt::Debug for Claim {
 }
 
 impl Claim {
-    pub(crate) fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+    pub(crate) fn from_row(
+        row: &PgRow,
+        grouping_mode: Option<crate::grouping::Mode>,
+        slot: Option<Arc<crate::grouping::Reservation>>,
+    ) -> Result<Self, sqlx::Error> {
         Ok(Self {
             id: row.try_get("id")?,
             owner: row.try_get("owner")?,
@@ -153,6 +160,8 @@ impl Claim {
             destination: row.try_get("destination")?,
             attempts: row.try_get("attempts")?,
             max_attempts: row.try_get("max_attempts")?,
+            grouping_mode,
+            slot,
         })
     }
 

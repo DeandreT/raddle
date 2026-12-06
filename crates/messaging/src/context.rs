@@ -230,6 +230,20 @@ impl MessageContext {
             .intents(message, self, required)
     }
 
+    /// Prepares typed children for return from a grouped PostgreSQL handler.
+    /// Wrap each branch in `Effect::prepared` to stage it with the parent.
+    pub fn returned_grouped<M: raddle::wire::WireMessage>(
+        &self,
+        message: &M,
+        options: raddle::grouping::DispatchOptions,
+        required: bool,
+    ) -> Result<Vec<crate::effects::PreparedOutgoing>, crate::BusError> {
+        self.bus
+            .as_ref()
+            .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
+            .grouped_intents(message, self, options, required)
+    }
+
     pub(crate) fn with_envelope(mut self, envelope: Envelope) -> Self {
         self.envelope = envelope;
         self

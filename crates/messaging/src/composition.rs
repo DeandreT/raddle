@@ -131,6 +131,11 @@ impl<M: Send + Sync + 'static, H: ScopedHandler<M>> Chain<M> for Group<H> {
                         action(resources, scope, context).await?
                     }
                     Effect::Outgoing(intent) => outgoing.push(intent),
+                    Effect::Prepared(_) => {
+                        return Err(Failure::Effect(crate::effects::EffectError::Failed(
+                            "prepared effects require a grouped durable handler",
+                        )));
+                    }
                     Effect::Nothing => {}
                 }
             }

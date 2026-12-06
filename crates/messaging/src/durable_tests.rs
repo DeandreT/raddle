@@ -570,7 +570,7 @@ async fn ownership_lost_during_handler_failure_is_not_a_host_error(pool: PgPool)
                 // Lose ownership between rollback and failure settlement,
                 // without depending on a timed lease race.
                 expire(&pool, job.0).await;
-                Err(FailureDisposition::Reject)
+                Err(super::LegacyFailure::Classified(FailureDisposition::Reject))
             })
         }),
     );
@@ -613,7 +613,7 @@ async fn shutdown_retains_recoverable_claim_without_fabricating_completion_or_fa
             Box::pin(async move {
                 scope.rollback().await.unwrap();
                 shutdown.cancel();
-                Err(FailureDisposition::Retry)
+                Err(super::LegacyFailure::Classified(FailureDisposition::Retry))
             })
         }),
     );

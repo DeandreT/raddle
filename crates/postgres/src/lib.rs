@@ -7,6 +7,7 @@ pub mod endpoint_policies;
 mod error;
 pub mod events;
 pub mod external_tables;
+pub mod grouping;
 pub mod http_responses;
 mod job;
 mod logical_deduplication;
