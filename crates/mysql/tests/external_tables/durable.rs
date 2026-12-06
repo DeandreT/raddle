@@ -6,7 +6,7 @@ use raddle_mysql::{
     Store,
     durable::{Error, HandlerFailure, Outcome, Scope, Worker},
     external_tables::Config,
-    operations::ClearedCustody,
+    operations::{ClearedCustody, CustodyCounts},
 };
 use sqlx::{MySqlPool, migrate::Migrator, mysql::MySqlDatabaseError};
 use tokio::sync::Notify;
@@ -28,12 +28,30 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
     let source = listener(&pool, config.clone(), controlled());
     source.provision_source().await.unwrap();
     create_effects(&pool).await;
+    assert_eq!(
+        store.custody_counts(&config.tenant).await.unwrap(),
+        CustodyCounts::default()
+    );
     let failed = Uuid::new_v4();
     insert(&pool, &config, failed, br#"{"quantity":7}"#, None).await;
     assert_eq!(source.poll_once(Utc::now()).await.unwrap().accepted, 1);
     assert_eq!(
+        store.custody_counts(&config.tenant).await.unwrap(),
+        CustodyCounts {
+            incoming: 1,
+            ..CustodyCounts::default()
+        }
+    );
+    assert_eq!(
         worker(&pool, &config, true).run_once().await.unwrap(),
         Outcome::DeadLettered(failed)
+    );
+    assert_eq!(
+        store.custody_counts(&config.tenant).await.unwrap(),
+        CustodyCounts {
+            dead_lettered: 1,
+            ..CustodyCounts::default()
+        }
     );
     let record = store
         .dead_letter(&config.tenant, &config.source, failed)
@@ -48,6 +66,13 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
     );
     let ready = worker(&pool, &config, false);
     assert_eq!(ready.run_once().await.unwrap(), Outcome::Completed(failed));
+    assert_eq!(
+        store.custody_counts(&config.tenant).await.unwrap(),
+        CustodyCounts {
+            handled: 1,
+            ..CustodyCounts::default()
+        }
+    );
 
     let envelope = Envelope::encode(&Order { quantity: 8 }).unwrap();
     let id = envelope.id();
@@ -70,8 +95,27 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
             })
             .await
             .unwrap();
+        let handled = i64::from(tenant == config.tenant);
+        assert_eq!(
+            store.custody_counts(tenant).await.unwrap(),
+            CustodyCounts {
+                outgoing: 1,
+                scheduled: 1,
+                handled,
+                ..CustodyCounts::default()
+            }
+        );
         assert_eq!(queue.handoff_once().await.unwrap(), Some(id));
         assert_eq!(queue.handoff_once().await.unwrap(), None);
+        assert_eq!(
+            store.custody_counts(tenant).await.unwrap(),
+            CustodyCounts {
+                incoming: 1,
+                scheduled: 1,
+                handled,
+                ..CustodyCounts::default()
+            }
+        );
     }
 
     assert!(
@@ -94,6 +138,15 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
             .is_err()
     );
     assert!(source.admitted(failed).await.unwrap().is_some());
+    assert_eq!(
+        store.custody_counts(&config.tenant).await.unwrap(),
+        CustodyCounts {
+            incoming: 1,
+            scheduled: 1,
+            handled: 1,
+            ..CustodyCounts::default()
+        }
+    );
     sqlx::query("DROP TRIGGER refuse_queue_clear")
         .execute(&pool)
         .await
@@ -131,6 +184,18 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
     );
     assert!(selected.received(id).await.unwrap().is_none());
     assert!(neighbor.received(id).await.unwrap().is_some());
+    assert_eq!(
+        store.custody_counts(&config.tenant).await.unwrap(),
+        CustodyCounts::default()
+    );
+    assert_eq!(
+        store.custody_counts("neighbor").await.unwrap(),
+        CustodyCounts {
+            incoming: 1,
+            scheduled: 1,
+            ..CustodyCounts::default()
+        }
+    );
     assert_eq!(quantity(&pool, &config.tenant, failed).await, Some(7));
     let remaining: Vec<Vec<u8>> = sqlx::query_scalar("SELECT tenant FROM raddle_mysql_outbox")
         .fetch_all(&pool)

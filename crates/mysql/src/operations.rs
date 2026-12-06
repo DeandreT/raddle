@@ -18,7 +18,60 @@ pub struct ClearedCustody {
     pub queued: u64,
 }
 
+/// Payload-free custody counts for a single authorized tenant.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, sqlx::FromRow)]
+pub struct CustodyCounts {
+    /// External inbox and native queue work that a recipient has not settled.
+    pub incoming: i64,
+    /// Staged outbox work that is eligible at the database's current UTC time.
+    pub outgoing: i64,
+    /// Staged deliveries whose database UTC deadline has not arrived.
+    pub scheduled: i64,
+    /// Terminal failures in the external inbox and native queue.
+    pub dead_lettered: i64,
+    /// Completed local work in the external inbox and native queue.
+    pub handled: i64,
+}
+
 impl Store {
+    /// Counts committed custody in one database snapshot. A native handoff
+    /// moves a delivery from outgoing to incoming; raw source and quarantine
+    /// rows are outside the admitted inbox. Counting never acquires custody.
+    pub async fn custody_counts(&self, tenant: &str) -> Result<CustodyCounts, Error> {
+        validate_tenant(tenant)?;
+        let tenant = tenant.as_bytes();
+        Ok(sqlx::query_as(
+            "SELECT inbox.incoming + queued.incoming AS incoming,
+                    staged.outgoing, staged.scheduled,
+                    inbox.dead_lettered + queued.dead_lettered AS dead_lettered,
+                    inbox.handled + queued.handled AS handled
+             FROM (
+                 SELECT COUNT(CASE WHEN ready_at<=UTC_TIMESTAMP(6) THEN 1 END) AS outgoing,
+                        COUNT(CASE WHEN ready_at>UTC_TIMESTAMP(6) THEN 1 END) AS scheduled
+                 FROM raddle_mysql_outbox WHERE tenant=?
+             ) staged
+             CROSS JOIN (
+                 SELECT COUNT(CASE WHEN i.work_state='ready' THEN 1 END) AS incoming,
+                        COUNT(CASE WHEN i.work_state='dead' THEN 1 END) AS dead_lettered,
+                        COUNT(CASE WHEN i.work_state='completed' THEN 1 END) AS handled
+                 FROM raddle_mysql_external_inbox i
+                 JOIN raddle_mysql_external_sources s ON s.source_id=i.source_id
+                 WHERE s.tenant=?
+             ) inbox
+             CROSS JOIN (
+                 SELECT COUNT(CASE WHEN work_state IN ('queued','ready') THEN 1 END) AS incoming,
+                        COUNT(CASE WHEN work_state='dead' THEN 1 END) AS dead_lettered,
+                        COUNT(CASE WHEN work_state='completed' THEN 1 END) AS handled
+                 FROM raddle_mysql_native_queue_items WHERE tenant=?
+             ) queued",
+        )
+        .bind(tenant)
+        .bind(tenant)
+        .bind(tenant)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Clears staged envelopes and external inbox delivery records for an
     /// authorized tenant. Leaves native queue rows alone, including those
     /// already handed off but still waiting for an application handler.
