@@ -36,6 +36,9 @@ const NAMESPACE: &str = "agents";
 const PERMISSION: &str = "postgres-agent.start";
 const RELINQUISH: &str = "postgres-agent.relinquish";
 
+#[path = "postgres_agent_placement/cohort.rs"]
+mod cohort;
+
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
 async fn evaluator_joins_live_durability_owner_before_relocating(pool: PgPool) {
