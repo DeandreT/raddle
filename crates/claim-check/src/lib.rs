@@ -3,6 +3,8 @@
 mod filesystem;
 mod token;
 
+#[cfg(feature = "gcs")]
+mod gcs;
 #[cfg(feature = "nats")]
 mod nats;
 #[cfg(feature = "postgres")]
@@ -18,6 +20,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub use filesystem::{Filesystem, Sweep, SweepProgress};
+#[cfg(feature = "gcs")]
+pub use gcs::Gcs;
 #[cfg(feature = "nats")]
 pub use nats::{Nats, NatsScan, NatsSweep};
 #[cfg(feature = "postgres")]

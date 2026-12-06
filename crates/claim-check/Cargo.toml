@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+gcs = ["dep:reqwest", "dep:url"]
 message-data = ["dep:flate2", "dep:percent-encoding", "dep:url"]
 nats = ["dep:async-nats", "dep:futures-util", "tokio/io-util", "tokio/time"]
 postgres = ["dep:sqlx", "tokio/time"]
@@ -18,6 +19,7 @@ tcp = ["dep:raddle-tcp", "tokio/time"]
 [dependencies]
 flate2 = { version = "1", optional = true }
 percent-encoding = { version = "2", optional = true }
+reqwest = { version = "0.12.28", optional = true, default-features = false, features = ["rustls-tls"] }
 url = { workspace = true, optional = true }
 async-nats = { version = "0.52", optional = true, default-features = false, features = ["jetstream", "object-store", "ring", "server_2_10"] }
 aws-sdk-s3 = { version = "1.163", optional = true, default-features = false, features = ["http-1x", "rt-tokio", "rustls", "default-https-client"] }
@@ -39,6 +41,7 @@ tokio = { workspace = true, features = ["rt"] }
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
+axum.workspace = true
 raddle-crypto = { path = "../crypto", version = "0.1.0" }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

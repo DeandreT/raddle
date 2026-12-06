@@ -3931,6 +3931,7 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "aws-sdk-s3",
+ "axum",
  "base64 0.22.1",
  "cap-fs-ext",
  "cap-std",
@@ -3943,6 +3944,7 @@ dependencies = [
  "raddle",
  "raddle-crypto",
  "raddle-tcp",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
