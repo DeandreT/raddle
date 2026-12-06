@@ -12,6 +12,10 @@ readme = "README.md"
 event-model = ["dep:serde", "dep:tempfile"]
 event-model-monitor = ["event-model", "dep:reqwest"]
 
+[[example]]
+name = "inspect_event_model"
+required-features = ["event-model-monitor"]
+
 [dependencies]
 raddle.workspace = true
 chrono.workspace = true

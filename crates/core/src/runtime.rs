@@ -6,7 +6,10 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::Semaphore;
 
 use crate::handler::{self, ErasedRequest, Subscriber};
-use crate::{Event, ExecutionContext, ExecutionError, PublishReport, Request, SubscriptionOutcome};
+use crate::{
+    Event, ExecutionContext, ExecutionError, PublishReport, Request, SubscriptionName,
+    SubscriptionOutcome,
+};
 
 struct Registry {
     requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
@@ -46,6 +49,18 @@ impl Runtime {
     /// Applications can choose local-first routing without consuming a request.
     pub fn has_request<M: Request>(&self) -> bool {
         self.registry.requests.contains_key(&TypeId::of::<M>())
+    }
+
+    /// Checks an exact event type and subscription name without executing it.
+    pub fn has_subscriber<E: Event>(&self, name: &SubscriptionName) -> bool {
+        self.registry
+            .events
+            .get(&TypeId::of::<E>())
+            .is_some_and(|subscribers| {
+                subscribers
+                    .iter()
+                    .any(|subscriber| &subscriber.name == name)
+            })
     }
 
     /// Executes one local handler, preserving its typed reply and domain error.

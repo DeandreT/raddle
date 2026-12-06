@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use raddle::wire::WireMessage;
-use raddle::{Request, RuntimeBuilder};
+use raddle::{Event, Request, RuntimeBuilder, SubscriptionName};
 use raddle_testkit::event_model::runtime::{
     Contract, Declared, Disagreement, Error, Registered, Role, describe,
 };
@@ -47,6 +47,10 @@ impl WireMessage for Card {
     const VERSION: u32 = 3;
 }
 
+impl Event for Card {
+    type Error = Infallible;
+}
+
 #[derive(Deserialize, Serialize)]
 struct Unregistered;
 
@@ -58,6 +62,78 @@ impl WireMessage for Unregistered {
 impl Request for Unregistered {
     type Reply = ();
     type Error = Infallible;
+}
+
+#[derive(Deserialize, Serialize)]
+struct ForeignCard;
+
+impl WireMessage for ForeignCard {
+    const NAME: &'static str = Card::NAME;
+    const VERSION: u32 = Card::VERSION;
+}
+
+impl Event for ForeignCard {
+    type Error = Infallible;
+}
+
+#[tokio::test]
+async fn model_subscriber_role_uses_exact_native_event_type_and_subscription() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let invoked = Arc::clone(&calls);
+    let subscribed = SubscriptionName::try_new("audit-card").unwrap();
+    let missing = SubscriptionName::try_new("other-card").unwrap();
+    let mut builder = RuntimeBuilder::default();
+    builder
+        .subscribe::<Card, _, _>(subscribed.clone(), move |_| {
+            invoked.fetch_add(1, Ordering::Relaxed);
+            async { Ok(()) }
+        })
+        .unwrap();
+    let runtime = builder.build();
+    let actual =
+        [
+            Registered::subscriber::<Card>(&runtime, "orders.audit", "ordering", &subscribed)
+                .unwrap()
+                .unwrap(),
+        ];
+    assert!(
+        Registered::subscriber::<ForeignCard>(&runtime, "orders.audit", "ordering", &subscribed)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        Registered::subscriber::<Card>(&runtime, "orders.audit", "ordering", &missing)
+            .unwrap()
+            .is_none()
+    );
+    let declared = [Declared {
+        slice: "orders.audit",
+        module: "ordering",
+        role: Role::EventSubscriber {
+            input: Contract::of::<Card>().unwrap(),
+            subscription: missing.as_str().to_owned(),
+        },
+    }];
+    let report = describe(&declared, &actual, Some("ordering")).unwrap();
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report[0]["disagreement"], "different");
+    assert_eq!(report[0]["declared"]["role"]["subscription"], "other-card");
+    let role = &report[0]["registered"]["role"];
+    assert_eq!(role["kind"], "event_subscriber");
+    assert_eq!(role["subscription"], "audit-card");
+    assert_eq!(
+        role["input"],
+        serde_json::json!({"name": Card::NAME, "version": Card::VERSION})
+    );
+    assert!(role.get("emitted_events").is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let actual = runtime.publish(Card).await;
+    let mut outcomes = actual.outcomes();
+    assert_eq!(outcomes.len(), 1);
+    let handled = outcomes.next().unwrap();
+    assert_eq!(handled.name(), &subscribed);
+    assert!(handled.result().is_ok());
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
