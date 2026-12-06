@@ -11,6 +11,7 @@ pub mod http_responses;
 mod job;
 pub mod native_queue;
 pub mod operations;
+pub mod partitioned_inbox;
 pub mod recurring;
 mod saga;
 pub mod saga_dispatch;

@@ -10,6 +10,7 @@ use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::partitioned_inbox::Inbox;
 use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 
 /// A queue name inside a transport schema. Application envelope tables live
@@ -199,6 +200,28 @@ impl Queue {
         for envelope in &envelopes {
             scope
                 .stage_received(source, tenant, envelope, std::slice::from_ref(&delivery))
+                .await?;
+        }
+        scope.commit(now).await?;
+        Ok(envelopes.len())
+    }
+
+    /// Drains one queue into an opt-in partitioned app inbox in the same
+    /// database. Retained duplicates settle the queue copy; genuine admission
+    /// errors roll back queue removal and inbox writes together.
+    pub async fn poll_into_partitioned(
+        &self,
+        inbox: &Inbox,
+        tenant: &str,
+        destination: &str,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<usize, Error> {
+        let mut scope = inbox.store.begin().await?;
+        let envelopes = self.drain(&mut scope, now, limit).await?;
+        for envelope in &envelopes {
+            inbox
+                .admit(&mut scope, tenant, destination, envelope, now, None)
                 .await?;
         }
         scope.commit(now).await?;
