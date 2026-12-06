@@ -36,7 +36,10 @@ async fn upload(
     bytes: Bytes,
 ) -> StatusCode {
     assert_eq!(bucket, "claims");
-    assert_eq!(query.get("uploadType").map(String::as_str), Some("media"));
+    assert_eq!(
+        query.get("uploadType").map(String::as_str),
+        Some("multipart")
+    );
     assert_eq!(
         query.get("ifGenerationMatch").map(String::as_str),
         Some("0")
@@ -51,10 +54,21 @@ async fn upload(
     if state.objects.contains_key(&object) {
         return StatusCode::PRECONDITION_FAILED;
     }
-    state.objects.insert(
-        object,
-        (bytes, headers[CONTENT_TYPE].to_str().unwrap().into()),
-    );
+    let boundary = headers[CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .strip_prefix("multipart/related; boundary=")
+        .unwrap();
+    let parts: Vec<_> = bytes.as_ref().split(|byte| *byte == b'\n').collect();
+    assert_eq!(parts[0], format!("--{boundary}\r").as_bytes());
+    let metadata: serde_json::Value = serde_json::from_slice(parts[3]).unwrap();
+    let mime = metadata["contentType"].as_str().unwrap();
+    assert_eq!(parts[5], format!("Content-Type: {mime}\r").as_bytes());
+    assert_eq!(parts[8], format!("--{boundary}--\r").as_bytes());
+    let payload = parts[7].strip_suffix(b"\r").unwrap();
+    state
+        .objects
+        .insert(object, (Bytes::copy_from_slice(payload), mime.into()));
     StatusCode::OK
 }
 

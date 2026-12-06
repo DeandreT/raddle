@@ -5,6 +5,7 @@ use reqwest::{
     header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
 };
 use url::{Host, Url};
+use uuid::Uuid;
 
 use crate::{Authority, Error, Payload, Put, Store, Tenant, Token, token::Record};
 
@@ -155,14 +156,32 @@ impl Store for Gcs {
         let name = self.object_name(tenant, &token, &record)?;
         let mut url = self.url(None)?;
         url.query_pairs_mut().extend_pairs([
-            ("uploadType", "media"),
+            ("uploadType", "multipart"),
             ("name", name.as_str()),
             ("ifGenerationMatch", "0"),
         ]);
+        let boundary = format!("raddle-{}", Uuid::new_v4().simple());
+        let metadata = serde_json::json!({ "contentType": put.content_type });
+        let mut body =
+            format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")
+                .into_bytes();
+        serde_json::to_writer(&mut body, &metadata).map_err(|_| Error::Invalid)?;
+        body.extend_from_slice(
+            format!(
+                "\r\n--{boundary}\r\nContent-Type: {}\r\n\r\n",
+                put.content_type
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(put.bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
         let response = self
             .request(Method::POST, url)
-            .header(CONTENT_TYPE, put.content_type)
-            .body(put.bytes.to_vec())
+            .header(
+                CONTENT_TYPE,
+                format!("multipart/related; boundary={boundary}"),
+            )
+            .body(body)
             .send()
             .await
             .map_err(|_| Error::Uncertain)?;
