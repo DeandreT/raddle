@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use raddle::wire::Envelope;
 use rumqttc::v5::mqttbytes::v5::{
-    Packet, PubAckReason, PubCompReason, PubRecReason, Publish, PublishProperties,
-    SubscribeReasonCode,
+    ConnectReturnCode, Packet, PubAckReason, PubCompReason, PubRecReason, Publish,
+    PublishProperties, SubscribeReasonCode,
 };
-use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
+use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions};
 use rumqttc::{Outgoing, Transport};
 
 use crate::config;
@@ -67,19 +67,30 @@ impl Session {
             return Err(Error::Invalid("client id"));
         }
         let (host, _) = options.broker_address();
-        let host = if matches!(options.transport(), Transport::Ws | Transport::Wss(_)) {
-            url::Url::parse(&host)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .ok_or(Error::Invalid("websocket URL"))?
-        } else {
-            host
+        let transport = options.transport();
+        let host = match transport {
+            Transport::Ws | Transport::Wss(_) => {
+                let parsed = url::Url::parse(&host).map_err(|_| Error::Invalid("websocket URL"))?;
+                let expected = if matches!(transport, Transport::Ws) {
+                    "ws"
+                } else {
+                    "wss"
+                };
+                if parsed.scheme() != expected {
+                    return Err(Error::Invalid("WebSocket scheme differs from transport"));
+                }
+                parsed
+                    .host_str()
+                    .ok_or(Error::Invalid("websocket URL"))?
+                    .to_owned()
+            }
+            _ => host,
         };
         let local = host
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-        if !local && matches!(options.transport(), Transport::Tcp | Transport::Ws) {
+        if !local && matches!(transport, Transport::Tcp | Transport::Ws) {
             return Err(Error::Invalid("TLS required outside numeric loopback"));
         }
         if routes.is_empty() || routes.len() > 256 {
@@ -538,6 +549,15 @@ impl Session {
         match tokio::time::timeout_at(deadline, self.eventloop.poll()).await {
             // An ordinary idle receive deadline does not change the native session.
             Err(_) => Err(Error::Uncertain),
+            Ok(Err(ConnectionError::ConnectionRefused(
+                ConnectReturnCode::BadUserNamePassword
+                | ConnectReturnCode::NotAuthorized
+                | ConnectReturnCode::Banned
+                | ConnectReturnCode::BadAuthenticationMethod,
+            ))) => {
+                self.unresolved = true;
+                Err(Error::Refused)
+            }
             Ok(Err(_)) | Ok(Ok(Event::Incoming(Packet::Disconnect(_)))) => {
                 self.unresolved = true;
                 Err(Error::Uncertain)
