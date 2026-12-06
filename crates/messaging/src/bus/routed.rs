@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
 
-use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
+use super::{BusBuilder, BusError, DeliveryExpiration, Endpoint, MessageBus, delivery_delta, key};
 use crate::effects::Outgoing;
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, MessageContext, TrustedOrigin};
@@ -84,6 +84,17 @@ impl MessageBus {
         routes: &[Route],
         required: bool,
     ) -> Result<(), BusError> {
+        self.dispatch_routes_with_expiration(context, routes, required, None)
+            .await
+    }
+
+    pub(super) async fn dispatch_routes_with_expiration(
+        &self,
+        context: MessageContext,
+        routes: &[Route],
+        required: bool,
+        expiration: Option<DeliveryExpiration>,
+    ) -> Result<(), BusError> {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
@@ -99,8 +110,12 @@ impl MessageBus {
                 .clone();
             let result = match result {
                 Ok(envelope) => {
-                    self.admit(&route.destination, context.clone().with_envelope(envelope))
-                        .await
+                    self.admit(
+                        &route.destination,
+                        context.clone().with_envelope(envelope),
+                        expiration,
+                    )
+                    .await
                 }
                 Err(error) => Err(BusError::Routing(error)),
             };
@@ -112,11 +127,60 @@ impl MessageBus {
         }
         failure.map_or(Ok(()), Err)
     }
-    async fn admit(&self, destination: &str, context: MessageContext) -> Result<(), BusError> {
+    fn expires_at(
+        &self,
+        destination: &str,
+        key: &super::Key,
+        created: DateTime<Utc>,
+        expiration: Option<DeliveryExpiration>,
+    ) -> Result<Option<DateTime<Utc>>, BusError> {
+        let ttl = match expiration {
+            Some(DeliveryExpiration::At(at)) => return Ok(Some(at)),
+            Some(DeliveryExpiration::Within(ttl)) => Some(delivery_delta(ttl)?),
+            None => self
+                .0
+                .message_expirations
+                .get(key)
+                .or_else(|| self.0.subscriber_expirations.get(destination))
+                .copied(),
+        };
+        ttl.map(|ttl| {
+            created
+                .checked_add_signed(ttl)
+                .ok_or(BusError::Invalid("delivery expiration date overflow"))
+        })
+        .transpose()
+    }
+
+    async fn admit(
+        &self,
+        destination: &str,
+        context: MessageContext,
+        expiration: Option<DeliveryExpiration>,
+    ) -> Result<(), BusError> {
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
         );
+        let expires_at = self.expires_at(
+            destination,
+            &key,
+            context.envelope().created_at(),
+            expiration,
+        )?;
+        if expires_at.is_some_and(|at| at <= Utc::now()) {
+            return Ok(());
+        }
+        if expires_at.is_some()
+            && matches!(
+                &self.0.endpoints[destination],
+                Endpoint::Remote(_) | Endpoint::Policy(_)
+            )
+        {
+            return Err(BusError::Invalid(
+                "destination does not support delivery expiration",
+            ));
+        }
         match &self.0.endpoints[destination] {
             Endpoint::Policy(queue) => {
                 queue
@@ -140,17 +204,24 @@ impl MessageBus {
                     .unwrap_or(self.0.timeout);
                 let deadline = tokio::time::Instant::now() + timeout;
                 queue
-                    .submit(async move { handler(context, deadline).await })
+                    .submit(async move {
+                        if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            return Ok(());
+                        }
+                        handler(context, deadline).await
+                    })
                     .await?;
             }
             Endpoint::Durable(store) => {
                 let mut scope = store.begin().await?;
+                let mut delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
+                delivery.expires_at = expires_at;
                 scope
                     .stage_received(
                         context.origin().source(),
                         context.origin().tenant(),
                         context.envelope(),
-                        &[Delivery::new(DeliveryKind::Local, destination, Utc::now())],
+                        &[delivery],
                     )
                     .await?;
                 scope.commit(Utc::now()).await?;
@@ -204,9 +275,19 @@ impl MessageBus {
                 prepared.insert(path, index);
                 index
             };
-            outputs[index]
-                .deliveries
-                .push(Delivery::new(kind, &route.destination, context.now()));
+            let pending = &mut outputs[index];
+            let output_key = (
+                pending.envelope.contract().to_owned(),
+                pending.envelope.version(),
+            );
+            let mut delivery = Delivery::new(kind, &route.destination, context.now());
+            delivery.expires_at = self.expires_at(
+                &route.destination,
+                &output_key,
+                pending.envelope.created_at(),
+                None,
+            )?;
+            pending.deliveries.push(delivery);
         }
         Ok(outputs)
     }
