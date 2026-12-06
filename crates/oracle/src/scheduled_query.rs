@@ -9,12 +9,11 @@ use crate::{DeliveryKey, Error, Store, transaction, valid_tenant};
 // BLOB. Read metadata from those same bytes rather than requiring a backfill.
 const CONTRACT: &str = "JSON_VALUE(envelope FORMAT JSON, '$.contract' RETURNING VARCHAR2(128))";
 const SAGA: &str =
-    "JSON_VALUE(envelope FORMAT JSON, '$.headers.\"saga-id\"' RETURNING VARCHAR2(2048))";
+    "JSON_VALUE(envelope FORMAT JSON, '$.headers.\"saga-id\"' RETURNING VARCHAR2(4000 BYTE))";
 const BINDING: &str =
     "tenant_key=:tenant AND destination_key=:destination AND lane='I' AND state='S'";
-// The Oracle driver normally binds Rust strings as NVARCHAR2. RAWTOHEX
-// compares the underlying bytes, so bind filters in the same character set
-// and SQL type (VARCHAR2) as the extracted JSON metadata.
+// The driver normally binds Rust strings as NVARCHAR2. Bind filters in the
+// same character set as the extracted VARCHAR2 metadata.
 const CONTRACT_BIND: OracleType = OracleType::Varchar2(128);
 const SAGA_BIND: OracleType = OracleType::Varchar2(2048);
 
@@ -190,12 +189,16 @@ type PageRow = (
 );
 
 fn criteria() -> String {
-    // Compare exact metadata bytes even when the database session uses
-    // linguistic string comparison. Neither metadata field authorizes scope.
+    // Hex comparison is bounded for contracts. A valid saga ID can expand
+    // beyond the SQL VARCHAR2 limit when hex-encoded; compare the full LOB
+    // instead, independently of the session's linguistic comparison settings.
     format!(
         "{BINDING}
          AND (:contract IS NULL OR RAWTOHEX({CONTRACT})=RAWTOHEX(:contract))
-         AND (:saga IS NULL OR RAWTOHEX({SAGA})=RAWTOHEX(:saga))"
+         AND (:saga IS NULL OR (
+             LENGTHB({SAGA})=LENGTHB(:saga)
+             AND DBMS_LOB.COMPARE(TO_CLOB({SAGA}), TO_CLOB(:saga))=0
+         ))"
     )
 }
 

@@ -114,6 +114,19 @@ async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_is
         .schedule_incoming(long_key.clone(), long, future + TimeDelta::seconds(4))
         .await
         .unwrap();
+    let long_neighbor = Envelope::encode(&Message("same prefix, different saga".into()))
+        .unwrap()
+        .with_header("saga-id".into(), format!("{}ê", "x".repeat(2046)))
+        .unwrap();
+    let long_neighbor_key = key("shop", "orders", long_neighbor.id());
+    store
+        .schedule_incoming(
+            long_neighbor_key.clone(),
+            long_neighbor,
+            future + TimeDelta::seconds(5),
+        )
+        .await
+        .unwrap();
     let pending = Envelope::encode(&Message("immediate, with matching metadata".into()))
         .unwrap()
         .with_header("saga-id".into(), "Case-Saga".into())
@@ -134,9 +147,14 @@ async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_is
         )
         .await
         .unwrap();
-    assert_eq!(unfiltered.matched, 5);
+    assert_eq!(unfiltered.matched, 6);
     assert_eq!(unfiltered.bookings[0].contract, Message::NAME);
     assert_eq!(unfiltered.bookings[0].saga.as_deref(), Some("Case-Saga"));
+    assert_eq!(unfiltered.bookings[4].key, long_key);
+    assert_eq!(
+        unfiltered.bookings[4].saga.as_deref(),
+        Some(long_saga.as_str())
+    );
 
     // Same BLOB and JSON path as the public query. Report whether the old
     // inferred binding and an explicitly typed binding match the stored bytes.
@@ -204,16 +222,16 @@ async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_is
     assert_eq!(
         summary,
         vec![
-            (Message::NAME.to_owned(), 4),
+            (Message::NAME.to_owned(), 5),
             (OtherMessage::NAME.to_owned(), 1)
         ]
     );
-    let long_filter = ScheduledFilter {
+    let long_filter = || ScheduledFilter {
         contract: None,
-        saga: Some(long_saga),
+        saga: Some(long_saga.clone()),
     };
     let long_page = store
-        .scheduled_incoming_page("shop".into(), alias.clone(), long_filter, 0, 1)
+        .scheduled_incoming_page("shop".into(), alias.clone(), long_filter(), 0, 1)
         .await
         .unwrap();
     assert_eq!(long_page.matched, 1);
@@ -233,17 +251,38 @@ async fn metadata_filters_page_and_cancel_legacy_layout_bookings_with_binding_is
     );
     assert_eq!(
         store
-            .cancel_scheduled_matching("shop".into(), alias, filter())
+            .cancel_scheduled_matching("shop".into(), alias.clone(), filter())
             .await
             .unwrap(),
         0
+    );
+    assert!(
+        store
+            .scheduled_incoming_at(long_key.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .cancel_scheduled_matching("shop".into(), alias, long_filter())
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .scheduled_incoming_at(long_key)
+            .await
+            .unwrap()
+            .is_none()
     );
     for key in [
         lower_key,
         other_tenant,
         other_destination,
         other_contract_key,
-        long_key,
+        long_neighbor_key,
     ] {
         assert!(store.scheduled_incoming_at(key).await.unwrap().is_some());
     }
