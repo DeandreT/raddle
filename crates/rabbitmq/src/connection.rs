@@ -4,14 +4,14 @@ use std::time::Duration;
 
 use lapin::options::{
     BasicCancelOptions, BasicConsumeOptions, BasicPublishOptions, BasicQosOptions,
-    ConfirmSelectOptions,
+    ConfirmSelectOptions, ExchangeDeleteOptions, QueueDeleteOptions,
 };
 use lapin::types::FieldTable;
 use lapin::{BasicProperties, Channel, Confirmation, ConnectionProperties, Consumer};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 
-use crate::{Error, HeldMessage, Topology};
+use crate::{Error, HeldMessage, ManagedResource, Topology};
 
 /// A configured remote route; queue routing may use the empty default exchange.
 #[derive(Clone, Debug)]
@@ -46,6 +46,51 @@ impl Connection {
             .await
             .map_err(|_| Error::Broker);
         declared.and(closed)
+    }
+
+    /// Explicitly removes one owned resource from this topology. The broker
+    /// refuses a queue with messages or consumers, or an exchange still in
+    /// use. External resources and names absent from the plan are refused
+    /// before making a broker request.
+    pub async fn remove_idle(
+        &self,
+        topology: &Topology,
+        resource: ManagedResource<'_>,
+    ) -> Result<(), Error> {
+        if !topology.manages(resource) {
+            return Err(Error::Invalid("resource is not managed by this topology"));
+        }
+        let channel = self
+            .inner
+            .create_channel()
+            .await
+            .map_err(|_| Error::Broker)?;
+        let removed = match resource {
+            ManagedResource::Queue(name) => channel
+                .queue_delete(
+                    name.into(),
+                    QueueDeleteOptions {
+                        if_empty: true,
+                        if_unused: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ()),
+            ManagedResource::Exchange(name) => {
+                channel
+                    .exchange_delete(
+                        name.into(),
+                        ExchangeDeleteOptions {
+                            if_unused: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
+        };
+        let closed = channel.close(200, "topology removal finished".into()).await;
+        removed.and(closed).map_err(|_| Error::Broker)
     }
 
     /// Connects with automatic recovery. Plaintext is restricted to numeric loopback.

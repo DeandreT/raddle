@@ -13,8 +13,8 @@ use lapin::{Connection as AmqpConnection, ConnectionProperties};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_rabbitmq::{
-    Binding, Connection, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, Queue, QueueKind,
-    QueueOptions, Requeue, Route, Topology, TopologyOptions,
+    Binding, Connection, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, ManagedResource,
+    Queue, QueueKind, QueueOptions, Requeue, Route, Topology, TopologyOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,186 @@ fn binding(exchange: &str, queue: &str, key: &str) -> Binding {
         queue: queue.into(),
         routing_key: key.into(),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable RabbitMQ with separate application and fixture-admin users"]
+async fn idle_removal_only_affects_the_explicit_owned_resources() -> Result<(), Box<dyn Error>> {
+    let admin = AmqpConnection::connect(
+        &std::env::var("RADDLE_RABBITMQ_TEST_URI")?,
+        ConnectionProperties::default(),
+    )
+    .await?;
+    let operator = admin.create_channel().await?;
+    let application = Connection::connect(&std::env::var("RADDLE_RABBITMQ_APP_URI")?).await?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let first_queue = format!("raddle-owned-first-queue-{suffix}");
+    let first_exchange = format!("raddle-owned-first-exchange-{suffix}");
+    let second_queue = format!("raddle-owned-second-queue-{suffix}");
+    let second_exchange = format!("raddle-owned-second-exchange-{suffix}");
+    let external_queue = format!("raddle-external-queue-{suffix}");
+    let external_exchange = format!("raddle-external-exchange-{suffix}");
+    operator
+        .queue_declare(
+            external_queue.clone().into(),
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .exchange_declare(
+            external_exchange.clone().into(),
+            lapin::ExchangeKind::Direct,
+            ExchangeDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .queue_bind(
+            external_queue.clone().into(),
+            external_exchange.clone().into(),
+            "work".into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+
+    let first = Topology::new_with_options(
+        vec![exchange(&first_exchange, ExchangeKind::Direct)],
+        vec![queue(&first_queue)],
+        vec![binding(&first_exchange, &first_queue, "work")],
+        TopologyOptions {
+            external_queues: vec![external_queue.clone()],
+            external_exchanges: vec![external_exchange.clone()],
+            ..Default::default()
+        },
+    )?;
+    let second = Topology::new(
+        vec![exchange(&second_exchange, ExchangeKind::Direct)],
+        vec![queue(&second_queue)],
+        vec![binding(&second_exchange, &second_queue, "work")],
+    )?;
+    application.declare_topology(&first).await?;
+    application.declare_topology(&second).await?;
+    for resource in [
+        ManagedResource::Queue(&external_queue),
+        ManagedResource::Exchange(&external_exchange),
+        ManagedResource::Queue(&second_queue),
+        ManagedResource::Exchange(&second_exchange),
+    ] {
+        assert!(matches!(
+            application.remove_idle(&first, resource).await,
+            Err(raddle_rabbitmq::Error::Invalid(_))
+        ));
+    }
+    let publisher = application
+        .publisher([
+            Route {
+                alias: "first".into(),
+                exchange: first_exchange.clone(),
+                routing_key: "work".into(),
+            },
+            Route {
+                alias: "second".into(),
+                exchange: second_exchange.clone(),
+                routing_key: "work".into(),
+            },
+            Route {
+                alias: "external".into(),
+                exchange: external_exchange.clone(),
+                routing_key: "work".into(),
+            },
+        ])
+        .await?;
+    let original = Envelope::encode(&Probe)?;
+    publisher.publish("first", &original).await?;
+    assert!(matches!(
+        application
+            .remove_idle(&first, ManagedResource::Queue(&first_queue))
+            .await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+    assert!(matches!(
+        application
+            .remove_idle(&first, ManagedResource::Exchange(&first_exchange))
+            .await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+    let mut worker = application.receiver(&first_queue, 1).await?;
+    let mut held = worker
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("missing original")?;
+    assert_eq!(held.decode()?.id(), original.id());
+    held.complete().await?;
+    assert!(matches!(
+        application
+            .remove_idle(&first, ManagedResource::Queue(&first_queue))
+            .await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+    worker.close().await?;
+    application
+        .remove_idle(&first, ManagedResource::Queue(&first_queue))
+        .await?;
+    application
+        .remove_idle(&first, ManagedResource::Exchange(&first_exchange))
+        .await?;
+
+    let absent_queue = admin.create_channel().await?;
+    assert!(
+        absent_queue
+            .queue_declare(
+                first_queue.into(),
+                QueueDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+                FieldTable::default()
+            )
+            .await
+            .is_err()
+    );
+    let absent_exchange = admin.create_channel().await?;
+    assert!(
+        absent_exchange
+            .exchange_declare(
+                first_exchange.into(),
+                lapin::ExchangeKind::Direct,
+                ExchangeDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+                FieldTable::default()
+            )
+            .await
+            .is_err()
+    );
+    for (route, queue) in [("second", second_queue), ("external", external_queue)] {
+        publisher.publish(route, &original).await?;
+        let remaining = operator
+            .basic_get(queue.into(), Default::default())
+            .await?
+            .ok_or("neighbor lost")?;
+        assert_eq!(
+            Envelope::from_slice(&remaining.delivery.data, Default::default())?.id(),
+            original.id()
+        );
+        remaining.ack(Default::default()).await?;
+    }
+    publisher.close().await?;
+    application.close().await?;
+    admin.close(200, "done".into()).await?;
+    println!(
+        "scoped application removed only its idle queue and exchange; populated, active, bound, other-prefix and external controls retained custody"
+    );
+    Ok(())
 }
 
 #[tokio::test]

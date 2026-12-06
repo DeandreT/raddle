@@ -122,7 +122,25 @@ pub struct Topology {
     exchange_bindings: Vec<ExchangeBinding>,
 }
 
+/// One explicitly selected resource from a topology's managed declarations.
+#[derive(Clone, Copy)]
+pub enum ManagedResource<'a> {
+    /// Named managed queue.
+    Queue(&'a str),
+    /// Named managed exchange.
+    Exchange(&'a str),
+}
+
 impl Topology {
+    pub(crate) fn manages(&self, resource: ManagedResource<'_>) -> bool {
+        match resource {
+            ManagedResource::Queue(name) => self.queues.iter().any(|(queue, _)| queue.name == name),
+            ManagedResource::Exchange(name) => {
+                self.exchanges.iter().any(|exchange| exchange.name == name)
+            }
+        }
+    }
+
     /// Validates the entire finite plan before it can reach a broker. Iteration
     /// stops after the first over-limit element, including unbounded iterators.
     pub fn new(
