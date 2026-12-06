@@ -15,6 +15,9 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{sync::Notify, task::JoinHandle, time};
 use uuid::Uuid;
 
+#[path = "postgres_exclusive_inbox/shutdown_release.rs"]
+mod shutdown_release;
+
 const ENDPOINT: &str = "orders";
 const TENANT: &str = "tenant-a";
 const WAIT: Duration = Duration::from_secs(25);
@@ -32,6 +35,7 @@ struct Gate {
     entered: Notify,
     finish: Notify,
     reject: bool,
+    expire_assignment: bool,
 }
 
 async fn start(
@@ -71,6 +75,9 @@ async fn start(
                             gate.finish.notified().await;
                             if gate.reject {
                                 return Err(HandlerFailure::Reject);
+                            }
+                            if gate.expire_assignment {
+                                shutdown_release::expire_assignment(scope.connection()).await;
                             }
                         }
                         Ok(())
