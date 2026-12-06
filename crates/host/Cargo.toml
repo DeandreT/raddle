@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+signals = ["tokio/signal"]
+
 [dependencies]
 raddle.workspace = true
 raddle-postgres.workspace = true
@@ -22,7 +25,7 @@ uuid.workspace = true
 url.workspace = true
 raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
 lapin = { version = "4.12.3", default-features = false, features = ["tokio"] }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "process", "io-util"] }
 
 [lints]
 workspace = true

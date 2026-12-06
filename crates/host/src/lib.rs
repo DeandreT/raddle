@@ -7,6 +7,8 @@ mod external_tables;
 mod host;
 mod postgres;
 mod service;
+#[cfg(feature = "signals")]
+mod signals;
 
 pub use external_tables::postgres_external_table;
 pub use host::{Host, HostError, HostHandle, Snapshot};
