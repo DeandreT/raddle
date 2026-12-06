@@ -5,6 +5,7 @@ mod delivery;
 #[cfg(feature = "handler-replay")]
 mod handler_replay;
 mod native;
+mod raw_json;
 mod replay;
 mod tail;
 
@@ -16,6 +17,7 @@ pub use delivery::{HeldMessage, Receiver};
 pub use handler_replay::{HandlerReplayError, HandlerReplayReport};
 pub use native::NativeDelivery;
 pub use pulsar::message::proto::{Schema as NativeSchema, schema::Type as NativeSchemaType};
+pub use raw_json::RawJson;
 pub use replay::{Replay, ReplayBound, ReplayMessage, ReplayMessageId, ReplayRange};
 #[cfg(feature = "handler-tail")]
 pub use tail::TailHandlerError;
