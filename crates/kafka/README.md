@@ -84,6 +84,19 @@ do not require nonexistent records. A broker-confirmed safe prefix returns
 without repeating business work. Another receiver's or assignment's handles cannot
 complete the current owner's records.
 
+`Receiver::connect_with_failure_routes` opts a listener into copying failed
+records to pre-existing topic aliases on the same configured Kafka cluster.
+`handoff_failure` keeps the original pending until the copy has a positive
+delivery report. It preserves the native body, key and headers and appends local
+diagnostics, including the original topic/partition/offset. Those headers are
+not an authentication mechanism. Separate tenant clusters use separate bindings.
+
+A confirmed copy and its offset settlement are returned separately. Repeating
+the handoff on the same held receipt and same alias retries only settlement.
+After an uncertain publish or a process restart between copy and commit, the copy
+can appear twice; the original offset is never advanced based on an unconfirmed
+copy. This entry point does not schedule retry tiers or provision the topics.
+
 Canceled polling/commit waits retain their task and result in the receiver; a
 successor call joins them before advancing. Dropping an uncompleted `Received`
 does not acknowledge it: its partition remains blocked until recovery. Admission
