@@ -7,7 +7,7 @@ use raddle::{
 use super::{EventError, EventStream, ProjectionProgress};
 use crate::{Delivery, DeliveryKind, Store};
 
-type EventMapping = dyn Fn(&Envelope) -> Result<Envelope, EventError> + Send + Sync;
+type EventMapping<T = Envelope> = dyn Fn(&Envelope) -> Result<T, EventError> + Send + Sync;
 
 /// Typed event contracts accepted by a checked relay. An unregistered
 /// contract stops the page without advancing its durable checkpoint.
@@ -39,7 +39,7 @@ pub struct EventRelay {
     name: SubscriptionName,
     stream: EventStream,
     destination: SubscriptionName,
-    map: Box<dyn Fn(&Envelope) -> Result<Option<Envelope>, EventError> + Send + Sync>,
+    map: Box<EventMapping<Option<Envelope>>>,
 }
 
 impl Store {

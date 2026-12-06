@@ -58,7 +58,7 @@ impl Shard {
 
     fn relay(&self, include_priority: bool) -> Result<EventRelay, EventError> {
         let mut mappings = EventRelayMappings::default();
-        mappings.register(Codecs::default(), |order: Order| Ok(order))?;
+        mappings.register::<Order, Order, _>(Codecs::default(), Ok)?;
         if include_priority {
             mappings.register(Codecs::default(), |order: PriorityOrder| Ok(Order(order.0)))?;
         }
