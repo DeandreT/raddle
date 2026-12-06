@@ -2,6 +2,8 @@
 
 mod clock;
 pub mod conformance;
+#[cfg(feature = "event-model")]
+pub mod event_model;
 mod transport;
 
 pub use clock::{ClockError, ManualClock};
