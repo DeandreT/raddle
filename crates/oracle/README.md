@@ -124,8 +124,12 @@ archive, filtered/bulk replay, or operator-audit operations.
 
 After `Store::initialize`, opt in with `Store::initialize_scheduled_incoming`.
 The setup adds a due timestamp and installs the replacement state check before
-removing the old check. Each DDL commits separately; this is one-time setup,
-not a migration manager. A setup error can leave earlier steps installed.
+removing the old check. Run setup outside business transactions with one
+installer and no concurrent schema changes. Each DDL commits separately. If an
+attempt fails, wait for its session to finish before retrying the same setup
+method. It verifies the existing due column and state checks, then applies only
+the remaining steps. A complete install is left unchanged; an incompatible
+layout is refused. Do not recreate the custody table to resume this setup.
 
 `Store::schedule_incoming` books an ordinary message with an explicit UTC
 execution time and the same trusted tenant, destination and UUID as immediate
