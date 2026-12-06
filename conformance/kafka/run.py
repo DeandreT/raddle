@@ -196,7 +196,10 @@ def test(path, command, env, proxy=None):
             raise RuntimeError('Live CRC proxy ownership/routing mismatch')
         env['RADDLE_KAFKA_CRC_CONTROL'] = proxy.descriptor()['control']
         env['RADDLE_KAFKA_CRC_TOKEN'] = proxy.token
-    return subprocess.run([*command, '--', '--ignored', '--test-threads=1', '--show-output'], cwd=ROOT, env=env).returncode
+    args = ['--', '--ignored', '--test-threads=1', '--show-output']
+    if proxy is None:
+        args += ['--skip', 'quorum::']
+    return subprocess.run([*command, *args], cwd=ROOT, env=env).returncode
 
 
 def main():
