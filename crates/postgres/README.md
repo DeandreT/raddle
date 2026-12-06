@@ -60,4 +60,22 @@ reconnect and resubscribe after a lost session. A sender without notifications
 still delivers on the next regular poll, as does scheduling while no listener
 is connected.
 
+### Optional partitioned inbox
+
+Open `partitioned_inbox::Inbox` in the receiving application's schema to use
+separate incoming, scheduled and handled partitions. Configure `IdOnly` or
+`IdAndDestination` consistently; the schema refuses a different mode after
+provisioning. `Queue::poll_into_partitioned` admits transport messages to this
+inbox. Poll due retries with `Inbox::promote` and process a destination with
+`Inbox::handle_once`. Existing ordinary inbox jobs remain on the original
+worker when switching modes.
+
+Uniqueness is enforced within each status. A redelivery can coexist with a
+parked retry; the incoming copy can supersede it without inheriting its
+attempts. Retained handled rows suppress ordinary admission and due promotion.
+An admission concurrent with a handled transition can miss that row and
+execute again; its completion removes the duplicate without replacing the
+retained handled copy. Use independent idempotency claims where execution
+must be fenced across this gap.
+
 MIT licensed. Source versions are not evidence of a registry release.
