@@ -301,6 +301,68 @@ async fn delivery_deadlines_follow_call_type_then_subscriber_and_expire_before_e
     assert_eq!(delivered, [("fast".into(), 1), ("slow".into(), 1)]);
 }
 
+#[tokio::test]
+async fn buffered_delivery_expiry_skips_waiting_work_but_keeps_its_neighbor() {
+    let grace = Duration::from_secs(8);
+    let mut host = Host::new(grace).unwrap();
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 4,
+        parallelism: 1,
+    })
+    .unwrap();
+    runner.attach(&mut host, "buffered").unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("buffered", queue.clone()).unwrap();
+    builder.route::<Event>("buffered").unwrap();
+    let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler_release = release.clone();
+    builder
+        .handle("buffered", move |Event(value): Event, _| {
+            let entered = entered.clone();
+            let release = handler_release.clone();
+            async move {
+                entered.send(value).unwrap();
+                if value == 1 {
+                    release.notified().await;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+    let bus = builder.build();
+    let stop = host.handle();
+    let run = tokio::spawn(host.run());
+    bus.send(&Event(1), origin()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(grace, entry.recv()).await.unwrap(),
+        Some(1)
+    );
+    let expires = Utc::now() + TimeDelta::seconds(1);
+    bus.send_expiring(&Event(2), origin(), DeliveryExpiration::At(expires))
+        .await
+        .unwrap();
+    bus.send(&Event(3), origin()).await.unwrap();
+    assert_eq!(queue.snapshot().buffered, 2);
+    tokio::time::sleep(
+        (expires - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(10),
+    )
+    .await;
+    release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(grace, entry.recv()).await.unwrap(),
+        Some(3)
+    );
+    stop.shutdown();
+    tokio::time::timeout(grace, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(entry.try_recv().is_err());
+}
+
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn returned_projections_commit_once_retry_only_failed_destinations_and_dedup_lost_ack(
