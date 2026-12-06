@@ -10,6 +10,8 @@ mod postgres_agent;
 #[cfg(feature = "postgres-agent-grpc")]
 mod postgres_agent_placement;
 mod postgres_agent_start;
+#[cfg(feature = "postgres-agent-grpc")]
+mod postgres_broadcast;
 mod service;
 
 pub use external_tables::postgres_external_table;
@@ -23,6 +25,11 @@ pub use postgres_agent_placement::{
     StartPostgresAgent, StartRequestRefused,
 };
 pub use postgres_agent_start::PostgresAgentStart;
+#[cfg(feature = "postgres-agent-grpc")]
+pub use postgres_broadcast::{
+    PostgresBroadcastError, PostgresBroadcastRefused, PostgresBroadcastReport,
+    PostgresNodeBroadcast, PostgresNodeInbox,
+};
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,
 };
