@@ -77,6 +77,146 @@ fn consumer(name: &str, filter: &str) -> ConsumerConfig {
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable NATS domain with north and metadata-only reader credentials"]
+async fn verifies_external_resources_and_reopens_named_progress_without_rewriting() {
+    let stream_name = format!("verify_{}", uuid::Uuid::new_v4().simple());
+    let subject = format!("{stream_name}.orders");
+    let owner = core(options("north"), &subject, 8).await;
+    let reader = core(options("reader"), &subject, 8).await;
+    let writer = JetStream::new(owner.clone(), Some(DOMAIN)).unwrap();
+    let read_only = JetStream::new(reader.clone(), Some(DOMAIN)).unwrap();
+    let stream = StreamConfig {
+        name: stream_name.clone(),
+        subjects: vec![subject.clone()],
+        description: Some("operator-owned".into()),
+        ..Default::default()
+    };
+    writer
+        .provision_stream(stream.clone(), Provision::Create)
+        .await
+        .unwrap();
+    let work = consumer("workers", &subject);
+    let mut original = writer
+        .receiver(
+            &stream_name,
+            work.clone(),
+            Provision::Create,
+            source("north"),
+            LEASE_BUDGET,
+        )
+        .await
+        .unwrap();
+    read_only
+        .provision_stream(stream.clone(), Provision::Verify)
+        .await
+        .unwrap();
+    let verified = read_only
+        .receiver(
+            &stream_name,
+            work.clone(),
+            Provision::Verify,
+            source("north"),
+            LEASE_BUDGET,
+        )
+        .await
+        .unwrap();
+    drop(verified);
+
+    let different_stream = StreamConfig {
+        description: Some("drift".into()),
+        ..stream.clone()
+    };
+    assert!(matches!(
+        read_only
+            .provision_stream(different_stream.clone(), Provision::Verify)
+            .await,
+        Err(Error::Drift)
+    ));
+    assert!(matches!(
+        read_only
+            .provision_stream(different_stream, Provision::Update)
+            .await,
+        Err(Error::Uncertain)
+    ));
+    let different_consumer = ConsumerConfig {
+        ack_wait: Duration::from_secs(8),
+        ..work.clone()
+    };
+    assert!(matches!(
+        read_only
+            .receiver(
+                &stream_name,
+                different_consumer,
+                Provision::Verify,
+                source("north"),
+                LEASE_BUDGET,
+            )
+            .await,
+        Err(Error::Drift)
+    ));
+    let missing = StreamConfig {
+        name: format!("{stream_name}_absent"),
+        ..stream.clone()
+    };
+    assert!(matches!(
+        read_only
+            .provision_stream(missing.clone(), Provision::Verify)
+            .await,
+        Err(Error::Uncertain)
+    ));
+    let sdk = options("north")
+        .connect(std::env::var("RADDLE_NATS_URL").unwrap())
+        .await
+        .unwrap();
+    let observed = async_nats::jetstream::with_domain(sdk.clone(), DOMAIN);
+    assert!(observed.get_stream(&missing.name).await.is_err());
+    let actual = observed.get_stream(&stream_name).await.unwrap();
+    assert_eq!(actual.cached_info().config.description, stream.description);
+    let actual_work: async_nats::jetstream::consumer::PullConsumer =
+        actual.get_consumer("workers").await.unwrap();
+    assert_eq!(actual_work.cached_info().config.ack_wait, work.ack_wait);
+
+    for n in 1..=2 {
+        writer
+            .send(
+                "orders",
+                &Envelope::encode(&Order(n)).unwrap(),
+                PublishOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let mut first = original.receive(1, WAIT).await.unwrap().pop().unwrap();
+    assert_eq!(first.decode().unwrap().decode::<Order>().unwrap().0, 1);
+    first.complete().await.unwrap();
+    drop(first);
+    drop(original);
+    let mut reopened = writer
+        .receiver(
+            &stream_name,
+            work,
+            Provision::Verify,
+            source("north"),
+            LEASE_BUDGET,
+        )
+        .await
+        .unwrap();
+    let mut second = reopened.receive(1, WAIT).await.unwrap().pop().unwrap();
+    assert_eq!(second.decode().unwrap().decode::<Order>().unwrap().0, 2);
+    second.complete().await.unwrap();
+    drop(second);
+    drop(reopened);
+    drop(read_only);
+    drop(writer);
+    sdk.drain().await.unwrap();
+    reader.close().await.unwrap();
+    owner.close().await.unwrap();
+    println!(
+        "metadata-only credentials verified and rejected drift without writes; denied update and absent resource had no effects; named cursor resumed at second original"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable NATS broker with authenticated JetStream accounts"]
 async fn jetstream_raw_native_round_trips_with_explicit_identity_and_bound_headers() {
     let stream = format!("raw_{}", uuid::Uuid::new_v4().simple());
