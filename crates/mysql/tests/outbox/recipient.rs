@@ -515,6 +515,7 @@ async fn a_filtered_native_page_replays_only_its_previewed_episodes() {
             Some(expected)
         );
     }
+    let rejecting = worker(&queue, "tenant-a", "orders", first.clone(), true);
     assert_eq!(rejecting.run_once().await.unwrap(), Outcome::Idle);
 
     for (tenant, destination, envelope) in [
@@ -814,6 +815,7 @@ async fn replay_requests_survive_reopen_without_dispatch_until_recovered() {
     }
     assert_eq!(queue.replay_requested_at(other.id()).await.unwrap(), None);
     assert_eq!(neighbor.replay_requested_at(first_id).await.unwrap(), None);
+    let reject = worker(&queue, "tenant-a", "orders", first.clone(), true);
     assert_eq!(reject.run_once().await.unwrap(), Outcome::Idle);
     let count = "SELECT COUNT(*) FROM raddle_mysql_native_replay_audit";
     assert_eq!(
