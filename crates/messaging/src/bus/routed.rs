@@ -38,8 +38,10 @@ impl BusBuilder {
     pub(crate) fn validate_routing(&self, resolver: &Resolver) -> Result<(), BusError> {
         for (key, targets) in &resolver.targets {
             for target in targets {
-                if matches!(self.endpoints.get(target), Some(Endpoint::Local(_)))
-                    && !self.handlers.contains_key(&(target.clone(), key.clone()))
+                if matches!(
+                    self.endpoints.get(target),
+                    Some(Endpoint::Local(_) | Endpoint::PartitionedLocal(_))
+                ) && !self.handlers.contains_key(&(target.clone(), key.clone()))
                 {
                     return Err(
                         RoutingError::Invalid("receiving target has no concrete handler").into(),
@@ -123,13 +125,18 @@ impl MessageBus {
                     .submit(context.with_cancellation(Cancellation::new()))
                     .await?
             }
-            Endpoint::Local(queue) => {
+            endpoint @ (Endpoint::Local(_) | Endpoint::PartitionedLocal(_)) => {
                 let handler = Arc::clone(
                     self.0
                         .handlers
                         .get(&(destination.into(), key.clone()))
                         .ok_or(BusError::Invalid("local route has no handler"))?,
                 );
+                let queue = match endpoint {
+                    Endpoint::Local(queue) => queue,
+                    Endpoint::PartitionedLocal(queue) => queue.lane(&context)?,
+                    _ => unreachable!("local endpoint already matched"),
+                };
                 let context = context.with_cancellation(Cancellation::new());
                 let timeout = self
                     .0
@@ -187,7 +194,9 @@ impl MessageBus {
         let mut prepared = BTreeMap::new();
         for route in routes {
             let kind = match &self.0.endpoints[&route.destination] {
-                Endpoint::Local(_) | Endpoint::Policy(_) => return Err(BusError::NonAtomicRoute),
+                Endpoint::Local(_) | Endpoint::PartitionedLocal(_) | Endpoint::Policy(_) => {
+                    return Err(BusError::NonAtomicRoute);
+                }
                 Endpoint::Durable(_) => DeliveryKind::Local,
                 Endpoint::Remote(_) => DeliveryKind::Remote,
             };

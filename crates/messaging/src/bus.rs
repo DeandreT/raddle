@@ -11,7 +11,9 @@ use tokio::sync::oneshot;
 
 use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
-use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
+use crate::{
+    BoxFuture, LocalQueue, MessageContext, PartitionedQueue, QueueError, QueueMode, TrustedOrigin,
+};
 
 mod routed;
 mod streaming;
@@ -132,6 +134,7 @@ impl<T: Transport> Publisher for TypedPublisher<T> {
 #[derive(Clone)]
 pub(crate) enum Endpoint {
     Local(LocalQueue),
+    PartitionedLocal(PartitionedQueue),
     Policy(crate::PolicyQueue),
     Durable(Store),
     Remote(Arc<dyn Publisher>),
@@ -205,6 +208,15 @@ impl BusBuilder {
     /// Adds an inline/buffered named local queue. Attach its runner to the host separately.
     pub fn local(&mut self, name: &str, queue: LocalQueue) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Local(queue))
+    }
+    /// Adds a buffered local receiver whose group lanes run under one host
+    /// service. Register its ordinary handlers with [`Self::handle`].
+    pub fn partitioned_local(
+        &mut self,
+        name: &str,
+        queue: PartitionedQueue,
+    ) -> Result<(), BusError> {
+        self.endpoint(name, Endpoint::PartitionedLocal(queue))
     }
     /// Installs an explicitly registered typed-error policy queue. Attach its
     /// sole runner to Host; Send/Publish acknowledge bounded volatile custody.
@@ -320,7 +332,10 @@ impl BusBuilder {
         F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<(), QueueError>> + Send + 'static,
     {
-        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(_))) {
+        if !matches!(
+            self.endpoints.get(endpoint),
+            Some(Endpoint::Local(_) | Endpoint::PartitionedLocal(_))
+        ) {
             return Err(BusError::Invalid("handler needs a local endpoint"));
         }
         let key = (endpoint.to_owned(), key::<M>()?);

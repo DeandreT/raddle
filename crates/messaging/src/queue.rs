@@ -241,15 +241,32 @@ impl QueueRunner {
 
     /// Runs until host shutdown, then closes admission and drains queued and
     /// active work, ignoring pause during drain. The host enforces its grace bound.
-    pub async fn run(mut self, mut context: ServiceContext) -> Result<(), ServiceFailure> {
+    pub async fn run(self, context: ServiceContext) -> Result<(), ServiceFailure> {
+        let mut shutdown = context.shutdown();
+        context.set_ready(true);
+        self.run_until(
+            async move {
+                let _ = shutdown.wait_for(|stopping| *stopping).await;
+            },
+            || context.set_ready(false),
+        )
+        .await;
+        Ok(())
+    }
+
+    pub(crate) async fn run_until(
+        mut self,
+        shutdown: impl Future<Output = ()>,
+        on_close: impl FnOnce(),
+    ) {
+        tokio::pin!(shutdown);
         let _running = Running(Arc::clone(&self.state));
         let mut paused = self.state.paused.subscribe();
         let mut active = FuturesUnordered::new();
-        context.set_ready(true);
         loop {
             tokio::select! {
                 biased;
-                () = context.cancelled() => break,
+                () = &mut shutdown => break,
                 _ = paused.changed() => {},
                 Some(_) = active.next(), if !active.is_empty() => {},
                 job = self.receiver.recv(), if !*paused.borrow() && active.len() < self.parallelism => {
@@ -260,7 +277,7 @@ impl QueueRunner {
                 }
             }
         }
-        context.set_ready(false);
+        on_close();
         self.state.accepting.store(false, Ordering::Release);
         self.receiver.close();
         // A sender can have passed admission while still holding a reserved
@@ -278,7 +295,6 @@ impl QueueRunner {
                 }
             }
         }
-        Ok(())
     }
 }
 
