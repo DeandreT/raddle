@@ -223,9 +223,12 @@ impl Store {
         let now = clock.now()?;
         let terminal =
             disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
-        let delay = 1000i64
-            .saturating_mul(1 << claim.attempts.saturating_sub(1).min(18))
-            .min(300000);
+        let delay = match disposition {
+            FailureDisposition::RetryAfter(millis) if !terminal => i64::from(millis.get()),
+            _ => 1000i64
+                .saturating_mul(1 << claim.attempts.saturating_sub(1).min(18))
+                .min(300000),
+        };
         let due = now
             .checked_add(delay)
             .ok_or(Error::Invalid("retry overflow"))?;

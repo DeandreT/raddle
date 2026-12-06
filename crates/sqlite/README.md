@@ -47,10 +47,12 @@ With the separate `model-callout-metrics` feature, pass a meter to
 counters. They are labeled by callout tag and reported model ID, including
 usage from replies that fail schema binding. Missing usage is not estimated.
 Choose tags appropriate for a metric label.
-Provider errors and timeouts follow the existing SQLite retry policy; an
-unregistered response type or malformed structured answer dead-letters
-without a result. A provider request is an external effect: if execution
-times out or fails before commit, a retry can call the provider again. The
+Provider errors and timeouts follow the existing SQLite retry policy unless
+`with_provider_retry_cooldown` supplies a fixed delay. Delivery attempt and
+expiry limits still apply. An unregistered response type or malformed
+structured answer dead-letters without a result. A provider request is an
+external effect: if execution times out or fails before commit, a retry can
+call the provider again. The
 producer's transaction has already committed, but the worker holds SQLite's
 single writer while it awaits the provider. Configure a bounded worker timeout
 and use a provider that yields cooperatively and does not re-enter that store.

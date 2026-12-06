@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -224,6 +224,7 @@ pub struct CalloutHandler<P> {
     routes: HashMap<Option<ResponseContract>, ResultRoute>,
     prompt_limit: Option<NonZeroUsize>,
     provider_timeout: Duration,
+    provider_failure: FailureDisposition,
     token_budget: Option<TokenBudget>,
     #[cfg(feature = "model-callout-metrics")]
     metrics: Option<metrics::UsageMetrics>,
@@ -238,6 +239,7 @@ impl<P: ModelProvider> CalloutHandler<P> {
             routes: HashMap::new(),
             prompt_limit: None,
             provider_timeout: Duration::from_secs(120),
+            provider_failure: FailureDisposition::Retry,
             token_budget: None,
             #[cfg(feature = "model-callout-metrics")]
             metrics: None,
@@ -261,6 +263,15 @@ impl<P: ModelProvider> CalloutHandler<P> {
         }
         self.provider_timeout = timeout;
         Ok(self)
+    }
+
+    /// Uses a fixed retry cooldown in milliseconds for provider failures and
+    /// provider deadlines. Delivery attempt limits and expiry still apply.
+    /// Worker deadlines and storage errors keep their existing retry policy.
+    #[must_use]
+    pub fn with_provider_retry_cooldown(mut self, millis: NonZeroU32) -> Self {
+        self.provider_failure = FailureDisposition::RetryAfter(millis);
+        self
     }
 
     /// Refuses a callout once the shared process-local window has reached its
@@ -394,8 +405,8 @@ impl<P: ModelProvider> CalloutHandler<P> {
             self.provider.complete_with_usage(request),
         )
         .await
-        .map_err(|_| FailureDisposition::Retry)?
-        .map_err(|_| FailureDisposition::Retry)?;
+        .map_err(|_| self.provider_failure)?
+        .map_err(|_| self.provider_failure)?;
         if let (Some(budget), Some(total)) = (&self.token_budget, answer.total_tokens) {
             budget.record(total);
         }
