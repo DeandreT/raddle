@@ -75,6 +75,23 @@ async fn lost_session_rolls_back_and_cannot_act_for_the_successor() {
         .unwrap();
     assert_ne!(old_pid, next.connection_id());
     assert!(old.release().await.is_err());
+    let rolled_back = next
+        .transaction::<(), Error>(|tx| {
+            Box::pin(async move {
+                sqlx::query("INSERT INTO effects VALUES (3)")
+                    .execute(&mut *tx)
+                    .await?;
+                // Simulate the server dropping the whole transaction under
+                // the callback, as InnoDB does after a deadlock.
+                sqlx::query("ROLLBACK").execute(&mut *tx).await?;
+                sqlx::query("INSERT INTO effects VALUES (4)")
+                    .execute(tx)
+                    .await?;
+                Ok(())
+            })
+        })
+        .await;
+    assert!(rolled_back.is_err());
     next.transaction::<(), Error>(|tx| {
         Box::pin(async move {
             sqlx::query("INSERT INTO effects VALUES (2)")

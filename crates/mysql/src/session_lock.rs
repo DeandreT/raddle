@@ -103,9 +103,23 @@ impl SessionLock {
     where
         E: From<Error>,
     {
+        // InnoDB can roll back the whole transaction during a deadlock.
+        // Subsequent DML must not auto-commit if application code catches it.
+        sqlx::query("SET SESSION autocommit=0")
+            .execute(&mut *self.connection)
+            .await
+            .map_err(Error::from)?;
         let mut tx = self.connection.begin().await.map_err(Error::from)?;
         check(&mut tx, &self.key, self.connection_id).await?;
+        sqlx::query("SAVEPOINT raddle_lock_work")
+            .execute(&mut *tx)
+            .await
+            .map_err(Error::from)?;
         let result = work(&mut tx).await?;
+        sqlx::query("RELEASE SAVEPOINT raddle_lock_work")
+            .execute(&mut *tx)
+            .await
+            .map_err(Error::from)?;
         check(&mut tx, &self.key, self.connection_id).await?;
         tx.commit().await.map_err(Error::from)?;
         Ok(result)
