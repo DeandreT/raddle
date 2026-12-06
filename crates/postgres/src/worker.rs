@@ -6,6 +6,7 @@ use std::time::Duration;
 use chrono::Utc;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, WireMessage};
+use uuid::Uuid;
 
 use crate::{DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
 
@@ -229,9 +230,29 @@ impl<T: Transport> OutboxWorker<T> {
         self.run_once_inner(Some(destination), limit).await
     }
 
-    async fn run_once_inner(&self, destination: Option<&str>, limit: u32) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
+    /// Publishes only the eligible remote jobs listed for a tenant and
+    /// destination. Other jobs, including their expiry state, are untouched.
+    /// Accepts up to 256 job IDs and preserves ordinary partition ordering.
+    pub async fn run_once_for_receipt(
+        &self,
+        tenant: &str,
+        destination: &str,
+        jobs: &[Uuid],
+    ) -> Result<usize, Error> {
+        let claims = self
+            .store
+            .claim_remote_receipt(
+                tenant,
+                destination,
+                jobs,
+                self.policy.timeout() + Duration::from_secs(5),
+                Utc::now(),
+            )
+            .await?;
+        self.publish_claims(claims).await
+    }
 
+    async fn run_once_inner(&self, destination: Option<&str>, limit: u32) -> Result<usize, Error> {
         let lease = self.policy.timeout() + Duration::from_secs(5);
         let claims = match destination {
             Some(destination) => {
@@ -245,6 +266,12 @@ impl<T: Transport> OutboxWorker<T> {
                     .await?
             }
         };
+        self.publish_claims(claims).await
+    }
+
+    async fn publish_claims(&self, claims: Vec<crate::Claim>) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let count = claims.len();
         let results = futures_util::stream::iter(claims)
             .map(|claim| async move {
@@ -287,7 +314,7 @@ impl<T: Transport> OutboxWorker<T> {
                     }
                 }
             })
-            .buffer_unordered(limit as usize)
+            .buffer_unordered(count.max(1))
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)

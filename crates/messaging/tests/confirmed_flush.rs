@@ -9,7 +9,7 @@ use raddle::{
     wire::{Envelope, WireMessage},
 };
 use raddle_messaging::scoped::{CommitReceipt, ConfirmedFlush, Flush};
-use raddle_postgres::{Delivery, DeliveryKind, JobStatus, RetryPolicy, Store};
+use raddle_postgres::{Delivery, DeliveryKind, JobStatus, OutboxWorker, RetryPolicy, Store};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -50,6 +50,18 @@ async fn confirmed_flush_does_not_claim_other_commits_on_the_same_alias(pool: Pg
             .unwrap()[0];
         neighbors.push((tenant, job));
     }
+    let mut expired = old;
+    expired.expires_at = Some(now - TimeDelta::minutes(1));
+    let expired = older
+        .stage(
+            "fixture",
+            TENANT,
+            &Envelope::encode(&Order).unwrap(),
+            &[expired],
+        )
+        .await
+        .unwrap()[0];
+    neighbors.push((TENANT, expired));
     older.commit(now).await.unwrap();
 
     let mut request = store.begin().await.unwrap();
@@ -66,6 +78,21 @@ async fn confirmed_flush_does_not_claim_other_commits_on_the_same_alias(pool: Pg
     request.commit(now).await.unwrap();
     let expected = jobs[0];
     let sender = Sender::default();
+    let explicit = OutboxWorker::new(store.clone(), sender.clone(), RetryPolicy::default());
+    assert_eq!(
+        explicit
+            .run_once_for_receipt(TENANT, ALIAS, &[neighbors[1].1])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        explicit
+            .run_once_for_receipt(TENANT, "other-alias", &[expected])
+            .await
+            .unwrap(),
+        0
+    );
     let flush = ConfirmedFlush::new(store.clone(), sender.clone(), RetryPolicy::default());
     let result = flush
         .flush(&CommitReceipt {
@@ -89,6 +116,6 @@ async fn confirmed_flush_does_not_claim_other_commits_on_the_same_alias(pool: Pg
         assert_eq!((neighbor.status, neighbor.attempts), (JobStatus::Ready, 0));
     }
     eprintln!(
-        "confirmed the requested job only and left all 257 older jobs unchanged across both tenants"
+        "confirmed only the requested job; older work, expiry, and wrong tenant or route stayed untouched"
     );
 }
