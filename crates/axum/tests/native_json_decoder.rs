@@ -25,7 +25,7 @@ struct WireAmount {
     total_cents: String,
 }
 
-#[derive(Serialize, JsonSchema)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Amount {
     display_name: String,
@@ -76,6 +76,33 @@ impl Endpoint for Convert {
 
     fn map_error(&self, problem: Problem) -> Problem {
         problem
+    }
+}
+
+struct StandardAmount<const N: u8>;
+
+impl<const N: u8> Endpoint for StandardAmount<N> {
+    type Input = Amount;
+    type Resource = Amount;
+    type Error = Infallible;
+
+    async fn bind(&self, request: &mut RequestInput) -> Result<Amount, Problem> {
+        request
+            .json()
+            .await?
+            .ok_or_else(|| Problem::invalid("body"))
+    }
+
+    async fn handle(
+        &self,
+        _: &mut EndpointContext,
+        amount: Amount,
+    ) -> Result<EndpointOutput<Amount>, Infallible> {
+        Ok(EndpointResponse::Json(amount).into())
+    }
+
+    fn body_schema(&self) -> Value {
+        serde_json::to_value(schemars::schema_for!(Amount)).unwrap()
     }
 }
 
@@ -231,6 +258,150 @@ async fn selected_decoder_keeps_json_limits_and_optional_null_behavior_on_a_sock
         schema_at(&output["$ref"])["properties"]["totalCents"]["type"],
         "integer"
     );
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn media_selects_exact_route_before_endpoint_selected_decoder() {
+    const JSON: &str = "application/json";
+    const VENDOR: &str = "application/vnd.example.amount+json";
+    let decoded = Arc::new(AtomicUsize::new(0));
+    let contract = |name, media: &str| {
+        let mut contract = EndpointContract::new(HttpMethod::Post, "/amount", name);
+        contract.responses = vec![ResponseKind::Json];
+        contract.body = BodyMode::Json {
+            optional: false,
+            max_bytes: 96,
+        };
+        contract.accepts = Some(media.into());
+        contract
+    };
+    let mut runtime = RuntimeBuilder::default();
+    let standard = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("standard", JSON),
+        StandardAmount::<0>,
+    )
+    .unwrap();
+    let vendor = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("vendor", VENDOR),
+        Convert {
+            decoded: Arc::clone(&decoded),
+        },
+    )
+    .unwrap();
+    let duplicate = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("duplicate-vendor", VENDOR),
+        StandardAmount::<1>,
+    )
+    .unwrap();
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder
+        .endpoint(standard)
+        .unwrap()
+        .endpoint(vendor)
+        .unwrap();
+    let Err(problem) = builder.endpoint(duplicate) else {
+        panic!("duplicate media registration was accepted");
+    };
+    assert_eq!(problem.status, 400);
+    assert!(
+        problem
+            .errors
+            .contains_key("ambiguous route/method/media/version")
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, builder.build().router())
+            .with_graceful_shutdown(async {
+                let _ = shutdown.await;
+            })
+            .await
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let post = |media: Option<&str>, body: &'static str| {
+        let request = client
+            .post(format!("{base}/amount"))
+            .bearer_auth("fixture-reader")
+            .body(body);
+        match media {
+            Some(media) => request.header("content-type", media),
+            None => request,
+        }
+    };
+    let standard_body = r#"{"displayName":"amount","totalCents":41}"#;
+    let vendor_body = r#"{"displayName":"amount","totalCents":"41¢"}"#;
+    for media in [None, Some("*/*"), Some("application/other+json")] {
+        let response = post(media, vendor_body).send().await.unwrap();
+        assert_eq!(response.status(), 415, "{media:?}");
+    }
+    let response = post(Some("application/json; charset=utf-8"), standard_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"displayName":"amount","totalCents":41})
+    );
+    assert_eq!(
+        post(Some(JSON), vendor_body).send().await.unwrap().status(),
+        400
+    );
+    assert_eq!(decoded.load(Ordering::Relaxed), 0);
+
+    let response = post(
+        Some("application/vnd.example.amount+json; charset=utf-8"),
+        vendor_body,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"displayName":"amount","totalCents":41})
+    );
+    assert_eq!(decoded.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        post(Some(VENDOR), standard_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(decoded.load(Ordering::Relaxed), 2);
+
+    let spec = client
+        .get(format!("{base}/openapi.json"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let content = spec["paths"]["/amount"]["post"]["requestBody"]["content"]
+        .as_object()
+        .unwrap();
+    assert_eq!(content.len(), 2);
+    for (media, expected) in [(JSON, "integer"), (VENDOR, "string")] {
+        let reference = content[media]["schema"]["$ref"].as_str().unwrap();
+        let schema = spec.pointer(reference.strip_prefix('#').unwrap()).unwrap();
+        assert_eq!(schema["properties"]["totalCents"]["type"], expected);
+    }
 
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
