@@ -7,7 +7,7 @@ use chrono::Utc;
 use raddle::wire::{Codecs, Envelope, EnvelopeLimits, WireError, WireMessage};
 use raddle_sqlite::{
     Delivery, DeliveryKind, FailureDisposition, Store, Worker,
-    events::{EventError, EventStream, ExpectedRevision},
+    events::{Aggregate, EventError, EventStream, ExpectedRevision},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, SqliteConnection, migrate::Migrate, sqlite::SqliteConnectOptions};
@@ -50,6 +50,43 @@ fn stream(tenant: &str, id: Uuid) -> EventStream {
     EventStream::new(tenant, id, "test.order", 1).unwrap()
 }
 
+#[derive(Default)]
+struct OrderTotal(u32);
+
+impl Aggregate for OrderTotal {
+    const NAME: &'static str = "test.order";
+    const EPOCH: u32 = 1;
+    type Event = OrderChanged;
+
+    fn apply(&mut self, event: OrderChanged) -> Result<(), EventError> {
+        self.0 = self
+            .0
+            .checked_add(event.0)
+            .ok_or(EventError::Rejected("total overflow"))?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyOrderChanged {
+    quantity: u32,
+}
+
+impl WireMessage for LegacyOrderChanged {
+    const NAME: &'static str = OrderChanged::NAME;
+    const VERSION: u32 = 1;
+}
+
+fn event_codecs() -> Codecs {
+    let mut codecs = Codecs::default();
+    codecs
+        .upcast(OrderChanged::NAME, 1, |legacy| {
+            Ok(legacy["quantity"].clone())
+        })
+        .unwrap();
+    codecs
+}
+
 async fn open_legacy_file(path: &Path) -> Store {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -80,6 +117,151 @@ async fn enqueue(store: &Store, tenant: &str, message: &WriteOrder) -> Uuid {
         .unwrap();
     scope.commit(now).await.unwrap();
     ids[0]
+}
+
+#[tokio::test]
+async fn typed_decisions_fold_multiple_pages_and_share_worker_commit() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("decide.sqlite");
+    let store = Store::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let id = Uuid::new_v4();
+    let stream = EventStream::for_aggregate::<OrderTotal>(TENANT, id).unwrap();
+    let neighbor = EventStream::for_aggregate::<OrderTotal>(NEIGHBOR, id).unwrap();
+    let now = Utc::now();
+    let mut scope = store.begin().await.unwrap();
+    assert!(
+        scope
+            .rehydrate::<OrderTotal>(&stream, &event_codecs(), 300)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    scope
+        .append_messages(
+            &stream,
+            ExpectedRevision::NoStream,
+            &[LegacyOrderChanged { quantity: 2 }],
+        )
+        .await
+        .unwrap();
+    let batch: Vec<_> = (0..256).map(|_| OrderChanged(1)).collect();
+    scope
+        .append_messages(&stream, ExpectedRevision::Exact(1), &batch)
+        .await
+        .unwrap();
+    scope
+        .decide::<OrderTotal>(&neighbor, &event_codecs(), 300, |prior| {
+            assert!(prior.is_none());
+            Ok(vec![OrderChanged(500)])
+        })
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(10)).unwrap();
+    worker
+        .handle(
+            "write-order",
+            Codecs::default(),
+            |message: WriteOrder, scope| {
+                Box::pin(async move {
+                    let tenant = scope.tenant().unwrap().to_owned();
+                    let stream =
+                        EventStream::for_aggregate::<OrderTotal>(&tenant, message.id).unwrap();
+                    let revision = scope
+                        .decide::<OrderTotal>(&stream, &event_codecs(), 300, |prior| {
+                            assert_eq!(prior.unwrap().0, message.expected as u32);
+                            Ok(if message.amount == 0 {
+                                vec![]
+                            } else {
+                                vec![OrderChanged(message.amount)]
+                            })
+                        })
+                        .await
+                        .unwrap();
+                    if message.amount > 0 {
+                        scope
+                            .stage(
+                                "decider",
+                                &tenant,
+                                &Envelope::encode(&OrderChanged(revision as u32)).unwrap(),
+                                &[Delivery::new(DeliveryKind::Remote, "decisions", Utc::now())],
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    match message.attempt {
+                        Attempt::RejectAfterAppend => Err(FailureDisposition::Reject),
+                        _ => Ok(()),
+                    }
+                })
+            },
+        )
+        .unwrap();
+    for (amount, expected, attempt) in [
+        (4, 258, Attempt::Commit),
+        (99, 262, Attempt::RejectAfterAppend),
+        (0, 262, Attempt::Commit),
+    ] {
+        enqueue(
+            &store,
+            TENANT,
+            &WriteOrder {
+                id,
+                event_id: Uuid::new_v4(),
+                amount,
+                expected,
+                attempt,
+            },
+        )
+        .await;
+        assert!(worker.run_once().await.unwrap());
+    }
+    store.close().await;
+
+    let reopened = Store::open(&path).await.unwrap();
+    let mut scope = reopened.begin().await.unwrap();
+    assert!(matches!(
+        scope
+            .rehydrate::<OrderTotal>(&stream, &event_codecs(), 257)
+            .await,
+        Err(EventError::FoldLimit)
+    ));
+    assert!(matches!(
+        scope
+            .rehydrate::<OrderTotal>(&stream, &Codecs::default(), 300)
+            .await,
+        Err(EventError::Wire(_))
+    ));
+    let value = scope
+        .rehydrate::<OrderTotal>(&stream, &event_codecs(), 300)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((value.revision, value.state.0), (258, 262));
+    let value = scope
+        .rehydrate::<OrderTotal>(&neighbor, &event_codecs(), 300)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((value.revision, value.state.0), (1, 500));
+    scope.rollback().await.unwrap();
+    assert_eq!(
+        reopened
+            .claim_for(
+                DeliveryKind::Remote,
+                "decisions",
+                3,
+                Duration::from_secs(10),
+                Utc::now()
+            )
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    reopened.close().await;
 }
 
 #[tokio::test]
