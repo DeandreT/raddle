@@ -22,7 +22,59 @@ pub struct QueueStatistics {
     pub due: i64,
 }
 
+/// Exact counts of delivery states in the selected PostgreSQL store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::FromRow)]
+pub struct MessageCounts {
+    /// Due or claimed local deliveries.
+    pub incoming: i64,
+    /// Due or claimed outbox deliveries.
+    pub outgoing: i64,
+    /// Future ready deliveries, including scheduled retries.
+    pub scheduled: i64,
+    /// Dead-lettered deliveries, excluding operator discards.
+    pub dead_letter: i64,
+    /// Completed local deliveries still retained for deduplication.
+    pub handled: i64,
+}
+
 impl Store {
+    /// Reads payload-free counts using PostgreSQL's clock. `None` counts the
+    /// whole store; `Some` limits the read to that verified tenant. Callers
+    /// must explicitly authorize the requested scope.
+    pub async fn message_counts(&self, tenant: Option<&str>) -> Result<MessageCounts, Error> {
+        if tenant.is_some_and(|tenant| {
+            tenant.is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control)
+        }) {
+            return Err(Error::Invalid("invalid tenant"));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
+            sqlx::query("SET LOCAL statement_timeout='2s'").execute(&mut *tx).await?;
+            let counts = sqlx::query_as(
+                "WITH deliveries AS (
+                     SELECT kind, status,
+                            status = 'ready' AND available_at > statement_timestamp() AS scheduled
+                     FROM raddle_jobs
+                     WHERE $1::text IS NULL OR tenant = $1
+                 )
+                 SELECT count(*) FILTER (WHERE kind = 'local' AND status IN ('ready','active') AND NOT scheduled) AS incoming,
+                        count(*) FILTER (WHERE kind = 'remote' AND status IN ('ready','active') AND NOT scheduled) AS outgoing,
+                        count(*) FILTER (WHERE scheduled) AS scheduled,
+                        count(*) FILTER (WHERE status = 'dead') AS dead_letter,
+                        count(*) FILTER (WHERE kind = 'local' AND status = 'completed') AS handled
+                 FROM deliveries",
+            )
+            .bind(tenant)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(counts)
+        })
+        .await
+        .map_err(|_| Error::Database(sqlx::Error::PoolTimedOut))?
+    }
+
     /// Verifies a database round trip within two seconds; does not claim broker health.
     ///
     /// A failure is deliberately reduced to an unavailable result. Credentials,

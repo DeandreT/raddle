@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::Scope;
 
 mod identity;
-pub use identity::{NodeIdentity, NodeRecord};
+pub use identity::{NodeDiagnostic, NodeIdentity, NodeRecord};
 
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
