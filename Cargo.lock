@@ -3566,9 +3566,11 @@ name = "raddle-sqlite"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures-util",
  "opentelemetry",
  "opentelemetry_sdk",
  "raddle",
+ "raddle-host",
  "raddle-testkit",
  "schemars",
  "serde",

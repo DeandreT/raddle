@@ -22,6 +22,9 @@ const TENANT: &str = "incident-ops";
 const TYPED_RESULTS: &str = "incident-triage";
 const TEXT_RESULTS: &str = "operator-notes";
 
+#[path = "model_callouts/hosted.rs"]
+mod hosted;
+
 #[derive(Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 struct Triage {
     severity: u32,

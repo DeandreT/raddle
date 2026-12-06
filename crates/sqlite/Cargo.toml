@@ -13,7 +13,7 @@ name = "sqlite_durable"
 test = true
 
 [features]
-model-callouts = ["dep:schemars", "dep:serde"]
+model-callouts = ["dep:futures-util", "dep:schemars", "dep:serde", "tokio/macros"]
 model-callout-metrics = ["model-callouts", "dep:opentelemetry"]
 
 [dependencies]
@@ -24,6 +24,7 @@ uuid.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+futures-util = { workspace = true, optional = true }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 schemars = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -31,6 +32,7 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
+raddle-host.workspace = true
 raddle-testkit.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
