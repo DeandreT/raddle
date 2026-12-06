@@ -440,8 +440,21 @@ fn operation<E: Endpoint>(
             value["headers"] = json!({"Location":{"schema":{"type":"string"}}});
         }
     }
-    for writer in writers {
-        responses["200"]["content"][writer.media_type] = json!({"schema":{"type":"string"}});
+    let mut documented_writers = HashSet::new();
+    for (index, writer) in writers.iter().enumerate() {
+        if documented_writers.insert(writer.media_type) {
+            let schema = endpoint.writer_schema(writer.media_type).map_or_else(
+                || json!({"type":"string"}),
+                |value| {
+                    crate::specification::value_schema(
+                        value,
+                        &format!("Writer_{}_{index}", contract.name),
+                        schemas,
+                    )
+                },
+            );
+            responses["200"]["content"][writer.media_type] = json!({"schema":schema});
+        }
     }
     if matches!(contract.negotiation, super::Negotiation::Strict) {
         responses.insert(

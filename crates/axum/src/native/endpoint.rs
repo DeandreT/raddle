@@ -100,6 +100,12 @@ pub trait Endpoint: Send + Sync + 'static {
     fn writers(&self) -> Vec<ResourceWriter<Self::Resource>> {
         Vec::new()
     }
+    /// OpenAPI schema for a configured writer's wire representation.
+    /// Writers without a schema retain the default string representation.
+    /// Evaluated when routes are mounted, never while writing a response.
+    fn writer_schema(&self, _media_type: &str) -> Option<serde_json::Value> {
+        None
+    }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
     /// roll back committed work and must retain the response claim. In separate
     /// claim mode this precedes recording; in same-transaction mode it follows
