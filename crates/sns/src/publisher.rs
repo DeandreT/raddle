@@ -20,6 +20,7 @@ pub struct Route {
     topic: Topic,
     mapper: Option<Arc<dyn EnvelopeMapper>>,
     default_group: Option<String>,
+    content_deduplication: bool,
     limits: EnvelopeLimits,
 }
 
@@ -30,6 +31,7 @@ impl Route {
             topic,
             mapper: None,
             default_group: None,
+            content_deduplication: false,
             limits: EnvelopeLimits::default(),
         }
     }
@@ -43,6 +45,14 @@ impl Route {
     /// Supplies a group for `Transport::publish` or callers that omit it.
     pub fn default_group(mut self, group: impl Into<String>) -> Self {
         self.default_group = Some(group.into());
+        self
+    }
+
+    /// Omits the default envelope-ID deduplication key so a FIFO topic with
+    /// `ContentBasedDeduplication` hashes the encoded body. An explicit
+    /// per-publish deduplication key still takes precedence.
+    pub fn broker_content_deduplication(mut self) -> Self {
+        self.content_deduplication = true;
         self
     }
 
@@ -92,6 +102,9 @@ impl Publisher {
             return Err(Error::Configuration);
         }
         for route in routes.values() {
+            if route.content_deduplication && !route.topic.is_fifo() {
+                return Err(Error::Configuration);
+            }
             DeliveryOptions {
                 group: route.default_group.as_deref(),
                 ..Default::default()
@@ -251,7 +264,10 @@ fn prepare(
         group: project_broker_group(envelope, options.group)?.or(route.default_group.as_deref()),
         ..options
     };
-    let (group, dedup) = options.keys(route.topic.is_fifo(), envelope.id())?;
+    let (group, mut dedup) = options.keys(route.topic.is_fifo(), envelope.id())?;
+    if route.content_deduplication && options.deduplication.is_none() {
+        dedup = None;
+    }
     envelope
         .validate(route.limits)
         .map_err(|_| Error::Mapping)?;

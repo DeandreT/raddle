@@ -21,6 +21,7 @@ pub struct Route {
     mapper: Option<Arc<dyn EnvelopeMapper>>,
     limits: EnvelopeLimits,
     default_group: Option<String>,
+    content_deduplication: bool,
     fair_groups: bool,
     fragment: bool,
 }
@@ -33,6 +34,7 @@ impl Route {
             mapper: None,
             limits: EnvelopeLimits::default(),
             default_group: None,
+            content_deduplication: false,
             fair_groups: false,
             fragment: false,
         }
@@ -53,6 +55,14 @@ impl Route {
     /// Supplies a group for `Transport::publish` or callers that omit it.
     pub fn default_group(mut self, group: impl Into<String>) -> Self {
         self.default_group = Some(group.into());
+        self
+    }
+
+    /// Omits the default envelope-ID deduplication key so a FIFO queue with
+    /// `ContentBasedDeduplication` hashes the encoded body. An explicit
+    /// per-send deduplication key still takes precedence.
+    pub fn broker_content_deduplication(mut self) -> Self {
+        self.content_deduplication = true;
         self
     }
 
@@ -108,6 +118,9 @@ impl Publisher {
         }
         for route in routes.values() {
             if route.fragment && route.queue.name().is_fifo() {
+                return Err(Error::Configuration);
+            }
+            if route.content_deduplication && !route.queue.name().is_fifo() {
                 return Err(Error::Configuration);
             }
             DeliveryOptions {
@@ -350,7 +363,10 @@ fn prepare(
         },
         ..options
     };
-    let (group, dedup) = options.keys(fifo, envelope.id())?;
+    let (group, mut dedup) = options.keys(fifo, envelope.id())?;
+    if route.content_deduplication && options.deduplication.is_none() {
+        dedup = None;
+    }
     let delay = (options.delay_seconds != 0).then_some(i32::from(options.delay_seconds));
     let messages = if oversized && route.fragment {
         fragments::split(message, envelope.id(), MESSAGE_BYTES)?
