@@ -7,6 +7,11 @@ declare each remaining slice's shape explicitly. It reports unknown triggers
 and duplicate IDs, and never replaces existing files. The generated functions
 return `Unimplemented`; the application owns their behavior and registration.
 
+`event_model::runtime::describe` compares declared request slices with
+`Registered::command` and `Registered::query` observations of the actual local
+runtime. It keeps both views, exposes module and contract differences as
+serializable results, and never executes handlers or infers erased events.
+
 Deterministic test support for raddle: an explicit manual clock, bounded scripted
 transport outcomes, and shared durable-custody checks. It starts no background
 tasks and retains acceptance identities rather than message bodies.
