@@ -258,12 +258,12 @@ async fn missing_external_topic_and_invalid_records_do_not_block_valid_neighbors
         .publish_record("input", Record::value(None, b"first", &[]))
         .await
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         publisher
             .publish_record("missing", Record::value(None, b"no-topic", &[]))
             .await,
         Err(Error::MissingTopic)
-    ));
+    );
     let oversized = vec![0; Limits::default().max_record_bytes + 1];
     assert_eq!(
         publisher
