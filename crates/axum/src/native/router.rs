@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, HttpBody};
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
@@ -12,12 +12,13 @@ use raddle::{ExecutionError, Runtime};
 use schemars::generate::Contract as SchemaContract;
 use serde_json::{Map, Value, json};
 
+use super::authentication::Verify;
 use super::endpoint::NativeCall;
 use super::{
-    BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpMethod, MissingResponse,
-    Problem, ResponseKind, VersionReader,
+    AuthenticationFailure, BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpMethod,
+    MissingResponse, Problem, ResponseKind, VersionReader,
 };
-use crate::{Api, Authenticator};
+use crate::{Api, Authenticator, Principal};
 
 type Action = Arc<
     dyn Fn(Request, Option<String>) -> BoxFuture<'static, Result<Response, Problem>> + Send + Sync,
@@ -32,7 +33,7 @@ struct Entry {
 /// All per-request application callbacks run inside the prepared core admission permit.
 pub struct NativeApiBuilder {
     runtime: Runtime,
-    auth: Arc<dyn Authenticator>,
+    auth: Arc<Verify>,
     routes: BTreeMap<String, Vec<Entry>>,
     names: HashSet<String>,
     paths: Map<String, Value>,
@@ -45,11 +46,31 @@ impl NativeApiBuilder {
     /// Publishes bearer authentication metadata; use `cookie_sessions` for the
     /// native cookie-only verifier and matching cookie metadata/challenges.
     pub fn new(runtime: Runtime, auth: impl Authenticator) -> Self {
+        Self::new_async(runtime, move |headers| {
+            let result = auth
+                .authenticate(headers)
+                .map_err(|_| AuthenticationFailure::InvalidCredentials);
+            Box::pin(std::future::ready(result))
+        })
+    }
+
+    /// Uses an asynchronous application bearer verifier. Verification runs
+    /// inside core admission and finishes before policy checks or binding.
+    /// Unavailable verifiers return a redacted 503, without a bearer challenge.
+    pub fn new_async(
+        runtime: Runtime,
+        verify: impl for<'a> Fn(
+            &'a HeaderMap,
+        ) -> BoxFuture<'a, Result<Principal, AuthenticationFailure>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         let mut schemas = Map::new();
         crate::specification::schema::<Problem>("Problem", SchemaContract::Serialize, &mut schemas);
         Self {
             runtime,
-            auth: Arc::new(auth),
+            auth: Arc::new(verify),
             routes: BTreeMap::new(),
             names: HashSet::new(),
             paths: Map::new(),

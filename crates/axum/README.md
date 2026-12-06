@@ -1,5 +1,11 @@
 # raddle-axum
 
+Use `NativeApiBuilder::new_async` for bearer verification that needs to await
+application I/O. The verifier runs before binding or resource authorization.
+`InvalidCredentials` produces a bearer challenge on protected endpoints;
+`Unavailable` returns a redacted 503 even on an anonymous endpoint. An
+anonymous request with no credentials can still proceed without an identity.
+
 Native endpoints can use `RequestInput::json_with` for an endpoint-specific
 JSON conversion. It shares the declared body mode, media checks and byte
 limit with the default JSON reader. The decoder supplies its input schema
