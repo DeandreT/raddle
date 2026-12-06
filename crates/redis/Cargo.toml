@@ -18,9 +18,12 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+raddle-host = { path = "../host", version = "0.1.0" }
+raddle-postgres.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+sqlx.workspace = true
 
 [lints]
 workspace = true

@@ -3491,10 +3491,13 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-host",
+ "raddle-postgres",
  "redis",
  "rustls",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "url",
