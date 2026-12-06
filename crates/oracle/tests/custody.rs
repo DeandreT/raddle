@@ -14,6 +14,8 @@ use uuid::Uuid;
 
 #[path = "custody/dead_letter_replay.rs"]
 mod dead_letter_replay;
+#[path = "custody/external_tables.rs"]
+mod external_tables;
 
 #[path = "custody/inbox_poll.rs"]
 mod inbox_poll;
