@@ -25,6 +25,8 @@ enum Fence {
 pub enum PolicySettlement {
     /// Move to the queue tail, keeping identity and policy counters.
     QueueAt(DateTime<Utc>),
+    /// Move to the queue tail and pause this endpoint until the same UTC time.
+    RateLimited(DateTime<Utc>),
     /// Retain a successful terminal tombstone without dead-lettering.
     Discard,
     /// Quarantine without exposing formatted application errors.
@@ -69,6 +71,28 @@ async fn fence(
     if lease.is_none_or(|until| until <= now)
         || (matches!(kind, Fence::Execution) && expiry.is_some_and(|until| until <= now))
     {
+        return Err(Error::StaleClaim);
+    }
+    Ok(())
+}
+
+async fn pause_claim(
+    tx: &mut Transaction<'_, Postgres>,
+    claim: &Claim,
+    paused_until: DateTime<Utc>,
+    clock: &EffectiveNow,
+) -> Result<(), Error> {
+    // Match claim_policy_for's pause-row -> job-row lock order.
+    sqlx::query(
+        "SELECT destination FROM raddle_endpoint_policy_pauses WHERE destination=$1 FOR UPDATE",
+    )
+    .bind(&claim.destination)
+    .execute(&mut **tx)
+    .await?;
+    fence(tx, claim, clock, Fence::Custody).await?;
+    let changed = sqlx::query("INSERT INTO raddle_endpoint_policy_pauses(destination,paused_until) SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM raddle_jobs WHERE id=$3 AND lease_until>$4) ON CONFLICT(destination) DO UPDATE SET paused_until=GREATEST(raddle_endpoint_policy_pauses.paused_until,excluded.paused_until)")
+        .bind(&claim.destination).bind(paused_until).bind(claim.id).bind(clock.current()?).execute(&mut **tx).await?;
+    if changed.rows_affected() != 1 {
         return Err(Error::StaleClaim);
     }
     Ok(())
@@ -202,12 +226,17 @@ impl Store {
         let clock = EffectiveNow::new(now);
         let (status, due, code, tail) = match settlement {
             PolicySettlement::QueueAt(due) => ("ready", due, "policy-retry", true),
+            PolicySettlement::RateLimited(due) => ("ready", due, "policy-rate-limited", true),
             PolicySettlement::Discard => ("completed", now, "policy-discard", false),
             PolicySettlement::DeadLetter => ("dead", now, "policy-dead-letter", false),
             PolicySettlement::ReplayDenied => ("dead", now, "policy-replay-denied", false),
         };
         let mut tx = self.pool.begin().await?;
-        fence(&mut tx, claim, &clock, Fence::Custody).await?;
+        if let PolicySettlement::RateLimited(due) = settlement {
+            pause_claim(&mut tx, claim, due, &clock).await?;
+        } else {
+            fence(&mut tx, claim, &clock, Fence::Custody).await?;
+        }
         let now = clock.current()?;
         let changed = sqlx::query("UPDATE raddle_jobs SET status=$4,available_at=$5,last_error=$6,sequence=CASE WHEN $7 THEN nextval('raddle_jobs_sequence_seq') ELSE sequence END,completed_at=CASE WHEN $4='completed' THEN $8 ELSE NULL END,owner=NULL,lease_until=NULL WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until>$8")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(status).bind(due).bind(code).bind(tail).bind(now)
@@ -236,19 +265,7 @@ impl Store {
     ) -> Result<(), Error> {
         let clock = EffectiveNow::new(now);
         let mut tx = self.pool.begin().await?;
-        // Match claim_policy_for's pause-row -> job-row lock order.
-        sqlx::query(
-            "SELECT destination FROM raddle_endpoint_policy_pauses WHERE destination=$1 FOR UPDATE",
-        )
-        .bind(&claim.destination)
-        .execute(&mut *tx)
-        .await?;
-        fence(&mut tx, claim, &clock, Fence::Custody).await?;
-        let changed = sqlx::query("INSERT INTO raddle_endpoint_policy_pauses(destination,paused_until) SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM raddle_jobs WHERE id=$3 AND lease_until>$4) ON CONFLICT(destination) DO UPDATE SET paused_until=GREATEST(raddle_endpoint_policy_pauses.paused_until,excluded.paused_until)")
-            .bind(&claim.destination).bind(paused_until).bind(claim.id).bind(clock.current()?).execute(&mut *tx).await?;
-        if changed.rows_affected() != 1 {
-            return Err(Error::StaleClaim);
-        }
+        pause_claim(&mut tx, claim, paused_until, &clock).await?;
         tx.commit().await?;
         Ok(())
     }

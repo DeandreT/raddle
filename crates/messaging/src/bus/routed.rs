@@ -58,6 +58,28 @@ impl BusBuilder {
 }
 
 impl MessageBus {
+    pub(crate) async fn dispatch_received(
+        &self,
+        context: MessageContext,
+        require_route: bool,
+    ) -> Result<(), BusError> {
+        let key = (
+            context.envelope().contract().to_owned(),
+            context.envelope().version(),
+        );
+        let routes = self.0.resolver.routes(&key);
+        for route in routes {
+            if let Endpoint::Policy(queue) = &self.0.endpoints[&route.destination]
+                && queue.limits(route.output_contract())
+            {
+                return Err(BusError::Invalid(
+                    "rate-limited external listener requires a durable inbox",
+                ));
+            }
+        }
+        self.dispatch_routes(context, routes, require_route).await
+    }
+
     /// Frozen publication plan and exact legacy invocation view. This executes
     /// neither discovery nor conversion callbacks and promises no handler success.
     pub fn explain<M: WireMessage>(&self) -> Result<RoutingExplanation, BusError> {

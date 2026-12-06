@@ -66,6 +66,10 @@ pub(crate) struct Route {
     output: Key,
 }
 impl Route {
+    pub(crate) fn output_contract(&self) -> &str {
+        &self.output.0
+    }
+
     pub fn direct(destination: String, key: Key, source: &str) -> Self {
         Self {
             destination,

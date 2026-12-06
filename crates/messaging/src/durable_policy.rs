@@ -21,6 +21,17 @@ struct Driver<'a> {
     error: Option<Error>,
 }
 impl Driver<'_> {
+    async fn defer(&mut self, settlement: PolicySettlement) -> Result<ClaimOutcome, Error> {
+        let result = self
+            .store
+            .settle_policy(self.claim, settlement, Utc::now())
+            .await;
+        match self.result(result) {
+            Ok(()) => Ok(ClaimOutcome::Recoverable),
+            Err(_) => self.outcome(),
+        }
+    }
+
     fn wall(&self, due: Duration) -> Result<DateTime<Utc>, DriverError> {
         let delay = due.saturating_sub(self.clock.elapsed());
         Utc::now()
@@ -132,7 +143,7 @@ impl DurableEndpoint {
                 Permit::Limited(now)
             } else {
                 policies
-                    .acquire(&self.name, envelope.contract(), now)
+                    .acquire(&self.name, envelope.contract(), envelope.version(), now)
                     .await
                     .map_err(|_| Error::Invalid("policy admission failed"))?
             };
@@ -146,6 +157,18 @@ impl DurableEndpoint {
                         Ok(()) => Ok(ClaimOutcome::Recoverable),
                         Err(_) => driver.outcome(),
                     };
+                }
+                Permit::SharedLimited(due) => {
+                    return driver.defer(PolicySettlement::RateLimited(due)).await;
+                }
+                Permit::SharedUnavailable => {
+                    // A failed or ambiguous acquisition is not a handler attempt
+                    // or a circuit sample. Retain custody with a bounded retry.
+                    return driver
+                        .defer(PolicySettlement::QueueAt(
+                            Utc::now() + chrono::TimeDelta::seconds(1),
+                        ))
+                        .await;
                 }
             };
             let deadline = tokio::time::Instant::now() + self.lease_timeout;

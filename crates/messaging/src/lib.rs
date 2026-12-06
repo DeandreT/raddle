@@ -19,6 +19,7 @@ mod queue;
 mod request_reply;
 pub mod routing;
 pub mod scoped;
+mod shared_rate_limits;
 
 pub use bus::ScopedRegistration;
 pub use bus::{BusBuilder, BusError, InvokeError, InvokeOptions, MessageBus, RemoteInvoker};
@@ -32,6 +33,7 @@ pub use policy::EndpointPolicies;
 pub use policy_queue::{PolicyQueue, PolicyQueueBuilder, PolicyQueueRunner, PolicyTimeout};
 pub use queue::{LocalQueue, QueueError, QueueMode, QueueRunner, QueueSettings, QueueSnapshot};
 pub use request_reply::{RemoteResponder, ReplyHubInvoker};
+pub use shared_rate_limits::SharedRateLimits;
 
 /// Boxed only at a reusable asynchronous extension boundary, never through `Any`.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
