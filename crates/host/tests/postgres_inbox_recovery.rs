@@ -11,7 +11,7 @@ use raddle_postgres::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Barrier, Notify, mpsc};
 use uuid::Uuid;
 
 const TENANT: &str = "shop";
@@ -32,8 +32,17 @@ impl WireMessage for Work {
 }
 
 fn worker(store: &Store, label: &'static str, gate: Option<Arc<Gate>>) -> Worker {
+    worker_in_order(store, label, gate, ["orders", "shipping"])
+}
+
+fn worker_in_order(
+    store: &Store,
+    label: &'static str,
+    gate: Option<Arc<Gate>>,
+    destinations: [&'static str; 2],
+) -> Worker {
     let mut worker = Worker::new(store.clone(), RetryPolicy::default());
-    for destination in ["orders", "shipping"] {
+    for destination in destinations {
         let gate = gate.clone();
         worker
             .handle::<Work, _>(destination, Codecs::default(), move |work, scope| {
@@ -118,6 +127,102 @@ async fn connect(variable: &str) -> PgPool {
         .connect(&std::env::var(variable).unwrap())
         .await
         .unwrap()
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn competing_hosts_recover_the_same_dormant_page_without_a_second_execution(pool: PgPool) {
+    let independent = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let (first, held_id, exclusive_id) = seed(&pool, 10, 1, 1).await;
+    let second = Store::new(independent.clone());
+    let gate = Arc::new(Gate::default());
+    let observed = Arc::new(Barrier::new(2));
+    let (send, mut receive) = mpsc::channel(2);
+    let mut hosts = Vec::new();
+    for (name, store, destinations) in [
+        ("first", &first, ["orders", "shipping"]),
+        ("second", &second, ["shipping", "orders"]),
+    ] {
+        let worker = Arc::new(worker_in_order(
+            store,
+            name,
+            Some(gate.clone()),
+            destinations,
+        ));
+        let send = send.clone();
+        let observed = observed.clone();
+        let mut host = Host::new(WAIT).unwrap();
+        host.service("recovery", RestartPolicy::NEVER, move |context| {
+            let (worker, observed, send) = (worker.clone(), observed.clone(), send.clone());
+            async move {
+                let plan = worker.plan_inbox_recovery().await.unwrap();
+                let commands = plan
+                    .commands()
+                    .map(|entry| (entry.destination.as_str(), entry.count))
+                    .collect::<Vec<_>>();
+                assert_eq!(commands, [("orders", 1), ("shipping", 1)]);
+                // Both snapshots show the same dormant work. Neither has claimed it.
+                observed.wait().await;
+                let claims = plan.dispatch(1).await.unwrap();
+                context.set_ready(true);
+                send.send((name, claims)).await.unwrap();
+                Ok(())
+            }
+        })
+        .unwrap();
+        hosts.push(host);
+    }
+    let first_host = hosts.remove(0);
+    let second_host = hosts.remove(0);
+    let observe = async {
+        gate.entered.notified().await;
+        let (shipping_host, claims) = receive.recv().await.unwrap();
+        assert_eq!(claims, 1);
+        let order = second.inspect(TENANT, held_id).await.unwrap().unwrap();
+        assert_eq!((order.status, order.attempts), (JobStatus::Active, 1));
+        assert_eq!(
+            effects(&pool).await,
+            [(20, "shipping".into(), shipping_host.into())]
+        );
+        gate.release.notify_one();
+        let (orders_host, claims) = receive.recv().await.unwrap();
+        assert_eq!(claims, 1);
+        assert_ne!(shipping_host, orders_host);
+        assert_eq!(
+            effects(&independent).await,
+            [
+                (10, "orders".into(), orders_host.into()),
+                (20, "shipping".into(), shipping_host.into())
+            ]
+        );
+    };
+    let (one, two, ()) = tokio::time::timeout(WAIT, async {
+        tokio::join!(first_host.run(), second_host.run(), observe)
+    })
+    .await
+    .unwrap();
+    one.unwrap();
+    two.unwrap();
+    let order = second.inspect(TENANT, held_id).await.unwrap().unwrap();
+    let exclusive = first.inspect(TENANT, exclusive_id).await.unwrap().unwrap();
+    assert_eq!((order.status, order.attempts), (JobStatus::Completed, 1));
+    assert_eq!(
+        (exclusive.status, exclusive.attempts),
+        (JobStatus::Ready, 0)
+    );
+    let reader = worker(&second, "reader", None);
+    assert_eq!(
+        reader.plan_inbox_recovery().await.unwrap().commands().len(),
+        0
+    );
+    independent.close().await;
+    eprintln!(
+        "opposite registration orders produced the same plan; independent hosts split the claims once while one handler held its transaction open"
+    );
 }
 
 #[tokio::test]
