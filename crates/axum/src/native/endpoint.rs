@@ -48,6 +48,18 @@ pub trait Endpoint: Send + Sync + 'static {
         &self,
         input: &mut RequestInput,
     ) -> impl Future<Output = Result<Self::Input, Problem>> + Send;
+    /// Replaces or enriches the bound input before resource authorization and
+    /// validation. The replacement is passed to both checks and to the handler.
+    /// Returning a problem short-circuits the endpoint. The principal and
+    /// replay fingerprint remain those of the original authenticated request.
+    fn transform_input(
+        &self,
+        _context: &mut EndpointContext,
+        _parameters: &super::Parameters,
+        input: Self::Input,
+    ) -> impl Future<Output = Result<Self::Input, Problem>> + Send {
+        async move { Ok(input) }
+    }
     /// Loads/checks resource permissions on *every* request, before cache lookup.
     /// The default still requires the authenticated Invoke permission globally.
     fn authorize(
@@ -420,6 +432,9 @@ async fn execute_inner<E: Endpoint>(
     };
     endpoint.before_bind(input).await?;
     let bound = endpoint.bind(input).await?;
+    let bound = endpoint
+        .transform_input(context, &input.parameters, bound)
+        .await?;
     // This check cannot be bypassed by output-cache hits or response replay.
     endpoint.authorize(context, &bound).await?;
     if let Validation::Reject(problem) = endpoint.validate(context, &bound).await {
