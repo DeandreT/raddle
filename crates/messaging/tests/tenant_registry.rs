@@ -3,6 +3,8 @@
 
 #[path = "tenant_registry/registry_outage.rs"]
 mod registry_outage;
+#[path = "tenant_registry/schedule_replay.rs"]
+mod schedule_replay;
 
 use std::{sync::Arc, time::Duration};
 
