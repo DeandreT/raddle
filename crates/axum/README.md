@@ -1,5 +1,10 @@
 # raddle-axum
 
+Native endpoints can use `RequestInput::json_with` for an endpoint-specific
+JSON conversion. It shares the declared body mode, media checks and byte
+limit with the default JSON reader. The decoder supplies its input schema
+through `Endpoint::body_schema` and handles its own syntax and null policies.
+
 Authenticated Axum ingress over raddle's execution contracts. Typed synchronous
 requests use the local runtime; durable acceptance uses the PostgreSQL store.
 The router and its OpenAPI 3.1 document are generated from the same registrations.
