@@ -80,8 +80,15 @@ async fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_cop
         let plan = || {
             RetryLetters::new(source.clone(), retry.clone(), dead.clone(), DELAYS.to_vec()).unwrap()
         };
-        let open =
-            || connection.retry_letter_receiver(plan(), "work", InitialPosition::Earliest, mode);
+        // The fixture reopens repeatedly; do not retain SDK connection futures on its stack.
+        let open = || {
+            Box::pin(connection.retry_letter_receiver(
+                plan(),
+                "work",
+                InitialPosition::Earliest,
+                mode,
+            ))
+        };
         let mut receiver = open().await.unwrap();
         let publisher = connection.publisher("source", &source).await.unwrap();
         let mut inspect = observer
