@@ -26,6 +26,9 @@ uuid.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+raddle-host.workspace = true
+raddle-postgres.workspace = true
+sqlx.workspace = true
 
 [lints]
 workspace = true
