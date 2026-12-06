@@ -824,3 +824,168 @@ async fn fifo_preserves_group_order_and_deduplicates() {
     }
     assert!(receiver.receive().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+#[ignore = "requires isolated Floci fixture; see docs/aws-messaging.md"]
+async fn fifo_content_deduplication_uses_body_with_explicit_id_override() {
+    let fixture = Fixture::new();
+    let standard_dead = fixture.queue("standard-dead").await;
+    let dead = fixture.queue("fifo-dead.fifo").await;
+    let queues = &fixture.queues;
+    let arn = |queue: Queue| async move {
+        queues
+            .attributes(&queue, vec![QueueAttributeName::QueueArn])
+            .await
+            .unwrap()[&QueueAttributeName::QueueArn]
+            .clone()
+    };
+    let name = QueueName::new(fixture.name("content-direct.fifo")).unwrap();
+    let mut mismatched = QueueDefinition::new(name.clone());
+    mismatched.redrive = Some(Redrive {
+        target_arn: arn(standard_dead).await,
+        max_receives: 2,
+    });
+    assert!(matches!(
+        fixture.queues.declare(mismatched).await,
+        Err(Error::Configuration)
+    ));
+    assert!(fixture.queues.resolve(&name, None).await.is_err());
+
+    let dead_arn = arn(dead).await;
+    let mut definition = QueueDefinition::new(name);
+    definition
+        .attributes
+        .insert(QueueAttributeName::ContentBasedDeduplication, "true".into());
+    definition.redrive = Some(Redrive {
+        target_arn: dead_arn.clone(),
+        max_receives: 2,
+    });
+    let direct = fixture.queues.declare(definition).await.unwrap();
+    let observed = fixture
+        .queues
+        .attributes(
+            &direct,
+            vec![
+                QueueAttributeName::ContentBasedDeduplication,
+                QueueAttributeName::RedrivePolicy,
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        observed[&QueueAttributeName::ContentBasedDeduplication],
+        "true"
+    );
+    let policy: Value =
+        serde_json::from_str(&observed[&QueueAttributeName::RedrivePolicy]).unwrap();
+    assert_eq!(policy["deadLetterTargetArn"], dead_arn);
+
+    let fanout = fixture.queue("content-fanout.fifo").await;
+    let mut definition = TopicDefinition::new(fixture.name("content.fifo")).unwrap();
+    definition
+        .attributes
+        .insert("ContentBasedDeduplication".into(), "true".into());
+    let topic = fixture.topics.declare(definition).await.unwrap();
+    let observed = fixture
+        .sns
+        .get_topic_attributes()
+        .topic_arn(topic.arn())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.attributes().unwrap()["ContentBasedDeduplication"],
+        "true"
+    );
+    let confirmed = fixture
+        .topics
+        .subscribe_sqs(
+            &topic,
+            &fixture.queues,
+            &fanout,
+            SubscriptionOptions {
+                raw_message_delivery: true,
+                grant_queue_send: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(confirmed, Subscription::Confirmed(_)));
+
+    let raw = Arc::new(RawJson::for_type::<Event>().unwrap());
+    let sqs = raddle_sqs::Publisher::new(
+        fixture.sqs.clone(),
+        BTreeMap::from([(
+            "work".into(),
+            raddle_sqs::Route::new(direct.clone())
+                .default_group("active")
+                .mapper(raw.clone())
+                .broker_content_deduplication(),
+        )]),
+        Timing::default(),
+    )
+    .unwrap();
+    let sns = raddle_sns::Publisher::new(
+        fixture.sns.clone(),
+        BTreeMap::from([(
+            "work".into(),
+            raddle_sns::Route::new(topic)
+                .default_group("active")
+                .mapper(raw.clone())
+                .broker_content_deduplication(),
+        )]),
+        Timing::default(),
+    )
+    .unwrap();
+    let initial = Envelope::encode(&Event("same-body".into())).unwrap();
+    let same_body = Envelope::encode(&Event("same-body".into())).unwrap();
+    let other_body = Envelope::encode(&Event("next-body".into())).unwrap();
+    assert_ne!(initial.id(), same_body.id());
+    let batch = [
+        (&same_body, DeliveryOptions::default()),
+        (
+            &same_body,
+            DeliveryOptions {
+                deduplication: Some("force-separate"),
+                ..Default::default()
+            },
+        ),
+        (&other_body, DeliveryOptions::default()),
+    ];
+    sqs.publish("work", &initial).await.unwrap();
+    sns.publish("work", &initial).await.unwrap();
+    assert!(
+        sqs.publish_batch("work", &batch)
+            .await
+            .iter()
+            .all(Result::is_ok)
+    );
+    assert!(
+        sns.publish_batch("work", &batch)
+            .await
+            .iter()
+            .all(Result::is_ok)
+    );
+
+    for queue in [&direct, &fanout] {
+        let mut input = fixture.receive(
+            queue,
+            ReceiveSettings {
+                mode: ListenMode::Inline,
+                wait_seconds: 0,
+                ..Default::default()
+            },
+        );
+        for expected in ["\"same-body\"", "\"same-body\"", "\"next-body\""] {
+            let mut delivery = read(&mut input, 1).await.remove(0);
+            assert_eq!(delivery.message().unwrap().body, expected);
+            assert_eq!(delivery.group(), Some("active"));
+            input.complete(&mut delivery).await.unwrap();
+        }
+        assert!(input.receive().await.unwrap().is_empty());
+    }
+    println!(
+        "FIFO SQS and SNS used body-based duplicate suppression and explicit override; Standard DLQ refused without creating a FIFO source, matching FIFO DLQ attribute retained"
+    );
+}
