@@ -14,7 +14,7 @@ use raddle_axum::native::{
 };
 use raddle_axum::{ApiError, Permission, Principal};
 use raddle_postgres::events::{EventStream, ExpectedRevision};
-use raddle_postgres::{Delivery, DeliveryKind, Store};
+use raddle_postgres::{Delivery, DeliveryKind, Scope, Store};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -64,6 +64,26 @@ fn internal(_: impl std::error::Error) -> Problem {
 
 struct RecordReservation;
 
+struct DeliveryWriter<'a> {
+    principal: &'a Principal,
+    scope: &'a mut Scope<'static>,
+}
+
+impl DeliveryWriter<'_> {
+    async fn confirm(&mut self, follow_up: &Envelope) -> Result<(), Problem> {
+        self.scope
+            .stage(
+                self.principal.subject(),
+                self.principal.tenant(),
+                follow_up,
+                &[Delivery::new(DeliveryKind::Local, "confirm", Utc::now())],
+            )
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+}
+
 impl Endpoint for RecordReservation {
     type Input = (Reserve, Uuid);
     type Resource = ();
@@ -82,6 +102,21 @@ impl Endpoint for RecordReservation {
         Ok((body, correlation))
     }
 
+    async fn authorize(
+        &self,
+        context: &mut EndpointContext,
+        (reservation, _): &Self::Input,
+    ) -> Result<(), Problem> {
+        assert!(
+            context.scope().is_err(),
+            "the request opened a business session before authorization"
+        );
+        if reservation.seats == 0 {
+            return Err(Problem::new(StatusCode::FORBIDDEN));
+        }
+        Ok(())
+    }
+
     async fn handle(
         &self,
         context: &mut EndpointContext,
@@ -89,15 +124,12 @@ impl Endpoint for RecordReservation {
     ) -> Result<EndpointOutput<()>, Problem> {
         let principal = context
             .principal()
-            .ok_or_else(|| Problem::new(StatusCode::UNAUTHORIZED))?;
-        let (tenant, actor) = (
-            principal.tenant().to_owned(),
-            principal.subject().to_owned(),
-        );
-        let stream =
-            EventStream::new(&tenant, reservation.stream, "reservations", 1).map_err(internal)?;
+            .ok_or_else(|| Problem::new(StatusCode::UNAUTHORIZED))?
+            .clone();
+        let stream = EventStream::new(principal.tenant(), reservation.stream, "reservations", 1)
+            .map_err(internal)?;
         let event = Envelope::encode(&Reserved {
-            actor: actor.clone(),
+            actor: principal.subject().to_owned(),
             seats: reservation.seats,
         })
         .and_then(|envelope| envelope.correlated(correlation, Uuid::new_v4()))
@@ -110,16 +142,22 @@ impl Endpoint for RecordReservation {
             .append_events(&stream, ExpectedRevision::NoStream, &[event])
             .await
             .map_err(internal)?;
-        scope
-            .stage(
-                &actor,
-                &tenant,
-                &follow_up,
-                &[Delivery::new(DeliveryKind::Local, "confirm", Utc::now())],
-            )
-            .await
-            .map_err(internal)?;
+        DeliveryWriter {
+            principal: &principal,
+            scope,
+        }
+        .confirm(&follow_up)
+        .await?;
         Ok(EndpointResponse::Empty.into())
+    }
+
+    async fn after_commit(&self, context: &mut EndpointContext) -> Result<(), Problem> {
+        assert!(
+            context.scope().is_err(),
+            "the committed business session remained available"
+        );
+        assert_eq!(context.principal().unwrap().subject(), "member-a");
+        Ok(())
     }
 
     fn map_error(&self, error: Problem) -> Problem {
@@ -129,7 +167,9 @@ impl Endpoint for RecordReservation {
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
-async fn http_persists_verified_user_and_explicit_correlation_on_one_commit(pool: PgPool) {
+async fn mounted_http_authorizes_before_session_and_nested_writer_uses_the_same_transaction(
+    pool: PgPool,
+) {
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
     let mut contract = EndpointContract::new(HttpMethod::Post, "/reserve", "reserve");
@@ -175,14 +215,20 @@ async fn http_persists_verified_user_and_explicit_correlation_on_one_commit(pool
         seats: 5,
     };
     let correlation = Uuid::new_v4();
-    let post = || {
+    let post_body = |body: &Reserve| {
         client
             .post(format!("http://{address}/reserve"))
             .header("Idempotency-Key", "reservation")
             .header("x-user", "spoofed-user")
             .header("x-tenant", "spoofed-tenant")
-            .json(&reservation)
+            .json(body)
     };
+    let post = || post_body(&reservation);
+    // A request that needs a session cannot acquire one until these are dropped.
+    let mut occupied = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        occupied.push(pool.acquire().await.unwrap());
+    }
     assert_eq!(
         post()
             .header(CORRELATION, correlation.to_string())
@@ -200,6 +246,20 @@ async fn http_persists_verified_user_and_explicit_correlation_on_one_commit(pool
             .unwrap()
             .status(),
         StatusCode::BAD_REQUEST
+    );
+    let unauthorized_resource = Reserve {
+        stream: reservation.stream,
+        seats: 0,
+    };
+    assert_eq!(
+        post_body(&unauthorized_resource)
+            .bearer_auth("fixture-writer")
+            .header(CORRELATION, correlation.to_string())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         post()
@@ -222,6 +282,7 @@ async fn http_persists_verified_user_and_explicit_correlation_on_one_commit(pool
             .status(),
         StatusCode::BAD_REQUEST
     );
+    drop(occupied);
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_events")
             .fetch_one(&pool)
@@ -276,6 +337,23 @@ async fn http_persists_verified_user_and_explicit_correlation_on_one_commit(pool
     assert_eq!(follow_up.decode::<Confirm>().unwrap().0, 5);
     assert_eq!(follow_up.correlation_id(), Some(correlation));
     assert_eq!(follow_up.causation_id(), Some(record.envelope.id()));
+    let transaction: (String, String, String) = sqlx::query_as(
+        "SELECT e.xmin::text, j.xmin::text, r.xmin::text
+         FROM raddle_events AS e, raddle_jobs AS j, raddle_http_responses AS r
+         WHERE e.stream_id=$1 AND j.destination='confirm' AND r.key='reservation'",
+    )
+    .bind(reservation.stream)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        transaction.0, transaction.1,
+        "nested delivery writer did not share the event transaction"
+    );
+    assert_eq!(
+        transaction.0, transaction.2,
+        "response replay did not share the transaction"
+    );
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
