@@ -8,8 +8,12 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+durability-control = ["dep:raddle-host"]
+
 [dependencies]
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
 raddle-postgres.workspace = true
 axum = { workspace = true, features = ["http2"] }
 multer = "3.1"

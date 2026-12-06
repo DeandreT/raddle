@@ -5,6 +5,8 @@ mod authentication;
 mod binding;
 mod caching;
 pub mod dead_letters;
+#[cfg(feature = "durability-control")]
+pub mod durability;
 mod error;
 mod health;
 mod limits;
