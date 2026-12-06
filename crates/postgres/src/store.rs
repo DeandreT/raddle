@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -127,6 +127,9 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
+        if kind == DeliveryKind::ExclusiveInbox {
+            return Err(Error::Invalid("exclusive inbox requires a listener"));
+        }
         if !(1..=256).contains(&limit)
             || !(Duration::from_millis(1)..=Duration::from_secs(7200)).contains(&lease)
         {
@@ -143,22 +146,7 @@ impl Store {
         let rows = sqlx::query(
             "WITH candidates AS (SELECT j.id FROM raddle_jobs j WHERE j.kind=$1 AND ($6::text[] IS NULL OR j.destination=ANY($6)) AND j.available_at <= $2 AND j.attempts < j.max_attempts AND (j.expires_at IS NULL OR j.expires_at > $2) AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2)) AND NOT EXISTS (SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')) ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,generation=generation+1,attempts=attempts+1 FROM candidates c WHERE j.id=c.id RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts"
         ).bind(kind.as_str()).bind(now).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(until).bind(destinations).fetch_all(&mut *transaction).await?;
-        let claims = rows
-            .into_iter()
-            .map(|row| {
-                Ok(Claim {
-                    id: row.try_get("id")?,
-                    owner: row.try_get("owner")?,
-                    generation: row.try_get("generation")?,
-                    envelope: row.try_get("envelope")?,
-                    tenant: row.try_get("tenant")?,
-                    source: row.try_get("source")?,
-                    destination: row.try_get("destination")?,
-                    attempts: row.try_get("attempts")?,
-                    max_attempts: row.try_get("max_attempts")?,
-                })
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        let claims = rows.iter().map(Claim::from_row).collect::<Result<_, _>>()?;
         transaction.commit().await?;
         Ok(claims)
     }
@@ -170,7 +158,14 @@ impl Store {
         claim: &Claim,
         now: DateTime<Utc>,
     ) -> Result<Scope<'static>, Error> {
-        let mut transaction = self.pool.begin().await?;
+        Self::execution_in(self.pool.begin().await?, claim, now).await
+    }
+
+    pub(crate) async fn execution_in(
+        mut transaction: Transaction<'static, Postgres>,
+        claim: &Claim,
+        now: DateTime<Utc>,
+    ) -> Result<Scope<'static>, Error> {
         let held: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4 FOR UPDATE")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).fetch_optional(&mut *transaction).await?;
         if held.is_none() {
@@ -200,6 +195,17 @@ impl Store {
         code: &'static str,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
+        Self::fail_on(&self.pool, claim, disposition, policy, code, now).await
+    }
+
+    pub(crate) async fn fail_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        policy: RetryPolicy,
+        code: &'static str,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
         let terminal =
             disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
         let due = if terminal {
@@ -212,7 +218,7 @@ impl Store {
             .ok_or(Error::Invalid("retry timestamp overflow"))?
         };
         let changed = sqlx::query("UPDATE raddle_jobs SET status=$4,available_at=$5,owner=NULL,lease_until=NULL,last_error=$6 WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $7")
-            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).execute(&self.pool).await?;
+            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).execute(executor).await?;
         if changed.rows_affected() == 1 {
             Ok(())
         } else {

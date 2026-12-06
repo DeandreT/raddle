@@ -6,11 +6,18 @@ use std::time::Duration;
 use chrono::{TimeDelta, Utc};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
+use sqlx::{Postgres, Transaction};
 
+use crate::cluster::{Cluster, Lease};
 use crate::{
-    DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode, LogicalDeduplicationScope,
-    RetryPolicy, Scope, Store, logical_deduplication,
+    Claim, DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode,
+    LogicalDeduplicationScope, RetryPolicy, Scope, Store, logical_deduplication,
 };
+
+mod exclusive_inbox;
+pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
+
+type Assignment<'a> = Option<(&'a Cluster, &'a Lease)>;
 
 /// Handler retry disposition. Domain error messages are not persisted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -244,76 +251,108 @@ impl Worker {
             .await?;
         let count = claims.len();
         let results = futures_util::stream::iter(claims)
-            .map(|claim| async move {
-                let envelope = match claim.envelope() {
-                    Ok(envelope) => envelope,
-                    Err(_) => {
-                        return self
-                            .store
-                            .fail(
-                                &claim,
-                                FailureDisposition::Reject,
-                                self.policy,
-                                "invalid-envelope",
-                                Utc::now(),
-                            )
-                            .await;
-                    }
-                };
-                let Some(handler) = self.handlers.get(&(
-                    claim.destination().to_owned(),
-                    envelope.contract().to_owned(),
-                )) else {
-                    return self
-                        .store
-                        .fail(
-                            &claim,
-                            FailureDisposition::Reject,
-                            self.policy,
-                            "unregistered-contract",
-                            Utc::now(),
-                        )
-                        .await;
-                };
-                let mut scope = self.store.execution(&claim, Utc::now()).await?;
-                sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                    .bind(self.policy.timeout().as_millis().to_string())
-                    .execute(scope.connection())
-                    .await?;
-                match tokio::time::timeout(
-                    self.policy.timeout(),
-                    handler.run(&envelope, &mut scope, self.store.logical_deduplication_mode),
-                )
-                .await
-                {
-                    Ok(Ok(Ok(()))) => scope.commit(Utc::now()).await,
-                    Ok(Err(error)) => {
-                        scope.rollback().await?;
-                        Err(error)
-                    }
-                    outcome => {
-                        scope.rollback().await?;
-                        let permanent = matches!(outcome, Ok(Ok(Err(HandlerFailure::Reject))));
-                        self.store
-                            .fail(
-                                &claim,
-                                if permanent {
-                                    FailureDisposition::Reject
-                                } else {
-                                    FailureDisposition::Retry
-                                },
-                                self.policy,
-                                if permanent { "rejected" } else { "retry" },
-                                Utc::now(),
-                            )
-                            .await
-                    }
-                }
-            })
+            .map(|claim| self.process(claim, None, None))
             .buffer_unordered(limit as usize)
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
+    }
+
+    async fn process(
+        &self,
+        claim: Claim,
+        transaction: Option<Transaction<'static, Postgres>>,
+        assignment: Assignment<'_>,
+    ) -> Result<(), Error> {
+        let envelope = match claim.envelope() {
+            Ok(envelope) => envelope,
+            Err(_) => {
+                return self
+                    .reject(&claim, transaction, "invalid-envelope", assignment)
+                    .await;
+            }
+        };
+        let Some(handler) = self.handlers.get(&(
+            claim.destination().to_owned(),
+            envelope.contract().to_owned(),
+        )) else {
+            return self
+                .reject(&claim, transaction, "unregistered-contract", assignment)
+                .await;
+        };
+        let mut scope = match transaction {
+            Some(mut transaction) => {
+                let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                Store::execution_in(transaction, &claim, now).await?
+            }
+            None => self.store.execution(&claim, Utc::now()).await?,
+        };
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(self.policy.timeout().as_millis().to_string())
+            .execute(scope.connection())
+            .await?;
+        match tokio::time::timeout(
+            self.policy.timeout(),
+            handler.run(&envelope, &mut scope, self.store.logical_deduplication_mode),
+        )
+        .await
+        {
+            Ok(Ok(Ok(()))) => scope.commit(Utc::now()).await,
+            Ok(Err(error)) => {
+                scope.rollback().await?;
+                Err(error)
+            }
+            outcome => {
+                scope.rollback().await?;
+                let permanent = matches!(outcome, Ok(Ok(Err(HandlerFailure::Reject))));
+                let (disposition, code) = if permanent {
+                    (FailureDisposition::Reject, "rejected")
+                } else {
+                    (FailureDisposition::Retry, "retry")
+                };
+                self.fail_claim(&claim, disposition, code, assignment).await
+            }
+        }
+    }
+
+    async fn reject(
+        &self,
+        claim: &Claim,
+        transaction: Option<Transaction<'static, Postgres>>,
+        code: &'static str,
+        assignment: Assignment<'_>,
+    ) -> Result<(), Error> {
+        if let Some(transaction) = transaction {
+            transaction.rollback().await?;
+        }
+        self.fail_claim(claim, FailureDisposition::Reject, code, assignment)
+            .await
+    }
+
+    async fn fail_claim(
+        &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        code: &'static str,
+        assignment: Assignment<'_>,
+    ) -> Result<(), Error> {
+        if let Some((cluster, lease)) = assignment {
+            // Rolling back the handler also released its fence. If departure
+            // or takeover won in between, leave the claim for normal recovery.
+            let mut tx = self.store.pool.begin().await?;
+            cluster.fence(&mut tx, lease, false).await?;
+            let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?;
+            Store::fail_on(&mut *tx, claim, disposition, self.policy, code, now).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        self.store
+            .fail(claim, disposition, self.policy, code, Utc::now())
+            .await
     }
 
     /// Polls until shutdown is requested; in-flight batches are joined before return.

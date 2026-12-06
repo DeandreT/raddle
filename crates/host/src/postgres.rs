@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use raddle::transport::Transport;
-use raddle_postgres::{OutboxWorker, Worker};
+use raddle_postgres::{CoordinatedExclusiveInbox, OutboxWorker, Worker, cluster::ClusterError};
 
 use crate::{HostError, ServiceContext, ServiceFailure};
 
@@ -45,6 +45,35 @@ pub async fn postgres_worker(
         .map_err(classify)
 }
 
+/// Runs one registered exclusive inbox service. Standby hosts stay not-ready;
+/// an owner is ready after a successful poll, including an empty inbox.
+///
+/// `settings` bounds abandoned-claim release and the delay between polls.
+/// Configure membership and assignment TTLs to cover that delay and the longest
+/// poll. The handler transaction holds the existing namespace-wide fence. Size
+/// the cluster operation budget for the time handlers can spend in a transaction
+/// and other operations can spend waiting on that fence. Shutdown drains the
+/// current poll before releasing the assignment. If the host is aborted,
+/// database-clock expiry allows another host to take over.
+pub async fn postgres_exclusive_inbox(
+    listener: &mut CoordinatedExclusiveInbox,
+    settings: PollSettings,
+    mut context: ServiceContext,
+) -> Result<(), ServiceFailure> {
+    loop {
+        if *context.shutdown().borrow() {
+            return listener.deactivate().await.map_err(classify);
+        }
+        let owns_endpoint = listener.poll(settings.limit).await.map_err(classify)?;
+        context.set_ready(owns_endpoint);
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => return listener.deactivate().await.map_err(classify),
+            _ = tokio::time::sleep(settings.interval) => {}
+        }
+    }
+}
+
 /// Hosts a real confirmed outbox worker through bounded `run_once` calls.
 /// Readiness means a database batch succeeded, **not** that an idle transport
 /// connection has been probed. Applications needing broker readiness must probe
@@ -70,7 +99,9 @@ pub async fn postgres_outbox<T: Transport>(
 
 fn classify(error: raddle_postgres::Error) -> ServiceFailure {
     match error {
-        raddle_postgres::Error::Database(_) | raddle_postgres::Error::StaleClaim => {
+        raddle_postgres::Error::Database(_)
+        | raddle_postgres::Error::StaleClaim
+        | raddle_postgres::Error::Cluster(ClusterError::Database(_) | ClusterError::Timeout) => {
             ServiceFailure::Transient
         }
         _ => ServiceFailure::Permanent,

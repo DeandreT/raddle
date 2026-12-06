@@ -23,3 +23,36 @@ wins. `ExtensionDiscovery::ManualOnly` skips the static manifest.
 
 `build` awaits every configuration step before freezing handlers. Services
 remain unstarted until the application polls `Host::run`.
+
+## Hosted PostgreSQL exclusive inbox
+
+Configure `AgentSpec::exclusive_inbox(destination, role)` in a shared `Cluster`
+namespace, and register an eligible `Node` for each host. Use the same database,
+schema and namespace for all hosts of the endpoint. Register ordinary typed
+handlers on a PostgreSQL `Worker`, bind it with `into_exclusive_inbox(tenant,
+destination).coordinated(cluster, node)`, and register
+`postgres_exclusive_inbox` with `Host::service`. Stage this work as
+`DeliveryKind::ExclusiveInbox`. The host polls and renews from PostgreSQL's
+clock. It reports standby as not ready and holds the endpoint assignment
+between polls. The tenant limits inbox custody; ownership uses the transport
+and endpoint within the cluster namespace. Use one configured tenant/binding
+per service and do not mix coordinated and Solo inbox polling for the endpoint.
+
+Only the live assignment can dispatch that inbox. Its lease epoch is checked
+before claiming, inside the handler transaction, and again before recording
+failure after a rollback. A failure overtaken by departure or reassignment
+leaves the claim for normal expiry and recovery. Graceful service
+shutdown drains the current poll and releases the assignment; the caller
+owns process membership and can separately call `Cluster::leave`. A host that
+loses its membership cannot resume under the old incarnation. Expired job
+claims can be returned to Ready by bounded later polls, independently of
+endpoint assignment.
+
+This is PostgreSQL-backed listener-side execution of durable inbox rows.
+It does not start a broker consumer or fence network effects. Wolverine
+V6.62.0 uses a [transport/endpoint agent identity][exclusive-agent] and a
+[listener-local recovery loop][exclusive-poll]. This integration uses a
+PostgreSQL singleton lease rather than Wolverine's leader-driven placement.
+
+[exclusive-agent]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/ExclusiveListenerFamily.cs#L14-L41
+[exclusive-poll]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/exclusive-node-processing.md#inbox-recovery-ownership
