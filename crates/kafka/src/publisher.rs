@@ -55,7 +55,7 @@ impl Publisher {
         }
         tokio::task::spawn_blocking(move || {
             let producer: FutureProducer<QuietContext> = settings
-                .producer_config()
+                .producer_config()?
                 .create_with_context(QuietContext)
                 .map_err(|_| Error::Configuration)?;
             // A metadata request for all visible topics cannot accidentally

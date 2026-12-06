@@ -14,7 +14,7 @@ import subprocess
 import sys
 import uuid
 
-from wire import WireProxy
+from wire import PRODUCE_CLIENTS, WireProxy
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path('/mnt/perok/build/raddle/parity-native/kafka-fixtures')
@@ -174,7 +174,7 @@ def build_inputs(target, mode='broker'):
     for key in ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'CARGO_BUILD_JOBS', 'CARGO_INCREMENTAL']:
         env.pop(key, None)
     env['TMPDIR'] = '/mnt/perok/build/scratch/raddle'
-    test_target = 'crc_wire' if mode == 'crc' else 'broker'
+    test_target = {'crc': 'crc_wire', 'idempotence': 'idempotent_wire'}.get(mode, 'broker')
     command = ['cargo', 'test', '-p', 'raddle-kafka', '--test', test_target, '--locked', '-j1', '--target-dir', str(target), '--config', 'profile.dev.debug=0']
     return command, env
 
@@ -203,12 +203,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['up', 'down', 'test'])
     parser.add_argument('--state', type=Path)
-    parser.add_argument('--mode', choices=['broker', 'crc'], default='broker')
+    parser.add_argument('--mode', choices=['broker', 'crc', 'idempotence'], default='broker')
     checkout = hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
     parser.add_argument('--target-dir', type=Path, default=Path('/mnt/perok/build/raddle/kafka') / checkout / 'target')
     args = parser.parse_args()
-    if args.mode == 'crc' and (args.action != 'test' or args.state is not None):
-        parser.error('CRC mode requires one-shot test without --state')
+    if args.mode != 'broker' and (args.action != 'test' or args.state is not None):
+        parser.error('Wire modes require a one-shot test without --state')
     if args.action == 'up':
         print(up(), flush=True)
         return 0
@@ -228,13 +228,21 @@ def main():
         if built.returncode:
             return built.returncode
         owned = args.state is None
-        proxy = WireProxy().start() if args.mode == 'crc' else None
+        proxy = WireProxy(lose_produce_report=args.mode == 'idempotence').start() if args.mode != 'broker' else None
         state = None
         try:
             state = (up() if proxy is None else up(proxy)) if owned else args.state
             result = test(state, command, env) if proxy is None else test(state, command, env, proxy)
-            if proxy is not None and (proxy.errors or len(proxy.receipts) != 3 or proxy.arm is not None):
-                return result or 1
+            if proxy is not None:
+                if proxy.errors or proxy.arm is not None:
+                    return result or 1
+                if args.mode == 'crc' and len(proxy.receipts) != 3:
+                    return result or 1
+                if args.mode == 'idempotence':
+                    for client in PRODUCE_CLIENTS:
+                        events = [entry['dropped'] for entry in proxy.produce_reports if entry['client'] == client]
+                        if events != [True, False]:
+                            return result or 1
             return result
         finally:
             try:
