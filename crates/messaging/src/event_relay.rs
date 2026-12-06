@@ -10,6 +10,9 @@ use raddle_postgres::{
 };
 use tokio::sync::watch;
 
+mod discovery;
+pub use discovery::{DiscoveredRelay, DiscoveryStatus, attach_discovered};
+
 /// Bounded polling and consecutive retry settings for one registered relay.
 pub struct Settings {
     /// Delay between completed attempts.
@@ -20,6 +23,19 @@ pub struct Settings {
     pub page_size: u32,
     /// Number of additional attempts after consecutive transient failures.
     pub transient_retries: u8,
+}
+
+impl Settings {
+    fn validate(&self) -> Result<(), HostError> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&self.interval)
+            || !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&self.page_timeout)
+            || !(1..=256).contains(&self.page_size)
+            || self.transient_retries > 32
+        {
+            return Err(HostError::Invalid("invalid event relay limits"));
+        }
+        Ok(())
+    }
 }
 
 /// Why a relay cannot continue its current page.
@@ -66,19 +82,13 @@ pub fn attach(
     relay: EventRelay,
     settings: Settings,
 ) -> Result<watch::Receiver<Status>, HostError> {
+    settings.validate()?;
     let Settings {
         interval,
         page_timeout,
         page_size,
         transient_retries,
     } = settings;
-    if !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&interval)
-        || !(Duration::from_millis(1)..=Duration::from_secs(60)).contains(&page_timeout)
-        || !(1..=256).contains(&page_size)
-        || transient_retries > 32
-    {
-        return Err(HostError::Invalid("invalid event relay limits"));
-    }
     let relay = Arc::new(relay);
     let (status, observe) = watch::channel(Status::Starting);
     host.service(service_name, RestartPolicy::NEVER, move |mut context| {

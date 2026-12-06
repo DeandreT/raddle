@@ -1,6 +1,9 @@
 //! Real PostgreSQL checkpoints polled by two independently owned hosts.
 #![allow(clippy::unwrap_used)]
 
+#[path = "event_relay/discovery.rs"]
+mod discovery;
+
 use std::time::Duration;
 
 use chrono::Utc;
