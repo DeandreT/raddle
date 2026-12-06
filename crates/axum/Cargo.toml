@@ -31,6 +31,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
+raddle-messaging = { path = "../messaging", version = "0.1.0" }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }
 tower.workspace = true
