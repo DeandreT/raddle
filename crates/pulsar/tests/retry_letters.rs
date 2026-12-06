@@ -51,9 +51,25 @@ async fn apply_message_limit(client: &reqwest::Client, endpoint: &url::Url, byte
     assert_eq!(actual, bytes);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires a disposable loopback Pulsar broker with strict delayed delivery"]
-async fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_copy() {
+fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_copy() {
+    // The unoptimized fixture combines several native SDK and admin HTTP futures.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(exercise_retry_letters());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn exercise_retry_letters() {
     let uri = std::env::var("RADDLE_PULSAR_TEST_URI").unwrap();
     let parsed = url::Url::parse(&uri).unwrap();
     assert_eq!(parsed.scheme(), "pulsar");
@@ -80,15 +96,8 @@ async fn retry_letters_survive_reopen_and_exhaust_into_one_native_diagnostic_cop
         let plan = || {
             RetryLetters::new(source.clone(), retry.clone(), dead.clone(), DELAYS.to_vec()).unwrap()
         };
-        // The fixture reopens repeatedly; do not retain SDK connection futures on its stack.
-        let open = || {
-            Box::pin(connection.retry_letter_receiver(
-                plan(),
-                "work",
-                InitialPosition::Earliest,
-                mode,
-            ))
-        };
+        let open =
+            || connection.retry_letter_receiver(plan(), "work", InitialPosition::Earliest, mode);
         let mut receiver = open().await.unwrap();
         let publisher = connection.publisher("source", &source).await.unwrap();
         let mut inspect = observer
