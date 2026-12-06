@@ -315,6 +315,130 @@ async fn timer_and_prescheduled_cron_admit_the_same_occurrence_once(pool: PgPool
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn manual_cron_adopts_queued_identity_and_keeps_the_booked_firing(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let schedule_key = key("tenant", "manual-cron");
+    let cron = CronSchedule::new("0 0 * * * *", None).unwrap();
+    let after = Utc::now() + TimeDelta::hours(1);
+    let due = cron.next_after(after).unwrap().unwrap();
+    let definition = RecurringSchedule::cron(
+        schedule_key.clone(),
+        after,
+        cron,
+        &Tick(7),
+        &[Delivery::new(DeliveryKind::Local, "manual", due)],
+    )
+    .unwrap()
+    .prescheduled()
+    .unwrap()
+    .with_occurrence_attribution()
+    .unwrap();
+    register(&store, &definition).await;
+    let scheduler = RecurringScheduler::new(store.clone());
+    assert_eq!(scheduler.run_once(1, 1).await.unwrap().occurrences, 1);
+    let booked = store.recurring_state(&schedule_key).await.unwrap().unwrap();
+    assert_eq!(booked.next_due, Some(due));
+    assert_eq!(booked.pending_jobs.len(), 1);
+    let booked_envelope = envelopes(&pool).await.pop().unwrap();
+
+    let mut scope = store.begin().await.unwrap();
+    assert!(scope.trigger_recurring(&schedule_key).await.unwrap());
+    assert!(!scope.trigger_recurring(&schedule_key).await.unwrap());
+    scope.commit(Utc::now()).await.unwrap();
+    let (requested, queued_id): (DateTime<Utc>, Uuid) =
+        sqlx::query_as("SELECT trigger_requested_at,trigger_id FROM raddle_recurring")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let mut interrupted = store.begin().await.unwrap();
+    assert_eq!(
+        interrupted
+            .stage_manual_cron_occurrence(&schedule_key)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    interrupted.rollback().await.unwrap();
+    assert_eq!(envelopes(&pool).await.len(), 1);
+    let persisted = store.recurring_state(&schedule_key).await.unwrap().unwrap();
+    assert_eq!(persisted.trigger_requested_at, Some(requested));
+
+    let mut caller = store.begin().await.unwrap();
+    let adopted = caller
+        .stage_manual_cron_occurrence(&schedule_key)
+        .await
+        .unwrap();
+    let direct = caller
+        .stage_manual_cron_occurrence(&schedule_key)
+        .await
+        .unwrap();
+    assert_eq!((adopted.len(), direct.len()), (1, 1));
+    assert_ne!(adopted, direct);
+    caller.commit(Utc::now()).await.unwrap();
+    let current = store.recurring_state(&schedule_key).await.unwrap().unwrap();
+    assert_eq!(current.next_due, booked.next_due);
+    assert_eq!(current.pending_jobs, booked.pending_jobs);
+    assert_eq!(current.trigger_requested_at, None);
+    assert_eq!(scheduler.run_once(1, 1).await.unwrap().occurrences, 0);
+
+    sqlx::query("CREATE TABLE manual_effects (id uuid PRIMARY KEY, occurred_at timestamptz)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut worker = Worker::new(store.clone(), RetryPolicy::default());
+    worker
+        .handle::<Tick, _>("manual", Codecs::default(), |tick, scope| {
+            Box::pin(async move {
+                assert_eq!(tick.0, 7);
+                let envelope = scope.envelope().unwrap().unwrap();
+                let firing = RecurringOccurrence::from_envelope(&envelope).unwrap();
+                assert_eq!(firing.schedule, "manual-cron");
+                sqlx::query("INSERT INTO manual_effects VALUES($1,$2)")
+                    .bind(firing.id)
+                    .bind(firing.occurred_at)
+                    .execute(scope.connection())
+                    .await
+                    .unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 2);
+    assert_eq!(worker.run_once(8).await.unwrap(), 0);
+    let effects: Vec<(Uuid, DateTime<Utc>)> = sqlx::query_as("SELECT * FROM manual_effects")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(effects.len(), 2);
+    assert!(effects.contains(&(queued_id, requested)));
+    assert!(
+        effects
+            .iter()
+            .all(|(id, at)| *id != booked_envelope.id() && *at < due)
+    );
+    let future = store
+        .inspect(schedule_key.tenant(), booked.pending_jobs[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((future.status, future.attempts), (JobStatus::Ready, 0));
+
+    let mut pause = store.begin().await.unwrap();
+    assert!(pause.pause_recurring(&schedule_key).await.unwrap());
+    pause.commit(Utc::now()).await.unwrap();
+    let mut paused = store.begin().await.unwrap();
+    assert!(matches!(
+        paused.stage_manual_cron_occurrence(&schedule_key).await,
+        Err(Error::SchedulePaused)
+    ));
+    paused.rollback().await.unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn zoned_cron_keeps_its_cursor_and_identity_across_restart_pause_and_dst(pool: PgPool) {
     let time = |value: &str| value.parse::<DateTime<Utc>>().unwrap();
     let start = time("2026-03-08T06:00:00Z");
