@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use lapin::options::{
     BasicCancelOptions, BasicConsumeOptions, BasicPublishOptions, BasicQosOptions,
-    ConfirmSelectOptions, ExchangeDeleteOptions, QueueDeleteOptions,
+    ConfirmSelectOptions, ExchangeDeleteOptions, QueueDeclareOptions, QueueDeleteOptions,
 };
-use lapin::types::FieldTable;
+use lapin::types::{AMQPValue, FieldTable};
 use lapin::{BasicProperties, Channel, Confirmation, ConnectionProperties, Consumer};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
@@ -24,6 +24,25 @@ pub struct Route {
     pub exchange: String,
     /// Binding/routing key.
     pub routing_key: String,
+}
+
+/// Explicit RabbitMQ infrastructure queue role.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SystemQueue<'a> {
+    /// A new node-local response queue with an automatically assigned name.
+    Reply,
+    /// A control queue for an application-provided node ID.
+    Control(&'a str),
+}
+
+/// An open system queue and its explicit-ack consumer.
+pub struct SystemReceiver {
+    /// Queue name before projection. Use it with publishers on the same prefixed view.
+    pub logical_name: String,
+    /// Exact broker queue name. Use this for an independently configured AMQP route.
+    pub queue_name: String,
+    /// Consumer on that queue; explicitly close it after draining.
+    pub receiver: Receiver,
 }
 
 /// Shared broker connection; production URIs must use verified TLS.
@@ -182,15 +201,75 @@ impl Connection {
     }
     /// Creates an explicit-ack consumer with a finite broker prefetch window.
     pub async fn receiver(&self, queue: &str, prefetch: u16) -> Result<Receiver, Error> {
+        let queue = self.resource_name(queue)?;
+        self.open_receiver(&queue, prefetch, None).await
+    }
+
+    /// Explicitly creates and consumes a durable classic system queue.
+    ///
+    /// These queues are not part of regular topology declaration. RabbitMQ
+    /// auto-deletes them after the last consumer leaves, or expires an unused
+    /// queue after 30 minutes for replies or 3 minutes for node control.
+    pub async fn system_receiver(
+        &self,
+        role: SystemQueue<'_>,
+        prefetch: u16,
+    ) -> Result<SystemReceiver, Error> {
+        let (logical_name, expiry_ms) = match role {
+            SystemQueue::Reply => (
+                format!("raddle.response.{}", uuid::Uuid::new_v4()),
+                1_800_000,
+            ),
+            SystemQueue::Control(node) => {
+                validate_name(node)?;
+                (format!("raddle.control.{node}"), 180_000)
+            }
+        };
+        let queue_name = self.resource_name(&logical_name)?.into_owned();
+        let receiver = self
+            .open_receiver(&queue_name, prefetch, Some(expiry_ms))
+            .await?;
+        Ok(SystemReceiver {
+            logical_name,
+            queue_name,
+            receiver,
+        })
+    }
+
+    async fn open_receiver(
+        &self,
+        queue: &str,
+        prefetch: u16,
+        expiry_ms: Option<u32>,
+    ) -> Result<Receiver, Error> {
         if queue.is_empty() || queue.len() > 255 || !(1..=256).contains(&prefetch) {
             return Err(Error::Invalid("invalid consumer bounds"));
         }
-        let queue = self.resource_name(queue)?;
         let channel = self
             .inner
             .create_channel()
             .await
             .map_err(|_| Error::Broker)?;
+        if let Some(expiry_ms) = expiry_ms {
+            let mut arguments = FieldTable::default();
+            arguments.insert(
+                "x-queue-type".into(),
+                AMQPValue::LongString("classic".into()),
+            );
+            arguments.insert("x-expires".into(), AMQPValue::LongUInt(expiry_ms));
+            channel
+                .queue_declare(
+                    queue.into(),
+                    QueueDeclareOptions {
+                        durable: true,
+                        auto_delete: true,
+                        ..Default::default()
+                    },
+                    arguments,
+                )
+                .await
+                .map_err(|_| Error::Broker)?;
+        }
         channel
             .basic_qos(prefetch, BasicQosOptions::default())
             .await
@@ -198,7 +277,7 @@ impl Connection {
         let tag = format!("raddle-{}", uuid::Uuid::new_v4());
         let consumer = channel
             .basic_consume(
-                queue.as_ref().into(),
+                queue.into(),
                 tag.clone().into(),
                 BasicConsumeOptions::default(),
                 FieldTable::default(),

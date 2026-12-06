@@ -19,6 +19,14 @@ and unmanaged. Use the unprefixed connection to address external endpoints
 directly. Choose nonoverlapping prefixes per virtual host; prefixes are naming
 conventions and do not replace broker permissions.
 
+Call `system_receiver(SystemQueue::Reply, prefetch)` to open a unique reply
+queue, or `system_receiver(SystemQueue::Control(node), prefetch)` for an
+explicit node's control queue. These opt-in classic queues are durable and
+auto-delete after the last consumer leaves. An unused reply queue expires
+after 30 minutes, and a control queue after 3 minutes. Use `logical_name`
+with the same prefixed connection or `queue_name` to configure an independent
+AMQP route. Ordinary topology does not create system queues.
+
 Production connections require TLS. Plaintext is limited to numeric loopback
 fixtures. RabbitMQ does not provide the Service Bus session/lock-renewal contract.
 
