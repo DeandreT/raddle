@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use raddle::wire::{Codecs, WireMessage};
+use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_host::{Host, PollSettings, RestartPolicy};
 use raddle_postgres::external_tables::{Aliases, Config, Listener, Options};
 use raddle_postgres::{RetryPolicy, Store, Worker};
@@ -18,6 +18,185 @@ struct Order {
 impl WireMessage for Order {
     const NAME: &'static str = "external.host";
     const VERSION: u32 = 1;
+}
+
+#[derive(Serialize, Deserialize)]
+struct Note {
+    text: String,
+}
+
+impl WireMessage for Note {
+    const NAME: &'static str = "external.host.note";
+    const VERSION: u32 = 1;
+}
+
+fn vendor_listener(pool: &PgPool, table: &str) -> Listener {
+    let mut config = Config::new("tenant", "vendor", "vendor", table, "vendor-input");
+    config.id_column = "pk".into();
+    config.body_column = "message_body".into();
+    config.timestamp_column = "added".into();
+    config.alias_column = Some("message_kind".into());
+    config.default_alias = Some("order".into());
+    let mut aliases = Aliases::default();
+    aliases.register::<Order>("order").unwrap();
+    aliases.register::<Note>("note").unwrap();
+    Listener::new(
+        Store::new(pool.clone()),
+        config,
+        aliases,
+        Options {
+            interval: Duration::from_millis(10),
+            batch_size: 1,
+            control_source: false,
+            ..Options::default()
+        },
+    )
+    .unwrap()
+}
+
+fn vendor_host(listener: Arc<Listener>) -> Host {
+    let mut host = Host::new(Duration::from_secs(5)).unwrap();
+    host.service("vendor-source", RestartPolicy::NEVER, move |context| {
+        let listener = listener.clone();
+        async move { raddle_host::postgres_external_table(&listener, context).await }
+    })
+    .unwrap();
+    host
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn external_owned_source_runs_through_competing_hosts_without_ddl(pool: PgPool) {
+    let wait = Duration::from_secs(20);
+    let peer = PgPool::connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE SCHEMA vendor;
+         CREATE TABLE vendor.messages (
+             pk uuid PRIMARY KEY, message_body jsonb NOT NULL,
+             added timestamptz NOT NULL, message_kind varchar(80), vendor_note text DEFAULT 'kept'
+         );
+         CREATE FUNCTION vendor.refuse_transfer() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF OLD.pk='00000000-0000-0000-0000-000000000001'::uuid THEN
+                 RAISE EXCEPTION 'fixture refuses source delete';
+             END IF;
+             RETURN OLD;
+         END $$;
+         CREATE TRIGGER refuse_transfer BEFORE DELETE ON vendor.messages
+             FOR EACH ROW EXECUTE FUNCTION vendor.refuse_transfer();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (id, body, alias) in [
+        (1, r#"{"value":1}"#, None),
+        (2, r#"{"value":"bad"}"#, None),
+        (3, r#"{"value":3}"#, None),
+        (4, r#"{"text":"mapped"}"#, Some("note")),
+    ] {
+        sqlx::query("INSERT INTO vendor.messages(pk,message_body,added,message_kind) VALUES($1,$2::jsonb,clock_timestamp(),$3)")
+            .bind(uuid::Uuid::from_u128(id)).bind(body).bind(alias).execute(&pool).await.unwrap();
+    }
+    let source_shape = "SELECT attname,format_type(atttypid,atttypmod) FROM pg_attribute
+        WHERE attrelid='vendor.messages'::regclass AND attnum>0 AND NOT attisdropped ORDER BY attnum";
+    let before: Vec<(String, String)> =
+        sqlx::query_as(source_shape).fetch_all(&pool).await.unwrap();
+    let first_listener = Arc::new(vendor_listener(&pool, "messages"));
+    assert!(first_listener.provision_source().await.is_err());
+    let first = vendor_host(first_listener.clone());
+    let second = vendor_host(Arc::new(vendor_listener(&peer, "messages")));
+    let first_handle = first.handle();
+    let second_handle = second.handle();
+    assert_eq!(count(&pool, "vendor.messages").await, 4);
+    let first_run = tokio::spawn(first.run());
+    let second_run = tokio::spawn(second.run());
+    tokio::time::timeout(wait, async {
+        while !(first_handle.snapshot().ready
+            && second_handle.snapshot().ready
+            && count(&pool, "raddle_jobs").await == 2)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, uuid::Uuid>("SELECT pk FROM vendor.messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        uuid::Uuid::from_u128(1)
+    );
+    assert_eq!(
+        first_listener
+            .search_quarantine(0, 8)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, String)>(source_shape)
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        before
+    );
+
+    first_handle.shutdown();
+    tokio::time::timeout(wait, first_run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    sqlx::query("DROP TRIGGER refuse_transfer ON vendor.messages")
+        .execute(&pool)
+        .await
+        .unwrap();
+    tokio::time::timeout(wait, async {
+        while count(&pool, "vendor.messages").await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    second_handle.shutdown();
+    tokio::time::timeout(wait, second_run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let bytes: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT envelope FROM raddle_jobs ORDER BY message_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let contracts = bytes
+        .iter()
+        .map(|frame| {
+            Envelope::from_slice(frame, Default::default())
+                .unwrap()
+                .contract()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(contracts, [Order::NAME, Order::NAME, Note::NAME]);
+
+    let absent = vendor_host(Arc::new(vendor_listener(&pool, "not_managed")));
+    assert!(
+        tokio::time::timeout(wait, absent.run())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('vendor.not_managed') IS NOT NULL")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(!exists);
 }
 
 fn listener(pool: &PgPool) -> Listener {
