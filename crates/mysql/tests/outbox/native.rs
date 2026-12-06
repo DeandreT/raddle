@@ -6,6 +6,9 @@ use sqlx::migrate::Migrator;
 
 use super::{BusinessError, Envelope, Error, MySqlPool, Order, Store, Uuid, database};
 
+#[path = "native/rebuild.rs"]
+mod rebuild;
+
 async fn stage(
     store: &Store,
     tenant: &str,
@@ -46,8 +49,11 @@ async fn native_handoff_rolls_back_both_sides_and_retries_after_restart() {
     static MIGRATIONS: Migrator = sqlx::migrate!();
     let pool = database().await;
     // Start with the exact preceding outbox schema and a pending legacy row.
+    let queue_migration = MIGRATIONS
+        .migrations
+        .partition_point(|migration| migration.version < 202612030004);
     Migrator {
-        migrations: Cow::Borrowed(&MIGRATIONS.migrations[..2]),
+        migrations: Cow::Borrowed(&MIGRATIONS.migrations[..queue_migration]),
         ..Migrator::DEFAULT
     }
     .run(&pool)
