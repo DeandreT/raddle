@@ -15,7 +15,7 @@ use crate::{Error, Scope, Store};
 
 mod boundary;
 use boundary::BoundaryFence;
-pub use boundary::{BoundaryExistence, LoadedBoundary, TaggedEvent};
+pub use boundary::{BoundaryDecision, BoundaryExistence, LoadedBoundary, TaggedEvent, TaggedWrite};
 
 /// Event persistence, optimistic concurrency, or deterministic application failure.
 /// Error text never includes event bodies.
