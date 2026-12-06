@@ -24,8 +24,17 @@ snapshot deliberately model redelivery; do not reuse them for different input.
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
 
-MIT licensed. Source versions are not evidence of a registry release.
+## Dead-letter management
+
 Dead-letter metadata searches support tenant-scoped paging, exact filters and
 counts by native failure code. Archive and restore operate on bounded batches
 without moving or rewriting the original envelope. Restore leaves the delivery
 dead; it can then be replayed through the ordinary audited API.
+
+Batch replay uses the same pending quota as ordinary replay. It records one
+audit per requeued delivery and rolls back the whole batch if it cannot fit.
+Explicit discard removes the selected custody and its attached audit. For
+retention, expire old audit rows separately; archive pruning preserves any
+delivery that still has replay history.
+
+MIT licensed. Source versions are not evidence of a registry release.
