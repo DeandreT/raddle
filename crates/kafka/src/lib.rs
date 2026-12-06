@@ -27,5 +27,8 @@ pub use publisher::{Publication, Publisher};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
 #[cfg(feature = "replay")]
-pub use replay::{ReplayError, ReplayReport, ReplayRequest, replay};
+pub use replay::{
+    ReplayError, ReplayReport, ReplayRequest, TopicReplayReport, TopicReplayRequest, replay,
+    replay_topic,
+};
 pub use topology::{Admin, TopicSpec, TopologyOutcome, TopologyResult};
