@@ -14,9 +14,15 @@ use super::{
     WAIT, Work, broker_counts, handler_host, join, mpsc, next,
 };
 
-async fn receiver_socket(
-    uri: &str,
-) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<bool>) {
+struct HolderLink {
+    endpoint: String,
+    cut: oneshot::Sender<()>,
+    disconnected: oneshot::Receiver<()>,
+    resume: oneshot::Sender<()>,
+    relay: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn receiver_socket(uri: &str) -> HolderLink {
     let (authority, path) = uri
         .strip_prefix("amqp://")
         .unwrap()
@@ -31,21 +37,40 @@ async fn receiver_socket(
         listener.local_addr().unwrap()
     );
     let (cut, on_cut) = oneshot::channel();
+    let (confirm_cut, disconnected) = oneshot::channel();
+    let (resume, on_resume) = oneshot::channel();
     let relay = tokio::spawn(async move {
-        let (mut holder, sender) = listener.accept().await.unwrap();
+        let (mut holder, sender) = listener.accept().await?;
         assert!(sender.ip().is_loopback());
-        // This binding accepts exactly the holder's original connection.
-        drop(listener);
-        let mut broker = TcpStream::connect(backend).await.unwrap();
+        let mut broker = TcpStream::connect(backend).await?;
         tokio::select! {
             biased;
-            cut = on_cut => cut.is_ok(),
-            _ = copy_bidirectional(&mut holder, &mut broker) => false,
+            cut = on_cut => cut.unwrap(),
+            _ = copy_bidirectional(&mut holder, &mut broker) => {
+                panic!("holder disconnected before the fixture cut");
+            }
         }
-        // Both sockets are dropped here, without sending AMQP channel or
-        // connection close. The publisher and standby use the broker directly.
+        // No protocol close and no reconnect forwarded until the custody
+        // assertions finish. Then let Lapin recover solely to close and join
+        // the fixture rather than leaving it retrying as Tokio shuts down.
+        drop(holder);
+        drop(broker);
+        confirm_cut.send(()).unwrap();
+        on_resume.await.unwrap();
+        let (mut holder, sender) = listener.accept().await?;
+        assert!(sender.ip().is_loopback());
+        let mut broker = TcpStream::connect(backend).await?;
+        copy_bidirectional(&mut holder, &mut broker)
+            .await
+            .map(|_| ())
     });
-    (route, cut, relay)
+    HolderLink {
+        endpoint: route,
+        cut,
+        disconnected,
+        resume,
+        relay,
+    }
 }
 
 #[tokio::test]
@@ -61,8 +86,8 @@ async fn live_socket_loss_allows_standby_recovery_before_old_handler_returns() {
     let shards = NativeAckShards::new(&base, 2).unwrap();
     shards.declare(&direct).await.unwrap();
     let publisher = shards.publisher(&direct).await.unwrap();
-    let (endpoint, cut_link, relay) = receiver_socket(&uri).await;
-    let holder_connection = Connection::connect(&endpoint).await.unwrap();
+    let link = receiver_socket(&uri).await;
+    let holder_connection = Connection::connect(&link.endpoint).await.unwrap();
 
     let group = GroupId::new("affected");
     let stub = Envelope::encode(&Work(0)).unwrap();
@@ -138,8 +163,8 @@ async fn live_socket_loss_allows_standby_recovery_before_old_handler_returns() {
     .await
     .unwrap();
     assert!(!old_task.is_finished());
-    cut_link.send(()).unwrap();
-    assert!(timeout(WAIT, relay).await.unwrap().unwrap());
+    link.cut.send(()).unwrap();
+    timeout(WAIT, link.disconnected).await.unwrap().unwrap();
 
     let mut recovered = Vec::new();
     for _ in 0..2 {
@@ -177,7 +202,16 @@ async fn live_socket_loss_allows_standby_recovery_before_old_handler_returns() {
     join(&standby_stop, standby_task).await;
     broker_counts(&fixture, selected, [0, 0, 0]).await;
     broker_counts(&fixture, &shards.queue_names()[1 - slot], [0, 0, 0]).await;
-    let _ = timeout(WAIT, holder_connection.close()).await.unwrap();
+    link.resume.send(()).unwrap();
+    timeout(WAIT, async {
+        while holder_connection.close().await.is_err() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    timeout(WAIT, link.relay).await.unwrap().unwrap().unwrap();
+    broker_counts(&fixture, selected, [0, 0, 0]).await;
     publisher.close().await.unwrap();
     standby_connection.close().await.unwrap();
     direct.close().await.unwrap();
