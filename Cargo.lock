@@ -3326,14 +3326,22 @@ dependencies = [
 name = "raddle-grpc"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "chrono",
+ "futures-util",
  "http",
  "http-body",
  "prost",
  "prost-build",
+ "prost-types",
  "protoc-bin-vendored",
  "raddle",
+ "raddle-host",
+ "raddle-messaging",
+ "raddle-postgres",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -3341,6 +3349,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower-service",
+ "uuid",
 ]
 
 [[package]]
@@ -5092,6 +5101,7 @@ dependencies = [
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",
