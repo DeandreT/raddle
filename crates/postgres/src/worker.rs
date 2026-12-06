@@ -8,8 +8,8 @@ use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 
 use crate::{
-    DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode, LogicalDeduplicationScope,
-    RetryPolicy, Scope, Store, logical_deduplication,
+    Claim, DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode,
+    LogicalDeduplicationScope, RetryPolicy, Scope, Store, logical_deduplication,
 };
 
 /// Handler retry disposition. Domain error messages are not persisted.
@@ -366,16 +366,36 @@ impl<T: Transport> OutboxWorker<T> {
     /// Returns observed claims, not confirmed completions. Lost claims are left
     /// to their current owner; other errors propagate after the batch joins.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
-        self.run_once_inner(None, limit).await
+        self.run_once_inner(None, limit, None).await
     }
 
     /// Flushes one configured destination without claiming unrelated endpoints.
     /// Counts observed claims and handles ownership loss as in `run_once`.
     pub async fn run_once_for(&self, destination: &str, limit: u32) -> Result<usize, Error> {
-        self.run_once_inner(Some(destination), limit).await
+        self.run_once_inner(Some(destination), limit, None).await
     }
 
-    async fn run_once_inner(&self, destination: Option<&str>, limit: u32) -> Result<usize, Error> {
+    /// Publishes a hosted batch until cooperative shutdown. Unconfirmed sends
+    /// return to pending custody with their original retry state if the lease
+    /// is still owned. A peer may already have accepted such a send; replay
+    /// retains identity and can deliver a duplicate.
+    pub async fn run_once_until_shutdown(
+        &self,
+        limit: u32,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<usize, Error> {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return Ok(0);
+        }
+        self.run_once_inner(None, limit, Some(shutdown)).await
+    }
+
+    async fn run_once_inner(
+        &self,
+        destination: Option<&str>,
+        limit: u32,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<usize, Error> {
         use futures_util::stream::StreamExt;
 
         let lease = self.policy.timeout() + Duration::from_secs(5);
@@ -393,50 +413,57 @@ impl<T: Transport> OutboxWorker<T> {
         };
         let count = claims.len();
         let results = futures_util::stream::iter(claims)
-            .map(|claim| async move {
-                let envelope = match claim.envelope() {
-                    Ok(envelope) => envelope,
-                    Err(_) => {
-                        return self
-                            .store
-                            .fail(
-                                &claim,
-                                FailureDisposition::Reject,
-                                self.policy,
-                                "invalid-envelope",
-                                Utc::now(),
-                            )
-                            .await;
-                    }
-                };
-                match tokio::time::timeout(
-                    self.policy.timeout(),
-                    self.transport.publish(claim.destination(), &envelope),
-                )
-                .await
-                {
-                    Ok(Ok(())) => self.store.complete(&claim, Utc::now()).await,
-                    outcome => {
-                        self.store
-                            .fail(
-                                &claim,
-                                if matches!(outcome, Ok(Err(TransportError::Rejected))) {
-                                    FailureDisposition::Reject
-                                } else {
-                                    FailureDisposition::Retry
-                                },
-                                self.policy,
-                                "publish-failed",
-                                Utc::now(),
-                            )
-                            .await
-                    }
-                }
-            })
+            .map(|claim| self.publish_claim(claim, shutdown.clone()))
             .buffer_unordered(limit as usize)
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
+    }
+
+    async fn publish_claim(
+        &self,
+        claim: Claim,
+        mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<(), Error> {
+        let publish = async {
+            let Ok(envelope) = claim.envelope() else {
+                return Err((FailureDisposition::Reject, "invalid-envelope"));
+            };
+            match tokio::time::timeout(
+                self.policy.timeout(),
+                self.transport.publish(claim.destination(), &envelope),
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(TransportError::Rejected)) => {
+                    Err((FailureDisposition::Reject, "publish-failed"))
+                }
+                _ => Err((FailureDisposition::Retry, "publish-failed")),
+            }
+        };
+        let outcome = if let Some(shutdown) = &mut shutdown {
+            let outcome = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopping| *stopping) => None,
+                outcome = publish => Some(outcome),
+            };
+            // A failure returned while stop raced the transport poll does not
+            // turn an interrupted send into a failed retry.
+            outcome.filter(|outcome| {
+                outcome.is_ok() || (!*shutdown.borrow() && shutdown.has_changed().is_ok())
+            })
+        } else {
+            Some(publish.await)
+        };
+        let (disposition, code) = match outcome {
+            None => return self.store.release_interrupted_send(&claim).await,
+            Some(Ok(())) => return self.store.complete(&claim, Utc::now()).await,
+            Some(Err(failure)) => failure,
+        };
+        self.store
+            .fail(&claim, disposition, self.policy, code, Utc::now())
+            .await
     }
 }
 
