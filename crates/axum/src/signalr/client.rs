@@ -17,12 +17,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use url::Url;
 use uuid::Uuid;
 
+#[cfg(feature = "transport-messaging")]
+use super::{DEFAULT_PUBLICATION_OPERATION, KEEP_ALIVE, ingress::Receiver, publication_operation};
 use super::{
     Error, IO_TIMEOUT, MAX_CLIENT_INVOCATION_BYTES, MAX_FRAME_BYTES, SEPARATOR, event_json,
     validate_source,
 };
-#[cfg(feature = "transport-messaging")]
-use super::{KEEP_ALIVE, ingress::Receiver};
 
 const MAX_NEGOTIATE_BYTES: usize = 8192;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -68,6 +68,8 @@ pub struct ClientEndpoint {
     url: Url,
     source: Arc<str>,
     http: reqwest::Client,
+    #[cfg(feature = "transport-messaging")]
+    receive_operation: Arc<str>,
 }
 
 impl ClientEndpoint {
@@ -92,7 +94,23 @@ impl ClientEndpoint {
             .no_proxy()
             .build()
             .map_err(|_| ClientError::Connection)?;
-        Ok(Self { url, source, http })
+        Ok(Self {
+            url,
+            source,
+            http,
+            #[cfg(feature = "transport-messaging")]
+            receive_operation: DEFAULT_PUBLICATION_OPERATION.into(),
+        })
+    }
+
+    /// Selects the server-to-client operation for [`Self::connect_with_ingress`].
+    /// A custom name matches exactly; the default `ReceiveMessage` retains
+    /// case-insensitive matching. Outbound `publish` still uses `ReceiveMessage`.
+    /// See [`super::Hub::with_publication_operation`] for supported names.
+    #[cfg(feature = "transport-messaging")]
+    pub fn with_receive_operation(mut self, operation: &str) -> Result<Self, ClientError> {
+        self.receive_operation = publication_operation(operation)?;
+        Ok(self)
     }
 
     /// Starts the connection with HTTP negotiation v1, WebSocket text and the
@@ -106,10 +124,13 @@ impl ClientEndpoint {
             connection: Some(connection),
             #[cfg(feature = "transport-messaging")]
             receiver: None,
+            #[cfg(feature = "transport-messaging")]
+            receive_operation: Arc::clone(&self.receive_operation),
         })
     }
 
-    /// Connects with `ReceiveMessage` enabled for one contract routed by `bus`.
+    /// Connects with the configured receive operation enabled for one contract
+    /// routed by `bus`. The operation defaults to `ReceiveMessage`.
     /// Supply the application's trusted origin for this hub. A remote event
     /// cannot choose its receiver, tenant, or origin.
     #[cfg(feature = "transport-messaging")]
@@ -221,6 +242,8 @@ pub struct Client {
     connection: Option<Connection>,
     #[cfg(feature = "transport-messaging")]
     receiver: Option<Receiver>,
+    #[cfg(feature = "transport-messaging")]
+    receive_operation: Arc<str>,
 }
 
 impl Client {
@@ -337,11 +360,13 @@ impl Client {
         };
         // The ordinary Wolverine hub broadcast is a send, not a
         // client-result invocation. There is no completion to synthesize.
-        if message.get("invocationId").is_some()
-            || !message["target"]
-                .as_str()
-                .is_some_and(|target| target.eq_ignore_ascii_case("ReceiveMessage"))
-        {
+        let Some(target) = message["target"].as_str() else {
+            return false;
+        };
+        let matches = target == self.receive_operation.as_ref()
+            || (self.receive_operation.as_ref() == DEFAULT_PUBLICATION_OPERATION
+                && target.eq_ignore_ascii_case(DEFAULT_PUBLICATION_OPERATION));
+        if message.get("invocationId").is_some() || !matches {
             return false;
         }
         match message["arguments"].as_array().map(Vec::as_slice) {
