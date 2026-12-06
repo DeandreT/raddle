@@ -69,6 +69,51 @@ fn component_reference(name: &str) -> String {
     )
 }
 
+pub(crate) fn referenced_components(
+    operations: &Value,
+    components: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut referenced = Map::new();
+    collect_components(operations, components, &mut referenced);
+    referenced
+}
+
+fn collect_components(
+    value: &Value,
+    components: &Map<String, Value>,
+    referenced: &mut Map<String, Value>,
+) {
+    match value {
+        Value::Object(object) => {
+            if let Some(Value::String(reference)) = object.get("$ref")
+                && let Some(pointer) = reference.strip_prefix("#/components/schemas/")
+            {
+                let name = pointer
+                    .split('/')
+                    .next()
+                    .unwrap_or("")
+                    .replace("~1", "/")
+                    .replace("~0", "~");
+                if let Some(schema) = components.get(&name)
+                    && !referenced.contains_key(&name)
+                {
+                    referenced.insert(name, schema.clone());
+                    collect_components(schema, components, referenced);
+                }
+            }
+            for property in object.values() {
+                collect_components(property, components, referenced);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                collect_components(value, components, referenced);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn rewrite(
     value: &mut Value,
     root: &str,
