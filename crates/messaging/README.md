@@ -16,3 +16,7 @@ The application bus also supports caller-polled typed output streams and
 input-stream aggregation. Both require local registration and never fall back to
 remote routing. See [local streaming](../../docs/local-streaming.md) for source
 ownership, backpressure, cancellation and timeout boundaries.
+`event_relay::attach` mounts one PostgreSQL event-to-outbox relay on a host.
+It polls bounded pages, retries transient failures and pauses the affected
+binding on a permanent error. Restart a repaired binding with the same
+projection name and stream to resume from the committed checkpoint.
