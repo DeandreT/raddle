@@ -1,6 +1,7 @@
 use raddle::RuntimeBuilder;
 use raddle_messaging::{
-    BusBuilder, Cancellation, LocalQueue, QueueError, QueueMode, QueueSettings, TrustedOrigin,
+    BusBuilder, BusError, Cancellation, LocalQueue, QueueError, QueueMode, QueueSettings,
+    TrustedOrigin,
 };
 use raddle_pulsar::{Connection, Tail, TailHandlerError};
 use tokio::sync::mpsc;
@@ -19,6 +20,10 @@ struct Listener {
 
 impl Listener {
     fn start(tail: Tail) -> Self {
+        Self::start_failing_on(tail, None)
+    }
+
+    fn start_failing_on(tail: Tail, failure: Option<u32>) -> Self {
         let origin = TrustedOrigin::authenticated("fixture-tenant", "hot-tail", None).unwrap();
         let (queue, _runner) = LocalQueue::new(QueueSettings {
             mode: QueueMode::Inline,
@@ -39,7 +44,11 @@ impl Listener {
                         assert_eq!(context.origin(), &origin);
                         send.send((event.0, context.envelope().id()))
                             .await
-                            .map_err(|_| QueueError::Handler)
+                            .map_err(|_| QueueError::Handler)?;
+                        if failure == Some(event.0) {
+                            return Err(QueueError::Handler);
+                        }
+                        Ok(())
                     }
                 }
             })
@@ -70,6 +79,69 @@ impl Listener {
         timeout(WAIT, self.task).await.unwrap().unwrap().unwrap();
         assert_eq!(self.effects.recv().await, None);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable loopback Pulsar broker and namespace"]
+async fn hot_tail_handler_failure_detaches_without_native_requeue_or_dead_letter() {
+    let (fixture, connection) = Fixture::new().await;
+    let topic = &fixture.topic;
+    let publisher = connection.publisher("orders", topic).await.unwrap();
+    let mut durable = connection
+        .receiver(topic, LIVE, InitialPosition::Earliest)
+        .await
+        .unwrap();
+    let mut broken =
+        Listener::start_failing_on(connection.tail_from_latest(topic).await.unwrap(), Some(1));
+    let mut unaffected = Listener::start(connection.tail_from_latest(topic).await.unwrap());
+    let initial = fixture.subscriptions().await;
+    assert_eq!(initial.len(), 3);
+    let first = Envelope::encode(&Event(1)).unwrap();
+    publisher.publish("orders", &first).await.unwrap();
+    broken.expect(1, &first).await;
+    unaffected.expect(1, &first).await;
+    assert!(matches!(
+        timeout(WAIT, broken.task).await.unwrap().unwrap(),
+        Err(TailHandlerError::Dispatch(BusError::Queue(
+            QueueError::Handler
+        )))
+    ));
+    assert_eq!(broken.effects.recv().await, None);
+    fixture
+        .wait_for_subscriptions(|subs| subs.len() == 2 && subs[LIVE]["msgBacklog"] == 1)
+        .await;
+
+    let mut reopened = connection.tail_from_latest(topic).await.unwrap();
+    assert!(
+        reopened
+            .receive(Duration::from_millis(300))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut reopened = Listener::start(reopened);
+    let next = Envelope::encode(&Event(2)).unwrap();
+    publisher.publish("orders", &next).await.unwrap();
+    unaffected.expect(2, &next).await;
+    reopened.expect(2, &next).await;
+    unaffected.stop().await;
+    reopened.stop().await;
+    fixture
+        .wait_for_subscriptions(|subs| subs.len() == 1 && subs[LIVE]["msgBacklog"] == 2)
+        .await;
+    assert_eq!(fixture.get("stats").await["msgInCounter"], 2);
+    let topics = fixture.get("../").await;
+    assert_eq!(topics, serde_json::json!([topic.as_str()]));
+    expect_live(&mut durable, &first, true).await;
+    expect_live(&mut durable, &next, true).await;
+    fixture
+        .wait_for_subscriptions(|subs| subs[LIVE]["msgBacklog"] == 0)
+        .await;
+    durable.close().await.unwrap();
+    publisher.close().await.unwrap();
+    println!(
+        "one hot-tail handler failure detached its non-durable reader; independent and reopened handles processed fresh work, only two source publications existed, no DLQ topic was created"
+    );
 }
 
 #[tokio::test]
