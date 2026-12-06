@@ -148,10 +148,22 @@ Enable the `messaging` feature to invoke the application's existing
 `typed.scoped_unary(request, &bus, &registration, map_request)`. The request
 mapping explicitly converts the protobuf model to the registered wire business
 contract. For saga calls, validate the saga identity in the protobuf body; a
-`saga-id` metadata field does not select the saga. Use distinct registrations
-for services that use different stores. In the handler, use the `MessageContext`
-origin derived from the verifier, and the transaction/resource scope given by
-the bus.
+`saga-id` metadata field does not select the saga.
+
+To use different stores, create a `BusBuilder::scoped` registration for each
+store and bind the corresponding registration to each generated service when
+mounting it. The supplied `Store` is where the handler's SQL and its returned
+outgoing work commit together. Configure the durable destinations and any
+outbox worker or flush for that store as well. Use the verifier-derived
+`MessageContext` origin for tenant-scoped data, and the `Scope` given by the
+bus for handler SQL. Request metadata does not choose the store. Each invocation
+uses a single store transaction.
+
+This explicit registration covers the downstream handler boundary of
+[Wolverine's ancillary store routing][ancillary-stores]. Raddle does not discover
+stores by assembly or namespace or apply CLR parameter attributes.
+
+[ancillary-stores]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/durability/marten/ancillary-stores.md
 
 The gRPC service does not open, commit, or retry a business transaction. A
 successful response follows the scoped commit; the host remains responsible
