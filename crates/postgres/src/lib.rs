@@ -24,8 +24,8 @@ pub use dead_letters::{DeadLetter, DeadLetterQuery, DeadLetterScan, UnavailableD
 pub use error::Error;
 pub use job::{Claim, Delivery, DeliveryKind, FailureDisposition, Job, JobStatus, RetryPolicy};
 pub use recurring::{
-    CronSchedule, MissedTickPolicy, RecurringSchedule, RecurringScheduler, ScheduleFailure,
-    ScheduleKey, SchedulePage, ScheduleState,
+    CronSchedule, MissedTickPolicy, RecurringOccurrence, RecurringSchedule, RecurringScheduler,
+    ScheduleFailure, ScheduleKey, SchedulePage, ScheduleState,
 };
 pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};

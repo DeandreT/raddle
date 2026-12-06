@@ -1,7 +1,7 @@
 //! Persistent interval and cron scheduling with schedule-local transactions.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Envelope, WireMessage};
@@ -16,6 +16,32 @@ mod control;
 mod cron;
 pub use control::ScheduleState;
 pub use cron::CronSchedule;
+
+const SCHEDULE_HEADER: &str = "raddle-recurring-schedule";
+
+/// Attribution carried by an opted-in recurring occurrence. This is
+/// application metadata, not proof of custody or authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecurringOccurrence<'a> {
+    /// Stable schedule name.
+    pub schedule: &'a str,
+    /// Original UTC firing time, or request time for a manual trigger.
+    pub occurred_at: DateTime<Utc>,
+    /// Identity shared by every delivery and retry of this occurrence.
+    pub id: Uuid,
+}
+
+impl<'a> RecurringOccurrence<'a> {
+    /// Reads attribution from a wire envelope, including through [`Scope::envelope`]
+    /// inside a transactional receiver.
+    pub fn from_envelope(envelope: &'a Envelope) -> Option<Self> {
+        Some(Self {
+            schedule: envelope.headers().get(SCHEDULE_HEADER)?,
+            occurred_at: envelope.created_at(),
+            id: envelope.id(),
+        })
+    }
+}
 
 /// Tenant/source/name identity; no part is taken from message headers.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -86,6 +112,7 @@ pub struct RecurringSchedule {
     deliveries: serde_json::Value,
     hash: Vec<u8>,
     preschedule: bool,
+    attributed: bool,
 }
 
 impl RecurringSchedule {
@@ -141,6 +168,7 @@ impl RecurringSchedule {
             deliveries,
             hash,
             preschedule: false,
+            attributed: false,
         })
     }
 
@@ -176,6 +204,7 @@ impl RecurringSchedule {
             deliveries,
             hash: digest.finalize().to_vec(),
             preschedule: false,
+            attributed: false,
         })
     }
 
@@ -194,6 +223,29 @@ impl RecurringSchedule {
             self.preschedule = true;
         }
         Ok(self)
+    }
+
+    /// Stamps the schedule name on new occurrences; receivers can also read the
+    /// original time and identity from the same envelope after dispatch.
+    ///
+    /// Attribution changes the definition. Use [`Scope::update_recurring`] to
+    /// opt in on an existing schedule; messages already in custody stay unchanged.
+    pub fn with_occurrence_attribution(mut self) -> Result<Self, Error> {
+        self.envelope = Envelope::from_slice(&self.envelope, Default::default())?
+            .with_header(SCHEDULE_HEADER.into(), self.key.name.clone())?
+            .to_vec()?;
+        self.attributed = true;
+        Ok(self)
+    }
+
+    fn definition_hash(&self) -> Cow<'_, [u8]> {
+        if !self.attributed {
+            return Cow::Borrowed(&self.hash);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"raddle.recurring.attribution.v1\0");
+        digest.update(&self.hash);
+        Cow::Owned(digest.finalize().to_vec())
     }
 }
 
@@ -225,15 +277,16 @@ impl Scope<'_> {
     /// changed configuration conflicts. A cancelled schedule remains cancelled.
     pub async fn register_recurring(&mut self, schedule: &RecurringSchedule) -> Result<(), Error> {
         let mut operation = RecurringOperation::new(self);
+        let definition_hash = schedule.definition_hash();
         let result = async {
             sqlx::query("INSERT INTO raddle_recurring(tenant,source,name,incarnation,definition_hash,next_due,interval_us,catch_up,envelope,deliveries,preschedule,cron_expression,cron_timezone,pending_work_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,CASE WHEN $11 THEN clock_timestamp() END) ON CONFLICT DO NOTHING")
                 .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
-                .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
+                .bind(definition_hash.as_ref()).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
                 .bind(schedule.preschedule).bind(schedule.cron.as_ref().map(CronSchedule::expression))
                 .bind(schedule.cron.as_ref().map(CronSchedule::timezone)).execute(operation.scope.connection()).await?;
             let hash: Vec<u8> = sqlx::query_scalar("SELECT definition_hash FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE")
                 .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).fetch_one(operation.scope.connection()).await?;
-            if hash != schedule.hash { return Err(Error::IdentityConflict); }
+            if hash != definition_hash.as_ref() { return Err(Error::IdentityConflict); }
             Ok(())
         }.await;
         if result.is_ok() {
@@ -246,6 +299,7 @@ impl Scope<'_> {
     /// as dispatch. Withdraws never-started tracked jobs and starts a new incarnation.
     pub async fn update_recurring(&mut self, schedule: &RecurringSchedule) -> Result<bool, Error> {
         let operation = RecurringOperation::new(self);
+        let definition_hash = schedule.definition_hash();
         let result = async {
             let Some(row) = control::lock_optional(operation.scope, &schedule.key).await? else {
                 return Ok(false);
@@ -254,7 +308,7 @@ impl Scope<'_> {
             control::cancel_pending(operation.scope, &pending).await?;
             sqlx::query("UPDATE raddle_recurring SET incarnation=$4,definition_hash=$5,next_due=$6,interval_us=$7,catch_up=$8,envelope=$9,deliveries=$10,cancelled=false,retry_after=NULL,last_error=NULL,preschedule=$11,pending_jobs='{}',pending_needs_repair=false,trigger_requested_at=NULL,trigger_id=NULL,cron_expression=$12,cron_timezone=$13,pending_work_at=CASE WHEN $11 AND paused_at IS NULL THEN clock_timestamp() END WHERE tenant=$1 AND source=$2 AND name=$3")
             .bind(&schedule.key.tenant).bind(&schedule.key.source).bind(&schedule.key.name).bind(Uuid::new_v4())
-            .bind(&schedule.hash).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
+            .bind(definition_hash.as_ref()).bind(schedule.first).bind(schedule.interval_us).bind(schedule.catch_up).bind(&schedule.envelope).bind(&schedule.deliveries)
             .bind(schedule.preschedule).bind(schedule.cron.as_ref().map(CronSchedule::expression))
             .bind(schedule.cron.as_ref().map(CronSchedule::timezone)).execute(operation.scope.connection()).await?;
             Ok(true)

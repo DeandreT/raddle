@@ -4,10 +4,10 @@
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use raddle::wire::{Envelope, WireMessage};
+use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{
-    CronSchedule, Delivery, DeliveryKind, Error, JobStatus, MissedTickPolicy, RecurringSchedule,
-    RecurringScheduler, ScheduleKey, Scope, Store,
+    CronSchedule, Delivery, DeliveryKind, Error, JobStatus, MissedTickPolicy, RecurringOccurrence,
+    RecurringSchedule, RecurringScheduler, RetryPolicy, ScheduleKey, Scope, Store, Worker,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -58,6 +58,158 @@ async fn envelopes(pool: &PgPool) -> Vec<Envelope> {
     .into_iter()
     .map(|bytes| Envelope::from_slice(&bytes, Default::default()).unwrap())
     .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn occurrence_attribution_survives_repair_and_reaches_transactional_handlers(pool: PgPool) {
+    let first = DateTime::from_timestamp(Utc::now().timestamp() - 60, 0).unwrap();
+    let store = Store::new(pool.clone());
+    let key = key("attribution", "rollup");
+    let definition = || {
+        RecurringSchedule::new(
+            key.clone(),
+            first,
+            Duration::from_secs(3600),
+            MissedTickPolicy::SkipMissed,
+            &Tick(7),
+            &[Delivery::new(DeliveryKind::Local, "ticks", first)],
+        )
+        .unwrap()
+    };
+    let scheduler = RecurringScheduler::new(store.clone());
+    register(&store, &definition().prescheduled().unwrap()).await;
+    assert_eq!(scheduler.run_once(4, 4).await.unwrap().occurrences, 1);
+    let old = envelopes(&pool).await.pop().unwrap();
+    assert!(RecurringOccurrence::from_envelope(&old).is_none());
+    let claim = store
+        .claim(DeliveryKind::Local, 1, Duration::from_secs(30), Utc::now())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    store
+        .execution(&claim, Utc::now())
+        .await
+        .unwrap()
+        .commit(Utc::now())
+        .await
+        .unwrap();
+
+    let attributed = definition()
+        .prescheduled()
+        .unwrap()
+        .with_occurrence_attribution()
+        .unwrap();
+    let mut update = store.begin().await.unwrap();
+    assert!(matches!(
+        update.register_recurring(&attributed).await,
+        Err(Error::IdentityConflict)
+    ));
+    update.rollback().await.unwrap();
+    let mut update = store.begin().await.unwrap();
+    assert!(update.update_recurring(&attributed).await.unwrap());
+    update.commit(first).await.unwrap();
+    register(
+        &store,
+        &definition()
+            .with_occurrence_attribution()
+            .unwrap()
+            .prescheduled()
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(scheduler.run_once(4, 4).await.unwrap().occurrences, 1);
+    let messages = envelopes(&pool).await;
+    let legacy = messages
+        .iter()
+        .find(|envelope| envelope.id() == old.id())
+        .unwrap();
+    assert_eq!(legacy.to_vec().unwrap(), old.to_vec().unwrap());
+    let scheduled = messages
+        .iter()
+        .find(|envelope| envelope.id() != old.id())
+        .unwrap();
+    let scheduled_occurrence = RecurringOccurrence::from_envelope(scheduled).unwrap();
+    assert_eq!(
+        (
+            scheduled_occurrence.schedule,
+            scheduled_occurrence.occurred_at
+        ),
+        ("rollup", first)
+    );
+
+    let mut control = store.begin().await.unwrap();
+    assert_eq!(
+        control
+            .cancel_pending_recurring_occurrence(&key)
+            .await
+            .unwrap(),
+        1
+    );
+    control.commit(first).await.unwrap();
+    let restarted = Store::new(
+        PgPool::connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap(),
+    );
+    let scheduler = RecurringScheduler::new(restarted.clone());
+    assert_eq!(scheduler.run_once(4, 4).await.unwrap().occurrences, 1);
+    let repaired = envelopes(&pool)
+        .await
+        .into_iter()
+        .find(|envelope| envelope.id() == scheduled_occurrence.id)
+        .unwrap();
+    assert_eq!(repaired.to_vec().unwrap(), scheduled.to_vec().unwrap());
+
+    let mut control = restarted.begin().await.unwrap();
+    assert!(control.trigger_recurring(&key).await.unwrap());
+    control.commit(first).await.unwrap();
+    let requested = restarted
+        .recurring_state(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .trigger_requested_at
+        .unwrap();
+    assert_eq!(scheduler.run_once(4, 4).await.unwrap().occurrences, 1);
+    assert_eq!(scheduler.run_once(4, 4).await.unwrap().occurrences, 1);
+
+    sqlx::query("CREATE TABLE occurrence_effects(id uuid PRIMARY KEY, schedule text, occurred_at timestamptz)")
+        .execute(&pool).await.unwrap();
+    let mut worker = Worker::new(restarted, RetryPolicy::default());
+    worker
+        .handle::<Tick, _>("ticks", Codecs::default(), |tick, scope| {
+            Box::pin(async move {
+                assert_eq!(tick.0, 7);
+                let envelope = scope.envelope().unwrap().unwrap();
+                let occurrence = RecurringOccurrence::from_envelope(&envelope).unwrap();
+                sqlx::query("INSERT INTO occurrence_effects VALUES($1,$2,$3)")
+                    .bind(occurrence.id)
+                    .bind(occurrence.schedule)
+                    .bind(occurrence.occurred_at)
+                    .execute(scope.connection())
+                    .await
+                    .unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 2);
+    assert_eq!(worker.run_once(8).await.unwrap(), 0);
+    let effects: Vec<(Uuid, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT id,schedule,occurred_at FROM occurrence_effects ORDER BY occurred_at",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(effects.len(), 2);
+    assert_eq!(
+        effects[0],
+        (scheduled_occurrence.id, "rollup".into(), first)
+    );
+    assert_ne!(effects[1].0, scheduled_occurrence.id);
+    assert_eq!((&*effects[1].1, effects[1].2), ("rollup", requested));
 }
 
 #[sqlx::test(migrations = "./migrations")]
