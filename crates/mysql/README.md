@@ -70,3 +70,10 @@ regardless of producer headers. The same `durable::Worker` can also poll the
 durable inbox of an external-table listener. Authorize each binding before
 operating on it; handler transactions do not make external network effects
 atomic.
+
+Logical deduplication is opt-in. Provision the hash or collation-aware string
+table through `Store::logical_claims`. In a durable worker, `Scope::claim_logical`
+enrolls the claim with business writes and delivery completion so a rejected
+or rolled-back handler does not reserve the ID. Changing comparison modes
+selects a separate claim table. Reap expired claims explicitly after the
+application's retry and replay window.

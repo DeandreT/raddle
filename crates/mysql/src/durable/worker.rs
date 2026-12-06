@@ -5,7 +5,7 @@ use sqlx::{Connection, MySqlConnection, Row};
 use uuid::Uuid;
 
 use super::{Error, source_id};
-use crate::{Store, external_tables::bounded, outbox::NativeQueue};
+use crate::{Store, external_tables::bounded, logical_claims, outbox::NativeQueue};
 
 /// A failure returned by a typed handler.
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +50,20 @@ impl Scope<'_> {
     /// The trusted native queue alias, when this handler was registered for one.
     pub fn native_destination(&self) -> Option<&str> {
         self.native_destination
+    }
+
+    /// Claims a logical operation within the current worker transaction. The
+    /// claim rolls back with business writes and commits with custody.
+    /// A false result lets the handler settle the duplicate without effects.
+    pub async fn claim_logical(
+        &mut self,
+        mode: logical_claims::Mode,
+        namespace: &str,
+        id: &str,
+        expires: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, sqlx::Error> {
+        let key = logical_claims::ClaimKey::new(self.tenant, namespace, id)?;
+        logical_claims::claim_in(self.connection, mode, key, None, expires).await
     }
 }
 
