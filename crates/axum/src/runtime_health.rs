@@ -1,3 +1,5 @@
+use std::num::NonZeroU16;
+
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Extension, Json};
@@ -30,6 +32,7 @@ pub enum ListenerState {
 pub struct ListenerHealth {
     uri: String,
     state: ListenerState,
+    in_flight_limit: Option<NonZeroU16>,
 }
 
 impl ListenerHealth {
@@ -49,7 +52,16 @@ impl ListenerHealth {
         Ok(Self {
             uri: parsed.into(),
             state,
+            in_flight_limit: None,
         })
+    }
+
+    /// Adds a per-consumer limit observed by the adapter. Use `None` if the
+    /// transport does not report a limit or the consumer's limit is unavailable.
+    /// This is distinct from a queue depth, batch size or local buffering limit.
+    pub fn with_in_flight_limit(mut self, limit: Option<NonZeroU16>) -> Self {
+        self.in_flight_limit = limit;
+        self
     }
 
     /// The listener's display URI, suitable for selecting a readiness scope.
@@ -93,7 +105,7 @@ impl ApiBuilder {
     /// Liveness checks runtime admission. Readiness also reports local listener
     /// samples from the supplied closure. Select the desired listener scope in
     /// that closure; an empty selection does not fail an open runtime. Busy or
-    /// latched listeners degrade readiness; if every selected listener is
+    /// latched or unavailable listeners degrade readiness; if every selected listener is
     /// stopped, readiness fails. This is not a database or broker health probe.
     pub fn runtime_health(
         &mut self,
@@ -172,7 +184,9 @@ impl ApiBuilder {
                         } else if listeners.iter().any(|row| {
                             matches!(
                                 row.state,
-                                ListenerState::TooBusy | ListenerState::GloballyLatched
+                                ListenerState::TooBusy
+                                    | ListenerState::GloballyLatched
+                                    | ListenerState::Unknown
                             )
                         }) {
                             Health::Degraded
