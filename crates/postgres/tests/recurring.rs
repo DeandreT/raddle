@@ -546,10 +546,17 @@ async fn two_pollers_adopt_and_repair_one_prescheduled_occurrence(pool: PgPool) 
     let first = RecurringScheduler::new(producer.clone());
     let replacement = RecurringScheduler::new(successor.clone());
     let (left, right) = tokio::join!(first.run_at(1, 1, start), replacement.run_at(1, 1, start));
-    assert_eq!(left.unwrap().occurrences + right.unwrap().occurrences, 1);
     let original = producer.recurring_state(&key).await.unwrap().unwrap();
     assert_eq!(original.next_due, Some(due));
     assert_eq!(original.pending_jobs.len(), 1);
+    let scheduled = envelopes(&pool).await;
+    assert_eq!(scheduled.len(), 1);
+    assert_eq!(scheduled[0].created_at(), due);
+    assert_eq!(
+        left.unwrap().occurrences + right.unwrap().occurrences,
+        1,
+        "only one poller may count the scheduled job for {due}"
+    );
     let original_job = original.pending_jobs[0];
     let logical = producer
         .inspect(key.tenant(), original_job)
@@ -678,16 +685,13 @@ async fn two_pollers_adopt_and_repair_one_prescheduled_occurrence(pool: PgPool) 
             .unwrap(),
         1
     );
-    assert_eq!(replacement.run_at(1, 1, due).await.unwrap().occurrences, 1);
-    assert_eq!(
-        successor
-            .recurring_state(&key)
-            .await
-            .unwrap()
-            .unwrap()
-            .next_due,
-        Some(due + TimeDelta::seconds(1))
-    );
+    let next = due + TimeDelta::seconds(1);
+    let producer = RecurringScheduler::new(producer);
+    let (left, right) = tokio::join!(producer.run_at(1, 1, due), replacement.run_at(1, 1, due),);
+    let state = successor.recurring_state(&key).await.unwrap().unwrap();
+    assert_eq!(state.next_due, Some(next));
+    assert_eq!(state.pending_jobs.len(), 1);
+    assert_eq!(left.unwrap().occurrences + right.unwrap().occurrences, 1);
     assert_eq!(
         successor
             .prune_completed(key.tenant(), cutoff, 10)
@@ -695,6 +699,43 @@ async fn two_pollers_adopt_and_repair_one_prescheduled_occurrence(pool: PgPool) 
             .unwrap(),
         1
     );
+    let remaining = envelopes(&pool).await;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].created_at(), next);
+    assert_ne!(remaining[0].id(), logical);
+    assert!(
+        successor
+            .claim_for(
+                DeliveryKind::Local,
+                "ticks",
+                1,
+                Duration::from_secs(30),
+                due
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let next_claim = successor
+        .claim_for(
+            DeliveryKind::Local,
+            "ticks",
+            1,
+            Duration::from_secs(30),
+            next,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(next_claim.id(), state.pending_jobs[0]);
+    successor
+        .execution(&next_claim, next)
+        .await
+        .unwrap()
+        .commit(next)
+        .await
+        .unwrap();
     successor_pool.close().await;
 }
 
