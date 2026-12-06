@@ -16,3 +16,12 @@ The application bus also supports caller-polled typed output streams and
 input-stream aggregation. Both require local registration and never fall back to
 remote routing. See [local streaming](../../docs/local-streaming.md) for source
 ownership, backpressure, cancellation and timeout boundaries.
+
+## PostgreSQL documents
+
+Configure `effects::PostgresDocuments` with a collection name and a typed
+identity selector. Load optional or required documents into the handler's
+resources to make them available to `Before` and the handler. Return decisions
+using `Effect::storage`; document writes share the scope and trusted tenant
+with the handler and its outgoing messages. Use `Upsert` explicitly when a
+document may not exist. Documents are limited to 1 MiB of serialized JSON.
