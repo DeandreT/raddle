@@ -41,7 +41,7 @@ protoc-bin-vendored = "3"
 [dev-dependencies]
 raddle-host.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "io-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14.9", features = ["tls-ring"] }
 

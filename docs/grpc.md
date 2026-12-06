@@ -238,6 +238,14 @@ and generic `Dispatch`. The envelope field uses the native canonical Raddle
 encoding, including original identity, contract/version, correlation and
 causation. This is a native Raddle wire contract.
 
+The protobuf frame carries canonical Raddle envelope bytes; a bare protobuf
+body or an unregistered contract/version is refused. With a durable receive
+route, an `Accepted` receipt confirms committed custody, while the job may
+still be waiting for application execution. The application owns the
+listener and channel. After a receiver restart, retry an unconfirmed
+delivery with its original envelope; the receiving store can recognize
+already committed custody. `PeerClient` does not automatically replay it.
+
 - Use `PeerBuilder` with the built gRPC server's `TypedGrpc` and a
   `PeerConsumer`. The resulting generated service uses the same verifier,
   admission and deadline. Configure explicit, separate permission aliases for
@@ -262,6 +270,22 @@ causation. This is a native Raddle wire contract.
   against the configured endpoint's credential tenant. Publishing routes
   choose fixed credentials by alias; the application must configure routing
   accordingly. Use authenticated TLS across trust boundaries.
+
+The local `peer_process` gate runs a sender and a separate receiver process
+against an owned PostgreSQL fixture. It verifies the native envelope and
+tenant scope, a blocked commit before acknowledgment, independent batch
+receipts, inline reply correlation, and outbox settlement after a graceful
+stop and reconnect. Run it with a disposable Unix-socket `DATABASE_URL`:
+
+```sh
+cargo test --locked -p raddle-grpc --features messaging --test peer_process \
+  -- --ignored --nocapture
+```
+
+The behavioral reference is Wolverine V6.62.0's
+[`WolverineTransport`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine.Grpc/Internals/wolverine.proto).
+The local gate exercises `raddle.peer.v1.Peer`; it does not exercise
+Wolverine's envelope serializer, batch acknowledgment or CLR runtime.
 
 ## Stable generic Dispatch contract
 
