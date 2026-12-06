@@ -20,6 +20,9 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::{Mutex, Notify, mpsc, watch};
 use uuid::Uuid;
 
+#[path = "postgres_inbox_recovery/discovered_stores.rs"]
+mod discovered_stores;
+
 const TENANT: &str = "shop";
 const WAIT: Duration = Duration::from_secs(20);
 
