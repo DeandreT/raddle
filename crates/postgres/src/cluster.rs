@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 use crate::Scope;
 
+mod identity;
+pub use identity::{NodeIdentity, NodeRecord};
+
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
 
@@ -32,6 +35,9 @@ pub enum ClusterError {
     /// The namespace has no capacity for another live member.
     #[error("cluster member capacity exhausted")]
     Capacity,
+    /// The caller-supplied logical node already has a live incarnation.
+    #[error("cluster node identity is already registered")]
+    NodeAlreadyRegistered,
     /// A node is expired, unknown, or belongs to another namespace.
     #[error("cluster member is not live")]
     DeadMember,
@@ -261,6 +267,15 @@ impl Cluster {
     /// Registers a new UUID incarnation with a 1–128-byte, non-control label and
     /// at least one allowlisted role. Never restores an old registration.
     pub async fn register(&self, label: &str, roles: &[&str]) -> Result<Node, ClusterError> {
+        self.register_member(label, roles, None).await
+    }
+
+    async fn register_member(
+        &self,
+        label: &str,
+        roles: &[&str],
+        identity: Option<&NodeIdentity>,
+    ) -> Result<Node, ClusterError> {
         if label.is_empty()
             || label.len() > 128
             || label.chars().any(char::is_control)
@@ -272,6 +287,7 @@ impl Cluster {
             return Err(ClusterError::Invalid("unapproved role"));
         }
         let roles: BTreeSet<_> = roles.iter().map(|role| (*role).to_owned()).collect();
+        let roles = roles.into_iter().collect::<Vec<_>>();
         self.bounded(async {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
@@ -282,9 +298,16 @@ impl Cluster {
                 .bind(&self.options.namespace).fetch_one(&mut *tx).await?;
             if count >= i64::from(self.options.max_members) { return Err(ClusterError::Capacity); }
             let node = Node { namespace: self.options.namespace.clone(), instance: Uuid::new_v4() };
-            sqlx::query("WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now) INSERT INTO raddle_cluster_members(namespace,instance,label,roles,registered_at,heartbeat_at,expires_at) SELECT $1,$2,$3,$4,instant.now,instant.now,instant.now+$5::bigint*interval '1 millisecond' FROM instant")
-                .bind(&node.namespace).bind(node.instance).bind(label).bind(roles.into_iter().collect::<Vec<_>>())
-                .bind(milliseconds(self.options.member_ttl, 7_200_000)?).execute(&mut *tx).await?;
+            let ttl = milliseconds(self.options.member_ttl, 7_200_000)?;
+            if let Some(identity) = identity {
+                self.write_identity(&mut tx, identity, label, &roles, &node, ttl).await?;
+            } else {
+                // Legacy unnamed-incarnation registration still works on a schema
+                // that predates the optional node profile migration.
+                sqlx::query("WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now) INSERT INTO raddle_cluster_members(namespace,instance,label,roles,registered_at,heartbeat_at,expires_at) SELECT $1,$2,$3,$4,instant.now,instant.now,instant.now+$5::bigint*interval '1 millisecond' FROM instant")
+                    .bind(&node.namespace).bind(node.instance).bind(label).bind(&roles)
+                    .bind(ttl).execute(&mut *tx).await?;
+            }
             tx.commit().await?;
             Ok(node)
         }).await
