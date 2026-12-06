@@ -185,6 +185,30 @@ impl Store {
         }
     }
 
+    /// Returns an interrupted outbox claim without recording a send outcome.
+    /// Only the current, unexpired owner can undo its own claim increment.
+    pub(crate) async fn release_interrupted_send(&self, claim: &Claim) -> Result<(), Error> {
+        let changed = sqlx::query(
+            "WITH owned AS MATERIALIZED (
+                SELECT id,lease_until FROM raddle_jobs
+                WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND kind='remote'
+                FOR UPDATE
+             )
+             UPDATE raddle_jobs j SET status='ready',attempts=j.attempts-1,owner=NULL,lease_until=NULL
+             FROM owned WHERE j.id=owned.id AND owned.lease_until > clock_timestamp()",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .execute(&self.pool)
+        .await?;
+        if changed.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(Error::StaleClaim)
+        }
+    }
+
     /// Records a classified failure or reschedules with deterministic bounded jitter.
     /// An expired lease cannot settle or release work, even before its next takeover.
     pub async fn fail(

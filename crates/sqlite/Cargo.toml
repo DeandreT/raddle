@@ -8,12 +8,16 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+host = ["dep:raddle-host"]
+
 [[example]]
 name = "sqlite_durable"
 test = true
 
 [dependencies]
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 chrono.workspace = true
 uuid.workspace = true

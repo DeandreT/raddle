@@ -7,6 +7,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 use crate::clock::Clock;
+use crate::events::{self, EventError, EventPage, EventStream};
 use crate::execution::Execution;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
 
@@ -40,6 +41,20 @@ impl Store {
     /// Applies versioned checksummed migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
+    }
+    /// Loads a bounded, revision-ordered page from a committed read snapshot.
+    /// `after_revision` is exclusive; `limit` is 1 through 256. `None` means
+    /// the stream does not exist in the application-authorized tenant.
+    pub async fn load_events(
+        &self,
+        stream: &EventStream,
+        after_revision: u64,
+        limit: u32,
+    ) -> Result<Option<EventPage>, EventError> {
+        let mut transaction = self.pool.begin().await?;
+        let page = events::load_page(&mut transaction, stream, after_revision, limit).await?;
+        transaction.commit().await?;
+        Ok(page)
     }
     /// Starts an immediate write transaction, preventing deferred upgrade races.
     pub async fn begin(&self) -> Result<Scope<'static>, Error> {

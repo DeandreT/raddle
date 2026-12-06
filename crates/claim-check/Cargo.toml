@@ -39,6 +39,9 @@ tokio = { workspace = true, features = ["rt"] }
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
+raddle-postgres.workspace = true
+raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
+lapin = { version = "4.12.3", default-features = false, features = ["tokio"] }
 raddle-crypto = { path = "../crypto", version = "0.1.0" }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

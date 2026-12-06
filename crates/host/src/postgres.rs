@@ -74,7 +74,9 @@ pub async fn postgres_exclusive_inbox(
     }
 }
 
-/// Hosts a real confirmed outbox worker through bounded `run_once` calls.
+/// Hosts a real confirmed outbox worker through bounded polls. Cooperative
+/// shutdown interrupts pending transport sends, then joins fenced release;
+/// scheduled retries keep their persisted eligibility time.
 /// Readiness means a database batch succeeded, **not** that an idle transport
 /// connection has been probed. Applications needing broker readiness must probe
 /// it explicitly in their service before reporting readiness instead.
@@ -87,7 +89,10 @@ pub async fn postgres_outbox<T: Transport>(
         if *context.shutdown().borrow() {
             return Ok(());
         }
-        worker.run_once(settings.limit).await.map_err(classify)?;
+        worker
+            .run_once_until_shutdown(settings.limit, context.shutdown())
+            .await
+            .map_err(classify)?;
         context.set_ready(true);
         tokio::select! {
             biased;
