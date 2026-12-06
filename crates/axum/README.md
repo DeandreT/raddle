@@ -1,5 +1,11 @@
 # raddle-axum
 
+Native GET endpoints can set `EndpointContract::conditional_json` to revalidate
+finite JSON representations. Authentication, authorization and the current
+handler run on each request. A matching `If-None-Match` yields a body-free 304
+with the current ETag and private cache headers. The limit is 1 MiB; this policy
+does not combine with output caching, response replay or separate cache headers.
+
 Authenticated Axum ingress over raddle's execution contracts. Typed synchronous
 requests use the local runtime; durable acceptance uses the PostgreSQL store.
 The router and its OpenAPI 3.1 document are generated from the same registrations.

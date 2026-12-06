@@ -345,6 +345,19 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         writers.as_slice(),
     )
     .await;
+    let result = match result {
+        Ok(response) if contract.conditional_json => crate::caching::revalidate_json(
+            response,
+            input
+                .parameters
+                .headers()
+                .get_all(axum::http::header::IF_NONE_MATCH)
+                .iter(),
+        )
+        .await
+        .map_err(|()| Problem::new(StatusCode::INTERNAL_SERVER_ERROR)),
+        result => result,
+    };
     let mut response = match result {
         Ok(response) => response,
         Err(problem) => problem.into_response(),
