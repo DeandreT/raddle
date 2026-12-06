@@ -10,6 +10,7 @@ use raddle_postgres::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolic
 use tokio::sync::{Mutex, watch};
 
 use crate::scoped::{self, Failure, Flush, ScopedHandler};
+use crate::tracking::ActivityKind;
 use crate::{BoxFuture, Cancellation, MessageContext, TrustedOrigin};
 
 type Handler = Box<
@@ -131,6 +132,9 @@ impl DurableEndpoint {
 
     /// Binds the same frozen application routes used for durable admission.
     /// Handlers can return `context.returned(...)` instead of assembling aliases.
+    /// Active tracking sessions also observe ordinary registered handlers on
+    /// this endpoint: entry, committed completion, and persisted rejection.
+    /// A retry-classified failure does not satisfy a typed wait.
     pub fn message_bus(&mut self, bus: crate::MessageBus) {
         self.bus = Some(bus);
     }
@@ -367,14 +371,26 @@ impl DurableEndpoint {
             Err(Error::StaleClaim) => return Ok(ClaimOutcome::OwnershipLost),
             Err(error) => return Err(error),
         };
-        match handler(scope, context).await {
+        let observation = self.bus.as_ref().and_then(|bus| {
+            bus.activity_tracker()
+                .received(&self.name, &context, Some(claim.id()))
+        });
+        let outcome = match handler(scope, context).await {
             Ok(()) => Ok(ClaimOutcome::Completed),
             Err(_) if shutdown.is_cancelled() => Ok(ClaimOutcome::Recoverable),
             Err(disposition) => {
                 self.record_failure(&claim, disposition, "handler-failed")
                     .await
             }
+        }?;
+        if let Some(observation) = observation {
+            match outcome {
+                ClaimOutcome::Completed => observation.outcome(ActivityKind::Succeeded),
+                ClaimOutcome::Quarantined => observation.outcome(ActivityKind::Failed),
+                _ => {}
+            }
         }
+        Ok(outcome)
     }
 
     async fn record_failure(

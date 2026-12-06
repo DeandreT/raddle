@@ -344,7 +344,7 @@ impl BusBuilder {
                         .map_err(|_| QueueError::Handler)?;
                     let observation = context
                         .bus()
-                        .and_then(|bus| bus.1.received(&endpoint, &context));
+                        .and_then(|bus| bus.1.received(&endpoint, &context, None));
                     let cancellation = context.cancellation().clone();
                     let execution = async {
                         tokio::select! {
@@ -470,9 +470,9 @@ impl MessageBus {
         Self(Arc::new(builder), Arc::new(tracker))
     }
 
-    /// Starts a test session for ordinary local handlers registered with
-    /// [`BusBuilder::handle`]. Bus clones share one active session, and
-    /// dropping it stops recording without stopping the bus. Use
+    /// Starts a test session for [`BusBuilder::handle`] and ordinary PostgreSQL
+    /// handlers on [`crate::DurableEndpoint::message_bus`]. Bus clones share
+    /// one active session, and dropping it stops recording without stopping the bus. Use
     /// [`crate::tracking::TrackedSession::also_track`] to enroll another bus.
     pub fn track_activity(&self) -> Result<crate::tracking::TrackedSession, BusError> {
         self.track_activity_with(crate::tracking::TrackingOptions::default())

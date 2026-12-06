@@ -1,4 +1,4 @@
-//! In-process message activity for tests of ordinary handlers on explicitly tracked buses.
+//! In-process message activity for explicitly tracked buses and receiving endpoints.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -16,7 +16,7 @@ pub(crate) type ActivityFilter = Arc<dyn Fn(&str, &MessageContext) -> bool + Sen
 
 /// Observation filters for a tracking session. Models wire contracts and
 /// local endpoint aliases rather than runtime assemblies. A filter affects
-/// both the entry and the outcome of each matching decoded execution.
+/// both the entry and the outcome of each matching execution.
 #[derive(Default)]
 #[must_use]
 pub struct TrackingOptions {
@@ -25,7 +25,7 @@ pub struct TrackingOptions {
 }
 
 impl TrackingOptions {
-    /// Ignore a decoded execution when the predicate matches its endpoint or
+    /// Ignore an execution when the predicate matches its endpoint or
     /// context. Use a synchronous, side-effect-free predicate. A panic in a
     /// predicate is treated as no match, without changing the handler result.
     pub fn ignore(
@@ -51,15 +51,15 @@ impl TrackingOptions {
     }
 }
 
-/// A recorded point in a decoded message's local handler execution.
+/// A recorded point in a message's local handler execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ActivityKind {
-    /// The decoded message reached the registered handler pipeline.
+    /// The message reached the registered handler pipeline.
     Received,
-    /// The handler finished successfully.
+    /// The buffered handler finished successfully or the durable scope committed.
     Succeeded,
-    /// The handler failed, panicked, or exceeded its execution deadline.
+    /// The buffered handler failed or a durable rejection was persisted.
     Failed,
     /// The handler pipeline returned an explicit cancellation.
     Cancelled,
@@ -73,6 +73,9 @@ pub struct Activity {
     pub kind: ActivityKind,
     /// Envelope identity.
     pub message_id: Uuid,
+    /// PostgreSQL delivery identity for a durable observation. A fanout
+    /// shares a message ID but has independent delivery IDs.
+    pub delivery_id: Option<Uuid>,
     /// The stable wire contract.
     pub contract: String,
     /// The exact wire version.
@@ -122,9 +125,9 @@ pub enum WaitError {
     BusNotTracked,
 }
 
-/// One bounded history of ordinary local handler executions across enrolled buses.
+/// One bounded history of local handler executions across enrolled buses.
 ///
-/// The session records decoded executions that start after the bus is enrolled
+/// The session records executions that start after the bus is enrolled
 /// and retains up to 1024 records in total. Other origins and conversations on
 /// the selected bus can satisfy a typed wait. The session neither drives nor
 /// drains queues; a matching outcome does not imply idleness.
@@ -276,6 +279,7 @@ impl ActivityTracker {
         &self,
         endpoint: &str,
         context: &MessageContext,
+        delivery_id: Option<Uuid>,
     ) -> Option<ObservedHandler> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let options = &session.options;
@@ -291,6 +295,7 @@ impl ActivityTracker {
         let activity = Activity {
             kind: ActivityKind::Received,
             message_id: envelope.id(),
+            delivery_id,
             contract: envelope.contract().into(),
             version: envelope.version(),
             correlation_id: envelope.correlation_id(),
@@ -311,13 +316,17 @@ pub(crate) struct ObservedHandler {
 }
 
 impl ObservedHandler {
-    pub(crate) fn finished(mut self, result: Result<(), QueueError>) {
+    pub(crate) fn finished(self, result: Result<(), QueueError>) {
+        self.outcome(match result {
+            Ok(()) => ActivityKind::Succeeded,
+            Err(QueueError::Cancelled) => ActivityKind::Cancelled,
+            Err(_) => ActivityKind::Failed,
+        });
+    }
+
+    pub(crate) fn outcome(mut self, kind: ActivityKind) {
         if let Some(session) = self.session.upgrade() {
-            self.activity.kind = match result {
-                Ok(()) => ActivityKind::Succeeded,
-                Err(QueueError::Cancelled) => ActivityKind::Cancelled,
-                Err(_) => ActivityKind::Failed,
-            };
+            self.activity.kind = kind;
             session.record(self.activity);
         }
     }

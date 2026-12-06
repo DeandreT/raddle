@@ -19,13 +19,18 @@ the returned record's `kind` to distinguish success from failure. Receipt and
 explicit cancellation do not satisfy the wait. `session.history()` returns
 payload-free records, including after a timeout.
 
-The session observes decoded messages at ordinary local handlers registered with
-`BusBuilder::handle` on this bus and its clones. Tenant, correlation and
-causation do not filter the wait. The history keeps the first 1024 records; if
-records are lost before a match, the wait returns `HistoryFull`. Dropping the
-session stops observation. The timeout covers the wait itself, and leaves the
-session and handlers running. Remote and durable execution, request/reply
-invocation, and queue drain or app-wide idle detection are outside this scope.
+The session observes ordinary handlers registered with `BusBuilder::handle` and
+ordinary PostgreSQL `DurableEndpoint` handlers bound to this bus with
+`message_bus`. PostgreSQL records include the delivery ID. They report success
+after SQL commit and failure after an explicit rejection is persisted. A retry
+classification, scheduled admission, or post-commit broker confirmation does
+not satisfy this wait.
+
+The wait matches wire contract and bus; tenant and correlation can be used in
+observation filters. History keeps the first 1024 records; if records are lost
+before a match, the wait returns `HistoryFull`. Dropping the session stops
+observation. The timeout leaves the session and handlers running. Queue drain,
+app-wide idleness and policy-managed durable outcomes are outside this scope.
 
 ## Local streaming
 
