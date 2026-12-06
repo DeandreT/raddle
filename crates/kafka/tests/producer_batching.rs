@@ -37,7 +37,7 @@ async fn confirmed_producer_exercises_full_partial_and_inline_native_batches() {
     let suffix = std::env::var("RADDLE_KAFKA_BATCH_TEST_RUN").unwrap();
     assert!(suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let [batched, inline] =
-        ["batch", "inline"].map(|mode| Topic::try_new(&format!("{mode}-{suffix}")).unwrap());
+        ["batch", "inline"].map(|mode| Topic::try_new(format!("{mode}-{suffix}")).unwrap());
     let specs = [&batched, &inline].map(|topic| TopicSpec::managed(topic.clone(), 1, 1).unwrap());
     Admin::connect(&settings(&brokers, "3", "1000"))
         .await
