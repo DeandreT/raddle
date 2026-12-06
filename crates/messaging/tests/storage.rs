@@ -26,6 +26,14 @@ impl WireMessage for Save {
     const NAME: &'static str = "test.storage-actions";
     const VERSION: u32 = 1;
 }
+
+#[derive(Serialize, Deserialize)]
+struct Saved(i32);
+impl WireMessage for Saved {
+    const NAME: &'static str = "test.storage-saved";
+    const VERSION: u32 = 1;
+}
+
 #[derive(Clone)]
 struct Item {
     id: i32,
@@ -83,6 +91,8 @@ impl Storage<Item, ()> for Repository {
 struct DecisionError;
 struct Handler {
     actions: Vec<StorageAction<Item>>,
+    optional: Option<StorageAction<Item>>,
+    notice: Option<Saved>,
     repository: Arc<Repository>,
 }
 impl ScopedHandler<Save> for Handler {
@@ -101,7 +111,7 @@ impl ScopedHandler<Save> for Handler {
         _: &'a Save,
         _: &'a mut (),
         _: &'a mut Scope<'static>,
-        _: &'a MessageContext,
+        context: &'a MessageContext,
     ) -> BoxFuture<'a, Result<HandlerOutput<(), ()>, DecisionError>> {
         Box::pin(async move {
             let effects = self
@@ -110,9 +120,20 @@ impl ScopedHandler<Save> for Handler {
                 .cloned()
                 .map(|action| Effect::storage(action, Arc::clone(&self.repository)))
                 .collect::<Vec<_>>();
+            let optional = self
+                .optional
+                .clone()
+                .map(|action| Effect::storage(action, Arc::clone(&self.repository)));
+            let outgoing = self
+                .notice
+                .as_ref()
+                .map(|notice| context.returned(notice, true).map(Effect::Outgoing))
+                .transpose()
+                .map_err(|_| DecisionError)?;
             Ok(HandlerOutput {
                 reply: (),
-                effects: Effects::returned(effects).map_err(|_| DecisionError)?,
+                effects: Effects::returned((effects, optional, outgoing))
+                    .map_err(|_| DecisionError)?,
             })
         })
     }
@@ -168,6 +189,8 @@ async fn returned_storage_unit_of_work_distinguishes_store_update_upsert_delete_
             .execute::<Save, _>(
                 Arc::new(Handler {
                     actions,
+                    optional: None,
+                    notice: None,
                     repository: Arc::clone(&repository),
                 }),
                 context,
@@ -192,6 +215,97 @@ async fn returned_storage_unit_of_work_distinguishes_store_update_upsert_delete_
         [(1, 70)]
     );
     assert_eq!(repository.0.load(Ordering::SeqCst), 8); // Nothing never calls the storage adapter
+    shutdown.shutdown();
+    task.await.unwrap().unwrap();
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn nullable_storage_and_outgoing_share_the_managed_commit(pool: PgPool) {
+    sqlx::raw_sql(
+        "CREATE TABLE accepted_values(value integer PRIMARY KEY);
+         INSERT INTO accepted_values VALUES (7);
+         CREATE TABLE items(
+             id integer PRIMARY KEY,
+             value integer NOT NULL REFERENCES accepted_values(value)
+                 DEFERRABLE INITIALLY DEFERRED
+         );",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 8,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut host = Host::new(Duration::from_secs(5)).unwrap();
+    runner.attach(&mut host, "storage").unwrap();
+    let shutdown = host.handle();
+    let task = tokio::spawn(host.run());
+    let store = Store::new(pool.clone());
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.execution_queue(queue).unwrap();
+    builder.durable("notices", store.clone()).unwrap();
+    builder.route::<Saved>("notices").unwrap();
+    let bus = builder.build();
+    let repository = Arc::new(Repository(AtomicUsize::new(0)));
+    let mut committed_jobs = Vec::new();
+    for (optional, notice) in [
+        (None, None),
+        (Some(Item { id: 1, value: 7 }), Some(Saved(1))),
+        (Some(Item { id: 2, value: 9 }), Some(Saved(2))),
+    ] {
+        let rejects_at_commit = notice.as_ref().is_some_and(|notice| notice.0 == 2);
+        let expected_jobs = usize::from(notice.is_some());
+        let result = bus
+            .execute::<Save, _>(
+                Arc::new(Handler {
+                    actions: Vec::new(),
+                    optional: optional.map(StorageAction::Insert),
+                    notice,
+                    repository: Arc::clone(&repository),
+                }),
+                MessageContext::new(
+                    TrustedOrigin::authenticated("tenant", "storage", None).unwrap(),
+                    Envelope::encode(&Save).unwrap(),
+                    Utc::now(),
+                ),
+                store.clone(),
+                Arc::new(LocalOnlyFlush),
+            )
+            .await;
+        if rejects_at_commit {
+            assert!(matches!(
+                result,
+                Err(Failure::Database(raddle_postgres::Error::Database(sqlx::Error::Database(error))))
+                    if error.code().as_deref() == Some("23503")
+            ));
+        } else {
+            let committed = result.unwrap();
+            assert!(committed.post_commit.is_ok());
+            assert_eq!(committed.receipt.jobs.len(), expected_jobs);
+            committed_jobs.extend(committed.receipt.jobs);
+        }
+    }
+    assert_eq!(repository.0.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sqlx::query_as::<_, (i32, i32)>("SELECT id,value FROM items")
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        [(1, 7)],
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT id FROM raddle_jobs WHERE destination='notices'"
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap(),
+        committed_jobs,
+    );
     shutdown.shutdown();
     task.await.unwrap().unwrap();
 }
