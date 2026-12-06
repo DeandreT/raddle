@@ -3,6 +3,7 @@
 //! The low-level `raddle::Runtime` remains caller-polled and does not interpret
 //! returned effects. This crate opts into managed application behavior explicitly.
 
+mod attempt_telemetry;
 mod bus;
 #[cfg(feature = "serialization-rpc")]
 mod codec_rpc;

@@ -29,6 +29,7 @@ impl EndpointMetrics {
     pub fn record(&self, event: &EndpointObservation) {
         let operation = match event.operation {
             ObservedOperation::Handle => "handle",
+            ObservedOperation::DurableHandle => "durable_handle",
             ObservedOperation::Publish => "publish",
         };
         let outcome = if event.succeeded {

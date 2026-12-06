@@ -44,6 +44,7 @@ serde_json.workspace = true
 raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
 lapin = { version = "4.12.3", default-features = false, features = ["tokio", "rustls", "rustls--ring", "rustls-webpki-roots-certs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "net", "io-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [lints]
 workspace = true

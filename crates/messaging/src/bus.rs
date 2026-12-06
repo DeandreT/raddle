@@ -233,9 +233,10 @@ impl BusBuilder {
         self.allow_remote = enabled;
     }
 
-    /// Observes results at one registered local or remote endpoint. Local
-    /// observations follow the handler's returned result; remote ones follow
-    /// publication confirmation or refusal. Unconfigured endpoints emit none.
+    /// Observes results at one registered endpoint. Local observations follow
+    /// the handler result, remote ones follow publisher confirmation or refusal,
+    /// and durable ones follow each attempt on a worker bound with `message_bus`.
+    /// Unconfigured endpoints emit none.
     /// Supply a short synchronous callback, such as a nonblocking `try_send`.
     pub fn wire_tap(
         &mut self,
@@ -244,11 +245,11 @@ impl BusBuilder {
     ) -> Result<(), BusError> {
         if !matches!(
             self.endpoints.get(endpoint),
-            Some(Endpoint::Local(_) | Endpoint::Remote(_))
+            Some(Endpoint::Local(_) | Endpoint::Remote(_) | Endpoint::Durable(_))
         ) || self.endpoint_taps.contains_key(endpoint)
         {
             return Err(BusError::Invalid(
-                "wire tap requires a unique local or remote registration",
+                "wire tap requires a unique endpoint registration",
             ));
         }
         self.endpoint_taps
@@ -461,6 +462,23 @@ impl std::fmt::Debug for MessageBus {
 }
 
 impl MessageBus {
+    pub(crate) fn durable_attempt_tap(
+        &self,
+        endpoint: &str,
+        context: &MessageContext,
+    ) -> Option<(crate::EndpointObservation, crate::wiretap::WireTap)> {
+        if !matches!(self.0.endpoints.get(endpoint), Some(Endpoint::Durable(_))) {
+            return None;
+        }
+        let tap = self.0.endpoint_taps.get(endpoint)?;
+        let observation = crate::EndpointObservation::new(
+            endpoint,
+            context.envelope(),
+            crate::ObservedOperation::DurableHandle,
+        );
+        Some((observation, Arc::clone(tap)))
+    }
+
     /// Local-first typed invocation. Remote serialization is opt-in through WireMessage.
     pub async fn invoke<M>(
         &self,

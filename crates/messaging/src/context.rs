@@ -136,6 +136,7 @@ pub struct MessageContext {
     now: DateTime<Utc>,
     cancellation: Cancellation,
     bus: Option<crate::MessageBus>,
+    trace_durable_attempt: bool,
 }
 
 impl MessageContext {
@@ -148,6 +149,7 @@ impl MessageContext {
             now,
             cancellation: Cancellation::new(),
             bus: None,
+            trace_durable_attempt: false,
         }
     }
     /// Authenticated custody identity.
@@ -216,6 +218,12 @@ impl MessageContext {
     pub(crate) fn with_bus(mut self, bus: crate::MessageBus) -> Self {
         self.bus = Some(bus);
         self
+    }
+    pub(crate) fn enable_durable_attempt_trace(&mut self) {
+        self.trace_durable_attempt = true;
+    }
+    pub(crate) fn trace_durable_attempt(&self) -> bool {
+        self.trace_durable_attempt
     }
     /// Binds one explicitly requested application header; never upgrades its trust.
     pub fn header<T: FromStr>(&self, name: &str) -> Result<T, HeaderError> {
