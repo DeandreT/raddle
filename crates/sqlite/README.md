@@ -34,6 +34,10 @@ tenant and correlation (or the callout ID if absent), with the callout ID as its
 cause. Text results also include the original callout body.
 
 The worker commits the result delivery and completes the callout together.
+The provider deadline defaults to two minutes and can be lowered or raised
+with `with_provider_timeout`; the worker deadline still applies. An optional
+`with_prompt_limit` rejects the composed user prompt before invoking the
+provider. It counts UTF-16 code units including serialized context.
 Provider errors and timeouts follow the existing SQLite retry policy; an
 unregistered response type or malformed structured answer dead-letters
 without a result. A provider request is an external effect: if execution
