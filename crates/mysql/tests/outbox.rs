@@ -1,6 +1,8 @@
 //! Native MariaDB queue custody on a disposable local database.
 #![allow(clippy::unwrap_used)]
 
+#[path = "outbox/listener_registry.rs"]
+mod listener_registry;
 #[path = "outbox/native.rs"]
 mod native;
 #[path = "outbox/recipient.rs"]
