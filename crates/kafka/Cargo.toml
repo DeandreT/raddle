@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 cloudevents = ["dep:raddle-serialization"]
+raw-json = ["dep:raddle-serialization"]
 
 [dependencies]
 raddle.workspace = true

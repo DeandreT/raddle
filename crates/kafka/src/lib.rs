@@ -13,6 +13,8 @@ mod error;
 mod failure;
 mod offsets;
 mod publisher;
+#[cfg(feature = "raw-json")]
+mod raw_json;
 mod receiver;
 mod record;
 mod retry;
@@ -28,6 +30,8 @@ pub use consumer_config::{
 pub use error::Error;
 pub use failure::{Failure, FailureHandoff};
 pub use publisher::{Publication, Publisher};
+#[cfg(feature = "raw-json")]
+pub use raw_json::{ForeignScope, RawJson};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
 pub use retry::{RetryListener, RetryPlacement, RetryPlan};
