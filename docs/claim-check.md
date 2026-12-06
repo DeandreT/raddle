@@ -11,7 +11,7 @@ hosts that share access to a store. A token is a signed, scope-bound reference,
 neither a path nor an S3 URL. It does not authenticate the application tenant.
 Keep the authority key available until references issued with it have drained.
 Tokens identify one immutable body, MIME type, write identity and retention
-deadline. Retry using the same values. Both backends verify the length and
+deadline. Retry using the same values. All stores verify the length and
 digest when loading; neither silently overwrites a different object.
 
 ## Filesystem and S3 data
@@ -88,11 +88,45 @@ filesystem sweeper inspects a bounded number of names per step, and the
 optional S3 sweeper scans one bounded tenant page at a time. Versioned S3
 buckets need a separate policy for old versions.
 
+## Property profiles
+
+With `tcp`, register serialized field names on `Properties` for an exact
+contract and version. Configure those rules on both `Publisher` and
+`Rehydrate`. `FieldFormat::Text` stores UTF-8 bytes, and `FieldFormat::Bytes`
+accepts a JSON array of octets, such as a Serde `Vec<u8>`. Null, absent, and
+empty selected fields stay inline. Other fields and envelope metadata survive
+the round trip unchanged.
+
+The publisher applies the whole-envelope threshold after projecting selected
+fields. `without_threshold` opts into property-only offload. Each pointer
+uses the original creation time and retention; a replay needs every referenced
+object. Failed or uncertain sends can leave objects for retention cleanup,
+since an identical retry may already have published their tokens.
+
+A configured property profile refuses an encrypted envelope because it cannot
+read individual fields. To offload an already encrypted message, use a route
+without property rules and offload the whole ciphertext envelope. Rehydrate
+before decrypting at the receiving custody boundary.
+
+## PostgreSQL and JetStream Object Store
+
+`postgres` enables `Postgres` over a caller-owned SQLx pool. Provision its
+separate schema/table explicitly or through deployment migrations. The store
+does not enlist in saga, document, or outbox transactions; its bounded sweep
+uses the database clock and skips rows locked by a concurrent sweep.
+
+`nats` enables `Nats` over an existing JetStream Object Store bucket or one
+explicitly created via `Nats::declare`. Use a bucket that rejects new writes
+at capacity rather than evicting older payloads. Set native `MaxAge` long
+enough for all configured retry and DLQ windows. Broker TTL can also reclaim
+chunks left by an interrupted upload. With no broker TTL, the application
+must manage capacity for interrupted uploads separately. A tenant cleanup
+scan retains its metadata listing between bounded `NatsScan::step` calls.
+
 The behavioral reference is [Wolverine V6.62.0 claim checks][upstream].
-This native increment implements immutable binary stores and an explicit
-whole-envelope threshold on TCP. Wolverine property annotations, global
-store routing, foreign token formats and durable document/saga integration
-are separate behavior.
+The native profiles are explicit per-route settings. Wolverine global store
+routing, foreign token formats and durable document/saga integration are
+separate behavior.
 
 ## Local verification
 

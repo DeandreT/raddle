@@ -187,7 +187,7 @@ mod native {
     use chrono::{DateTime, TimeDelta, Utc};
     use raddle::transport::{Transport, TransportError};
     use raddle::wire::{Envelope, EnvelopeLimits, WireMessage};
-    use raddle_claim_check::tcp::{Publisher, Rehydrate, Settings};
+    use raddle_claim_check::tcp::{Field, FieldFormat, Properties, Publisher, Rehydrate, Settings};
     use raddle_claim_check::{Error, Filesystem, Payload, Put, Store, Tenant, Token};
     use raddle_tcp::{Consumer, Delivery, Endpoint, Limits, Peer, Receiver};
     use serde::{Deserialize, Serialize};
@@ -542,6 +542,304 @@ mod native {
             resubmitted.to_vec().unwrap()
         );
         cancellation.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Attachment {
+        note: String,
+        #[serde(rename = "fileBytes")]
+        file: Vec<u8>,
+        nullable: Option<String>,
+        unchanged: String,
+    }
+
+    impl WireMessage for Attachment {
+        const NAME: &'static str = "test.claim-attachment";
+        const VERSION: u32 = 1;
+    }
+
+    #[derive(Deserialize, Serialize)]
+    struct PropertyPointer {
+        metadata: raddle::wire::EnvelopeMetadata,
+        projected: serde_json::Value,
+        claims: BTreeMap<String, Token>,
+    }
+
+    impl WireMessage for PropertyPointer {
+        const NAME: &'static str = "raddle.claim-check.properties";
+        const VERSION: u32 = 1;
+    }
+
+    #[tokio::test]
+    async fn properties_project_only_selected_fields_and_replay_via_normal_tcp() {
+        use raddle_crypto::{
+            EncryptionCodec, EncryptionPolicy, KeyId, RotatingKeys, SecretKey, Selection,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(Filesystem::open(root.path(), super::authority(Uuid::new_v4())).unwrap());
+        let tenant = Tenant::new("selected-tenant").unwrap();
+        let other = Tenant::new("other-tenant").unwrap();
+        let settings = Settings {
+            threshold: 2048,
+            retention: Duration::from_secs(86_400),
+            original_limits: EnvelopeLimits::default(),
+        };
+        let mut properties = Properties::default();
+        properties
+            .register::<Attachment>(vec![
+                Field::new("note", "text/plain; charset=utf-8", FieldFormat::Text).unwrap(),
+                Field::new("fileBytes", "application/pdf", FieldFormat::Bytes).unwrap(),
+                Field::new("nullable", "text/plain", FieldFormat::Text).unwrap(),
+            ])
+            .unwrap();
+        let limits = Limits {
+            envelope: EnvelopeLimits {
+                max_bytes: 4096,
+                max_headers: 8,
+            },
+            ..Default::default()
+        };
+        let receiver = Receiver::bind("127.0.0.1:0".parse().unwrap(), limits)
+            .await
+            .unwrap();
+        let address = receiver.local_addr().unwrap();
+        let configured_route = |settings| {
+            Publisher::new(
+                route(address, limits),
+                "docs",
+                store.clone(),
+                tenant.clone(),
+                settings,
+            )
+            .unwrap()
+            .with_properties(properties.clone())
+        };
+        let publisher = configured_route(settings);
+        let raw = route(address, limits);
+        let (received, mut wire) = mpsc::unbounded_channel();
+        let (sender, mut inbox) = mpsc::channel(4);
+        let consumer = Rehydrate::new(
+            store.clone(),
+            tenant.clone(),
+            settings.original_limits,
+            Custody(sender),
+        )
+        .with_properties(properties.clone());
+        let cancel = CancellationToken::new();
+        let task =
+            tokio::spawn(receiver.run(Arc::new(Capture { received, consumer }), cancel.clone()));
+
+        let note = "multilingual \0 ñ 🧾".repeat(250);
+        let file = [0, 13, 255, 10].repeat(1500);
+        let attachment = Attachment {
+            note: note.clone(),
+            file: file.clone(),
+            nullable: None,
+            unchanged: "kept inline".into(),
+        };
+        let message = Envelope::encode(&attachment)
+            .unwrap()
+            .with_header("tenant".into(), "selected-tenant".into())
+            .unwrap()
+            .correlated(Uuid::new_v4(), Uuid::new_v4())
+            .unwrap();
+        let original = message.to_vec().unwrap();
+        assert_eq!(
+            publisher.publish_scoped(&other, "docs", &message).await,
+            Err(TransportError::Rejected)
+        );
+        assert_eq!(
+            publisher.publish("docs", &message).await,
+            Err(TransportError::Rejected)
+        );
+        assert!(wire.try_recv().is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        publisher
+            .publish_scoped(&tenant, "docs", &message)
+            .await
+            .unwrap();
+        let carrier = wire.try_recv().unwrap();
+        let projected = carrier.decode::<PropertyPointer>().unwrap();
+        assert_eq!(
+            projected.projected,
+            serde_json::json!({
+                "note": null, "fileBytes": null, "nullable": null, "unchanged": "kept inline",
+            })
+        );
+        assert_eq!(
+            projected
+                .claims
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["fileBytes", "note"]
+        );
+        let text = store
+            .load(&tenant, &projected.claims["note"])
+            .await
+            .unwrap();
+        assert_eq!(text.bytes, note.as_bytes());
+        assert_eq!(text.content_type, "text/plain; charset=utf-8");
+        let binary = store
+            .load(&tenant, &projected.claims["fileBytes"])
+            .await
+            .unwrap();
+        assert_eq!(binary.bytes, file);
+        assert_eq!(binary.content_type, "application/pdf");
+        assert!(matches!(
+            store.load(&other, &projected.claims["note"]).await,
+            Err(Error::Token)
+        ));
+        assert_eq!(inbox.try_recv().unwrap().to_vec().unwrap(), original);
+        publisher
+            .publish_scoped(&tenant, "docs", &message)
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.try_recv().unwrap().to_vec().unwrap(),
+            carrier.to_vec().unwrap()
+        );
+        assert_eq!(inbox.try_recv().unwrap().to_vec().unwrap(), original);
+
+        let nested = configured_route(Settings {
+            threshold: 512,
+            ..settings
+        });
+        nested
+            .publish_scoped(&tenant, "docs", &message)
+            .await
+            .unwrap();
+        let outer = wire.try_recv().unwrap();
+        let inner = store
+            .load(&tenant, &outer.decode::<Pointer>().unwrap().token)
+            .await
+            .unwrap();
+        assert_eq!(inner.bytes, carrier.to_vec().unwrap());
+        assert_eq!(inbox.try_recv().unwrap().to_vec().unwrap(), original);
+        raw.publish("docs", &outer).await.unwrap();
+        wire.try_recv().unwrap();
+        assert_eq!(inbox.try_recv().unwrap().to_vec().unwrap(), original);
+        store
+            .delete(&tenant, &projected.claims["fileBytes"])
+            .await
+            .unwrap();
+        assert_eq!(
+            raw.publish("docs", &outer).await,
+            Err(TransportError::Transient)
+        );
+        wire.try_recv().unwrap();
+        assert!(inbox.try_recv().is_err());
+        assert_eq!(message.to_vec().unwrap(), original);
+
+        let keys = RotatingKeys::new(2).unwrap();
+        keys.insert(
+            KeyId::new("fixture-key").unwrap(),
+            SecretKey::new([31; 32]),
+            true,
+        )
+        .unwrap();
+        let crypto = EncryptionCodec::new(
+            keys,
+            EncryptionPolicy {
+                send: Selection::All,
+                receive_required: Selection::All,
+            },
+            settings.original_limits,
+        );
+        let encrypted = crypto.encode(&message).await.unwrap();
+        assert_eq!(
+            publisher.publish_scoped(&tenant, "docs", &encrypted).await,
+            Err(TransportError::Rejected)
+        );
+        assert!(wire.try_recv().is_err());
+        let opaque = Publisher::new(
+            route(address, limits),
+            "docs",
+            store.clone(),
+            tenant.clone(),
+            settings,
+        )
+        .unwrap();
+        opaque
+            .publish_scoped(&tenant, "docs", &encrypted)
+            .await
+            .unwrap();
+        let ciphertext = store
+            .load(
+                &tenant,
+                &wire.try_recv().unwrap().decode::<Pointer>().unwrap().token,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ciphertext.bytes, encrypted.to_vec().unwrap());
+        let restored = inbox.try_recv().unwrap();
+        assert_eq!(
+            crypto.decode(&restored).await.unwrap().to_vec().unwrap(),
+            original
+        );
+
+        // Reconstruct a retained DLQ carrier whose immutable field deadline
+        // is already past. There is no need to wait out the retention window.
+        let stale_message =
+            Envelope::with_identity(Uuid::new_v4(), Utc::now() - TimeDelta::days(2), &attachment)
+                .unwrap();
+        let retain_until = stale_message.created_at() + TimeDelta::days(1);
+        let mut stale = PropertyPointer {
+            metadata: stale_message.metadata(),
+            projected: projected.projected,
+            claims: BTreeMap::new(),
+        };
+        for (name, body, content_type) in [
+            ("fileBytes", file.as_slice(), "application/pdf"),
+            ("note", note.as_bytes(), "text/plain; charset=utf-8"),
+        ] {
+            let token = store
+                .put(
+                    &tenant,
+                    Put {
+                        id: Uuid::new_v5(&stale_message.id(), name.as_bytes()),
+                        bytes: body,
+                        content_type,
+                        retain_until,
+                    },
+                )
+                .await
+                .unwrap();
+            stale.claims.insert(name.into(), token);
+        }
+        let replay =
+            Envelope::with_identity(stale_message.id(), stale_message.created_at(), &stale)
+                .unwrap();
+        raw.publish("docs", &replay).await.unwrap();
+        wire.try_recv().unwrap();
+        assert_eq!(
+            inbox.try_recv().unwrap().to_vec().unwrap(),
+            stale_message.to_vec().unwrap()
+        );
+        let mut scan = store.sweep(&tenant, Utc::now()).unwrap();
+        assert_eq!(scan.step(16).unwrap().removed, 2);
+        assert_eq!(
+            raw.publish("docs", &replay).await,
+            Err(TransportError::Rejected)
+        );
+        wire.try_recv().unwrap();
+        assert!(inbox.try_recv().is_err());
+        assert_eq!(
+            publisher
+                .publish_scoped(&tenant, "docs", &stale_message)
+                .await,
+            Err(TransportError::Rejected)
+        );
+        assert!(wire.try_recv().is_err());
+
+        cancel.cancel();
         tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .unwrap()

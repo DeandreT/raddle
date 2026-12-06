@@ -1,4 +1,6 @@
-//! Explicit whole-envelope offload on the standard Raddle TCP transport.
+//! Explicit property and whole-envelope offload on the standard Raddle TCP transport.
+
+mod properties;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +13,8 @@ use raddle_tcp::{Consumer, Delivery, Peer};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Put, Store, Tenant, Token};
+
+pub use properties::{Field, FieldFormat, Properties};
 
 const CONTENT_TYPE: &str = "application/vnd.raddle.envelope+json";
 
@@ -46,6 +50,8 @@ pub struct Publisher<S> {
     storage: Arc<S>,
     tenant: Tenant,
     settings: Settings,
+    threshold: Option<usize>,
+    properties: Properties,
     retention: TimeDelta,
 }
 
@@ -75,8 +81,31 @@ impl<S: Store> Publisher<S> {
             storage,
             tenant,
             settings,
+            threshold: Some(settings.threshold),
+            properties: Properties::default(),
             retention,
         })
+    }
+
+    /// Installs explicit property rules. Whole-envelope threshold is applied
+    /// after the configured fields are offloaded.
+    pub fn with_properties(mut self, properties: Properties) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Leaves whole-envelope offload disabled; only selected properties are offloaded.
+    pub fn without_threshold(mut self) -> Self {
+        self.threshold = None;
+        self
+    }
+
+    fn retains_until(&self, envelope: &Envelope) -> Result<chrono::DateTime<Utc>, TransportError> {
+        envelope
+            .created_at()
+            .checked_add_signed(self.retention)
+            .filter(|expires| expires.timestamp_millis() > Utc::now().timestamp_millis())
+            .ok_or(TransportError::Rejected)
     }
     /// Publishes for a tenant extracted from the application's authenticated
     /// origin. `Tenant` validates spelling only; callers must authenticate and
@@ -87,24 +116,47 @@ impl<S: Store> Publisher<S> {
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), TransportError> {
-        if tenant != &self.tenant
-            || destination != self.endpoint
-            || envelope.contract() == Carrier::NAME
-        {
+        if tenant != &self.tenant || destination != self.endpoint || is_carrier(envelope) {
             return Err(TransportError::Rejected);
         }
         envelope
             .validate(self.settings.original_limits)
             .map_err(|_| TransportError::Rejected)?;
-        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
-        if bytes.len() <= self.settings.threshold {
-            return self.sender.publish(destination, envelope).await;
+        let original = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
+        let selected =
+            properties::prepare(&self.properties, envelope, &original).map_err(send_error)?;
+        let projected = if let Some(fields) = selected {
+            let retain_until = self.retains_until(envelope)?;
+            let carrier = fields
+                .put(&*self.storage, &self.tenant, retain_until)
+                .await
+                .map_err(send_error)?;
+            let wire = Envelope::with_identity(envelope.id(), envelope.created_at(), &carrier)
+                .map_err(|_| TransportError::Rejected)?;
+            Some((wire, retain_until))
+        } else {
+            None
+        };
+        let (wire, bytes, property_retention) = match &projected {
+            Some((wire, retention)) => (
+                wire,
+                wire.to_vec().map_err(|_| TransportError::Rejected)?,
+                Some(*retention),
+            ),
+            None => (envelope, original, None),
+        };
+        if self
+            .threshold
+            .is_none_or(|threshold| bytes.len() <= threshold)
+        {
+            if property_retention
+                .is_some_and(|expiry| expiry.timestamp_millis() <= Utc::now().timestamp_millis())
+            {
+                return Err(TransportError::Rejected);
+            }
+            return self.sender.publish(destination, wire).await;
         }
-        let retain_until = envelope
-            .created_at()
-            .checked_add_signed(self.retention)
-            .filter(|expires| expires.timestamp_millis() > Utc::now().timestamp_millis())
-            .ok_or(TransportError::Rejected)?;
+        let retain_until = self.retains_until(envelope)?;
         let token = self
             .storage
             .put(
@@ -140,6 +192,13 @@ impl<S: Store> Transport for Publisher<S> {
     }
 }
 
+fn is_carrier(envelope: &Envelope) -> bool {
+    matches!(
+        envelope.contract(),
+        Carrier::NAME | properties::Carrier::NAME
+    )
+}
+
 fn send_error(error: Error) -> TransportError {
     match error {
         Error::Invalid | Error::Token | Error::Corrupt | Error::Rejected | Error::Expired => {
@@ -156,6 +215,7 @@ pub struct Rehydrate<S, C> {
     tenant: Tenant,
     limits: EnvelopeLimits,
     consumer: C,
+    properties: Properties,
 }
 
 impl<S, C> Rehydrate<S, C> {
@@ -167,35 +227,56 @@ impl<S, C> Rehydrate<S, C> {
             tenant,
             limits,
             consumer,
+            properties: Properties::default(),
         }
+    }
+
+    /// Accepts property carriers only for these application-configured contracts.
+    pub fn with_properties(mut self, properties: Properties) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    async fn restore(&self, mut envelope: Envelope) -> Result<Envelope, Error>
+    where
+        S: Store,
+    {
+        let (id, created_at) = (envelope.id(), envelope.created_at());
+        if envelope.contract() == Carrier::NAME {
+            let Carrier { token } = envelope.decode::<Carrier>().map_err(|_| Error::Token)?;
+            let payload = self.storage.load(&self.tenant, &token).await?;
+            if payload.content_type != CONTENT_TYPE || token.reference_id()? != id {
+                return Err(Error::Rejected);
+            }
+            envelope =
+                Envelope::from_slice(&payload.bytes, self.limits).map_err(|_| Error::Corrupt)?;
+        }
+        if envelope.contract() == properties::Carrier::NAME {
+            let carrier = envelope
+                .decode::<properties::Carrier>()
+                .map_err(|_| Error::Token)?;
+            envelope = properties::restore(
+                carrier,
+                &self.properties,
+                &*self.storage,
+                &self.tenant,
+                self.limits,
+            )
+            .await?;
+        }
+        if envelope.id() != id || envelope.created_at() != created_at || is_carrier(&envelope) {
+            return Err(Error::Rejected);
+        }
+        Ok(envelope)
     }
 }
 
 impl<S: Store + 'static, C: Consumer> Consumer for Rehydrate<S, C> {
     async fn accept(&self, peer: Peer, received: Envelope) -> Delivery {
-        if received.contract() != Carrier::NAME {
-            return self.consumer.accept(peer, received).await;
+        match self.restore(received).await {
+            Ok(envelope) => self.consumer.accept(peer, envelope).await,
+            Err(Error::Missing | Error::Uncertain) => Delivery::Retry,
+            Err(_) => Delivery::Rejected,
         }
-        let Ok(Carrier { token }) = received.decode::<Carrier>() else {
-            return Delivery::Rejected;
-        };
-        let payload = match self.storage.load(&self.tenant, &token).await {
-            Ok(payload) => payload,
-            Err(Error::Missing | Error::Uncertain) => return Delivery::Retry,
-            Err(_) => return Delivery::Rejected,
-        };
-        if payload.content_type != CONTENT_TYPE {
-            return Delivery::Rejected;
-        }
-        let Ok(envelope) = Envelope::from_slice(&payload.bytes, self.limits) else {
-            return Delivery::Rejected;
-        };
-        if envelope.id() != received.id()
-            || envelope.created_at() != received.created_at()
-            || envelope.contract() == Carrier::NAME
-        {
-            return Delivery::Rejected;
-        }
-        self.consumer.accept(peer, envelope).await
     }
 }
