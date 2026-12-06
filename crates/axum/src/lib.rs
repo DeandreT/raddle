@@ -9,6 +9,7 @@ mod error;
 mod health;
 mod limits;
 pub mod native;
+mod runtime_health;
 mod specification;
 mod streaming;
 
@@ -17,4 +18,5 @@ pub use authentication::{Authenticated, Authenticator, Permission, Principal};
 pub use binding::{HeaderParameter, HttpRequest};
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use limits::RequestLimits;
+pub use runtime_health::{ListenerHealth, ListenerState};
 pub use streaming::{EventStream, StreamOptions};
