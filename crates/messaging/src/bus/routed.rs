@@ -102,6 +102,23 @@ impl MessageBus {
     pub fn explain<M: WireMessage>(&self) -> Result<RoutingExplanation, BusError> {
         Ok(self.0.resolver.explain(&key::<M>()?))
     }
+
+    /// Finds a registered plan by its full contract and version. An unknown
+    /// key is distinct from a registered contract with no destinations.
+    /// No short-name, case normalization, or version fallback is performed.
+    pub fn explain_contract(&self, contract: &str, version: u32) -> Option<&RoutingExplanation> {
+        raddle::SubscriptionName::try_new(contract).ok()?;
+        self.0
+            .resolver
+            .explain_registered(&(contract.to_owned(), version))
+    }
+
+    /// All frozen plans in contract/version order, including publish-only
+    /// declarations. Reading or serializing these plans does not call route
+    /// sources, materialize handlers, or access stores and transports.
+    pub fn routing_plans(&self) -> impl Iterator<Item = &RoutingExplanation> {
+        self.0.resolver.explanations()
+    }
     /// Explicit configured destination, bypassing publication selectors and
     /// projections. Confirmation means this endpoint's normal custody guarantee.
     pub async fn send_to<M: WireMessage>(

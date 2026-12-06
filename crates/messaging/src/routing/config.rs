@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use raddle::routing::EndpointAlias;
 use raddle::wire::WireMessage;
+use serde::Serialize;
 
 use super::projection::Projection;
 use super::{Key, MessageDeclaration, MessageRole, MessageSelector, RoutingError, key, name};
@@ -21,7 +22,7 @@ pub enum LocalRouting {
 }
 
 /// Independent source continuation and contribution semantics.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct SourceOptions {
     /// False stops when accumulated non-pass-through contributions are nonempty,
     /// even if this source itself found nothing.

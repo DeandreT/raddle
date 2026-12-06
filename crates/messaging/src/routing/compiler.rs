@@ -3,6 +3,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use raddle::wire::Envelope;
+use serde::Serialize;
 
 use super::config::Source;
 use super::projection::Projection;
@@ -10,7 +11,7 @@ use super::{Key, LocalRouting, RoutingConfig, RoutingError, SourceOptions};
 use crate::TrustedOrigin;
 
 /// One effective native delivery, including its typed projection path.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ExplainedRoute {
     /// Configured symbolic destination, never an inbound URI.
     pub endpoint: String,
@@ -25,7 +26,7 @@ pub struct ExplainedRoute {
 }
 
 /// Frozen source evaluation; skipped steps are explicit rather than inferred.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RoutingStep {
     /// Stable source or built-in stage ID.
     pub source: String,
@@ -42,7 +43,7 @@ pub struct RoutingStep {
 }
 
 /// The same frozen plan consumed by actual publication execution.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RoutingExplanation {
     /// Original concrete contract name.
     pub contract: String,
@@ -243,9 +244,8 @@ impl Resolver {
             .map_or(&[], |plan| &plan.explanation.invocation)
     }
     pub fn explain(&self, key: &Key) -> RoutingExplanation {
-        self.plans
-            .get(key)
-            .map(|plan| plan.explanation.clone())
+        self.explain_registered(key)
+            .cloned()
             .unwrap_or_else(|| RoutingExplanation {
                 contract: key.0.clone(),
                 version: key.1,
@@ -254,6 +254,14 @@ impl Resolver {
                 invocation: Vec::new(),
                 sources: BTreeMap::new(),
             })
+    }
+
+    pub fn explain_registered(&self, key: &Key) -> Option<&RoutingExplanation> {
+        self.plans.get(key).map(|plan| &plan.explanation)
+    }
+
+    pub fn explanations(&self) -> impl Iterator<Item = &RoutingExplanation> {
+        self.plans.values().map(|plan| &plan.explanation)
     }
 }
 
