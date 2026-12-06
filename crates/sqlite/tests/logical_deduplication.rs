@@ -19,6 +19,103 @@ const SHIPMENTS: &str = "shipments";
 const INVOICES: &str = "invoices";
 const WINDOW: Duration = Duration::from_secs(3600);
 
+#[tokio::test]
+async fn legacy_claim_upgrade_preserves_keys_and_fences_distinct_envelopes_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("claims.db");
+    let path = file.as_path();
+    let open = |mode| async move {
+        Store::open(path)
+            .await
+            .unwrap()
+            .with_logical_deduplication_mode(mode)
+    };
+    let now = Utc::now();
+    let old = now - TimeDelta::hours(1);
+    let live = now + TimeDelta::hours(1);
+    for mode in [
+        LogicalDeduplicationMode::CompareByHash,
+        LogicalDeduplicationMode::CompareByString,
+    ] {
+        let store = open(mode).await;
+        store.enable_logical_deduplication().await.unwrap();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        assert!(
+            store
+                .reserve_logical_claim("legacy", first, live)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .reserve_logical_claim("legacy", first, live)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .release_logical_claim("legacy", Some(first))
+                .await
+                .unwrap()
+        );
+        store.enable_logical_claim_recovery().await.unwrap();
+        store.enable_logical_claim_recovery().await.unwrap();
+        store.close().await;
+
+        let left = open(mode).await;
+        let right = open(mode).await;
+        assert!(left.logical_claim_exists("legacy").await.unwrap());
+        assert!(
+            !right
+                .reserve_logical_claim("legacy", first, live)
+                .await
+                .unwrap()
+        );
+        assert!(right.release_logical_claim("legacy", None).await.unwrap());
+        let (a, b) = tokio::join!(
+            left.reserve_logical_claim(KEY, first, old),
+            right.reserve_logical_claim(KEY, second, old)
+        );
+        let (winner, loser) = match (a.unwrap(), b.unwrap()) {
+            (true, false) => (first, second),
+            (false, true) => (second, first),
+            result => panic!("expected exactly one winning envelope: {result:?}"),
+        };
+        left.close().await;
+        let left = open(mode).await;
+        assert!(!left.reserve_logical_claim(KEY, loser, live).await.unwrap());
+        assert!(left.reserve_logical_claim(KEY, winner, live).await.unwrap());
+        assert_eq!(
+            right.delete_expired_logical_claims(now, 1).await.unwrap(),
+            0
+        );
+        assert!(right.logical_claim_exists(KEY).await.unwrap());
+        assert!(!right.release_logical_claim(KEY, None).await.unwrap());
+        assert!(!right.release_logical_claim(KEY, Some(loser)).await.unwrap());
+        let variant = "invoice-jose";
+        assert!(
+            right
+                .reserve_logical_claim(variant, loser, old)
+                .await
+                .unwrap()
+        );
+        assert!(
+            right
+                .release_logical_claim(variant, Some(loser))
+                .await
+                .unwrap()
+        );
+        assert!(right.logical_claim_exists(KEY).await.unwrap());
+        assert!(left.release_logical_claim(KEY, Some(winner)).await.unwrap());
+        assert!(right.reserve_logical_claim(KEY, loser, old).await.unwrap());
+        assert_eq!(left.delete_expired_logical_claims(now, 1).await.unwrap(), 1);
+        assert!(!left.logical_claim_exists(KEY).await.unwrap());
+        left.close().await;
+        right.close().await;
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Payment(String);
 

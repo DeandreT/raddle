@@ -54,3 +54,7 @@ does not free a key by itself: the application must call
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
 
 MIT licensed. Source versions are not evidence of a registry release.
+An explicit `Store::enable_logical_claim_recovery` adds envelope ownership to
+the selected claim table without invalidating older claims. Use the original
+envelope ID to renew an owned reservation. The application still owns
+exclusive handling of each physical delivery.
