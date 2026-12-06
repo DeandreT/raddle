@@ -47,6 +47,9 @@ pub enum EventError {
     /// A stream cannot change its aggregate contract or epoch.
     #[error("event stream aggregate contract or epoch differs")]
     AggregateMismatch,
+    /// Rehydration required previously persisted state, but the stream is absent.
+    #[error("required aggregate stream is missing")]
+    MissingAggregate,
     /// An event UUID was reused within this tenant, even with identical content.
     #[error("event identity already exists")]
     DuplicateEvent,
@@ -439,6 +442,23 @@ impl Scope<'_> {
             rows.into_iter().map(recorded).collect::<Result<Vec<_>, EventError>>()
         }.await;
         operation.finish(result)
+    }
+
+    /// Rehydrates an existing aggregate. An absent stream makes the operation
+    /// rollback-only, just like invalid recorded state.
+    pub async fn rehydrate_required<A: Aggregate>(
+        &mut self,
+        stream: &EventStream,
+        codecs: &Codecs,
+        page_size: u32,
+    ) -> Result<Rehydrated<A>, EventError> {
+        match self.rehydrate(stream, codecs, page_size).await? {
+            Some(aggregate) => Ok(aggregate),
+            None => {
+                self.mark_rollback_only();
+                Err(EventError::MissingAggregate)
+            }
+        }
     }
 
     /// Folds a fixed stream head in bounded pages with registered pure upcasters.

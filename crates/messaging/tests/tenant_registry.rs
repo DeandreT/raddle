@@ -3,6 +3,8 @@
 
 #[path = "tenant_registry/registry_outage.rs"]
 mod registry_outage;
+#[path = "tenant_registry/routing_policy.rs"]
+mod routing_policy;
 #[path = "tenant_registry/schedule_replay.rs"]
 mod schedule_replay;
 
