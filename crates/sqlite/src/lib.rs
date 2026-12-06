@@ -12,5 +12,8 @@ mod worker;
 
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
 pub use scope::Scope;
-pub use store::{Schedule, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector, Store};
+pub use store::{
+    CustodyCounts, DeliveryStatus, Schedule, ScheduledCursor, ScheduledJob, ScheduledPage,
+    ScheduledSelector, Store,
+};
 pub use worker::{HandlerFuture, OutboxWorker, Worker};
