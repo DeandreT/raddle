@@ -45,28 +45,21 @@ pub struct Scope<'connection> {
     claim: Option<Claim>,
 }
 
-// A caller may drop only the borrowed staging future and retain this Scope.
-// Poison before that borrow is released unless the complete fan-out succeeded.
-struct StagingOperation<'scope, 'connection> {
-    scope: &'scope mut Scope<'connection>,
+// A caller may drop a borrowed write future and retain this Scope.
+// Poison before that borrow is released unless the complete operation succeeded.
+pub(super) struct WriteOperation<'scope, 'connection> {
+    pub(super) scope: &'scope mut Scope<'connection>,
     success: bool,
 }
 
-impl<'scope, 'connection> StagingOperation<'scope, 'connection> {
-    fn new(scope: &'scope mut Scope<'connection>) -> Self {
-        Self {
-            scope,
-            success: false,
-        }
-    }
-
-    fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
+impl WriteOperation<'_, '_> {
+    pub(super) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
         self.success = result.is_ok();
         result
     }
 }
 
-impl Drop for StagingOperation<'_, '_> {
+impl Drop for WriteOperation<'_, '_> {
     fn drop(&mut self) {
         if !self.success {
             self.scope.mark_rollback_only();
@@ -90,6 +83,15 @@ impl<'connection> Scope<'connection> {
     /// Prevents commit after an application-level error.
     pub fn mark_rollback_only(&mut self) {
         self.poisoned = true;
+    }
+    pub(super) fn write_operation(&mut self) -> Result<WriteOperation<'_, 'connection>, Error> {
+        if self.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        Ok(WriteOperation {
+            scope: self,
+            success: false,
+        })
     }
     /// Authenticated tenant for a worker execution; absent on producer scopes.
     pub fn tenant(&self) -> Option<&str> {
@@ -136,10 +138,7 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
-        if self.poisoned {
-            return Err(Error::RollbackOnly);
-        }
-        let operation = StagingOperation::new(self);
+        let operation = self.write_operation()?;
         let result = operation
             .scope
             .stage_inner(source, tenant, envelope, deliveries)
