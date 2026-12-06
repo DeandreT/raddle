@@ -9,7 +9,7 @@ use raddle_postgres::{
     Scope,
     cluster::{AgentSpec, Cluster, ClusterError, ClusterOptions, Lease, Node},
 };
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{ConnectOptions, PgPool, postgres::PgPoolOptions};
 use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
