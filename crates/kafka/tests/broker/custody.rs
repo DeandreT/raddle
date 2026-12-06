@@ -199,6 +199,135 @@ async fn oversized_count_threshold_flushes_at_full_admission_without_deadlock() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated Kafka 4 via RADDLE_KAFKA_TEST_BROKERS"]
+async fn polling_at_capacity_keeps_custody_but_max_poll_loss_fences_old_receipts() {
+    const MAX_POLL: Duration = Duration::from_secs(8);
+    let topic = name("capacity-max-poll");
+    let specs = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
+    let admin = Admin::connect(&settings()).await.unwrap();
+    admin.declare(&specs).await.unwrap();
+    let publisher = Publisher::connect(settings(), route(&topic)).await.unwrap();
+    for body in [b"committed".as_slice(), b"held", b"deferred"] {
+        publisher
+            .publish_record("input", Record::value(None, body, &[]))
+            .await
+            .unwrap();
+    }
+
+    let group = format!("raddle-max-poll-{}", Uuid::new_v4());
+    let subscription = || subscription(&group, &topic, CommitStrategy::PerMessage);
+    let mut native = config();
+    native
+        .set("max.poll.interval.ms", MAX_POLL.as_millis().to_string())
+        .set("session.timeout.ms", "6000")
+        .set("heartbeat.interval.ms", "1000");
+    let limits = Limits {
+        max_pending: 2,
+        deadline: Duration::from_secs(20),
+        ..Default::default()
+    };
+    let mut receiver = Receiver::connect(
+        ClientSettings::try_new(native, limits).unwrap(),
+        subscription(),
+    )
+    .await
+    .unwrap();
+    let predecessor = next(&mut receiver).await;
+    assert_eq!(
+        predecessor.message().payload(),
+        Some(b"committed".as_slice())
+    );
+    assert_eq!(
+        receiver.complete(&predecessor).await.unwrap(),
+        Settlement::Committed
+    );
+    let held = next(&mut receiver).await;
+    let deferred = next(&mut receiver).await;
+    assert_eq!(held.message().payload(), Some(b"held".as_slice()));
+    assert_eq!(deferred.message().payload(), Some(b"deferred".as_slice()));
+    assert_eq!(
+        receiver.complete(&deferred).await.unwrap(),
+        Settlement::Deferred
+    );
+    assert!(matches!(receiver.receive().await, Err(Error::Capacity)));
+    publisher
+        .publish_record("input", Record::value(None, b"past-capacity", &[]))
+        .await
+        .unwrap();
+
+    // Keep polling the assigned consumer at its admission limit. This is
+    // longer than its max-poll interval, but it must neither admit the tail
+    // nor give up the two held receipts.
+    let active_until = Instant::now() + MAX_POLL + Duration::from_millis(500);
+    while Instant::now() < active_until {
+        assert!(matches!(receiver.receive().await, Err(Error::Capacity)));
+        assert_eq!(receiver.pending(), 2);
+    }
+    assert_eq!(
+        receiver.complete(&deferred).await.unwrap(),
+        Settlement::Deferred
+    );
+    let watermark = committed(&group, &topic, 0).await;
+    assert_eq!(watermark, Some(held.message().offset()));
+
+    // This is the deliberate failure, rather than a static duplicate or a
+    // separate consumer joining the group. Observe the local fence before
+    // opening a replacement, so its join cannot account for the loss.
+    tokio::time::sleep(MAX_POLL + Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match receiver.receive().await {
+                Err(Error::ReceiverFenced) => break,
+                Err(Error::Capacity) | Ok(None) => {}
+                Ok(Some(_)) => panic!("receiver admitted a delivery after max-poll expiry"),
+                Err(error) => panic!("expected max-poll fence, got {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        receiver.complete(&held).await,
+        Err(Error::ReceiverFenced)
+    ));
+    assert!(matches!(
+        receiver.complete(&deferred).await,
+        Err(Error::ReceiverFenced)
+    ));
+    assert_eq!(committed(&group, &topic, 0).await, watermark);
+    assert!(matches!(
+        receiver.shutdown().await,
+        Err(Error::ReceiverFenced)
+    ));
+
+    let mut replacement = Receiver::connect(bounded(2), subscription()).await.unwrap();
+    for (body, offset) in [
+        (b"held".as_slice(), held.message().offset()),
+        (b"deferred".as_slice(), deferred.message().offset()),
+        (b"past-capacity".as_slice(), deferred.message().offset() + 1),
+    ] {
+        let recovered = next(&mut replacement).await;
+        assert_eq!(recovered.message().offset(), offset);
+        assert_eq!(recovered.message().payload(), Some(body));
+        assert_eq!(
+            replacement.complete(&recovered).await.unwrap(),
+            Settlement::Committed
+        );
+    }
+    assert_eq!(
+        committed(&group, &topic, 0).await,
+        Some(deferred.message().offset() + 2)
+    );
+    replacement.shutdown().await.unwrap();
+    publisher.shutdown().await.unwrap();
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
+    println!(
+        "full receiver polled beyond max.poll without extra admission; stopping polls fenced both old receipts and preserved the broker watermark; a replacement saw both exact originals before the later tail"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Kafka 4 via RADDLE_KAFKA_TEST_BROKERS"]
 async fn elapsed_interval_flushes_an_idle_tail_through_regular_caller_polls() {
     let topic = name("idle-flush");
     let specs = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
