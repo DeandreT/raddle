@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+fault-checkpoints = ["dep:tokio", "tokio/sync"]
 event-model = ["dep:serde", "dep:tempfile"]
 event-model-http = ["event-model", "dep:raddle-axum"]
 event-model-monitor = ["event-model", "dep:reqwest"]
