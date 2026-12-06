@@ -29,6 +29,9 @@ use tokio::sync::{Semaphore, mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
+#[path = "durable_grouping/tenant_batches.rs"]
+mod tenant_batches;
+
 #[derive(Serialize, Deserialize)]
 struct Individual {
     id: i32,
