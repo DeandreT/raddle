@@ -195,6 +195,27 @@ impl LocalQueue {
         measured(Arc::clone(&self.state), job).await
     }
 
+    pub(crate) fn shares_buffer(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
+    }
+
+    pub(crate) fn try_submit_continuation(
+        &self,
+        job: impl Future<Output = Result<(), QueueError>> + Send + 'static,
+    ) -> Result<(), QueueError> {
+        // The parent still occupies a worker; waiting for room could stop
+        // that worker from draining the full buffer.
+        let permit = self.sender.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Closed(_) => QueueError::Closed,
+            mpsc::error::TrySendError::Full(_) => QueueError::Handler,
+        })?;
+        if !self.state.accepting.load(Ordering::Acquire) {
+            return Err(QueueError::Closed);
+        }
+        permit.send(Box::pin(job));
+        Ok(())
+    }
+
     async fn reserve_buffered(&self) -> Result<mpsc::Permit<'_, Job>, QueueError> {
         let permit = self
             .sender

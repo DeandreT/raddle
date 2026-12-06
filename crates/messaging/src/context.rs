@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -136,6 +137,7 @@ pub struct MessageContext {
     now: DateTime<Utc>,
     cancellation: Cancellation,
     bus: Option<crate::MessageBus>,
+    return_data: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl MessageContext {
@@ -148,6 +150,7 @@ impl MessageContext {
             now,
             cancellation: Cancellation::new(),
             bus: None,
+            return_data: None,
         }
     }
     /// Authenticated custody identity.
@@ -174,6 +177,25 @@ impl MessageContext {
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
         self
+    }
+
+    /// Attaches application- or adapter-supplied routing data for this dispatch
+    /// and its ordinary local typed returns. It never enters the envelope.
+    /// Use this for routing metadata, not delivery acknowledgments or leases.
+    pub fn with_return_data<T: Send + Sync + 'static>(mut self, data: T) -> Self {
+        self.return_data = Some(Arc::new(data));
+        self
+    }
+
+    /// Retrieves the explicitly attached, process-local return routing data.
+    pub fn return_data<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.return_data.as_ref()?.downcast_ref()
+    }
+
+    pub(crate) fn for_return(&self, envelope: Envelope) -> Self {
+        let mut child = Self::new(self.origin.clone(), envelope, self.now);
+        child.return_data = self.return_data.clone();
+        child
     }
     /// Actual contextual application bus, when executing through a bound bus or
     /// durable endpoint. This is an explicit typed dependency, not a service locator.
