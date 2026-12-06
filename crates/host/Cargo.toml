@@ -8,8 +8,12 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+mysql-external-tables = ["dep:raddle-mysql"]
+
 [dependencies]
 raddle.workspace = true
+raddle-mysql = { path = "../mysql", version = "0.1.0", optional = true }
 raddle-postgres.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }

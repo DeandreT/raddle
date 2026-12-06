@@ -3349,6 +3349,7 @@ dependencies = [
  "chrono",
  "lapin",
  "raddle",
+ "raddle-mysql",
  "raddle-postgres",
  "raddle-rabbitmq",
  "serde",
