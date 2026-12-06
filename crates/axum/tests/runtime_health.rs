@@ -1,6 +1,7 @@
 //! Socket checks for runtime liveness and application-sampled listener readiness.
 #![allow(clippy::unwrap_used)]
 
+use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -105,11 +106,21 @@ async fn runtime_and_local_listener_checks_have_independent_wire_results() {
     assert_eq!(
         body,
         json!({"status":"healthy","runtime_open":true,
-        "listeners":[{"uri":uri,"state":"accepting"}]})
+        "listeners":[{"uri":uri,"state":"accepting","in_flight_limit":null}]})
+    );
+    *observed.lock().unwrap() =
+        vec![listener_health(ListenerState::Accepting).with_in_flight_limit(NonZeroU16::new(17))];
+    assert_eq!(
+        check("/health/ready").await.1["listeners"][0]["in_flight_limit"],
+        17
     );
     *observed.lock().unwrap() = vec![listener_health(ListenerState::Accepting), stopped.clone()];
     assert_eq!(check("/health/ready").await.1["status"], "healthy");
-    for state in [ListenerState::TooBusy, ListenerState::GloballyLatched] {
+    for state in [
+        ListenerState::TooBusy,
+        ListenerState::GloballyLatched,
+        ListenerState::Unknown,
+    ] {
         *observed.lock().unwrap() = vec![listener_health(state), stopped.clone()];
         let (status, body) = check("/health/ready").await;
         assert_eq!(status, 200);
