@@ -2,7 +2,8 @@ use std::sync::Mutex;
 
 use raddle::RuntimeBuilder;
 use raddle_messaging::effects::{Effect, EffectError};
-use raddle_messaging::{BusBuilder, ExceptionHooks};
+use raddle_messaging::{BusBuilder, ExceptionHooks, PolicyQueueBuilder, TrustedOrigin};
+use raddle_policies::MemoryStatus;
 
 use super::*;
 
@@ -149,4 +150,175 @@ async fn matching_hooks_merge_effects_once_and_unmatched_failures_keep_retrying(
             .unwrap(),
         [100, 101, 102],
     );
+}
+
+#[derive(Serialize, Deserialize)]
+struct BufferedWork(i32);
+
+impl WireMessage for BufferedWork {
+    const NAME: &'static str = "test.buffered-exception";
+    const VERSION: u32 = 1;
+}
+
+struct BufferedHandler;
+
+impl ScopedHandler<BufferedWork> for BufferedHandler {
+    type Resources = ();
+    type Reply = ();
+    type Error = TypedFailure;
+
+    fn create<'a>(
+        &'a self,
+        _: &'a mut Scope<'static>,
+        _: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<(), TypedFailure>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn handle<'a>(
+        &'a self,
+        work: &'a BufferedWork,
+        _: &'a mut (),
+        scope: &'a mut Scope<'static>,
+        _: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<HandlerOutput<(), ()>, TypedFailure>> {
+        Box::pin(async move {
+            sqlx::query("INSERT INTO business(id) VALUES($1)")
+                .bind(work.0)
+                .execute(scope.connection())
+                .await
+                .map_err(|_| TypedFailure)?;
+            if work.0 == 42 {
+                return Err(TypedFailure);
+            }
+            Ok(HandlerOutput::reply(()))
+        })
+    }
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn buffered_hooks_commit_only_returned_effects_after_rollback(pool: PgPool) {
+    schema(&pool).await;
+    let store = Store::new(pool.clone());
+    let mut hooks = ExceptionHooks::<TypedFailure>::default();
+    for value in [100, 101] {
+        hooks.add(move |_, context| {
+            Box::pin(async move {
+                if context.header::<String>("recover").is_err() {
+                    return Ok(None);
+                }
+                Ok(Some(notice(context, value)?))
+            })
+        });
+    }
+    let grace = Duration::from_secs(8);
+    let mut buffered =
+        PolicyQueueBuilder::new(ROOTS, 4, grace, policies(Action::Immediate)).unwrap();
+    buffered
+        .scoped_with_exception_hooks::<BufferedWork, _>(
+            Arc::new(BufferedHandler),
+            store.clone(),
+            Arc::new(LocalOnlyFlush),
+            ReplaySafety::Transactional,
+            hooks,
+        )
+        .unwrap();
+    let (queue, runner) = buffered.build().unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.policy_queue(queue.clone()).unwrap();
+    builder.route::<BufferedWork>(ROOTS).unwrap();
+    builder.durable(CHILDREN, store.clone()).unwrap();
+    builder.route::<Work>(CHILDREN).unwrap();
+    let bus = builder.build();
+    let origin = TrustedOrigin::authenticated("tenant", "source", None).unwrap();
+    let marked = Envelope::encode(&BufferedWork(42))
+        .unwrap()
+        .with_header("recover".into(), "yes".into())
+        .unwrap();
+    let recovered = marked.id();
+    bus.dispatch(
+        MessageContext::new(origin.clone(), marked, Utc::now()),
+        true,
+    )
+    .await
+    .unwrap();
+    bus.send(&BufferedWork(42), origin.clone()).await.unwrap();
+    bus.send(&BufferedWork(7), origin).await.unwrap();
+
+    let mut children =
+        DurableEndpoint::new(store.clone(), CHILDREN, 1, RetryPolicy::default()).unwrap();
+    children
+        .handle::<Work, _>(Arc::new(Handler::new(-1)), Arc::new(LocalOnlyFlush))
+        .unwrap();
+    let mut host = Host::new(grace).unwrap();
+    runner.attach(&mut host, ROOTS).unwrap();
+    children
+        .attach(&mut host, Duration::from_millis(25))
+        .unwrap();
+    let stop = host.handle();
+    let run = tokio::spawn(host.run());
+    let states = tokio::time::timeout(grace, async {
+        loop {
+            let states = queue.deliveries().unwrap();
+            if states.len() == 3
+                && states.iter().all(|row| {
+                    matches!(
+                        row.status,
+                        MemoryStatus::Completed | MemoryStatus::DeadLetter { .. }
+                    )
+                })
+                && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM business")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                    == 3
+            {
+                break states;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.shutdown();
+    tokio::time::timeout(grace, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    for row in states {
+        if row.envelope.id() == recovered || row.envelope.decode::<BufferedWork>().unwrap().0 == 7 {
+            assert_eq!(
+                (row.status, row.attempts.handling),
+                (MemoryStatus::Completed, 1)
+            );
+        } else {
+            assert_eq!(
+                (row.status, row.attempts.handling),
+                (
+                    MemoryStatus::DeadLetter {
+                        replay_denied: false
+                    },
+                    2
+                )
+            );
+        }
+    }
+    let effects: Vec<i32> = sqlx::query_scalar("SELECT id FROM business ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(effects, [7, 100, 101]);
+    let jobs: Vec<(String, Vec<u8>)> =
+        sqlx::query_as("SELECT destination,envelope FROM raddle_jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs.len(), 2);
+    for (destination, bytes) in jobs {
+        assert_eq!(destination, CHILDREN);
+        let notice = Envelope::from_slice(&bytes, Default::default()).unwrap();
+        assert_eq!(notice.causation_id(), Some(recovered));
+    }
 }

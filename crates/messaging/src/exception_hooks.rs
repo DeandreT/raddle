@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use futures_util::FutureExt;
-use raddle_postgres::{Claim, Store};
+use raddle_postgres::{Claim, Scope, Store};
 use tokio::time::Instant;
 
 use crate::effects::{Effect, EffectError, Effects, IntoEffects, Outgoing};
-use crate::scoped::{self, Failure, Flush};
+use crate::scoped::{self, CommitReceipt, Failure, Flush};
 use crate::{BoxFuture, MessageContext};
 
 type Hook<E> = Box<
@@ -19,7 +19,7 @@ type Hook<E> = Box<
         + Sync,
 >;
 
-/// Ordered, typed application-error hooks for a durable policy handler.
+/// Ordered, typed application-error hooks for a scoped policy handler.
 ///
 /// A hook returns `None` when it does not handle the error. Returning `Some`
 /// handles it and contributes outgoing effects; `Some(())` handles it without
@@ -91,49 +91,98 @@ impl<E: std::error::Error + Send + Sync + 'static> ExceptionHooks<E> {
         deadline: Instant,
         flush: Arc<dyn Flush>,
     ) -> Result<bool, Failure<E>> {
-        let outgoing = scoped::bounded(deadline, context, async {
-            self.outgoing(error, context).await.map_err(Failure::Effect)
-        })
-        .await?;
-        let Some(outgoing) = outgoing else {
+        let Some(outgoing) = self.bounded_outgoing(error, context, deadline).await? else {
             return Ok(false);
         };
         // The failed handler has already joined a proven rollback. Re-enroll
         // the same claim, so its completion and compensating messages commit
         // together and neither can survive stale custody.
-        let mut scope = scoped::bounded(deadline, context, async {
+        let scope = scoped::bounded(deadline, context, async {
             store
                 .policy_execution(claim, Utc::now())
                 .await
                 .map_err(Failure::Database)
         })
         .await?;
-        let receipt = scoped::bounded(deadline, context, async {
-            scoped::stage_outgoing(&mut scope, context, outgoing).await
-        })
-        .await;
-        let receipt = match receipt {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                scope.rollback().await.map_err(Failure::UncertainDatabase)?;
-                return Err(error);
-            }
-        };
-        scope.commit(Utc::now()).await.map_err(|error| {
-            if matches!(error, raddle_postgres::Error::StaleClaim) {
-                Failure::Database(error)
-            } else {
-                scoped::strict_commit_failure(error)
-            }
-        })?;
-        if !matches!(
-            AssertUnwindSafe(async { flush.flush(&receipt).await })
-                .catch_unwind()
-                .await,
-            Ok(Ok(()))
-        ) {
+        let receipt = commit_outgoing::<E>(scope, context, deadline, outgoing).await?;
+        if !flush_succeeded(flush.as_ref(), &receipt).await {
             tracing::warn!(job_id = %claim.id(), "handled exception committed; outgoing flush is pending");
         }
         Ok(true)
     }
+
+    pub(crate) async fn recover_buffered(
+        &self,
+        error: &E,
+        store: &Store,
+        context: &MessageContext,
+        deadline: Instant,
+        flush: &dyn Flush,
+    ) -> Result<bool, Failure<E>> {
+        let Some(outgoing) = self.bounded_outgoing(error, context, deadline).await? else {
+            return Ok(false);
+        };
+        if outgoing.is_empty() {
+            return Ok(true);
+        }
+        // The queue owns the original work in memory. Only its returned
+        // envelopes enter durable custody, in a fresh transaction after rollback.
+        let scope = scoped::bounded(deadline, context, async {
+            store.begin().await.map_err(Failure::Database)
+        })
+        .await?;
+        let receipt = commit_outgoing::<E>(scope, context, deadline, outgoing).await?;
+        if !flush_succeeded(flush, &receipt).await {
+            tracing::warn!(message_id = %context.envelope().id(), "handled exception committed; outgoing flush is pending");
+        }
+        Ok(true)
+    }
+
+    async fn bounded_outgoing(
+        &self,
+        error: &E,
+        context: &MessageContext,
+        deadline: Instant,
+    ) -> Result<Option<Vec<Outgoing>>, Failure<E>> {
+        scoped::bounded(deadline, context, async {
+            self.outgoing(error, context).await.map_err(Failure::Effect)
+        })
+        .await
+    }
+}
+
+async fn commit_outgoing<E: std::error::Error + 'static>(
+    mut scope: Scope<'static>,
+    context: &MessageContext,
+    deadline: Instant,
+    outgoing: Vec<Outgoing>,
+) -> Result<CommitReceipt, Failure<E>> {
+    let receipt = scoped::bounded(deadline, context, async {
+        scoped::stage_outgoing(&mut scope, context, outgoing).await
+    })
+    .await;
+    let receipt = match receipt {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            scope.rollback().await.map_err(Failure::UncertainDatabase)?;
+            return Err(error);
+        }
+    };
+    scope.commit(Utc::now()).await.map_err(|error| {
+        if matches!(error, raddle_postgres::Error::StaleClaim) {
+            Failure::Database(error)
+        } else {
+            scoped::strict_commit_failure(error)
+        }
+    })?;
+    Ok(receipt)
+}
+
+async fn flush_succeeded(flush: &dyn Flush, receipt: &CommitReceipt) -> bool {
+    matches!(
+        AssertUnwindSafe(async { flush.flush(receipt).await })
+            .catch_unwind()
+            .await,
+        Ok(Ok(()))
+    )
 }
