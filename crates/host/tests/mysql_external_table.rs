@@ -91,7 +91,7 @@ async fn fixture() -> (MySqlPool, Config) {
         .await
         .unwrap();
     Store::new(pool.clone()).migrate().await.unwrap();
-    let mut config = Config::new("tenant", "producer", source, "incoming", "orders");
+    let mut config = Config::new("tenant", "producer", &source, "incoming", "orders");
     config.default_alias = Some("order".into());
     config.id_column = "pk".into();
     config.body_column = "message_body".into();
