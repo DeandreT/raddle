@@ -11,7 +11,8 @@ use futures_util::stream;
 use raddle::RuntimeBuilder;
 use raddle_axum::native::{
     BodyMode, Endpoint, EndpointContext, EndpointContract, EndpointOutput, EndpointRegistration,
-    EndpointResponse, HttpMethod, NativeApiBuilder, Problem, RequestInput, ResponseKind,
+    EndpointResponse, HttpMethod, NativeApiBuilder, Problem, RequestInput, ResourceWriter,
+    ResponseKind,
 };
 use raddle_axum::{ApiError, Permission, Principal};
 use schemars::JsonSchema;
@@ -31,6 +32,23 @@ struct Amount {
     display_name: String,
     total_cents: u64,
 }
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Currency {
+    Usd,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct DisplayAmount {
+    label: String,
+    display_total: String,
+    currency: Currency,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memo: Option<String>,
+}
+
+const DISPLAY: &str = "application/vnd.raddle.display-amount+json";
 
 struct Convert {
     decoded: Arc<AtomicUsize>,
@@ -77,6 +95,146 @@ impl Endpoint for Convert {
     fn map_error(&self, problem: Problem) -> Problem {
         problem
     }
+
+    fn writers(&self) -> Vec<ResourceWriter<Self::Resource>> {
+        vec![ResourceWriter {
+            media_type: DISPLAY,
+            write: |amount| {
+                serde_json::to_vec(&DisplayAmount {
+                    label: amount.display_name.clone(),
+                    display_total: format!("{}¢", amount.total_cents),
+                    currency: Currency::Usd,
+                    memo: None,
+                })
+                .map_err(|_| Problem::new(StatusCode::INTERNAL_SERVER_ERROR))
+            },
+        }]
+    }
+
+    fn writer_schema(&self, media_type: &str) -> Option<Value> {
+        (media_type == DISPLAY)
+            .then(|| serde_json::to_value(schemars::schema_for!(DisplayAmount)).unwrap())
+    }
+}
+
+#[tokio::test]
+async fn endpoint_json_override_keeps_its_request_writer_and_fallback_schemas_distinct() {
+    let decoded = Arc::new(AtomicUsize::new(0));
+    let mut runtime = RuntimeBuilder::default();
+    let contract = |path, name| {
+        let mut contract = EndpointContract::new(HttpMethod::Post, path, name);
+        contract.body = BodyMode::Json {
+            optional: false,
+            max_bytes: 256,
+        };
+        contract
+    };
+    let custom = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("/custom", "custom"),
+        Convert {
+            decoded: decoded.clone(),
+        },
+    )
+    .unwrap();
+    let ordinary = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("/ordinary", "ordinary"),
+        StandardAmount::<0>,
+    )
+    .unwrap();
+    let mut api = NativeApiBuilder::new(runtime.build(), authenticate);
+    api.endpoint(custom).unwrap().endpoint(ordinary).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, api.build().router())
+            .with_graceful_shutdown(async {
+                let _ = shutdown.await;
+            })
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let ordinary_input = json!({"displayName":"Snow","totalCents":41});
+    let custom_input = json!({"displayName":"Snow","totalCents":"41¢"});
+    let post = |path, accept, body: &Value| {
+        client
+            .post(format!("{base}{path}"))
+            .bearer_auth("fixture-reader")
+            .header("accept", accept)
+            .json(body)
+            .send()
+    };
+    let selected = post("/custom", DISPLAY, &custom_input)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(selected.headers()["content-type"], DISPLAY);
+    let display = selected.json::<Value>().await.unwrap();
+    assert_eq!(
+        display,
+        json!({"label":"Snow","display_total":"41¢","currency":"usd"})
+    );
+    for (path, input) in [("/ordinary", &ordinary_input), ("/custom", &custom_input)] {
+        let standard = post(path, "application/json", input)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(standard.headers()["content-type"], "application/json");
+        assert_eq!(standard.json::<Value>().await.unwrap(), ordinary_input);
+    }
+    assert_eq!(
+        post("/ordinary", DISPLAY, &custom_input)
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        post("/custom", DISPLAY, &ordinary_input)
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(decoded.load(Ordering::Relaxed), 3);
+
+    let spec: Value = client
+        .get(format!("{base}/openapi.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let custom = &spec["paths"]["/custom"]["post"];
+    let ordinary = &spec["paths"]["/ordinary"]["post"];
+    let component = |schema: &Value| {
+        spec.pointer(schema["$ref"].as_str().unwrap().strip_prefix('#').unwrap())
+            .unwrap()
+    };
+    let writer = component(&custom["responses"]["200"]["content"][DISPLAY]["schema"]);
+    let currency = component(&writer["properties"]["currency"]);
+    assert_eq!(currency["enum"], json!(["usd"]));
+    assert_eq!(writer["properties"]["display_total"]["type"], "string");
+    assert!(writer["properties"]["totalCents"].is_null());
+    for (operation, kind) in [(custom, "string"), (ordinary, "integer")] {
+        let request = component(&operation["requestBody"]["content"]["application/json"]["schema"]);
+        assert_eq!(request["properties"]["totalCents"]["type"], kind);
+        let response =
+            component(&operation["responses"]["200"]["content"]["application/json"]["schema"]);
+        assert_eq!(response["properties"]["totalCents"]["type"], "integer");
+    }
+    assert!(ordinary["responses"]["200"]["content"][DISPLAY].is_null());
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }
 
 struct StandardAmount<const N: u8>;
