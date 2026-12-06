@@ -156,3 +156,12 @@ operations check the selected queue and episode. An archive/restore cycle
 invalidates old selections, even though it preserves the failure episode.
 Authorize the archive or restore separately from reading the queue. Neither
 operation dispatches or deletes a message.
+
+With separate authorization for the entire group, use
+`NativeQueue::archive_all_dead_letters_by_code` and
+`NativeQueue::restore_all_dead_letters_by_code`. Each operation updates all
+eligible dead letters in that tenant and queue with the exact stored native
+failure code, independently of preview paging. One transaction changes the
+group and returns the number of transitions. Already archived rows are
+excluded from archive; active rows are excluded from restore. Raddle's
+failure code is a native classification, not a Wolverine exception fingerprint.
