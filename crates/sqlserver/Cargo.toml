@@ -12,14 +12,15 @@ readme = "README.md"
 chrono.workspace = true
 futures-util = { workspace = true, features = ["io"] }
 raddle-policies = { path = "../policies", version = "0.1.0" }
+sha2.workspace = true
 thiserror.workspace = true
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
 tokio = { workspace = true, features = ["time"] }
+uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "net", "rt"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-uuid.workspace = true
 
 [lints]
 workspace = true
