@@ -1,5 +1,12 @@
 # raddle-claim-check
 
+`Filesystem::open_with_mime_sidecar` writes a raw `payload` and a separate
+`content-type` file in a single published directory per claim. Either filesystem
+constructor can read, delete and sweep both the existing framed layout and the
+sidecar layout. Use an application-owned local filesystem. Independent hosts
+need the same storage and authority; network filesystems are only suitable
+where rename, hard links and namespace locks have the required semantics.
+
 Bounded binary claim checks with filesystem storage by default; enable `s3`
 for Amazon S3, `postgres` for a dedicated SQLx PostgreSQL store, or `nats` for
 JetStream Object Store. The `tcp` feature adds property and whole-envelope

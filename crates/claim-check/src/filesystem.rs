@@ -11,6 +11,8 @@ use uuid::Uuid;
 use crate::token::{Record, expires};
 use crate::{Authority, Error, Payload, Put, Store, Tenant, Token};
 
+mod mime_sidecar;
+
 /// A capability-relative local store. Use an application-owned directory on a
 /// local filesystem with atomic hard links; configure filesystem permissions
 /// to keep untrusted local processes out of the store.
@@ -18,6 +20,7 @@ use crate::{Authority, Error, Payload, Put, Store, Tenant, Token};
 pub struct Filesystem {
     root: Arc<Dir>,
     authority: Authority,
+    mime_sidecar: bool,
 }
 
 impl Filesystem {
@@ -28,7 +31,20 @@ impl Filesystem {
         Ok(Self {
             root: Arc::new(root),
             authority,
+            mime_sidecar: false,
         })
+    }
+
+    /// Writes the payload and MIME sidecar as two files in an atomically
+    /// published object directory. Both filesystem layouts remain readable
+    /// and share the same tenant and token identity.
+    pub fn open_with_mime_sidecar(
+        root: impl AsRef<Path>,
+        authority: Authority,
+    ) -> Result<Self, Error> {
+        let mut store = Self::open(root, authority)?;
+        store.mime_sidecar = true;
+        Ok(store)
     }
 
     /// Starts an explicit cleanup scan for one trusted tenant. Grace policy
@@ -62,6 +78,7 @@ impl Store for Filesystem {
         let name = token.name(&record);
         let root = Arc::clone(&self.root);
         let bytes = put.bytes.to_vec();
+        let mime_sidecar = self.mime_sidecar;
         tokio::task::spawn_blocking(move || {
             match root.create_dir(&namespace) {
                 Ok(()) => {}
@@ -71,7 +88,11 @@ impl Store for Filesystem {
             let dir = root.open_dir_nofollow(&namespace).map_err(io_error)?;
             sync_directory(&root)?;
             let temp = format!(".part-{}", Uuid::new_v4().simple());
-            write_object(&dir, &temp, &name, &record, &bytes)?;
+            if mime_sidecar {
+                mime_sidecar::write(&dir, &temp, &name, &record, &bytes)?;
+            } else {
+                write_object(&dir, &temp, &name, &record, &bytes)?;
+            }
             Ok(token)
         })
         .await
@@ -107,7 +128,7 @@ impl Store for Filesystem {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(io_error(error)),
             };
-            remove_if_present(&dir, &name)?;
+            remove_object_if_present(&dir, &name)?;
             sync_directory(&dir)
         })
         .await
@@ -140,7 +161,7 @@ fn write_object(
         match dir.hard_link(temp, dir, name) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let copy = read_frame(dir, name, record)?;
+                let copy = read_stored(dir, name, record)?;
                 if copy == bytes {
                     Ok(())
                 } else {
@@ -158,7 +179,7 @@ fn write_object(
 }
 
 fn read_object(dir: &Dir, name: &str, record: Record) -> Result<Payload, Error> {
-    let bytes = read_frame(dir, name, &record).map_err(|error| {
+    let bytes = read_stored(dir, name, &record).map_err(|error| {
         if error == Error::Missing {
             record.missing()
         } else {
@@ -166,6 +187,23 @@ fn read_object(dir: &Dir, name: &str, record: Record) -> Result<Payload, Error> 
         }
     })?;
     record.payload(bytes)
+}
+
+fn read_stored(dir: &Dir, name: &str, record: &Record) -> Result<Vec<u8>, Error> {
+    if dir.symlink_metadata(name).map_err(io_error)?.is_dir() {
+        mime_sidecar::read(dir, name, record)
+    } else {
+        read_frame(dir, name, record)
+    }
+}
+
+fn remove_object_if_present(dir: &Dir, name: &str) -> Result<bool, Error> {
+    match dir.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_dir() => mime_sidecar::remove_object(dir, name),
+        Ok(_) => remove_if_present(dir, name),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(error)),
+    }
 }
 
 fn staging_gate(dir: &Dir) -> Result<std::fs::File, Error> {
@@ -289,12 +327,12 @@ impl Sweep {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if expires(name).is_some_and(|expires| expires < self.cutoff) {
-                progress.removed += usize::from(remove_if_present(dir, name)?);
+                progress.removed += usize::from(remove_object_if_present(dir, name)?);
             } else if part_name(name) {
                 let gate = staging_gate(dir)?;
                 match gate.try_lock() {
                     Ok(()) => {
-                        progress.removed += usize::from(remove_if_present(dir, name)?);
+                        progress.removed += usize::from(mime_sidecar::remove_staged(dir, name)?);
                     }
                     Err(std::fs::TryLockError::WouldBlock) => {}
                     Err(std::fs::TryLockError::Error(error)) => return Err(io_error(error)),
