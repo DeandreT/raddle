@@ -577,6 +577,51 @@ async fn return_categories_validation_and_configured_writer_negotiation_match_wi
 }
 
 #[tokio::test]
+async fn repeated_accept_fields_preserve_configured_writer_order() {
+    let mut runtime = RuntimeBuilder::default();
+    let mut negotiated = contract(HttpMethod::Get, "/accept", "accept", false);
+    negotiated.negotiation = Negotiation::Strict;
+    let endpoint =
+        EndpointRegistration::prepare(&mut runtime, negotiated, Probe::<31>::new(false)).unwrap();
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder.endpoint(endpoint).unwrap();
+    let api = builder.build();
+    let (url, task) = serve(&api).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .unwrap();
+    for (first, second, content_type, body) in [
+        (
+            "application/json",
+            "application/custom",
+            "application/custom",
+            "second",
+        ),
+        (
+            "application/custom",
+            "text/csv;q=0",
+            "text/csv",
+            "first,csv",
+        ),
+    ] {
+        let response = client
+            .get(format!("{url}/accept"))
+            .bearer_auth("allowed")
+            .header("accept", first)
+            .header("accept", second)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], content_type);
+        assert_eq!(response.text().await.unwrap(), body);
+    }
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn optional_json_transport_presence_over_chunked_http1_and_real_http2() {
     let mut runtime = RuntimeBuilder::default();
     let reg = EndpointRegistration::prepare(

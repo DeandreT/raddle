@@ -121,8 +121,8 @@ be rolled back and have no exactly-once promise.
 
 Configured `ResourceWriter`s run in registration order. Matching deliberately uses
 the one list frozen during preparation for both metadata and request execution.
-Selection uses
-case-sensitive `Accept.contains(media_type)`, including a match with `q=0`; it is
+Selection uses a case-sensitive substring match across all `Accept` fields,
+including a match with `q=0`; it is
 not RFC quality/wildcard negotiation. Loose mode falls back to JSON; strict mode
 with configured writers returns empty 406 when none matches. Same-route request
 dispatch matches exact configured Content-Type ignoring parameters. Vendor types
