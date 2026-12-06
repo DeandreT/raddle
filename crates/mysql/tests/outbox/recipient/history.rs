@@ -1,14 +1,28 @@
+use std::borrow::Cow;
+
 use chrono::{TimeDelta, Utc};
 use raddle_mysql::durable::{ArchiveFilter, DeadLetterFilter};
+use sqlx::migrate::Migrator;
 
 use super::{Outcome, Store, Uuid, create_effects, database, misleading, quantity, send, worker};
 
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn replay_history_survives_repeat_failure_and_expires_independently() {
+    static MIGRATIONS: Migrator = sqlx::migrate!();
     let pool = database().await;
+    let retention = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 202612060020)
+        .unwrap();
+    Migrator {
+        migrations: Cow::Borrowed(&MIGRATIONS.migrations[..retention]),
+        ..Migrator::DEFAULT
+    }
+    .run(&pool)
+    .await
+    .unwrap();
     let store = Store::new(pool.clone());
-    store.migrate().await.unwrap();
     create_effects(&pool).await;
     let original = misleading(Uuid::new_v4(), 9);
     let id = original.id();
@@ -37,6 +51,12 @@ async fn replay_history_survives_repeat_failure_and_expires_independently() {
         );
         assert_eq!(quantity(&pool, tenant, "orders", id).await, None);
     }
+    let checksums = "SELECT version, checksum FROM _sqlx_migrations ORDER BY version";
+    let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    store.migrate().await.unwrap();
+    let after: Vec<(i64, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert_eq!(&after[..before.len()], &before);
+    assert_eq!(after[before.len()].0, 202612060020);
     let reopened = Store::new(pool.clone());
     let north = reopened.native_queue("north", "orders").unwrap();
     let south = reopened.native_queue("south", "orders").unwrap();
