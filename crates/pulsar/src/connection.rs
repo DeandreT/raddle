@@ -77,6 +77,35 @@ pub enum InitialPosition {
     Earliest,
 }
 
+/// Subscription types that support targeted native redelivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetrySubscription {
+    /// Distribute independent messages across consumers.
+    Shared,
+    /// Assign messages with the same key to one active consumer.
+    KeyShared,
+}
+
+/// Opt-in native redelivery budget and independently configured dead-letter topic.
+pub struct DeadLetterPolicy {
+    topic: Topic,
+    max_redeliveries: usize,
+}
+
+impl DeadLetterPolicy {
+    /// The first delivery and redeliveries below the limit reach the caller.
+    /// At the limit the Pulsar client moves the record to the configured topic.
+    pub fn new(topic: Topic, max_redeliveries: usize) -> Result<Self, Error> {
+        if !(1..=100).contains(&max_redeliveries) {
+            return Err(Error::Invalid("redelivery limit must be 1 to 100"));
+        }
+        Ok(Self {
+            topic,
+            max_redeliveries,
+        })
+    }
+}
+
 /// Shared Pulsar client. Topic and subscription names are application configuration.
 #[derive(Clone)]
 pub struct Connection(Pulsar<TokioExecutor>);
@@ -190,6 +219,49 @@ impl Connection {
             .consumer(subscription, position)?
             .with_topic(topic.as_str());
         open_receiver(consumer, SubType::KeyShared).await
+    }
+
+    /// Opens a Shared or Key_Shared subscription that moves records to a
+    /// distinct configured DLQ in the source namespace on budget exhaustion.
+    ///
+    /// The Pulsar SDK uses the redelivery count from the broker and awaits the
+    /// copy's send receipt before sending the source ACK. Caller failures use
+    /// `HeldMessage::retry` to redeliver; ordinary receivers are unchanged.
+    pub async fn receiver_with_dead_letters(
+        &self,
+        topic: &Topic,
+        subscription: &str,
+        position: InitialPosition,
+        mode: RetrySubscription,
+        policy: &DeadLetterPolicy,
+    ) -> Result<Receiver, Error> {
+        if topic == &policy.topic
+            || topic
+                .as_str()
+                .rsplit_once('/')
+                .map(|(namespace, _)| namespace)
+                != policy
+                    .topic
+                    .as_str()
+                    .rsplit_once('/')
+                    .map(|(namespace, _)| namespace)
+        {
+            return Err(Error::Invalid(
+                "DLQ must be distinct and in the source namespace",
+            ));
+        }
+        let mode = match mode {
+            RetrySubscription::Shared => SubType::Shared,
+            RetrySubscription::KeyShared => SubType::KeyShared,
+        };
+        let consumer = self
+            .consumer(subscription, position)?
+            .with_topic(topic.as_str())
+            .with_dead_letter_policy(pulsar::consumer::DeadLetterPolicy {
+                max_redeliver_count: policy.max_redeliveries,
+                dead_letter_topic: policy.topic.as_str().to_owned(),
+            });
+        open_receiver(consumer, mode).await
     }
 
     /// Opens one named, exclusive listener over an explicit list of persistent
