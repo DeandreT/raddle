@@ -6,6 +6,10 @@ use uuid::Uuid;
 
 use crate::{Error, Scope};
 
+mod boundary;
+pub(super) use boundary::load_boundary;
+pub use boundary::{Boundary, BoundaryEvent, BoundaryExistence, LoadedBoundary, TaggedEvent};
+
 const MAX_EVENTS: usize = 256;
 
 /// An event persistence or optimistic concurrency failure.
@@ -47,6 +51,15 @@ pub enum EventError {
     /// The aggregate or application declined the transition.
     #[error("event decision rejected: {0}")]
     Rejected(&'static str),
+    /// No events matched when the boundary required an existing event.
+    #[error("event boundary has no matching events")]
+    BoundaryMissing,
+    /// A complete result exceeded the caller's fold budget.
+    #[error("event boundary exceeds load limit")]
+    BoundaryLimit,
+    /// A matching event was committed since the boundary was loaded.
+    #[error("event boundary changed since it was loaded")]
+    BoundaryConflict,
 }
 
 /// Explicit optimistic concurrency; unconditional append is unsupported.
@@ -230,7 +243,7 @@ impl Scope<'_> {
                 .iter()
                 .map(Envelope::encode)
                 .collect::<Result<Vec<_>, _>>()?;
-            append(operation.scope, stream, expected, &events).await
+            append(operation.scope, stream, expected, events.iter()).await
         }
         .await;
         operation.finish(result)
@@ -251,7 +264,7 @@ impl Scope<'_> {
         let operation = self.write_operation()?;
         let result = async {
             validate_append(expected, events.len())?;
-            append(operation.scope, stream, expected, events).await
+            append(operation.scope, stream, expected, events.iter()).await
         }
         .await;
         operation.finish(result)
@@ -269,11 +282,11 @@ fn validate_append(expected: ExpectedRevision, count: usize) -> Result<(), Event
     Ok(())
 }
 
-async fn append(
+async fn append<'event>(
     scope: &mut Scope<'_>,
     stream: &EventStream,
     expected: ExpectedRevision,
-    events: &[Envelope],
+    events: impl ExactSizeIterator<Item = &'event Envelope>,
 ) -> Result<u64, EventError> {
     if scope.tenant().is_some_and(|tenant| tenant != stream.tenant) {
         return Err(EventError::Invalid(
@@ -310,7 +323,7 @@ async fn append(
             .execute(&mut *connection)
             .await?;
     }
-    for (index, event) in events.iter().enumerate() {
+    for (index, event) in events.enumerate() {
         let bytes = event.to_vec()?;
         // Public constructors can accept envelopes the store's decoder rejects.
         decode_event(&bytes)?;
