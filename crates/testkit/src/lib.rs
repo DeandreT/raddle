@@ -14,6 +14,7 @@ pub mod http;
 mod requests;
 #[cfg(feature = "scenarios")]
 pub mod scenario;
+pub mod transaction;
 mod transport;
 
 pub use clock::{ClockError, ManualClock};
