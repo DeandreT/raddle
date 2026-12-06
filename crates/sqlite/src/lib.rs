@@ -6,6 +6,7 @@
 mod clock;
 mod execution;
 mod model;
+pub mod native_queue;
 mod scope;
 mod store;
 mod worker;
