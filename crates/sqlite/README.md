@@ -20,6 +20,12 @@ Repeat the command with the same file: the balance remains 25 and the second run
 reports `processed=false`. The example's fixed message identity and routing
 snapshot deliberately model redelivery; do not reuse them for different input.
 
+`external_tables::Listener` transfers rows from a configured application table
+in the same SQLite file. Register a default message type or exact per-row aliases,
+then call `poll_once`; inbox staging and source deletion commit together. A
+malformed or unregistered row stays in the source and can be passed using the
+page cursor. Handler failures after transfer use ordinary inbox replay.
+
 - [Backend guarantees and qualification](https://github.com/DeandreT/raddle/blob/main/docs/adapters.md)
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
