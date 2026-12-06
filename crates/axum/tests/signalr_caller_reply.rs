@@ -2,7 +2,7 @@
 #![cfg(all(feature = "signalr-client", feature = "transport-messaging"))]
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::{Extension, Router};
@@ -10,7 +10,8 @@ use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_axum::signalr::{
-    GroupPublication, Hub, ReplyError, add_caller_to_group,
+    ConnectionPublishError, ConnectionTarget, GroupPublication, Hub, ReplyError,
+    add_caller_to_group, calling_connection,
     client::{Client, ClientEndpoint},
     remove_caller_from_group, respond_to_caller,
 };
@@ -253,13 +254,13 @@ impl WireMessage for MembershipChange {
     const VERSION: u32 = 1;
 }
 
-struct GroupPeer {
+struct RegisteredPeer {
     client: Client,
     seen: mpsc::Receiver<(OrderNotice, MessageContext)>,
     origin: TrustedOrigin,
 }
 
-impl GroupPeer {
+impl RegisteredPeer {
     async fn connect(endpoint: &ClientEndpoint, identity: &str) -> Self {
         let (bus, seen) = client_bus();
         let origin = TrustedOrigin::authenticated("orders", identity, None).unwrap();
@@ -390,9 +391,9 @@ async fn group_publication_targets_only_enrolled_connections_and_respects_leave(
             .unwrap()
             .with_receive_operation(operation)
             .unwrap();
-        let mut a = GroupPeer::connect(&edit, "editor-a").await;
-        let mut b = GroupPeer::connect(&edit, "editor-b").await;
-        let mut neighbor = GroupPeer::connect(&view, "viewer").await;
+        let mut a = RegisteredPeer::connect(&edit, "editor-a").await;
+        let mut b = RegisteredPeer::connect(&edit, "editor-b").await;
+        let mut neighbor = RegisteredPeer::connect(&view, "viewer").await;
         for peer in [&mut a, &mut b] {
             peer.change_membership(MembershipChange::Join).await;
             assert!(membership_results.recv().await.unwrap());
@@ -440,6 +441,129 @@ async fn group_publication_targets_only_enrolled_connections_and_respects_leave(
         a.client.close().await.unwrap();
         b.client.close().await.unwrap();
         neighbor.client.close().await.unwrap();
+        hosted.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn application_publishes_to_a_saved_connection_after_dispatch() {
+    timeout(WAIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let operation = "Orders.ConnectionNotice";
+        let hub = Hub::new("order-service")
+            .unwrap()
+            .with_publication_operation(operation)
+            .unwrap();
+        let ingress_origin = TrustedOrigin::authenticated("orders", "configured-hub", None).unwrap();
+        let app_origin = TrustedOrigin::authenticated("orders", "scheduled-notices", None).unwrap();
+        let (capture, mut connections) = mpsc::channel(3);
+        let (report, mut accepted) = mpsc::channel(2);
+        let selected = Arc::new(OnceLock::<ConnectionTarget>::new());
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.local("register", queue(QueueMode::Inline).0).unwrap();
+        bus.local("publish", queue(QueueMode::Inline).0).unwrap();
+        bus.route::<OrderRequest>("register").unwrap();
+        bus.route::<OrderNotice>("publish").unwrap();
+        bus.handle("register", {
+            let ingress_origin = ingress_origin.clone();
+            move |_: OrderRequest, context: MessageContext| {
+                let origin = ingress_origin.clone();
+                let capture = capture.clone();
+                async move {
+                    assert_eq!(context.origin(), &origin);
+                    capture
+                        .try_send(calling_connection(&context).unwrap())
+                        .map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        bus.handle("publish", {
+            let selected = selected.clone();
+            let app_origin = app_origin.clone();
+            move |_: OrderNotice, context: MessageContext| {
+                let selected = selected.clone();
+                let report = report.clone();
+                let origin = app_origin.clone();
+                async move {
+                    assert_eq!(context.origin(), &origin);
+                    assert!(calling_connection(&context).is_none());
+                    report
+                        .try_send(selected.get().unwrap().publish(context.envelope()))
+                        .map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        let bus = bus.build();
+        let router = Router::new().nest(
+            "/orders",
+            hub.router_with_ingress::<OrderRequest>(bus.clone())
+                .layer(Extension(ingress_origin)),
+        );
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        register_hub(&mut host, listener, router);
+        let shutdown = host.handle();
+        let hosted = tokio::spawn(host.run());
+
+        let endpoint = ClientEndpoint::new(&format!("http://{address}/orders"), "orders-app")
+            .unwrap()
+            .with_receive_operation(operation)
+            .unwrap();
+        let mut first = RegisteredPeer::connect(&endpoint, "first").await;
+        let mut second = RegisteredPeer::connect(&endpoint, "second").await;
+        let registration = Envelope::encode(&OrderRequest { number: 42 }).unwrap();
+        first.client.publish(&registration).await.unwrap();
+        let original = connections.recv().await.unwrap();
+        assert!(selected.set(original.clone()).is_ok());
+        second.client.publish(&registration).await.unwrap();
+        let other = connections.recv().await.unwrap();
+
+        // The void completions followed inline dispatch. The next publication
+        // is a fresh application dispatch with no originating caller context.
+        let notice = Envelope::encode(&OrderNotice {
+            number: 1,
+            text: "scheduled notice".into(),
+        })
+        .unwrap();
+        bus.dispatch(MessageContext::new(app_origin.clone(), notice.clone(), Utc::now()), true)
+            .await
+            .unwrap();
+        assert_eq!(accepted.recv().await.unwrap(), Ok(()));
+        first.expect(notice.id(), 1, "scheduled notice").await;
+        println!("saved target accepted a fresh bus publication; only its original socket received that ID");
+
+        first.client.close().await.unwrap();
+        original.closed().await;
+        let mut replacement = RegisteredPeer::connect(&endpoint, "first").await;
+        replacement.client.publish(&registration).await.unwrap();
+        let new_socket = connections.recv().await.unwrap();
+        bus.dispatch(MessageContext::new(app_origin, notice.clone(), Utc::now()), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted.recv().await.unwrap(),
+            Err(ConnectionPublishError::Closed)
+        );
+
+        let control = Envelope::encode(&OrderNotice {
+            number: 2,
+            text: "connection control".into(),
+        })
+        .unwrap();
+        other.publish(&control).unwrap();
+        new_socket.publish(&control).unwrap();
+        second.expect(control.id(), 2, "connection control").await;
+        replacement.expect(control.id(), 2, "connection control").await;
+        for peer in [&mut second, &mut replacement] {
+            assert!(timeout(Duration::from_millis(150), peer.client.receive()).await.is_err());
+        }
+        println!("after socket closure the saved target refused the send; sibling and replacement received only their controls");
+
+        shutdown.shutdown();
         hosted.await.unwrap().unwrap();
     })
     .await
