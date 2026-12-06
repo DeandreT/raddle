@@ -4,6 +4,7 @@ pub mod durable;
 pub mod external_tables;
 pub mod operations;
 pub mod outbox;
+pub mod tenancy;
 
 use sqlx::MySqlPool;
 

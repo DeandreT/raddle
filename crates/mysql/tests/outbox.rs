@@ -7,6 +7,8 @@ mod native;
 mod recipient;
 #[path = "outbox/scheduled.rs"]
 mod scheduled;
+#[path = "outbox/tenancy.rs"]
+mod tenancy;
 
 use std::time::Duration;
 
