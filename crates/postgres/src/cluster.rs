@@ -474,6 +474,46 @@ impl Cluster {
         .await
     }
 
+    /// Removes one bounded page of the oldest history for this namespace,
+    /// keeping at least `retain` events. Zero retain disables cleanup.
+    /// Membership, assignments and histories of peers are unaffected.
+    pub async fn prune_old_node_events(
+        &self,
+        retain: u32,
+        limit: u32,
+    ) -> Result<u64, ClusterError> {
+        if retain == 0 {
+            return Ok(0);
+        }
+        page(limit, 1024)?;
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            self.lock(&mut tx, false).await?;
+            let removed = sqlx::query(
+                "WITH oldest AS (
+                    SELECT id FROM raddle_cluster_node_events
+                    WHERE namespace=$1 AND id<(
+                        SELECT id FROM raddle_cluster_node_events
+                        WHERE namespace=$1 ORDER BY id DESC LIMIT 1 OFFSET $2
+                    )
+                    ORDER BY id LIMIT $3
+                 )
+                 DELETE FROM raddle_cluster_node_events e USING oldest o
+                 WHERE e.namespace=$1 AND e.id=o.id",
+            )
+            .bind(&self.options.namespace)
+            .bind(i64::from(retain) - 1)
+            .bind(i64::from(limit))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+            Ok(removed)
+        })
+        .await
+    }
+
     /// Reads at most 256 assignments, including persistent released tombstones.
     pub async fn assignments(&self, limit: u32) -> Result<Vec<Assignment>, ClusterError> {
         page(limit, 256)?;

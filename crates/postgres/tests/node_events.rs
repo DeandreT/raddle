@@ -173,6 +173,56 @@ async fn migration_checksums(pool: &PgPool) -> Vec<(i64, Vec<u8>)> {
         .unwrap()
 }
 
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn node_history_prunes_only_older_rows_and_zero_retention_disables_cleanup(pool: PgPool) {
+    let cluster = Cluster::connect(pool.clone(), options("orders"))
+        .await
+        .unwrap();
+    let other = Cluster::connect(pool.clone(), options("shipping"))
+        .await
+        .unwrap();
+    assert_eq!(cluster.prune_old_node_events(2, 1).await.unwrap(), 0);
+    let first = cluster.register("first", &["worker"]).await.unwrap();
+    let neighbor = other.register("neighbor", &["worker"]).await.unwrap();
+    let neighbor_leader = other.acquire_leadership(&neighbor).await.unwrap().unwrap();
+    cluster.leave(&first).await.unwrap();
+    let second = cluster.register("second", &["worker"]).await.unwrap();
+    cluster.leave(&second).await.unwrap();
+
+    let independent = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let reader = Cluster::connect(independent.clone(), options("orders"))
+        .await
+        .unwrap();
+    assert_eq!(reader.prune_old_node_events(0, 1).await.unwrap(), 0);
+    assert_eq!(cluster.recent_node_events(10).await.unwrap().len(), 4);
+    assert_eq!(reader.prune_old_node_events(2, 1).await.unwrap(), 1);
+    assert_eq!(cluster.recent_node_events(10).await.unwrap().len(), 3);
+    assert_eq!(reader.prune_old_node_events(2, 1).await.unwrap(), 1);
+    assert_eq!(reader.prune_old_node_events(2, 1).await.unwrap(), 0);
+    let kept = cluster.recent_node_events(10).await.unwrap();
+    assert_eq!(
+        kept.iter()
+            .map(|event| (event.instance, event.kind))
+            .collect::<Vec<_>>(),
+        [
+            (second.instance(), NodeEventKind::Departed),
+            (second.instance(), NodeEventKind::Registered)
+        ],
+    );
+    assert_eq!(other.recent_node_events(10).await.unwrap().len(), 1);
+    other.renew(&neighbor_leader).await.unwrap();
+    other.leave(&neighbor).await.unwrap();
+    independent.close().await;
+    eprintln!(
+        "empty and zero-retain cleanup are safe; paged cleanup retains the newest events and leaves the neighboring leader intact"
+    );
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn node_event_upgrade_preserves_populated_membership_and_checksums(pool: PgPool) {
