@@ -31,6 +31,9 @@ TOLERATED = {
     ("raddle::conversation::Error", "raddle_mysql::outbox::Error"),  # Outbox operations
     ("raddle::conversation::Error", "raddle_mysql::responses::Error"),  # Stored responses
     ("raddle::conversation::Error", "raddle_oracle::Error"),  # Oracle driver
+    ("raddle::conversation::Error", "raddle_sqlserver::Error"),  # Quota store
+    ("raddle::conversation::Error", "raddle_sqlserver::logical_claims::Error"),  # Logical claims
+    ("raddle::conversation::Error", "raddle_sqlserver::storage::Error"),  # Tenant storage
 }
 DEFAULT_PROVIDERS = ("raddle_postgres", "raddle_sqlite")
 ADDITIONAL_PROVIDERS = ("raddle_mysql", "raddle_oracle", "raddle_sqlserver")
