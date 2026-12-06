@@ -16,7 +16,9 @@ use crate::{
 };
 
 mod exclusive_inbox;
+mod outbox_recovery;
 pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
+pub use outbox_recovery::OutboxRecoveryReport;
 
 type Assignment<'a> = Option<(&'a Cluster, &'a Lease)>;
 
@@ -458,7 +460,7 @@ impl<T: Transport> OutboxWorker<T> {
                 Utc::now(),
             )
             .await?;
-        self.publish_claims(claims, None).await
+        self.publish_claims(claims, None, false).await
     }
 
     async fn run_once_inner(
@@ -480,20 +482,24 @@ impl<T: Transport> OutboxWorker<T> {
                     .await?
             }
         };
-        self.publish_claims(claims, shutdown).await
+        self.publish_claims(claims, shutdown, false).await
     }
 
     async fn publish_claims(
         &self,
         claims: Vec<Claim>,
         shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        database_clock: bool,
     ) -> Result<usize, Error> {
         use futures_util::stream::StreamExt;
 
         let count = claims.len();
+        if count == 0 {
+            return Ok(0);
+        }
         let results = futures_util::stream::iter(claims)
-            .map(|claim| self.publish_claim(claim, shutdown.clone()))
-            .buffer_unordered(count.max(1))
+            .map(|claim| self.publish_claim(claim, shutdown.clone(), database_clock))
+            .buffer_unordered(count)
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
@@ -503,6 +509,7 @@ impl<T: Transport> OutboxWorker<T> {
         &self,
         claim: Claim,
         mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        database_clock: bool,
     ) -> Result<(), Error> {
         let publish = async {
             let Ok(envelope) = claim.envelope() else {
@@ -535,13 +542,22 @@ impl<T: Transport> OutboxWorker<T> {
         } else {
             Some(publish.await)
         };
+        let Some(outcome) = outcome else {
+            return self.store.release_interrupted_send(&claim).await;
+        };
+        let now = if database_clock {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.store.pool)
+                .await?
+        } else {
+            Utc::now()
+        };
         let (disposition, code) = match outcome {
-            None => return self.store.release_interrupted_send(&claim).await,
-            Some(Ok(())) => return self.store.complete(&claim, Utc::now()).await,
-            Some(Err(failure)) => failure,
+            Ok(()) => return self.store.complete(&claim, now).await,
+            Err(failure) => failure,
         };
         self.store
-            .fail(&claim, disposition, self.policy, code, Utc::now())
+            .fail(&claim, disposition, self.policy, code, now)
             .await
     }
 }

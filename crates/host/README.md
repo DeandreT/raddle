@@ -56,3 +56,19 @@ PostgreSQL singleton lease rather than Wolverine's leader-driven placement.
 
 [exclusive-agent]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/ExclusiveListenerFamily.cs#L14-L41
 [exclusive-poll]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/exclusive-node-processing.md#inbox-recovery-ownership
+
+## PostgreSQL outgoing recovery
+
+`postgres_outbox` is the continuous polling helper. When an application needs
+bounded, reportable recovery instead, register one `Host::service` per store
+and have each service call its own `OutboxWorker::run_recovery_pass` on the
+application's schedule. Give each worker a pool for its store and a sender
+that reports acceptance for the requested destination. Acknowledgement settles
+the claim in the store that made it.
+
+The pass only recovers ordinary remote deliveries. A skipped store has not
+been scanned; a row locked inside a scanned store may still count as remaining.
+A full batch does not by itself mean a later pass has work. An admitted batch
+settles before the pass returns, even if the batch-start deadline has elapsed.
+Do not run the continuous worker and reportable recovery together against the
+same store.
