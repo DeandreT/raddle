@@ -15,7 +15,7 @@ axum = { workspace = true, features = ["http2"] }
 multer = "3.1"
 matchit = "=0.8.4"
 url.workspace = true
-schemars.workspace = true
+schemars = { workspace = true, features = ["chrono04"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -26,6 +26,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }
 tower.workspace = true
 http-body-util.workspace = true

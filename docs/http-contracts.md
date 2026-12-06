@@ -76,12 +76,18 @@ acceptance are not silently switched to native defaults.
 - `Parameters::path<T>` / `required_path<T>` use `FromStr`, including handwritten
   strong IDs. Exact argument-name casing matters. Malformed native route values
   default to 404; `RouteParseFailure::BadRequest` explicitly selects 400.
-- `query`, `query_optional`, `query_many`, `header` and `header_optional` take external
-  aliases and explicit defaults. Missing values preserve defaults. Lenient mode
-  preserves scalar defaults and drops malformed repeated collection elements;
-  strict mode returns named 400 ProblemDetails for the entire collection. Repeated
-  scalar query/header values are comma-joined. String headers remain strings.
-  `Parameter::typed<T>` publishes actual scalar/array/newtype schemas and defaults.
+- Query and header bindings take external aliases and explicit defaults.
+  Omitted values preserve their defaults. An empty value that the type cannot
+  parse keeps the scalar default or is skipped in a collection in either mode;
+  empty strings remain available to string bindings. Lenient mode also skips
+  nonempty malformed collection elements and preserves scalar defaults. Strict
+  mode rejects a nonempty malformed value with a named 400 before the handler,
+  even when other collection elements parse. `query_optional_many` keeps its
+  nullable collection initializer if nothing parses. Repeated values form a
+  query collection; commas are not a substitute for repeated keys. Scalar query
+  and header values are comma-joined. A built API logs one startup warning for
+  configured lenient parsed query parameters, with no per-request warning.
+  `Parameter::typed<T>` publishes scalar, collection and newtype schemas.
 - JSON uses Serde DTO policies. A transport-declared missing body is distinct from
   a can-have-body stream containing no JSON bytes. Content-Length: 0 is missing;
   unknown-length HTTP/1 chunked and HTTP/2 bodies are read incrementally up to the
