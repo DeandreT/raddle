@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use lapin::Channel;
@@ -117,9 +118,9 @@ pub struct TopologyOptions {
 #[derive(Clone, Debug)]
 pub struct Topology {
     exchanges: Vec<Exchange>,
-    queues: Vec<(Queue, FieldTable)>,
+    queues: Vec<Queue>,
     bindings: Vec<Binding>,
-    exchange_bindings: Vec<ExchangeBinding>,
+    options: TopologyOptions,
 }
 
 /// One explicitly selected resource from a topology's managed declarations.
@@ -134,7 +135,7 @@ pub enum ManagedResource<'a> {
 impl Topology {
     pub(crate) fn manages(&self, resource: ManagedResource<'_>) -> bool {
         match resource {
-            ManagedResource::Queue(name) => self.queues.iter().any(|(queue, _)| queue.name == name),
+            ManagedResource::Queue(name) => self.queues.iter().any(|queue| queue.name == name),
             ManagedResource::Exchange(name) => {
                 self.exchanges.iter().any(|exchange| exchange.name == name)
             }
@@ -247,27 +248,87 @@ impl Topology {
             }
             validate_binding_key(*kind, &binding.routing_key)?;
         }
-        let queues = queues
-            .into_iter()
-            .map(|queue| {
-                let args = queue_arguments(
-                    &queue,
-                    options.queues.get(&queue.name),
-                    options.default_queue_kind,
-                    |exchange| {
-                        exchange_names.contains_key(exchange)
-                            || external_exchanges.contains(exchange)
-                    },
-                )?;
-                Ok((queue, args))
-            })
-            .collect::<Result<_, Error>>()?;
+        for queue in &queues {
+            let Some(arguments) = options.queues.get(&queue.name) else {
+                validate_queue_kind(queue, options.default_queue_kind)?;
+                continue;
+            };
+            let kind = arguments.kind.or(options.default_queue_kind);
+            validate_queue_kind(queue, kind)?;
+            if let Some(limit) = arguments.delivery_limit
+                && (kind != Some(QueueKind::Quorum) || limit < -1)
+            {
+                return Err(Error::Invalid("invalid quorum queue delivery limit"));
+            }
+            if let Some(dead) = &arguments.dead_letter {
+                if kind == Some(QueueKind::Stream)
+                    || !dead.exchange.is_empty()
+                        && !exchange_names.contains_key(dead.exchange.as_str())
+                        && !external_exchanges.contains(dead.exchange.as_str())
+                {
+                    return Err(Error::Invalid("invalid dead-letter exchange for queue"));
+                }
+                if let Some(key) = &dead.routing_key
+                    && (key.len() > 255 || key.contains('\0'))
+                {
+                    return Err(Error::Invalid("invalid dead-letter routing key"));
+                }
+            }
+        }
         Ok(Self {
             exchanges,
             queues,
             bindings,
-            exchange_bindings: options.exchange_bindings,
+            options,
         })
+    }
+
+    pub(crate) fn in_prefix(&self, prefix: Option<&str>) -> Result<Cow<'_, Self>, Error> {
+        let Some(prefix) = prefix else {
+            return Ok(Cow::Borrowed(self));
+        };
+        let qualify = |name: &str| prefixed_name(prefix, name);
+        let mut topology = self.clone();
+        for exchange in &mut topology.exchanges {
+            exchange.name = qualify(&exchange.name)?;
+        }
+        for queue in &mut topology.queues {
+            queue.name = qualify(&queue.name)?;
+        }
+        for binding in &mut topology.bindings {
+            binding.queue = qualify(&binding.queue)?;
+            binding.exchange = qualify(&binding.exchange)?;
+        }
+        let options = &mut topology.options;
+        for binding in &mut options.exchange_bindings {
+            binding.source = qualify(&binding.source)?;
+            binding.destination = qualify(&binding.destination)?;
+        }
+        for (name, mut arguments) in std::mem::take(&mut options.queues) {
+            if let Some(dead) = &mut arguments.dead_letter {
+                if dead.exchange.is_empty() {
+                    let key = dead
+                        .routing_key
+                        .as_mut()
+                        .ok_or(Error::Invalid("prefixed default DLX requires a queue name"))?;
+                    if !options.external_queues.contains(key) {
+                        *key = qualify(key)?;
+                    }
+                } else if !options.external_exchanges.contains(&dead.exchange) {
+                    dead.exchange = qualify(&dead.exchange)?;
+                }
+            }
+            options.queues.insert(qualify(&name)?, arguments);
+        }
+        // Revalidate physical names, including collisions with literal
+        // operator-owned resources, before any broker operation.
+        Self::new_with_options(
+            topology.exchanges,
+            topology.queues,
+            topology.bindings,
+            topology.options,
+        )
+        .map(Cow::Owned)
     }
 
     pub(crate) async fn declare(&self, channel: &Channel) -> Result<(), Error> {
@@ -290,7 +351,11 @@ impl Topology {
                 .await
                 .map_err(|_| Error::Broker)?;
         }
-        for (queue, args) in &self.queues {
+        for queue in &self.queues {
+            let args = queue_arguments(
+                self.options.queues.get(&queue.name),
+                self.options.default_queue_kind,
+            );
             channel
                 .queue_declare(
                     queue.name.clone().into(),
@@ -298,12 +363,12 @@ impl Topology {
                         durable: queue.durable,
                         ..Default::default()
                     },
-                    args.clone(),
+                    args,
                 )
                 .await
                 .map_err(|_| Error::Broker)?;
         }
-        for binding in &self.exchange_bindings {
+        for binding in &self.options.exchange_bindings {
             channel
                 .exchange_bind(
                     binding.destination.clone().into(),
@@ -331,19 +396,16 @@ impl Topology {
     }
 }
 
-fn queue_arguments(
-    queue: &Queue,
-    options: Option<&QueueOptions>,
-    default: Option<QueueKind>,
-    has_exchange: impl Fn(&str) -> bool,
-) -> Result<FieldTable, Error> {
-    let options = options.cloned().unwrap_or_default();
-    let kind = options.kind.or(default);
+fn validate_queue_kind(queue: &Queue, kind: Option<QueueKind>) -> Result<(), Error> {
     if matches!(kind, Some(QueueKind::Quorum | QueueKind::Stream)) && !queue.durable {
         return Err(Error::Invalid("quorum queues and streams must be durable"));
     }
+    Ok(())
+}
+
+fn queue_arguments(options: Option<&QueueOptions>, default: Option<QueueKind>) -> FieldTable {
     let mut args = FieldTable::default();
-    if let Some(kind) = kind {
+    if let Some(kind) = options.and_then(|options| options.kind).or(default) {
         let name = match kind {
             QueueKind::Classic => "classic",
             QueueKind::Quorum => "quorum",
@@ -354,33 +416,22 @@ fn queue_arguments(
             AMQPValue::LongString(LongString::from(name)),
         );
     }
-    if let Some(limit) = options.delivery_limit {
-        if kind != Some(QueueKind::Quorum) || limit < -1 {
-            return Err(Error::Invalid("invalid quorum queue delivery limit"));
-        }
+    if let Some(limit) = options.and_then(|options| options.delivery_limit) {
         args.insert("x-delivery-limit".into(), AMQPValue::LongInt(limit));
     }
-    if let Some(dead) = options.dead_letter {
-        if kind == Some(QueueKind::Stream)
-            || !dead.exchange.is_empty() && !has_exchange(&dead.exchange)
-        {
-            return Err(Error::Invalid("invalid dead-letter exchange for queue"));
-        }
+    if let Some(dead) = options.and_then(|options| options.dead_letter.as_ref()) {
         args.insert(
             "x-dead-letter-exchange".into(),
-            AMQPValue::LongString(LongString::from(dead.exchange)),
+            AMQPValue::LongString(LongString::from(dead.exchange.as_str())),
         );
-        if let Some(key) = dead.routing_key {
-            if key.len() > 255 || key.contains('\0') {
-                return Err(Error::Invalid("invalid dead-letter routing key"));
-            }
+        if let Some(key) = &dead.routing_key {
             args.insert(
                 "x-dead-letter-routing-key".into(),
-                AMQPValue::LongString(LongString::from(key)),
+                AMQPValue::LongString(LongString::from(key.as_str())),
             );
         }
     }
-    Ok(args)
+    args
 }
 
 fn validate_binding_key(kind: ExchangeKind, key: &str) -> Result<(), Error> {
@@ -401,7 +452,7 @@ fn validate_binding_key(kind: ExchangeKind, key: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_name(name: &str) -> Result<(), Error> {
+pub(crate) fn validate_name(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > 255
         || name.starts_with("amq.")
@@ -412,4 +463,11 @@ fn validate_name(name: &str) -> Result<(), Error> {
         return Err(Error::Invalid("invalid topology name"));
     }
     Ok(())
+}
+
+pub(crate) fn prefixed_name(prefix: &str, name: &str) -> Result<String, Error> {
+    validate_name(name)?;
+    let physical = format!("{prefix}-{name}");
+    validate_name(&physical)?;
+    Ok(physical)
 }
