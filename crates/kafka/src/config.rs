@@ -131,26 +131,40 @@ impl ClientSettings {
             value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("t")
         });
         if idempotent {
-            let mut acks = ["acks", "request.required.acks"]
-                .iter()
-                .filter_map(|name| native.get(name));
-            let mut retries = ["retries", "message.send.max.retries"]
-                .iter()
-                .filter_map(|name| native.get(name));
-            let mut in_flight = ["max.in.flight", "max.in.flight.requests.per.connection"]
-                .iter()
-                .filter_map(|name| native.get(name));
-            // Check explicit values before setting our confirmation and
-            // batching defaults. The SDK applies equivalent aliases in
-            // unspecified order if the caller supplied both forms.
-            if acks.any(|value| !matches!(value, "all" | "-1"))
-                || retries.any(|value| !value.parse::<u32>().is_ok_and(|n| n != 0))
-                || in_flight.any(|value| !value.parse::<u32>().is_ok_and(|n| (1..=5).contains(&n)))
-            {
-                return Err(Error::Configuration);
+            // Validate each explicit alias through the SDK before applying
+            // our defaults, even if the caller set both forms of a property.
+            for (name, range) in [
+                ("acks", -1..=-1),
+                ("request.required.acks", -1..=-1),
+                ("topic.acks", -1..=-1),
+                ("topic.request.required.acks", -1..=-1),
+                ("retries", 1..=i32::MAX),
+                ("message.send.max.retries", 1..=i32::MAX),
+                ("max.in.flight", 1..=5),
+                ("max.in.flight.requests.per.connection", 1..=5),
+            ] {
+                if let Some(value) = native.get(name) {
+                    let value = ClientConfig::new()
+                        .set(name, value)
+                        .create_native_config()
+                        .and_then(|config| config.get(name.strip_prefix("topic.").unwrap_or(name)))
+                        .map_err(|_| Error::Configuration)?;
+                    let number = if value == "all" {
+                        Ok(-1)
+                    } else {
+                        value.parse::<i32>()
+                    };
+                    if !number.is_ok_and(|number| range.contains(&number)) {
+                        return Err(Error::Configuration);
+                    }
+                }
             }
         }
-        native.remove("request.required.acks").set("acks", "all");
+        native
+            .remove("request.required.acks")
+            .remove("topic.acks")
+            .remove("topic.request.required.acks")
+            .set("acks", "all");
         if native.get("enable.idempotence").is_none() {
             native.set("enable.idempotence", "false");
         }
@@ -227,6 +241,8 @@ mod tests {
         for (name, value) in [
             ("acks", "1"),
             ("request.required.acks", "1"),
+            ("topic.acks", "1"),
+            ("topic.request.required.acks", "1"),
             ("retries", "0"),
             ("message.send.max.retries", "0"),
             ("max.in.flight", "6"),
@@ -241,9 +257,9 @@ mod tests {
             );
         }
         config
-            .set("request.required.acks", "-1")
+            .set("request.required.acks", "ALL")
             .set("message.send.max.retries", "2")
-            .set("max.in.flight", "5");
+            .set("max.in.flight", "0x5");
         let settings = ClientSettings::try_new(config, Limits::default()).unwrap();
         let resolved = settings.producer_config().unwrap();
         let native = resolved.create_native_config().unwrap();

@@ -116,10 +116,11 @@ def up(proxy=None):
     compose_file = directory / 'compose.json'
     compose_file.write_text(json.dumps(config, indent=2) + '\n')
     state = {'schema': 1, 'run': run, 'project': 'raddle-kafka-' + run,
-             'compose': str(compose_file), 'image': image, 'bootstrap': f'127.0.0.1:{advertised}',
-             'directory': str(directory), 'containers': []}
+              'compose': str(compose_file), 'image': image, 'bootstrap': f'127.0.0.1:{advertised}',
+              'directory': str(directory), 'containers': []}
     if proxy is not None:
-        state.update(mode='crc', proxy=proxy.descriptor())
+        mode = 'idempotence' if proxy.lose_produce_report else 'crc'
+        state.update(mode=mode, proxy=proxy.descriptor())
     state_file = directory / 'state.json'
     state_file.write_text(json.dumps(state, indent=2) + '\n')
     try:
@@ -181,9 +182,9 @@ def build_inputs(target, mode='broker'):
 
 def test(path, command, env, proxy=None):
     state = load(path)
-    mode = 'crc' if proxy is not None else 'broker'
+    mode = ('idempotence' if proxy.lose_produce_report else 'crc') if proxy is not None else 'broker'
     if state.get('mode', 'broker') != mode:
-        raise RuntimeError('CRC tests require the explicit live one-shot CRC fixture mode')
+        raise RuntimeError('Wire tests require the matching live one-shot fixture')
     if len(state['containers']) != 1:
         raise RuntimeError('Expected one owned Kafka fixture container for broker diagnostics')
     env = env.copy()
@@ -193,7 +194,7 @@ def test(path, command, env, proxy=None):
         env.pop(key, None)
     if proxy is not None:
         if state['proxy'] != proxy.descriptor() or state['bootstrap'] != proxy.descriptor()['bootstrap']:
-            raise RuntimeError('Live CRC proxy ownership/routing mismatch')
+            raise RuntimeError('Live wire proxy ownership/routing mismatch')
         env['RADDLE_KAFKA_CRC_CONTROL'] = proxy.descriptor()['control']
         env['RADDLE_KAFKA_CRC_TOKEN'] = proxy.token
     return subprocess.run([*command, '--', '--ignored', '--test-threads=1', '--show-output'], cwd=ROOT, env=env).returncode
@@ -241,7 +242,8 @@ def main():
                 if args.mode == 'idempotence':
                     for client in PRODUCE_CLIENTS:
                         events = [entry['dropped'] for entry in proxy.produce_reports if entry['client'] == client]
-                        if events != [True, False]:
+                        expected = [True, False, False] if client.endswith('-enabled') else [True, False]
+                        if events != expected:
                             return result or 1
             return result
         finally:

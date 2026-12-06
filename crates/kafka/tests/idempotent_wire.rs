@@ -115,7 +115,6 @@ async fn lost_real_broker_report_retries_same_batch_without_duplicate_only_when_
             .await
             .unwrap();
         assert_eq!((confirmed.partition, confirmed.offset), (0, last_offset));
-        publisher.shutdown().await.unwrap();
         let expected: Vec<_> = (0..=last_offset)
             .map(|position| (position, payload.clone()))
             .collect();
@@ -124,6 +123,24 @@ async fn lost_real_broker_report_retries_same_batch_without_duplicate_only_when_
             "idempotence {mode}: one Raddle call, confirmed offset {last_offset}, records={}",
             expected.len()
         );
+        if mode == "enabled" {
+            let new_call = publisher
+                .publish_record(
+                    "input",
+                    Record::value(Some(b"immutable-key"), &payload, &[]),
+                )
+                .await
+                .unwrap();
+            assert_eq!(new_call.offset, 1);
+            assert_eq!(
+                records(&topic).await,
+                vec![(0, payload.clone()), (1, payload)]
+            );
+            println!(
+                "idempotence enabled: separate identical application call appended at offset 1"
+            );
+        }
+        publisher.shutdown().await.unwrap();
         assert_eq!(
             admin.delete_managed(&specs).await.unwrap()[0].result,
             Ok(TopologyOutcome::Deleted)
