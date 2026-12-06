@@ -12,6 +12,8 @@ pub mod native;
 #[cfg(feature = "pubsub-push")]
 pub mod pubsub;
 mod runtime_health;
+#[cfg(feature = "signalr")]
+pub mod signalr;
 mod specification;
 mod streaming;
 
