@@ -7,7 +7,10 @@ use chrono::Utc;
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_sqlite::{
     Delivery, DeliveryKind, Error, FailureDisposition, Store, Worker,
-    events::{Boundary, BoundaryExistence, EventError, EventStream, ExpectedRevision, TaggedEvent},
+    events::{
+        Boundary, BoundaryDecision, BoundaryExistence, EventError, EventStream, ExpectedRevision,
+        TaggedEvent, TaggedWrite,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Connection, SqliteConnection, migrate::Migrate, sqlite::SqliteConnectOptions};
@@ -306,4 +309,105 @@ async fn independent_readers_cannot_commit_conflicting_cross_stream_decisions() 
         [winner, id]
     );
     reopened.close().await;
+}
+
+#[tokio::test]
+async fn registered_handler_loads_dynamic_tags_for_the_claimed_tenant() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("registered.db");
+    let store = Store::open(&file).await.unwrap();
+    store.migrate().await.unwrap();
+    let matching = Uuid::new_v4();
+    let missing = Uuid::new_v4();
+    let seed = Uuid::new_v4();
+    let now = Utc::now();
+    let mut scope = store.begin().await.unwrap();
+    for (tenant, tag) in [("east", matching), ("west", missing)] {
+        scope
+            .append_tagged_events(
+                &stream(tenant, seed),
+                ExpectedRevision::NoStream,
+                &[TaggedEvent {
+                    envelope: &Envelope::encode(&Hold(seed)).unwrap(),
+                    tags: &[&tag.to_string()],
+                }],
+            )
+            .await
+            .unwrap();
+    }
+    for id in [matching, missing] {
+        let command = Envelope::encode(&Hold(id))
+            .unwrap()
+            .with_header("tenant".into(), "west".into())
+            .unwrap();
+        scope
+            .stage(
+                "test",
+                "east",
+                &command,
+                &[Delivery::new(DeliveryKind::Local, "guarded", now)],
+            )
+            .await
+            .unwrap();
+    }
+    scope.commit(now).await.unwrap();
+
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(10)).unwrap();
+    worker
+        .handle_boundary::<Hold, _, _>(
+            "guarded",
+            Codecs::default(),
+            BoundaryExistence::RequireExisting,
+            4,
+            |command| vec![command.0.to_string()],
+            move |command, events| {
+                assert_eq!(command.0, matching);
+                assert_eq!(events[0].stream, seed);
+                Ok(BoundaryDecision {
+                    stream: stream("east", command.0),
+                    expected: ExpectedRevision::NoStream,
+                    events: vec![TaggedWrite {
+                        envelope: Envelope::encode(&command).unwrap(),
+                        tags: vec![command.0.to_string()],
+                    }],
+                    outgoing: vec![(
+                        Envelope::encode(&command).unwrap(),
+                        vec![Delivery::new(DeliveryKind::Remote, "recorded", now)],
+                    )],
+                })
+            },
+        )
+        .unwrap();
+    assert!(worker.run_once().await.unwrap());
+    assert!(worker.run_once().await.unwrap());
+    assert!(!worker.run_once().await.unwrap());
+    assert!(
+        store
+            .load_events(&stream("east", matching), 0, 4)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .load_events(&stream("east", missing), 0, 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let outgoing = store
+        .claim_for(
+            DeliveryKind::Remote,
+            "recorded",
+            4,
+            Duration::from_secs(5),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outgoing.len(), 1);
+    let recorded = Codecs::default()
+        .decode::<Hold>(&outgoing[0].envelope().unwrap())
+        .unwrap();
+    assert_eq!(recorded.0, matching);
 }
