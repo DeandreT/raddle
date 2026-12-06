@@ -4,7 +4,10 @@ mod dead_letters;
 mod native;
 mod worker;
 
-pub use dead_letters::{DeadLetter, NativeDeadLetterPage};
+pub use dead_letters::{
+    ArchiveFilter, DeadLetter, DeadLetterFilter, DeadLetterPage, DeadLetterSummary,
+    NativeDeadLetterPage, ReplayRecord,
+};
 pub use native::NativeDeliveryState;
 pub use worker::{HandlerFailure, HandlerFuture, Outcome, Scope, Worker};
 

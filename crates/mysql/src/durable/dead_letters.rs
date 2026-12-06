@@ -12,6 +12,11 @@ use super::{Error, source_id};
 use crate::{Store, external_tables::bounded, outbox::NativeQueue};
 
 mod archive;
+mod history;
+mod query;
+
+pub use history::ReplayRecord;
+pub use query::{ArchiveFilter, DeadLetterFilter, DeadLetterPage, DeadLetterSummary};
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PAGE_SIZE: u32 = 10;

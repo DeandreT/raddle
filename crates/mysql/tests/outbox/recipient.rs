@@ -12,6 +12,10 @@ use super::{Envelope, MySqlPool, Notify, Order, Store, Uuid, WAIT, database};
 
 #[path = "recipient/archive.rs"]
 mod archive;
+#[path = "recipient/history.rs"]
+mod history;
+#[path = "recipient/query.rs"]
+mod query;
 
 async fn send(store: &Store, tenant: &str, destination: &'static str, envelope: Envelope) -> Uuid {
     let id = envelope.id();
