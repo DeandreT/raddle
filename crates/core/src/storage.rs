@@ -1,5 +1,9 @@
 //! Typed storage decisions shared by provider integrations.
 
+mod providers;
+
+pub use providers::{ProviderMap, ProviderSelectionError};
+
 /// Pure typed storage decisions. `Store` means update-existing, not implicit upsert.
 /// A repository must implement `Upsert` separately or reject it explicitly.
 #[derive(Clone, Debug)]

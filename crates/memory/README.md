@@ -13,3 +13,11 @@ one event contract, with ordinary `Codecs` upcasting on reads.
 Clones share the same in-process state. Opening another instance starts empty.
 This profile supplies no durable inbox/outbox, saga scheduling or distributed
 transactions.
+
+An application can register a prototype alongside real stores in
+`raddle::storage::ProviderMap`. Resolve the document type and authorized tenant
+before opening a unit of work. Exact tenant mappings take precedence over
+shared mappings for the type; when multiple providers match, name one
+explicitly. The selected backend owns its write boundaries: prototype calls
+commit individually, and a read followed by a write does not lock the record
+across both calls.
