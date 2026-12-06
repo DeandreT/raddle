@@ -11,6 +11,7 @@ pub mod http_responses;
 mod job;
 mod logical_deduplication;
 pub mod operations;
+pub mod rate_limits;
 pub mod recurring;
 mod saga;
 pub mod saga_dispatch;
