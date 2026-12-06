@@ -25,9 +25,11 @@ type Action = Arc<
 >;
 struct Entry {
     contract: Arc<EndpointContract>,
+    operation_id: String,
     version: Option<String>,
     action: Action,
     resource: Option<Arc<str>>,
+    forwarding: Arc<[super::HttpForwarding]>,
 }
 
 /// Native registration router and OpenAPI producer; never creates another runtime.
@@ -80,6 +82,7 @@ impl NativeApiBuilder {
             endpoint,
             contract,
             writers,
+            forwarding,
         } = registration;
         let paths = contract.paths()?;
         let url_reader = contract.versioning.as_ref().is_some_and(|config| {
@@ -214,7 +217,8 @@ impl NativeApiBuilder {
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            operation["operationId"] = json!(format!("{}.{path_id}", contract.name));
+            let operation_id = format!("{}.{path_id}", contract.name);
+            operation["operationId"] = json!(operation_id);
             // Optional route expansion removes absent path members from metadata.
             if let Some(parameters) = operation["parameters"].as_array_mut() {
                 parameters.retain(|parameter| {
@@ -258,9 +262,11 @@ impl NativeApiBuilder {
             );
             self.routes.entry(path).or_default().push(Entry {
                 contract: Arc::clone(&contract),
+                operation_id,
                 version,
                 action: Arc::clone(&action),
                 resource: resource.clone(),
+                forwarding: Arc::clone(&forwarding),
             });
         }
         self.names.insert(contract.name.clone());
@@ -276,9 +282,11 @@ impl NativeApiBuilder {
             entries.iter().map(|entry| {
                 HttpEndpointDescriptor::describe(
                     &entry.contract,
+                    &entry.operation_id,
                     path,
                     entry.version.as_deref(),
                     entry.resource.as_deref(),
+                    &entry.forwarding,
                 )
             })
         })

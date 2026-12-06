@@ -153,8 +153,13 @@ async fn endpoint_descriptors_use_mounted_variants_without_verifying_or_connecti
     assert_eq!(json[4]["requires_invoke_permission"], true);
     assert_eq!(json[4]["resource"], "Nested");
     assert_eq!(json[4]["replay"], "same_transaction");
+    assert_eq!(json[4]["forwarding"], json!([]));
     assert!(!json.to_string().contains("fixture-password"));
     let api = builder.build();
+    assert_eq!(
+        api.specification()["paths"]["/orders"]["post"]["operationId"],
+        json[4]["operation_id"]
+    );
     assert_eq!(verifications.load(Ordering::Relaxed), 0);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

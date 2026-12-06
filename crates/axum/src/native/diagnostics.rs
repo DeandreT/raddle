@@ -1,17 +1,21 @@
+use raddle::SubscriptionName;
+use raddle::wire::WireMessage;
 use serde::Serialize;
 
-use super::{BodyMode, CsrfPolicy, EndpointContract, ReplayMode};
+use super::{BodyMode, CsrfPolicy, EndpointContract, Problem, ReplayMode};
 
 /// Offline metadata for one mounted native HTTP route variant.
 ///
 /// The combination of registration name, route and version identifies a
-/// variant. The resource is the declared JSON schema name; no outgoing
-/// messages are inferred from the handler or its dynamic effects.
+/// variant. The resource is the declared JSON schema name. Forwarding is
+/// explicitly declared by the prepared endpoint.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct HttpEndpointDescriptor {
     /// Stable registration name.
     pub name: String,
+    /// Generated OpenAPI operation identity, shared across header versions.
+    pub operation_id: String,
     /// Route as declared before prefixes and expansions.
     pub declared_route: String,
     /// Mounted route template.
@@ -36,6 +40,70 @@ pub struct HttpEndpointDescriptor {
     pub output_cache: bool,
     /// Persisted response replay and business transaction capability.
     pub replay: Option<HttpReplayCapability>,
+    /// Declared forwarding in registration order; erased effects are not inferred.
+    pub forwarding: Vec<HttpForwarding>,
+}
+
+/// One explicitly declared message operation of a native HTTP endpoint.
+///
+/// Describes intent; it does not establish delivery, enlist a transaction, or
+/// assert that a conditional branch executed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct HttpForwarding {
+    contract: &'static str,
+    version: u32,
+    mode: HttpForwardingMode,
+    phase: HttpForwardingPhase,
+}
+
+impl HttpForwarding {
+    /// Gets the stable contract and version from the actual Rust wire type.
+    pub fn of<M: WireMessage>(mode: HttpForwardingMode, phase: HttpForwardingPhase) -> Self {
+        Self {
+            contract: M::NAME,
+            version: M::VERSION,
+            mode,
+            phase,
+        }
+    }
+
+    pub(crate) fn validate(&self, has_transaction: bool) -> Result<(), Problem> {
+        if self.version == 0 || self.contract.parse::<SubscriptionName>().is_err() {
+            return Err(Problem::invalid("forwarding contract"));
+        }
+        if self.phase == HttpForwardingPhase::AfterCommit && !has_transaction {
+            return Err(Problem::invalid(
+                "after-commit forwarding requires a transaction",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Messaging operation declared by the endpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HttpForwardingMode {
+    /// Execute an application request and await the reply.
+    Invoke,
+    /// Send a message to a selected route.
+    Send,
+    /// Publish a message to configured subscribers.
+    Publish,
+}
+
+/// Where the endpoint performs a declared message operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HttpForwardingPhase {
+    /// Inside the primary handler.
+    Handler,
+    /// Inside a secondary effect, after the primary result.
+    Effect,
+    /// Inside the hook after the enrolled commit.
+    AfterCommit,
 }
 
 /// Transaction arrangement selected by the endpoint's replay policy.
@@ -52,12 +120,15 @@ pub enum HttpReplayCapability {
 impl HttpEndpointDescriptor {
     pub(crate) fn describe(
         contract: &EndpointContract,
+        operation_id: &str,
         route: &str,
         version: Option<&str>,
         resource: Option<&str>,
+        forwarding: &[HttpForwarding],
     ) -> Self {
         Self {
             name: contract.name.clone(),
+            operation_id: operation_id.to_owned(),
             declared_route: contract.path.clone(),
             route: route.to_owned(),
             method: contract.method.as_str(),
@@ -78,6 +149,7 @@ impl HttpEndpointDescriptor {
                 ReplayMode::SeparateClaim => HttpReplayCapability::SeparateClaim,
                 ReplayMode::SameTransaction => HttpReplayCapability::SameTransaction,
             }),
+            forwarding: forwarding.to_vec(),
         }
     }
 }
