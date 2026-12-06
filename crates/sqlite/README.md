@@ -5,6 +5,11 @@ transactional fan-out, outbox publication, retries, scheduling, and audited repl
 share application-owned transactions. The built-in store uses WAL and full
 synchronization on a local filesystem.
 
+Tagged event boundaries read across streams in one trusted tenant. An
+append against a loaded boundary refuses newer matching events and rolls
+back the surrounding scope on a conflict. Load directly on the worker
+scope to include earlier, uncommitted writes in that transaction.
+
 SQLite has one active writer. Keep handlers short and free of network effects;
 use PostgreSQL when parallel writers or persisted sagas/conversations are needed.
 

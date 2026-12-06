@@ -7,7 +7,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 use crate::clock::Clock;
-use crate::events::{self, EventError, EventPage, EventStream};
+use crate::events::{self, Boundary, BoundaryExistence, EventError, EventPage, EventStream};
 use crate::execution::Execution;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
 
@@ -55,6 +55,21 @@ impl Store {
         let page = events::load_page(&mut transaction, stream, after_revision, limit).await?;
         transaction.commit().await?;
         Ok(page)
+    }
+    /// Reads a committed cross-stream boundary for the trusted tenant.
+    /// Append against the returned snapshot in a later write scope.
+    pub async fn load_boundary(
+        &self,
+        tenant: &str,
+        tags: &[&str],
+        existence: BoundaryExistence,
+        limit: u32,
+    ) -> Result<Boundary, EventError> {
+        let mut transaction = self.pool.begin().await?;
+        let boundary =
+            events::load_boundary(&mut transaction, tenant, tags, existence, limit).await?;
+        transaction.commit().await?;
+        Ok(boundary)
     }
     /// Starts an immediate write transaction, preventing deferred upgrade races.
     pub async fn begin(&self) -> Result<Scope<'static>, Error> {
