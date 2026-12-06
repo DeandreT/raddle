@@ -1,5 +1,6 @@
 //! In-process message activity for tests of ordinary handlers on explicitly tracked buses.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -10,6 +11,45 @@ use uuid::Uuid;
 use crate::{BusError, MessageBus, MessageContext, QueueError};
 
 const HISTORY_CAPACITY: usize = 1024;
+
+pub(crate) type ActivityFilter = Arc<dyn Fn(&str, &MessageContext) -> bool + Send + Sync>;
+
+/// Observation filters for a tracking session. Models wire contracts and
+/// local endpoint aliases rather than runtime assemblies. A filter affects
+/// both the entry and the outcome of each matching decoded execution.
+#[derive(Default)]
+#[must_use]
+pub struct TrackingOptions {
+    ignores: Vec<ActivityFilter>,
+    include_bus_ignored: bool,
+}
+
+impl TrackingOptions {
+    /// Ignore a decoded execution when the predicate matches its endpoint or
+    /// context. Use a synchronous, side-effect-free predicate. A panic in a
+    /// predicate is treated as no match, without changing the handler result.
+    pub fn ignore(
+        mut self,
+        predicate: impl Fn(&str, &MessageContext) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.ignores.push(Arc::new(predicate));
+        self
+    }
+
+    /// Ignore the named type's exact wire contract and version.
+    pub fn ignore_message<M: WireMessage>(self) -> Self {
+        self.ignore(|_, context| {
+            context.envelope().contract() == M::NAME && context.envelope().version() == M::VERSION
+        })
+    }
+
+    /// Bypass configured bus defaults for every enrolled bus. Session filters
+    /// still apply.
+    pub fn include_bus_ignored(mut self) -> Self {
+        self.include_bus_ignored = true;
+        self
+    }
+}
 
 /// A recorded point in a decoded message's local handler execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,18 +230,18 @@ impl Drop for TrackedSession {
 pub(crate) struct ActivityTracker {
     id: Uuid,
     active: OnceLock<Mutex<Option<Arc<SessionState>>>>,
-}
-
-impl Default for ActivityTracker {
-    fn default() -> Self {
-        Self {
-            id: Uuid::new_v4(),
-            active: OnceLock::new(),
-        }
-    }
+    ignores: Vec<ActivityFilter>,
 }
 
 impl ActivityTracker {
+    pub(crate) fn new(ignores: Vec<ActivityFilter>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            active: OnceLock::new(),
+            ignores,
+        }
+    }
+
     fn active(&self) -> &Mutex<Option<Arc<SessionState>>> {
         self.active.get_or_init(Mutex::default)
     }
@@ -215,8 +255,15 @@ impl ActivityTracker {
         Ok(())
     }
 
-    pub(crate) fn start(self: &Arc<Self>) -> Result<TrackedSession, BusError> {
-        let state = Arc::new(SessionState::default());
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        options: TrackingOptions,
+    ) -> Result<TrackedSession, BusError> {
+        let state = Arc::new(SessionState {
+            history: Mutex::default(),
+            changed: Notify::new(),
+            options,
+        });
         self.attach(&state)?;
         Ok(TrackedSession {
             state,
@@ -225,8 +272,21 @@ impl ActivityTracker {
         })
     }
 
-    pub(crate) fn received(&self, context: &MessageContext) -> Option<ObservedHandler> {
+    pub(crate) fn received(
+        &self,
+        endpoint: &str,
+        context: &MessageContext,
+    ) -> Option<ObservedHandler> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
+        let options = &session.options;
+        let matches = |filter: &ActivityFilter| {
+            catch_unwind(AssertUnwindSafe(|| filter(endpoint, context))).unwrap_or(false)
+        };
+        if options.ignores.iter().any(matches)
+            || (!options.include_bus_ignored && self.ignores.iter().any(matches))
+        {
+            return None;
+        }
         let envelope = context.envelope();
         let activity = Activity {
             kind: ActivityKind::Received,
@@ -263,10 +323,10 @@ impl ObservedHandler {
     }
 }
 
-#[derive(Default)]
 struct SessionState {
     history: Mutex<ActivityHistory>,
     changed: Notify,
+    options: TrackingOptions,
 }
 
 impl SessionState {
