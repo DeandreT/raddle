@@ -319,6 +319,7 @@ pub struct PostgresAgentPlacement {
     projection_stores: BTreeMap<String, String>,
     durability_stores: BTreeMap<String, String>,
     relocatable: BTreeSet<String>,
+    balance_live: BTreeSet<String>,
 }
 
 impl PostgresAgentPlacement {
@@ -337,7 +338,44 @@ impl PostgresAgentPlacement {
             projection_stores: BTreeMap::new(),
             durability_stores: BTreeMap::new(),
             relocatable: BTreeSet::new(),
+            balance_live: BTreeSet::new(),
         }
+    }
+
+    /// Adds a control route for a newly enrolled member without resetting
+    /// the current evaluator or its leadership lease.
+    pub fn add_route(&mut self, route: RemotePostgresAgentStart) -> Result<(), HostError> {
+        if !self.cluster.has_application_agent(&route.agent) {
+            return Err(HostError::Invalid(
+                "route needs a configured ordinary agent",
+            ));
+        }
+        let routes = self.routes.entry(route.agent.clone()).or_default();
+        if routes
+            .iter()
+            .any(|existing| existing.destination == route.destination)
+        {
+            return Err(HostError::Invalid("duplicate agent route for member"));
+        }
+        routes.push(route);
+        Ok(())
+    }
+
+    /// Allows ordinary work to move to a less loaded serving member, such as
+    /// one that just joined. A move must reduce the load gap by transferring
+    /// from a member with at least two more assignments.
+    ///
+    /// Configured store and companion affinity take precedence. The source
+    /// must offer joined relinquishment and the destination must have an
+    /// available start registration for this name.
+    pub fn allow_live_rebalance(&mut self, agent: &str) -> Result<(), HostError> {
+        if !self.cluster.has_application_agent(agent) || !self.routes.contains_key(agent) {
+            return Err(HostError::Invalid(
+                "rebalancing needs a configured ordinary agent route",
+            ));
+        }
+        self.balance_live.insert(agent.to_owned());
+        Ok(())
     }
 
     /// When placing a vacancy for `agent`, prefer the live owner of the
@@ -487,7 +525,10 @@ impl PostgresAgentPlacement {
             ..Default::default()
         };
         for row in assignments.iter().filter(|row| {
-            row.agent != LEADER_AGENT && (!row.live || self.relocatable.contains(&row.agent))
+            row.agent != LEADER_AGENT
+                && (!row.live
+                    || self.relocatable.contains(&row.agent)
+                    || self.balance_live.contains(&row.agent))
         }) {
             let Some(routes) = self.routes.get_mut(&row.agent) else {
                 continue;
@@ -531,56 +572,71 @@ impl PostgresAgentPlacement {
                 })
                 .collect();
             if row.live {
-                let (Some(owner), Some(target), Some(counts)) = (row.owner, preferred, counts)
+                let Some(owner) = row.owner else {
+                    continue;
+                };
+                let Some(source) = eligible.iter().position(|route| route.destination == owner)
                 else {
                     continue;
                 };
-                if counts.get(&target) <= counts.get(&owner) {
-                    continue;
-                }
-                let (Some(source), Some(destination)) = (
-                    eligible.iter().position(|route| route.destination == owner),
-                    eligible
-                        .iter()
-                        .position(|route| route.destination == target),
-                ) else {
-                    continue;
-                };
+                let member_load = |member| load.get(&member).copied().unwrap_or_default();
+                let mut destinations: Vec<usize> = eligible
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, route)| {
+                        let target = route.destination;
+                        if self.relocatable.contains(&row.agent) {
+                            return preferred == Some(target)
+                                && counts.is_some_and(|counts| {
+                                    counts.get(&target) > counts.get(&owner)
+                                });
+                        }
+                        !self.durability_stores.contains_key(&row.agent)
+                            && !self.projection_stores.contains_key(&row.agent)
+                            && !self.companions.contains_key(&row.agent)
+                            && member_load(owner).saturating_sub(member_load(target)) >= 2
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                destinations.sort_by_key(|&index| member_load(eligible[index].destination));
                 let namespace = self.cluster.namespace();
                 let outcome = async {
-                    if !eligible[destination]
-                        .request(
-                            namespace,
-                            leadership,
-                            bearer,
-                            rpc_timeout,
-                            Some(RelocationStart::Probe),
-                        )
-                        .await?
-                    {
-                        return Ok::<_, ClientError>(());
+                    for destination in destinations {
+                        if !eligible[destination]
+                            .request(
+                                namespace,
+                                leadership,
+                                bearer,
+                                rpc_timeout,
+                                Some(RelocationStart::Probe),
+                            )
+                            .await?
+                        {
+                            continue;
+                        }
+                        eligible[source]
+                            .relinquish(namespace, leadership, row, bearer, rpc_timeout)
+                            .await?;
+                        pass.relinquished += 1;
+                        if let Some(existing) = load.get_mut(&owner) {
+                            *existing = existing.saturating_sub(1);
+                        }
+                        if eligible[destination]
+                            .request(
+                                namespace,
+                                leadership,
+                                bearer,
+                                rpc_timeout,
+                                Some(RelocationStart::AfterRelease(row.epoch)),
+                            )
+                            .await?
+                        {
+                            *load.entry(eligible[destination].destination).or_default() += 1;
+                            pass.queued += 1;
+                        }
+                        break;
                     }
-                    eligible[source]
-                        .relinquish(namespace, leadership, row, bearer, rpc_timeout)
-                        .await?;
-                    pass.relinquished += 1;
-                    if let Some(existing) = load.get_mut(&owner) {
-                        *existing = existing.saturating_sub(1);
-                    }
-                    if eligible[destination]
-                        .request(
-                            namespace,
-                            leadership,
-                            bearer,
-                            rpc_timeout,
-                            Some(RelocationStart::AfterRelease(row.epoch)),
-                        )
-                        .await?
-                    {
-                        *load.entry(target).or_default() += 1;
-                        pass.queued += 1;
-                    }
-                    Ok(())
+                    Ok::<_, ClientError>(())
                 }
                 .await;
                 if let Err(error) = outcome {
