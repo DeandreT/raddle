@@ -4,6 +4,9 @@
 #[path = "../examples/support/telemetry.rs"]
 mod telemetry;
 
+#[path = "typed_socket/wire_trailers.rs"]
+mod wire_trailers;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +67,7 @@ impl Drop for SourceGuard {
 struct Socket {
     client: telemetry::telemetry_client::TelemetryClient<Channel>,
     channel: Channel,
+    address: std::net::SocketAddr,
     state: Arc<State>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<(), tonic::transport::Error>>,
@@ -223,6 +227,7 @@ impl Socket {
         Self {
             client,
             channel,
+            address,
             state,
             stop: Some(stop),
             task,
