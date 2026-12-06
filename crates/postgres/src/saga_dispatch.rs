@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use raddle::wire::{Codecs, WireMessage};
+use raddle::wire::{Codecs, Envelope, WireMessage};
 use sqlx::Row;
 
 use crate::{Error, HandlerFailure, Saga, SagaState, Scope, Worker};
@@ -35,6 +35,11 @@ pub enum SagaInitialization<S> {
     Start(fn() -> S),
     /// Unknown correlations are acknowledged as no-ops without creating state.
     ExistingOnly,
+}
+
+enum Registration<S> {
+    Create(fn() -> S),
+    Handle(SagaInitialization<S>),
 }
 
 /// A transition borrows both locked state and the worker's existing transaction.
@@ -69,6 +74,110 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.register_saga(
+            subscription,
+            codecs,
+            move |message, _scope| correlation(message),
+            Registration::Handle(initialization),
+            transition,
+        )
+    }
+
+    /// Registers a create-only start using the same transaction as state and
+    /// outgoing delivery. An existing or completed identity rejects the start.
+    pub fn handle_saga_start<M, S, C, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        correlation: C,
+        initialize: fn() -> S,
+        transition: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        C: Fn(&M) -> Result<CorrelationKey, HandlerFailure> + Send + Sync + 'static,
+        F: for<'scope> Fn(
+                M,
+                &'scope mut Saga<S>,
+                &'scope mut Scope<'static>,
+            ) -> SagaTransitionFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_saga(
+            subscription,
+            codecs,
+            move |message, _scope| correlation(message),
+            Registration::Create(initialize),
+            transition,
+        )
+    }
+
+    /// Registers a transition with access to the immutable incoming envelope
+    /// for explicit selectors such as its message ID or `saga-id` header.
+    /// Neither can override the authenticated tenant.
+    pub fn handle_saga_with_envelope<M, S, C, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        correlation: C,
+        initialization: SagaInitialization<S>,
+        transition: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        C: Fn(&M, &Envelope) -> Result<CorrelationKey, HandlerFailure> + Send + Sync + 'static,
+        F: for<'scope> Fn(
+                M,
+                &'scope mut Saga<S>,
+                &'scope mut Scope<'static>,
+            ) -> SagaTransitionFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_saga(
+            subscription,
+            codecs,
+            move |message, scope| {
+                let envelope = scope
+                    .envelope()
+                    .map_err(|_| HandlerFailure::Reject)?
+                    .ok_or(HandlerFailure::Reject)?;
+                correlation(message, &envelope)
+            },
+            Registration::Handle(initialization),
+            transition,
+        )
+    }
+
+    fn register_saga<M, S, C, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        correlation: C,
+        registration: Registration<S>,
+        transition: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        C: Fn(&M, &Scope<'static>) -> Result<CorrelationKey, HandlerFailure>
+            + Send
+            + Sync
+            + 'static,
+        F: for<'scope> Fn(
+                M,
+                &'scope mut Saga<S>,
+                &'scope mut Scope<'static>,
+            ) -> SagaTransitionFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
         raddle::SubscriptionName::try_new(S::NAME)
             .map_err(|_| Error::Invalid("invalid saga name"))?;
         if S::VERSION == 0 || S::VERSION > i32::MAX as u32 {
@@ -76,35 +185,45 @@ impl Worker {
         }
         let correlation = Arc::new(correlation);
         let transition = Arc::new(transition);
-        let initialization = Arc::new(initialization);
+        let registration = Arc::new(registration);
         self.handle::<M, _>(subscription, codecs, move |message, scope| {
             let correlation = Arc::clone(&correlation);
             let transition = Arc::clone(&transition);
-            let initialization = Arc::clone(&initialization);
+            let registration = Arc::clone(&registration);
             Box::pin(async move {
                 let result = async {
-                    let key = correlation(&message)?;
+                    let key = correlation(&message, scope)?;
                     let tenant = scope.tenant().ok_or(HandlerFailure::Reject)?.to_owned();
-                    let existing = sqlx::query("SELECT completed,state FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3 FOR UPDATE")
+                    let mut saga = match registration.as_ref() {
+                        Registration::Create(initial) => scope.create_saga(&tenant, key.as_str(), initial)
+                            .await.map_err(|error| match error {
+                                Error::IdentityConflict => HandlerFailure::Reject,
+                                _ => HandlerFailure::Retry,
+                            })?,
+                        Registration::Handle(initialization) => {
+                            let existing = sqlx::query("SELECT completed,state FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3 FOR UPDATE")
                         .bind(&tenant).bind(S::NAME).bind(key.as_str())
                         .fetch_optional(scope.connection()).await.map_err(|_| HandlerFailure::Retry)?;
-                    if existing.as_ref().map(|row| row.try_get::<bool, _>("completed"))
-                        .transpose().map_err(|_| HandlerFailure::Retry)? == Some(true) {
-                        return Ok(());
-                    }
-                    let initial_state = match existing {
-                        Some(row) => serde_json::from_value(row.try_get("state").map_err(|_| HandlerFailure::Retry)?)
-                            .map_err(|_| HandlerFailure::Retry)?,
-                        None => match initialization.as_ref() {
-                            SagaInitialization::Start(initial) => initial(),
-                            SagaInitialization::ExistingOnly => return Ok(()),
-                        },
+                            if existing.as_ref().map(|row| row.try_get::<bool, _>("completed"))
+                                .transpose().map_err(|_| HandlerFailure::Retry)? == Some(true) {
+                                return Ok(());
+                            }
+                            let initial_state = match existing {
+                                Some(row) => serde_json::from_value(row.try_get("state").map_err(|_| HandlerFailure::Retry)?)
+                                    .map_err(|_| HandlerFailure::Retry)?,
+                                None => match initialization {
+                                    SagaInitialization::Start(initial) => initial(),
+                                    SagaInitialization::ExistingOnly => return Ok(()),
+                                },
+                            };
+                            scope.saga(&tenant, key.as_str(), || initial_state)
+                                .await.map_err(|_| HandlerFailure::Retry)?
+                        }
                     };
-                    let mut saga = scope.saga(&tenant, key.as_str(), || initial_state)
-                        .await.map_err(|_| HandlerFailure::Retry)?;
                     if saga.is_completed() {
                         return Ok(());
                     }
+                    scope.bind_saga(key.as_str());
                     transition(message, &mut saga, scope).await?;
                     scope.save_saga(&mut saga).await.map_err(|_| HandlerFailure::Retry)
                 }.await;

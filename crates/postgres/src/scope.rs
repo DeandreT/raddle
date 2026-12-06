@@ -15,6 +15,7 @@ pub struct Scope<'connection> {
     transaction: Transaction<'connection, Postgres>,
     poisoned: bool,
     claim: Option<Claim>,
+    saga_id: Option<String>,
 }
 
 // A borrowed future can be dropped while SQLx still has a statement in flight.
@@ -58,6 +59,7 @@ impl<'connection> Scope<'connection> {
             transaction,
             poisoned: false,
             claim: None,
+            saga_id: None,
         }
     }
 
@@ -90,6 +92,7 @@ impl<'connection> Scope<'connection> {
         let operation = StagingOperation::new(self);
         let result = async {
             if source.is_empty() || source.len() > 128 || tenant.is_empty() || tenant.len() > 128 || key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) { return Err(Error::Invalid("invalid idempotency key")); }
+            let envelope = operation.scope.apply_saga_header(envelope)?;
             let fingerprint = Sha256::digest(envelope.content_bytes()?).to_vec();
             let inserted = sqlx::query("INSERT INTO raddle_idempotency(tenant,source,key,request_hash,message_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
                 .bind(tenant).bind(source).bind(key).bind(&fingerprint).bind(envelope.id()).execute(operation.scope.connection()).await?;
@@ -99,7 +102,7 @@ impl<'connection> Scope<'connection> {
                 if row.try_get::<Vec<u8>,_>("request_hash")? != fingerprint { return Err(Error::IdentityConflict); }
                 return Ok(row.try_get("message_id")?);
             }
-            operation.scope.stage(source, tenant, envelope, deliveries).await?;
+            operation.scope.stage(source, tenant, &envelope, deliveries).await?;
             Ok(envelope.id())
         }.await;
         operation.finish(result)
@@ -121,7 +124,24 @@ impl<'connection> Scope<'connection> {
         self
     }
 
+    pub(crate) fn bind_saga(&mut self, id: &str) {
+        self.saga_id = Some(id.into());
+    }
+
+    fn apply_saga_header<'a>(&self, envelope: &'a Envelope) -> Result<Cow<'a, Envelope>, Error> {
+        let key = crate::saga::SAGA_ID_HEADER;
+        match &self.saga_id {
+            Some(id) if envelope.headers().get(key).is_none_or(String::is_empty) => Ok(Cow::Owned(
+                envelope.clone().with_header(key.into(), id.clone())?,
+            )),
+            _ => Ok(Cow::Borrowed(envelope)),
+        }
+    }
+
     /// Atomically stages independent subscriber jobs and outbox deliveries.
+    ///
+    /// During a registered saga transition, a missing `saga-id` header is
+    /// populated from the active saga. Explicit nonempty headers are preserved.
     ///
     /// Repeated identical custody is idempotent. Conflicting immutable content,
     /// including routing/schedule metadata, is rejected and poisons the scope.
@@ -136,10 +156,14 @@ impl<'connection> Scope<'connection> {
             return Err(Error::RollbackOnly);
         }
         let operation = StagingOperation::new(self);
-        let result = operation
-            .scope
-            .stage_inner(source, tenant, envelope, deliveries, false)
-            .await;
+        let result = async {
+            let envelope = operation.scope.apply_saga_header(envelope)?;
+            operation
+                .scope
+                .stage_inner(source, tenant, &envelope, deliveries, false)
+                .await
+        }
+        .await;
         operation.finish(result)
     }
 
@@ -316,3 +340,4 @@ impl<'connection> Scope<'connection> {
         Ok(self.transaction.rollback().await?)
     }
 }
+use std::borrow::Cow;
