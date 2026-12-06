@@ -173,11 +173,6 @@ impl Envelope {
         Ok(())
     }
 
-    /// Canonical body for explicit property access, after protection refusal.
-    pub fn plaintext_payload(&self) -> Result<&Value, WireError> {
-        self.require_plaintext()?;
-        Ok(&self.payload)
-    }
     /// Builds a validated canonical envelope from explicit metadata and JSON
     /// content. Native codecs must project their typed models into this canonical
     /// representation, diagnosing unsupported/lossy conversions themselves.
