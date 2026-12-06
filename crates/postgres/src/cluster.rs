@@ -199,6 +199,11 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// The configured namespace for this lease.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// The named singleton, including `_leader` for leadership.
     pub fn agent(&self) -> &str {
         &self.agent
@@ -365,7 +370,7 @@ impl Cluster {
     /// its assignment is live. Each acquisition increments its retained epoch.
     /// A dead member cannot acquire even a currently unassigned agent.
     pub async fn acquire(&self, node: &Node, agent: &str) -> Result<Option<Lease>, ClusterError> {
-        self.acquire_agent(node, agent, None).await
+        self.acquire_agent(node, agent, None, None).await
     }
 
     /// Acquires an ordinary agent for the named destination under current
@@ -388,6 +393,7 @@ impl Cluster {
             destination,
             agent,
             Some((leadership.owner, leadership.epoch)),
+            None,
         )
         .await
     }
@@ -407,8 +413,37 @@ impl Cluster {
                 "leadership and an ordinary agent required",
             ));
         }
-        self.acquire_agent(destination, agent, Some((authenticated_leader, epoch)))
-            .await
+        self.acquire_agent(
+            destination,
+            agent,
+            Some((authenticated_leader, epoch)),
+            None,
+        )
+        .await
+    }
+
+    /// Claims only the exact released generation after a confirmed move-source
+    /// exit. A newer owner or tombstone must be observed in another pass.
+    pub async fn acquire_after_relinquish(
+        &self,
+        authenticated_leader: Uuid,
+        leader_epoch: i64,
+        destination: &Node,
+        agent: &str,
+        released_epoch: i64,
+    ) -> Result<Option<Lease>, ClusterError> {
+        if leader_epoch <= 0 || released_epoch <= 0 || agent == LEADER_AGENT {
+            return Err(ClusterError::Invalid(
+                "move requires leadership and an ordinary generation",
+            ));
+        }
+        self.acquire_agent(
+            destination,
+            agent,
+            Some((authenticated_leader, leader_epoch)),
+            Some(released_epoch),
+        )
+        .await
     }
 
     async fn acquire_agent(
@@ -416,6 +451,7 @@ impl Cluster {
         node: &Node,
         agent: &str,
         leadership: Option<(Uuid, i64)>,
+        released_epoch: Option<i64>,
     ) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
         if node.mode == MemberMode::Warmup {
@@ -447,7 +483,8 @@ impl Cluster {
                  ), acquired AS (
                      UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,
                          lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond'
-                     WHERE namespace=$1 AND name=$2 AND NOT paused AND (SELECT live FROM authorized)
+                      WHERE namespace=$1 AND name=$2 AND NOT paused AND (SELECT live FROM authorized)
+                        AND ($7::bigint IS NULL OR (owner IS NULL AND epoch=$7))
                        AND EXISTS (SELECT 1 FROM raddle_cluster_members applicant
                            WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp())
                        AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS (
@@ -460,6 +497,7 @@ impl Cluster {
             .bind(&node.namespace).bind(agent).bind(node.instance)
             .bind(milliseconds(self.options.lease_ttl, 7_200_000)?)
             .bind(leadership.map(|(owner, _)| owner)).bind(leadership.map(|(_, epoch)| epoch))
+            .bind(released_epoch)
             .fetch_one(&mut *tx).await?;
             if !authorized { return Err(ClusterError::StaleLease); }
             tx.commit().await?;
@@ -470,6 +508,55 @@ impl Cluster {
     /// Acquires the reserved named leadership agent, if configured and available.
     pub async fn acquire_leadership(&self, node: &Node) -> Result<Option<Lease>, ClusterError> {
         self.acquire(node, LEADER_AGENT).await
+    }
+
+    /// Checks current leadership and destination eligibility before a source
+    /// is asked to stop. A subsequent claim must check both again.
+    pub async fn validate_relocation_target(
+        &self,
+        authenticated_leader: Uuid,
+        epoch: i64,
+        destination: &Node,
+        agent: &str,
+    ) -> Result<(), ClusterError> {
+        self.node_namespace(destination)?;
+        let role = self
+            .options
+            .agents
+            .get(agent)
+            .filter(|_| agent != LEADER_AGENT && destination.mode == MemberMode::Serving)
+            .ok_or(ClusterError::Invalid(
+                "relocation requires an eligible ordinary destination",
+            ))?;
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM raddle_cluster_agents a
+                     JOIN raddle_cluster_members m ON m.namespace=a.namespace AND m.instance=a.owner
+                     WHERE a.namespace=$1 AND a.name='_leader' AND a.owner=$2 AND a.epoch=$3
+                       AND a.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()
+                 ) AND EXISTS (
+                     SELECT 1 FROM raddle_cluster_members d
+                     WHERE d.namespace=$1 AND d.instance=$4 AND d.expires_at>clock_timestamp()
+                       AND NOT d.warmup AND $5=ANY(d.roles)
+                 )",
+            )
+            .bind(&self.options.namespace)
+            .bind(authenticated_leader)
+            .bind(epoch)
+            .bind(destination.instance)
+            .bind(role)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            if !current {
+                return Err(ClusterError::StaleLease);
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Persists a pause for a configured ordinary agent and revokes its lease,
@@ -596,6 +683,74 @@ impl Cluster {
     /// Releases a live matching assignment without deleting its epoch tombstone.
     pub async fn release(&self, lease: &Lease) -> Result<(), ClusterError> {
         self.change_lease(lease, true).await
+    }
+
+    /// Checks whether the authenticated leader can request relinquishment of
+    /// this exact ordinary lease. The source must hold the issued capability.
+    pub async fn authorize_relinquish(
+        &self,
+        authenticated_leader: Uuid,
+        leader_epoch: i64,
+        lease: &Lease,
+    ) -> Result<(), ClusterError> {
+        self.relinquish_from(authenticated_leader, leader_epoch, lease, false)
+            .await
+    }
+
+    /// Releases the exact live lease after the source has joined its task.
+    /// A concurrent hold, ownership change, or leadership change wins.
+    pub async fn release_after_relinquish(
+        &self,
+        authenticated_leader: Uuid,
+        leader_epoch: i64,
+        lease: &Lease,
+    ) -> Result<(), ClusterError> {
+        self.relinquish_from(authenticated_leader, leader_epoch, lease, true)
+            .await
+    }
+
+    async fn relinquish_from(
+        &self,
+        leader: Uuid,
+        leader_epoch: i64,
+        lease: &Lease,
+        release: bool,
+    ) -> Result<(), ClusterError> {
+        self.lease_namespace(lease)?;
+        if leader_epoch <= 0 || lease.agent == LEADER_AGENT {
+            return Err(ClusterError::Invalid(
+                "relinquish requires leadership and an ordinary lease",
+            ));
+        }
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            self.lock(&mut tx, false).await?;
+            let accepted: bool = sqlx::query_scalar(
+                "WITH matched AS MATERIALIZED (
+                     SELECT a.name FROM raddle_cluster_agents a
+                     JOIN raddle_cluster_members m ON m.namespace=a.namespace AND m.instance=a.owner
+                     WHERE a.namespace=$1 AND a.name=$2 AND a.owner=$3 AND a.epoch=$4 AND NOT a.paused
+                       AND a.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()
+                       AND EXISTS (
+                           SELECT 1 FROM raddle_cluster_agents leader
+                           JOIN raddle_cluster_members active ON active.namespace=leader.namespace AND active.instance=leader.owner
+                           WHERE leader.namespace=$1 AND leader.name='_leader' AND leader.owner=$5
+                             AND leader.epoch=$6 AND leader.lease_until>clock_timestamp() AND active.expires_at>clock_timestamp()
+                       )
+                 ), released AS (
+                     UPDATE raddle_cluster_agents SET owner=NULL,lease_until=NULL
+                     WHERE namespace=$1 AND name IN (SELECT name FROM matched) AND $7
+                     RETURNING name
+                 ) SELECT CASE WHEN $7 THEN EXISTS(SELECT 1 FROM released)
+                               ELSE EXISTS(SELECT 1 FROM matched) END",
+            )
+            .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner).bind(lease.epoch)
+            .bind(leader).bind(leader_epoch).bind(release).fetch_one(&mut *tx).await?;
+            if !accepted { return Err(ClusterError::StaleLease); }
+            tx.commit().await?;
+            Ok(())
+        }).await
     }
 
     async fn change_lease(&self, lease: &Lease, release: bool) -> Result<(), ClusterError> {

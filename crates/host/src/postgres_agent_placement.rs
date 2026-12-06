@@ -1,8 +1,13 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use raddle::{RegistrationError, Request, RuntimeBuilder, wire::WireMessage};
 use raddle_grpc::{Authenticated, ClientError, GrpcClient};
-use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
+use raddle_postgres::cluster::{
+    Assignment, Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -17,6 +22,14 @@ pub struct StartPostgresAgent {
     destination: Uuid,
     agent: String,
     leader_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relocation: Option<RelocationStart>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum RelocationStart {
+    Probe,
+    AfterRelease(i64),
 }
 
 impl WireMessage for StartPostgresAgent {
@@ -33,6 +46,32 @@ impl Request for StartPostgresAgent {
 #[derive(Debug, thiserror::Error)]
 #[error("registered PostgreSQL agent start refused")]
 pub struct StartRequestRefused;
+
+/// Requests joined relinquishment of one observed running generation.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelinquishPostgresAgent {
+    namespace: String,
+    owner: Uuid,
+    agent: String,
+    epoch: i64,
+    leader_epoch: i64,
+}
+
+impl WireMessage for RelinquishPostgresAgent {
+    const NAME: &'static str = "raddle.postgres-agent.relinquish";
+    const VERSION: u32 = 1;
+}
+
+impl Request for RelinquishPostgresAgent {
+    type Reply = ();
+    type Error = RelinquishRequestRefused;
+}
+
+/// No matching live registration was successfully joined and released.
+#[derive(Debug, thiserror::Error)]
+#[error("registered PostgreSQL agent relinquishment unconfirmed")]
+pub struct RelinquishRequestRefused;
 
 /// The explicit allowlist of named factories at one node endpoint.
 pub struct PostgresStartEndpoint {
@@ -81,19 +120,99 @@ impl PostgresStartEndpoint {
                 && target.namespace == self.namespace
                 && target.destination == self.destination;
             let epoch = target.leader_epoch;
+            let relocation = target.relocation;
             async move {
                 let (true, Some(route), Ok(leader)) = (allowed, route, leader) else {
                     return Err(StartRequestRefused);
                 };
+                match relocation {
+                    Some(RelocationStart::Probe) => {
+                        route
+                            .cluster
+                            .validate_relocation_target(
+                                leader,
+                                epoch,
+                                &route.destination,
+                                &route.agent,
+                            )
+                            .await
+                            .map_err(|_| StartRequestRefused)?;
+                        Ok(route.available())
+                    }
+                    Some(RelocationStart::AfterRelease(released)) => route
+                        .queue(route.cluster.acquire_after_relinquish(
+                            leader,
+                            epoch,
+                            &route.destination,
+                            &route.agent,
+                            released,
+                        ))
+                        .await
+                        .map_err(|_| StartRequestRefused),
+                    None => route
+                        .queue(route.cluster.acquire_for_start_from(
+                            leader,
+                            epoch,
+                            &route.destination,
+                            &route.agent,
+                        ))
+                        .await
+                        .map_err(|_| StartRequestRefused),
+                }
+            }
+        })?;
+        Ok(())
+    }
+
+    /// Adds the distinct relinquish handler for these same named factories.
+    /// Expose it with its own permission; it neither sets nor clears a hold.
+    pub fn register_relinquish(
+        &self,
+        runtime: &mut RuntimeBuilder,
+    ) -> Result<(), RegistrationError> {
+        let (namespace, owner, routes) = (
+            self.namespace.clone(),
+            self.destination,
+            self.routes.clone(),
+        );
+        runtime.handle(move |request: Authenticated<RelinquishPostgresAgent>| {
+            let target = request.message();
+            let leader = request.principal().subject().parse::<Uuid>();
+            let route = routes.get(&target.agent).cloned();
+            let allowed = request.principal().tenant() == namespace
+                && target.namespace == namespace
+                && target.owner == owner;
+            let (epoch, leader_epoch) = (target.epoch, target.leader_epoch);
+            async move {
+                let (true, Some(route), Ok(leader)) = (allowed, route, leader) else {
+                    return Err(RelinquishRequestRefused);
+                };
+                let lease = route
+                    .active
+                    .borrow()
+                    .clone()
+                    .filter(|lease| lease.epoch() == epoch)
+                    .ok_or(RelinquishRequestRefused)?;
                 route
-                    .queue(route.cluster.acquire_for_start_from(
-                        leader,
-                        epoch,
-                        &route.destination,
-                        &route.agent,
-                    ))
+                    .cluster
+                    .authorize_relinquish(leader, leader_epoch, &lease)
                     .await
-                    .map_err(|_| StartRequestRefused)
+                    .map_err(|_| RelinquishRequestRefused)?;
+                // This signal can only reach the one-shot factory that
+                // received this exact lease, never a later registration.
+                route.stop.send_replace(true);
+                let mut joined = route.joined.clone();
+                if !matches!(
+                    joined.wait_for(Option::is_some).await.as_deref(),
+                    Ok(Some(Ok(())))
+                ) {
+                    return Err(RelinquishRequestRefused);
+                }
+                route
+                    .cluster
+                    .release_after_relinquish(leader, leader_epoch, &lease)
+                    .await
+                    .map_err(|_| RelinquishRequestRefused)
             }
         })?;
         Ok(())
@@ -123,6 +242,7 @@ impl RemotePostgresAgentStart {
         leadership: &Lease,
         bearer: &str,
         timeout: Duration,
+        relocation: Option<RelocationStart>,
     ) -> Result<bool, ClientError> {
         self.client
             .invoke(
@@ -130,6 +250,41 @@ impl RemotePostgresAgentStart {
                     namespace: namespace.to_owned(),
                     destination: self.destination,
                     agent: self.agent.clone(),
+                    leader_epoch: leadership.epoch(),
+                    relocation,
+                },
+                bearer,
+                timeout,
+            )
+            .await
+    }
+
+    /// Asks this explicitly configured route to join and release the exact
+    /// observed lease. The caller must observe any timeout as unconfirmed.
+    /// Success does not grant a destination lease.
+    pub async fn relinquish(
+        &mut self,
+        namespace: &str,
+        leadership: &Lease,
+        assignment: &Assignment,
+        bearer: &str,
+        timeout: Duration,
+    ) -> Result<(), ClientError> {
+        if !assignment.live
+            || assignment.owner != Some(self.destination)
+            || assignment.agent != self.agent
+            || leadership.agent() != LEADER_AGENT
+            || leadership.namespace() != namespace
+        {
+            return Err(ClientError::InvalidInput);
+        }
+        self.client
+            .invoke(
+                &RelinquishPostgresAgent {
+                    namespace: namespace.to_owned(),
+                    owner: self.destination,
+                    agent: self.agent.clone(),
+                    epoch: assignment.epoch,
                     leader_epoch: leadership.epoch(),
                 },
                 bearer,
@@ -146,13 +301,15 @@ pub struct PostgresAgentPlacementPass {
     pub leader: bool,
     /// Number of destinations that confirmed queuing a start.
     pub queued: usize,
+    /// Source leases successfully joined and relinquished during this pass.
+    pub relinquished: usize,
     /// Ambiguous or refused RPCs by agent. Reobserve placement next tick.
     pub unconfirmed: Vec<(String, ClientError)>,
 }
 
 /// The application-owned evaluator for configured named PostgreSQL agents.
-/// It fills unplaced work and leaves existing live leases in place, including
-/// those whose factory has not reported ready. It does not spawn a loop.
+/// It fills unplaced work. Live moves require an explicit per-agent opt-in.
+/// It does not spawn a loop.
 pub struct PostgresAgentPlacement {
     cluster: Cluster,
     member: Node,
@@ -161,6 +318,7 @@ pub struct PostgresAgentPlacement {
     companions: BTreeMap<String, String>,
     projection_stores: BTreeMap<String, String>,
     durability_stores: BTreeMap<String, String>,
+    relocatable: BTreeSet<String>,
 }
 
 impl PostgresAgentPlacement {
@@ -178,6 +336,7 @@ impl PostgresAgentPlacement {
             companions: BTreeMap::new(),
             projection_stores: BTreeMap::new(),
             durability_stores: BTreeMap::new(),
+            relocatable: BTreeSet::new(),
         }
     }
 
@@ -224,6 +383,19 @@ impl PostgresAgentPlacement {
             ));
         }
         Self::register_store(&self.cluster, &mut self.durability_stores, agent, store)
+    }
+
+    /// Allows moving a live durability task when a different eligible member
+    /// has a strictly higher matching projection count. Configure the source's
+    /// relinquish endpoint and an unused destination start registration.
+    pub fn relocate_for_projection_store(&mut self, agent: &str) -> Result<(), HostError> {
+        if !self.durability_stores.contains_key(agent) {
+            return Err(HostError::Invalid(
+                "relocation requires a store affinity registration",
+            ));
+        }
+        self.relocatable.insert(agent.to_owned());
+        Ok(())
     }
 
     fn register_store(
@@ -314,30 +486,32 @@ impl PostgresAgentPlacement {
             leader: true,
             ..Default::default()
         };
-        for row in assignments
-            .iter()
-            .filter(|row| !row.live && row.agent != LEADER_AGENT)
-        {
+        for row in assignments.iter().filter(|row| {
+            row.agent != LEADER_AGENT && (!row.live || self.relocatable.contains(&row.agent))
+        }) {
             let Some(routes) = self.routes.get_mut(&row.agent) else {
                 continue;
             };
             if self.cluster.is_agent_paused(&row.agent).await? {
                 continue;
             }
-            let preferred = if let Some(store) = self.durability_stores.get(&row.agent) {
-                projection_counts.get(store.as_str()).and_then(|counts| {
-                    counts
-                        .iter()
-                        .filter_map(|(owner, count)| {
-                            members
-                                .get(owner)
-                                .map(|member| (*owner, *count, member.registered_at))
-                        })
-                        .min_by_key(|(owner, count, since)| {
-                            (std::cmp::Reverse(*count), *since, *owner)
-                        })
-                        .map(|(owner, _, _)| owner)
-                })
+            let counts = self
+                .durability_stores
+                .get(&row.agent)
+                .and_then(|store| projection_counts.get(store.as_str()));
+            let strongest = counts.and_then(|counts| {
+                counts
+                    .iter()
+                    .filter_map(|(owner, count)| {
+                        members
+                            .get(owner)
+                            .map(|member| (*owner, *count, member.registered_at))
+                    })
+                    .min_by_key(|(owner, count, since)| (std::cmp::Reverse(*count), *since, *owner))
+                    .map(|(owner, _, _)| owner)
+            });
+            let preferred = if self.durability_stores.contains_key(&row.agent) {
+                strongest
             } else {
                 self.companions
                     .get(&row.agent)
@@ -356,6 +530,64 @@ impl PostgresAgentPlacement {
                         .is_some_and(|member| member.roles.contains(&row.required_role))
                 })
                 .collect();
+            if row.live {
+                let (Some(owner), Some(target), Some(counts)) = (row.owner, preferred, counts)
+                else {
+                    continue;
+                };
+                if counts.get(&target) <= counts.get(&owner) {
+                    continue;
+                }
+                let (Some(source), Some(destination)) = (
+                    eligible.iter().position(|route| route.destination == owner),
+                    eligible
+                        .iter()
+                        .position(|route| route.destination == target),
+                ) else {
+                    continue;
+                };
+                let namespace = self.cluster.namespace();
+                let outcome = async {
+                    if !eligible[destination]
+                        .request(
+                            namespace,
+                            leadership,
+                            bearer,
+                            rpc_timeout,
+                            Some(RelocationStart::Probe),
+                        )
+                        .await?
+                    {
+                        return Ok::<_, ClientError>(());
+                    }
+                    eligible[source]
+                        .relinquish(namespace, leadership, row, bearer, rpc_timeout)
+                        .await?;
+                    pass.relinquished += 1;
+                    if let Some(existing) = load.get_mut(&owner) {
+                        *existing = existing.saturating_sub(1);
+                    }
+                    if eligible[destination]
+                        .request(
+                            namespace,
+                            leadership,
+                            bearer,
+                            rpc_timeout,
+                            Some(RelocationStart::AfterRelease(row.epoch)),
+                        )
+                        .await?
+                    {
+                        *load.entry(target).or_default() += 1;
+                        pass.queued += 1;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = outcome {
+                    pass.unconfirmed.push((row.agent.clone(), error));
+                }
+                continue;
+            }
             eligible.sort_by_key(|route| {
                 (
                     Some(route.destination) != preferred,
@@ -364,7 +596,13 @@ impl PostgresAgentPlacement {
             });
             for route in eligible {
                 match route
-                    .request(self.cluster.namespace(), leadership, bearer, rpc_timeout)
+                    .request(
+                        self.cluster.namespace(),
+                        leadership,
+                        bearer,
+                        rpc_timeout,
+                        None,
+                    )
                     .await
                 {
                     Ok(true) => {

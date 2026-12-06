@@ -5,11 +5,12 @@
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
-use raddle::{RuntimeBuilder, wire::WireMessage};
+use raddle::{Request, RuntimeBuilder, wire::WireMessage};
 use raddle_grpc::{AuthenticationError, ClientError, GrpcBuilder, GrpcClient, Principal};
 use raddle_host::{
     Host, HostHandle, PostgresAgentPlacement, PostgresAgentPlacementPass, PostgresStartEndpoint,
-    RemotePostgresAgentStart, RestartPolicy, ServiceFailure, ServiceState, StartPostgresAgent,
+    RelinquishPostgresAgent, RelinquishRequestRefused, RemotePostgresAgentStart, RestartPolicy,
+    ServiceFailure, ServiceState, StartPostgresAgent,
 };
 use raddle_postgres::{
     Scope, Store,
@@ -33,6 +34,319 @@ use uuid::Uuid;
 
 const NAMESPACE: &str = "agents";
 const PERMISSION: &str = "postgres-agent.start";
+const RELINQUISH: &str = "postgres-agent.relinquish";
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
+async fn evaluator_joins_live_durability_owner_before_relocating(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(75), qualify_relocation(pool))
+        .await
+        .unwrap();
+}
+
+async fn qualify_relocation(pool: PgPool) {
+    const STORE: &str = "orders";
+    const AGENT: &str = "orders-maintenance";
+    const PROJECTION: &str = "orders-projection";
+    let options = ClusterOptions::new(
+        NAMESPACE,
+        &["leader", "worker"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new(AGENT, "worker").unwrap(),
+            AgentSpec::new(PROJECTION, "worker").unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_timing(
+        Duration::from_secs(120),
+        Duration::from_secs(90),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let source = FixtureNode::new(&pool, &options, "source", &["worker"]).await;
+    let destination = FixtureNode::new(&pool, &options, "destination", &["worker", "leader"]).await;
+    let controller = FixtureNode::new(&pool, &options, "controller", &["leader"]).await;
+    let credentials = [
+        source.node.instance(),
+        destination.node.instance(),
+        controller.node.instance(),
+    ]
+    .map(|member| (Uuid::new_v4(), member));
+    let store = Store::new(pool.clone());
+    let mut setup = store.begin().await.unwrap();
+    for key in ["first", "second"] {
+        setup
+            .stage_idempotent(
+                "qualify",
+                STORE,
+                key,
+                &raddle::wire::Envelope::encode(&AffinityEvent).unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    let stream = EventStream::new(STORE, Uuid::new_v4(), "relocation-counter", 1).unwrap();
+    setup
+        .append_messages(&stream, ExpectedRevision::NoStream, &[AffinityEvent])
+        .await
+        .unwrap();
+    setup.commit(Utc::now()).await.unwrap();
+    let cutoff = sqlx::query_scalar("SELECT clock_timestamp() + interval '1 second'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let gate = Arc::new(StartGate::default());
+    let mut source_host = Host::new(Duration::from_secs(10)).unwrap();
+    let source_factory = register_maintenance_with_stop_gate(
+        &mut source_host,
+        &source,
+        AGENT,
+        STORE,
+        cutoff,
+        &started,
+        Some(gate.clone()),
+    );
+    let source_client =
+        relocation_endpoint(&mut source_host, &credentials, vec![source_factory]).await;
+    let mut destination_host = Host::new(Duration::from_secs(10)).unwrap();
+    let destination_factory = register_maintenance(
+        &mut destination_host,
+        &destination,
+        AGENT,
+        STORE,
+        cutoff,
+        &started,
+    );
+    let destination_client = relocation_endpoint(
+        &mut destination_host,
+        &credentials,
+        vec![destination_factory],
+    )
+    .await;
+
+    // This application-owned projection is not yet granted at the first pass.
+    // Its configured worker claims it using the normal member/lease API.
+    let projection_gate = Arc::new(Notify::new());
+    let (projection_ready, mut projected) = mpsc::channel(1);
+    let (cluster, member, work_pool) = (
+        destination.cluster.clone(),
+        destination.node.clone(),
+        destination.pool.clone(),
+    );
+    destination_host
+        .service(PROJECTION, RestartPolicy::NEVER, {
+            let projection_gate = projection_gate.clone();
+            move |mut context| {
+                let (cluster, member, pool, stream) = (
+                    cluster.clone(),
+                    member.clone(),
+                    work_pool.clone(),
+                    stream.clone(),
+                );
+                let (projection_gate, projection_ready) =
+                    (projection_gate.clone(), projection_ready.clone());
+                async move {
+                    tokio::select! {
+                        _ = context.cancelled() => return Ok(()),
+                        _ = projection_gate.notified() => {}
+                    }
+                    let lease = cluster.acquire(&member, PROJECTION).await.unwrap().unwrap();
+                    let mut scope = Scope::enroll(pool.begin().await.unwrap());
+                    scope.enforce_agent(&cluster, &lease).await.unwrap();
+                    let progress = scope
+                        .project_events(PROJECTION, &stream, 1, |_, _| Box::pin(async { Ok(()) }))
+                        .await
+                        .unwrap();
+                    assert_eq!(progress.applied, 1);
+                    scope.commit(Utc::now()).await.unwrap();
+                    context.set_ready(true);
+                    projection_ready.send(()).await.unwrap();
+                    context.cancelled().await;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let mut controller_host = Host::new(Duration::from_secs(10)).unwrap();
+    let mut evaluator = PostgresAgentPlacement::new(
+        controller.cluster.clone(),
+        controller.node.clone(),
+        vec![
+            RemotePostgresAgentStart::new(source.node.instance(), AGENT, source_client.clone()),
+            RemotePostgresAgentStart::new(
+                destination.node.instance(),
+                AGENT,
+                destination_client.clone(),
+            ),
+        ],
+    );
+    evaluator
+        .register_projection_store(PROJECTION, STORE)
+        .unwrap();
+    evaluator.prefer_projection_store(AGENT, STORE).unwrap();
+    evaluator.relocate_for_projection_store(AGENT).unwrap();
+    let ticks = register_evaluator(&mut controller_host, evaluator);
+    let source_host = source.spawn(source_host);
+    let destination_host = destination.spawn(destination_host);
+    let controller_host = controller.spawn(controller_host);
+
+    let pass = tick(&ticks, credentials[2].0).await;
+    assert!(pass.leader && pass.unconfirmed.is_empty());
+    assert_eq!((pass.queued, pass.relinquished), (1, 0));
+    let (old, pruned) = starts.recv().await.unwrap();
+    assert_eq!(
+        (old.owner(), old.epoch(), pruned),
+        (source.node.instance(), 1, 1)
+    );
+    assert_eq!(source_host.state(AGENT), ServiceState::Ready);
+    let original = assignment(&controller.cluster, AGENT).await;
+    assert!(original.live && !controller.cluster.is_agent_paused(AGENT).await.unwrap());
+    eprintln!(
+        "first evaluator pass started healthy epoch-1 maintenance; it committed one real retention deletion"
+    );
+
+    projection_gate.notify_one();
+    projected.recv().await.unwrap();
+    let projection = assignment(&controller.cluster, PROJECTION).await;
+    assert!(projection.live && projection.owner == Some(destination.node.instance()));
+    let (reply, mut moving) = oneshot::channel();
+    ticks
+        .send(Tick {
+            bearer: credentials[2].0,
+            reply,
+        })
+        .await
+        .unwrap();
+    gate.entered.notified().await;
+    assert!(moving.try_recv().is_err());
+    assert_same_placement(&original, &assignment(&controller.cluster, AGENT).await);
+    assert!(!controller.cluster.is_agent_paused(AGENT).await.unwrap());
+    assert_eq!(destination_host.state(AGENT), ServiceState::Starting);
+    assert!(starts.try_recv().is_err());
+    // Relinquish has signaled cooperative stop but cannot yet release.
+    let mut still_authorized = store.begin().await.unwrap();
+    still_authorized
+        .enforce_agent(&source.cluster, &old)
+        .await
+        .unwrap();
+    still_authorized.commit(Utc::now()).await.unwrap();
+    gate.finish.notify_one();
+
+    let pass = moving.await.unwrap();
+    assert!(pass.leader && pass.unconfirmed.is_empty());
+    assert_eq!((pass.relinquished, pass.queued), (1, 1));
+    let (fresh, pruned) = starts.recv().await.unwrap();
+    assert_eq!(
+        (fresh.owner(), fresh.epoch(), pruned),
+        (destination.node.instance(), 2, 1)
+    );
+    assert_eq!(source_host.state(AGENT), ServiceState::Stopped);
+    assert_eq!(destination_host.state(AGENT), ServiceState::Ready);
+    let moved = assignment(&controller.cluster, AGENT).await;
+    assert_eq!(
+        (moved.owner, moved.epoch, moved.live),
+        (Some(fresh.owner()), 2, true)
+    );
+    let mut stale = store.begin().await.unwrap();
+    assert!(matches!(
+        stale.enforce_agent(&source.cluster, &old).await,
+        Err(ClusterError::StaleLease)
+    ));
+    assert!(matches!(
+        stale.commit(Utc::now()).await,
+        Err(raddle_postgres::Error::RollbackOnly)
+    ));
+    let pass = tick(&ticks, credentials[2].0).await;
+    assert_eq!((pass.queued, pass.relinquished), (0, 0));
+    assert_same_placement(
+        &projection,
+        &assignment(&controller.cluster, PROJECTION).await,
+    );
+    assert_same_placement(&moved, &assignment(&controller.cluster, AGENT).await);
+    eprintln!(
+        "the source stayed fenced through gated drain; after its joined exit the evaluator started epoch 2 on the projection owner, which committed retention, and the repeat pass was idle"
+    );
+
+    let retention_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM raddle_idempotency WHERE tenant=$1")
+            .bind(STORE)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retention_rows, 0);
+    controller_host.stop().await;
+    let leadership = destination
+        .cluster
+        .acquire_leadership(&destination.node)
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = credentials[1].0.to_string();
+    let mut old_route = RemotePostgresAgentStart::new(source.node.instance(), AGENT, source_client);
+    assert!(matches!(
+        old_route.relinquish(NAMESPACE, &leadership, &original, &actor, Duration::from_secs(3)).await,
+        Err(ClientError::Rpc(status)) if status.code() == Code::FailedPrecondition
+    ));
+    let mut destination_client = destination_client;
+    let delayed = RelinquishWire {
+        namespace: NAMESPACE.into(),
+        owner: destination.node.instance(),
+        agent: AGENT.into(),
+        epoch: original.epoch,
+        leader_epoch: leadership.epoch(),
+    };
+    assert!(
+        matches!(destination_client.invoke(&delayed, &actor, Duration::from_secs(3)).await,
+        Err(ClientError::Rpc(status)) if status.code() == Code::FailedPrecondition)
+    );
+    assert_eq!(destination_host.state(AGENT), ServiceState::Ready);
+    destination
+        .cluster
+        .pause_agent(&leadership, AGENT)
+        .await
+        .unwrap();
+    let mut held_route =
+        RemotePostgresAgentStart::new(destination.node.instance(), AGENT, destination_client);
+    assert!(matches!(
+        held_route.relinquish(NAMESPACE, &leadership, &moved, &actor, Duration::from_secs(3)).await,
+        Err(ClientError::Rpc(status)) if status.code() == Code::FailedPrecondition
+    ));
+    assert!(destination.cluster.is_agent_paused(AGENT).await.unwrap());
+    assert_eq!(destination_host.state(AGENT), ServiceState::Ready);
+    eprintln!(
+        "delayed epochs could not stop the replacement; a subsequent hold stayed persisted and its task was not signaled by relinquish"
+    );
+
+    source_host.stop().await;
+    destination_host.stop().await;
+    assert!(destination.cluster.members(1024).await.unwrap().is_empty());
+    source.pool.close().await;
+    destination.pool.close().await;
+    controller.pool.close().await;
+    eprintln!("all three hosts joined, members departed and independent pools closed");
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RelinquishWire {
+    namespace: String,
+    owner: Uuid,
+    agent: String,
+    epoch: i64,
+    leader_epoch: i64,
+}
+
+impl WireMessage for RelinquishWire {
+    const NAME: &'static str = RelinquishPostgresAgent::NAME;
+    const VERSION: u32 = RelinquishPostgresAgent::VERSION;
+}
+
+impl Request for RelinquishWire {
+    type Reply = ();
+    type Error = RelinquishRequestRefused;
+}
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
@@ -335,6 +649,18 @@ fn register_maintenance(
     cutoff: chrono::DateTime<Utc>,
     started: &mpsc::UnboundedSender<(Lease, u64)>,
 ) -> raddle_host::PostgresAgentStart {
+    register_maintenance_with_stop_gate(host, member, agent, tenant, cutoff, started, None)
+}
+
+fn register_maintenance_with_stop_gate(
+    host: &mut Host,
+    member: &FixtureNode,
+    agent: &str,
+    tenant: &'static str,
+    cutoff: chrono::DateTime<Utc>,
+    started: &mpsc::UnboundedSender<(Lease, u64)>,
+    stop_gate: Option<Arc<StartGate>>,
+) -> raddle_host::PostgresAgentStart {
     let (pool, cluster, started) = (member.pool.clone(), member.cluster.clone(), started.clone());
     host.postgres_startable_agent(
         member.cluster.clone(),
@@ -342,6 +668,7 @@ fn register_maintenance(
         agent,
         move |mut context, lease| {
             let (pool, cluster, started) = (pool.clone(), cluster.clone(), started.clone());
+            let stop_gate = stop_gate.clone();
             async move {
                 let mut scope = Scope::enroll(pool.begin().await.unwrap());
                 scope.enforce_agent(&cluster, &lease).await.unwrap();
@@ -350,6 +677,10 @@ fn register_maintenance(
                 context.set_ready(true);
                 started.send((lease, pruned)).unwrap();
                 context.cancelled().await;
+                if let Some(gate) = stop_gate {
+                    gate.entered.notify_one();
+                    gate.finish.notified().await;
+                }
                 Ok(())
             }
         },
@@ -1162,11 +1493,32 @@ async fn start_endpoint(
     credentials: &[(Uuid, Uuid)],
     routes: Vec<raddle_host::PostgresAgentStart>,
 ) -> GrpcClient {
+    registered_endpoint(host, credentials, routes, false).await
+}
+
+async fn relocation_endpoint(
+    host: &mut Host,
+    credentials: &[(Uuid, Uuid)],
+    routes: Vec<raddle_host::PostgresAgentStart>,
+) -> GrpcClient {
+    registered_endpoint(host, credentials, routes, true).await
+}
+
+async fn registered_endpoint(
+    host: &mut Host,
+    credentials: &[(Uuid, Uuid)],
+    routes: Vec<raddle_host::PostgresAgentStart>,
+    relocate: bool,
+) -> GrpcClient {
     let mut runtime = RuntimeBuilder::default();
-    PostgresStartEndpoint::new(routes)
-        .unwrap()
-        .register(&mut runtime)
-        .unwrap();
+    let endpoint = PostgresStartEndpoint::new(routes).unwrap();
+    let permissions = if relocate {
+        endpoint.register_relinquish(&mut runtime).unwrap();
+        vec![PERMISSION, RELINQUISH]
+    } else {
+        vec![PERMISSION]
+    };
+    endpoint.register(&mut runtime).unwrap();
     let credentials = credentials.to_vec();
     let mut grpc = GrpcBuilder::new(runtime.build(), move |credential: String| {
         let authenticated = credential.parse::<Uuid>().ok().and_then(|bearer| {
@@ -1175,12 +1527,14 @@ async fn start_endpoint(
                 .find(|(token, _)| *token == bearer)
                 .map(|(_, owner)| *owner)
         });
-        async move {
-            let owner = authenticated.ok_or(AuthenticationError::Rejected)?;
-            Ok(Principal::new(NAMESPACE, &owner.to_string(), &[PERMISSION]).unwrap())
-        }
+        let principal = authenticated
+            .map(|owner| Principal::new(NAMESPACE, &owner.to_string(), &permissions).unwrap());
+        async move { principal.ok_or(AuthenticationError::Rejected) }
     });
     grpc.request::<StartPostgresAgent>(PERMISSION).unwrap();
+    if relocate {
+        grpc.request::<RelinquishPostgresAgent>(RELINQUISH).unwrap();
+    }
     let service = grpc.build();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

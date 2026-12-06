@@ -19,7 +19,8 @@ pub use postgres_agent::{PostgresAgentHandle, PostgresAgentStopError};
 #[cfg(feature = "postgres-agent-grpc")]
 pub use postgres_agent_placement::{
     PostgresAgentPlacement, PostgresAgentPlacementPass, PostgresStartEndpoint,
-    RemotePostgresAgentStart, StartPostgresAgent, StartRequestRefused,
+    RelinquishPostgresAgent, RelinquishRequestRefused, RemotePostgresAgentStart,
+    StartPostgresAgent, StartRequestRefused,
 };
 pub use postgres_agent_start::PostgresAgentStart;
 pub use service::{

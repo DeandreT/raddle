@@ -106,3 +106,26 @@ The count comes from committed live leases at the start of the pass,
 including leases whose tasks have not reached readiness. It does not count
 an uncommitted assignment planned by another family in that pass. This
 preference fills vacancies; it does not move a healthy durability owner.
+
+### Moving an explicitly opted-in store agent
+
+Call `relocate_for_projection_store` on an existing store-affinity
+registration to allow moves when another eligible member has a strictly
+higher matching projection count. Equal counts leave the current owner
+alone. Configure authenticated routes to both members and an unused
+one-shot start registration on the destination. Register
+`RelinquishPostgresAgent` with `PostgresStartEndpoint::register_relinquish`
+and grant its distinct gRPC permission to authorized callers.
+
+A scheduled pass checks destination availability, asks the source to stop
+its exact live generation, and waits for the host's successful join and
+conditional release. Neither relinquish nor destination start changes an
+operator hold. An acknowledged release lets the pass try to acquire that
+exact unowned generation on the destination, under current leadership.
+The new run gets a fresh epoch. A timeout, failed join, or changed authority
+does not authorize the destination start in that pass. A later pass reads
+the database again; an acknowledged release and a destination start are
+separate operations. Availability is a preflight, not a reservation.
+Factories must stop cooperatively, and the application must keep live
+leases renewed through drain. Vacant work can still use ordinary placement
+and expiry recovery.
