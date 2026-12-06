@@ -17,7 +17,7 @@ use raddle_axum::{Api, ApiError, Permission, Principal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, oneshot};
 
 const BUDGET: Duration = Duration::from_secs(8);
@@ -433,6 +433,154 @@ struct Streamed {
     entered: Arc<Notify>,
     released: Arc<Notify>,
     completed: Arc<AtomicUsize>,
+}
+
+#[tokio::test]
+async fn cookie_form_and_stream_csrf_gate_body_access_on_normal_routes() {
+    use raddle_axum::native::{CookieSessions, CsrfPolicy};
+
+    let sessions = CookieSessions::new(4, false).unwrap();
+    let principal = Principal::try_new("tenant", "operator", [Permission::Invoke]).unwrap();
+    let issued = sessions.issue(principal.clone(), BUDGET + BUDGET).unwrap();
+    let other = sessions.issue(principal, BUDGET + BUDGET).unwrap();
+    let cookie = issued.set_cookie.split(';').next().unwrap();
+
+    let mut runtime = RuntimeBuilder::default();
+    let mut form = mixed_contract("protected", BodyMode::Form(MultipartLimits::default()));
+    form.csrf = CsrfPolicy::Session(sessions.clone());
+    let service = Arc::new(AppService { base_quantity: 2 });
+    let form =
+        EndpointRegistration::prepare(&mut runtime, form, MixedForm::<false>(Arc::clone(&service)))
+            .unwrap();
+    let exempt = mixed_contract("exempt", BodyMode::Form(MultipartLimits::default()));
+    let exempt =
+        EndpointRegistration::prepare(&mut runtime, exempt, MixedForm::<true>(service)).unwrap();
+    let mut stream = EndpointContract::new(HttpMethod::Post, "/stream", "stream");
+    stream.body = BodyMode::Multipart(MultipartLimits::default());
+    stream.csrf = CsrfPolicy::Session(sessions.clone());
+    let entered = Arc::new(Notify::new());
+    let completed = Arc::new(AtomicUsize::new(0));
+    let stream = EndpointRegistration::prepare(
+        &mut runtime,
+        stream,
+        Streamed {
+            entered: Arc::clone(&entered),
+            released: Arc::new(Notify::new()),
+            completed: Arc::clone(&completed),
+        },
+    )
+    .unwrap();
+    let mut api = NativeApiBuilder::cookie_sessions(runtime.build(), sessions);
+    api.endpoint(form)
+        .unwrap()
+        .endpoint(exempt)
+        .unwrap()
+        .endpoint(stream)
+        .unwrap();
+    let api = api.build();
+    for (path, required) in [
+        ("/protected/{id}", true),
+        ("/exempt/{id}", false),
+        ("/stream", true),
+    ] {
+        let parameters = api.specification()["paths"][path]["post"]["parameters"]
+            .as_array()
+            .unwrap();
+        let token = parameters
+            .iter()
+            .find(|parameter| parameter["name"] == "X-CSRF-Token");
+        assert_eq!(
+            token.is_some_and(|parameter| parameter["required"] == true),
+            required
+        );
+    }
+    let (address, stop, server) = listener(api).await;
+    let client = reqwest::Client::builder().timeout(BUDGET).build().unwrap();
+    let post = |path: &str| {
+        client
+            .post(format!("http://{address}{path}"))
+            .header("cookie", cookie)
+    };
+
+    let form = || {
+        post("/protected/1")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "job-title=normal&X-CSRF-Token={}",
+                issued.csrf_token
+            ))
+    };
+    assert_eq!(
+        form().send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        form()
+            .header("x-csrf-token", &other.csrf_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        form()
+            .header("x-csrf-token", &issued.csrf_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let part = || reqwest::multipart::Part::bytes(vec![0, 1, 255]).file_name("upload.bin");
+    let exempt = reqwest::multipart::Form::new().part("document", part());
+    assert_eq!(
+        post("/exempt/1")
+            .multipart(exempt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Send only headers on a real socket: a 400 must arrive without waiting
+    // for the bytes the Content-Length promises.
+    let client = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut reader = BufReader::new(client);
+    let incomplete = format!(
+        "POST /stream HTTP/1.1\r\nHost: {address}\r\nCookie: {cookie}\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 4096\r\n\r\n",
+    );
+    reader
+        .get_mut()
+        .write_all(incomplete.as_bytes())
+        .await
+        .unwrap();
+    let mut status = String::new();
+    tokio::time::timeout(BUDGET, reader.read_line(&mut status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.starts_with("HTTP/1.1 400 "), "{status}");
+    assert_eq!(completed.load(Ordering::Relaxed), 0);
+    drop(reader);
+    let complete = reqwest::multipart::Form::new().part("upload", part());
+    let bytes: usize = post("/stream")
+        .header("x-csrf-token", &issued.csrf_token)
+        .multipart(complete)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bytes, 3);
+    assert_eq!(completed.load(Ordering::Relaxed), 1);
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }
 
 impl Endpoint for Streamed {
