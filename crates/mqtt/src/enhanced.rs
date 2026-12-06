@@ -254,7 +254,7 @@ impl AuthenticatedSession {
                 properties: None,
                 payload: vec![SubscribePayload {
                     topic_filter: filter.into(),
-                    options: SubscriptionOptions {
+                    subs_opt: SubscriptionOptions {
                         qos,
                         ..SubscriptionOptions::default()
                     },
