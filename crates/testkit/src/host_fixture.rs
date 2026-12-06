@@ -7,6 +7,10 @@ use raddle_host::{Host, HostError};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
+mod reset;
+
+pub use reset::{DisposableHost, ResetError};
+
 /// A fixture stopped before it could run the case to completion.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]

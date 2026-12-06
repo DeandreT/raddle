@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use raddle_host::{Host, HostError, RestartPolicy, ServiceFailure};
-use raddle_testkit::host_fixture::{FixtureError, with_host};
+use raddle_testkit::host_fixture::{DisposableHost, FixtureError, ResetError, with_host};
 use tokio::sync::Notify;
 
 #[tokio::test]
@@ -55,4 +55,26 @@ async fn startup_failure_returns_the_named_service_error_after_sibling_stop() {
     ));
     assert!(stopped.load(Ordering::SeqCst));
     assert!(!handle.snapshot().running);
+}
+
+#[tokio::test]
+async fn reset_names_the_timed_out_participant_and_stops_before_later_work() {
+    let mut fixture = DisposableHost::new(Host::new(Duration::from_secs(1)).unwrap());
+    fixture
+        .register_reset("stalled", pending::<Result<(), Infallible>>)
+        .unwrap()
+        .register_reset("later", || async {
+            Err::<(), _>(std::io::Error::other(
+                "later participant ran after the deadline",
+            ))
+        })
+        .unwrap();
+    assert!(matches!(
+        fixture.reset(Duration::ZERO).await,
+        Err(ResetError::InvalidBudget)
+    ));
+    assert!(matches!(
+        fixture.reset(Duration::from_millis(20)).await,
+        Err(ResetError::TimedOut(name)) if name.as_str() == "stalled"
+    ));
 }
