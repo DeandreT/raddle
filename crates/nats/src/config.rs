@@ -156,7 +156,13 @@ pub(crate) fn headers(headers: &async_nats::HeaderMap, limit: usize) -> Result<(
     for (name, values) in headers.iter() {
         count += values.len();
         let name: &str = name.as_ref();
-        if name.len() > 64 || values.iter().any(|v| v.as_str().len() > 2048) {
+        if !(1..=64).contains(&name.len())
+            || name.bytes().any(|b| !b.is_ascii_graphic() || b == b':')
+            || values.iter().any(|v| {
+                let value = v.as_str();
+                value.len() > 2048 || value.contains(['\r', '\n', '\0'])
+            })
+        {
             return Err(Error::Invalid("native headers"));
         }
     }
