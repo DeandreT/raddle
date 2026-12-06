@@ -16,6 +16,10 @@ Optional tenant retention and application extension stages share the same
 transaction-scoped pass lock. A skipped lock, deadline, or stage error leaves
 the result open to a later pass; none confirms that the store was drained.
 
+For an application with multiple stores, `run_durability_stores` applies one
+shared deadline to explicitly named registrations. A busy store does not
+prevent later stores from running. Reports identify stores left unattempted.
+
 The [durable example](https://github.com/DeandreT/raddle/blob/main/crates/postgres/examples/postgres_durable.rs)
 stages a purchase, commits its business row and completed saga together, and
 processes a durable receipt. Repeating it retains the original effects. It

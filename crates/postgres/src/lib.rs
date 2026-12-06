@@ -34,5 +34,6 @@ pub use store::Store;
 pub use worker::{
     DurabilityExtension, DurabilityPass, DurabilityPassOptions, DurabilityPassReport,
     DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture,
-    HandlerFailure, HandlerFuture, OutboxRecoveryReport, OutboxWorker, PassRetention, Worker,
+    DurabilityStore, DurabilityStoresReport, HandlerFailure, HandlerFuture, OutboxRecoveryReport,
+    OutboxWorker, PassRetention, Worker, run_durability_stores,
 };
