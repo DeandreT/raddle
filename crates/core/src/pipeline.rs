@@ -131,6 +131,17 @@ impl<M: Send + 'static, R: Send + 'static, E: Send + 'static> Pipeline<M, R, E> 
         }
     }
 
+    /// Substitutes the terminal handler before registration, leaving every
+    /// configured middleware layer in place.
+    pub fn replace_handler<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(M, ExecutionContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, E>> + Send + 'static,
+    {
+        self.terminal = Box::new(handler);
+        self
+    }
+
     /// Appends a layer inside earlier layers and outside later layers.
     pub fn layer(mut self, layer: impl Middleware<M, R, E> + 'static) -> Self {
         self.layers.push(Box::new(layer));
