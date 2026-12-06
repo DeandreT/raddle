@@ -1,6 +1,6 @@
 [package]
 name = "raddle-admin"
-description = "Payload-free diagnostics and explicitly confirmed audited replay for raddle"
+description = "Payload-free diagnostics and explicitly confirmed PostgreSQL maintenance for raddle"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,11 @@ tokio = { workspace = true, features = ["rt", "macros", "time"] }
 chrono.workspace = true
 uuid.workspace = true
 serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+raddle.workspace = true
+serde.workspace = true
 
 [lints]
 workspace = true
