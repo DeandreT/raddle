@@ -1,6 +1,9 @@
 //! Example of a persisted application-owned scatter/gather process.
 #![allow(clippy::unwrap_used)]
 
+#[path = "order_process/events.rs"]
+mod events;
+
 use std::sync::Mutex;
 
 use chrono::{TimeDelta, Utc};
