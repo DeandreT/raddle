@@ -128,7 +128,6 @@ impl MessageBus {
                     self.1.no_handler(destination, &context);
                     return Err(BusError::Invalid("local route has no handler"));
                 };
-                let handler = Arc::clone(handler);
                 let context = context.with_cancellation(Cancellation::new());
                 let timeout = self
                     .0
@@ -138,8 +137,14 @@ impl MessageBus {
                     .or_else(|| self.0.timeouts.get(&key).copied())
                     .unwrap_or(self.0.timeout);
                 let deadline = tokio::time::Instant::now() + timeout;
+                let pending = if handler.trackable {
+                    self.1.dispatched(destination, &context)
+                } else {
+                    None
+                };
+                let execute = Arc::clone(&handler.execute);
                 queue
-                    .submit(async move { handler(context, deadline).await })
+                    .submit(async move { execute(context, deadline, pending).await })
                     .await?;
             }
             Endpoint::Durable(store) => {
@@ -155,7 +160,11 @@ impl MessageBus {
                 scope.commit(Utc::now()).await?;
             }
             Endpoint::Remote(transport) => {
-                transport.publish(destination, context.envelope()).await?
+                let acknowledgement = self.1.acknowledgement(destination, &context);
+                transport.publish(destination, context.envelope()).await?;
+                if let Some(acknowledgement) = acknowledgement {
+                    acknowledgement.outcome(crate::tracking::ActivityKind::Acknowledged);
+                }
             }
         }
         Ok(())
