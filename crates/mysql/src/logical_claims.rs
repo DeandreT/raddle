@@ -38,6 +38,7 @@ enum Identity<'a> {
 }
 
 /// Trusted tenant and handler namespace plus the caller's logical ID.
+#[derive(Clone, Copy)]
 pub struct ClaimKey<'a> {
     tenant: &'a str,
     namespace: &'a str,
@@ -186,7 +187,34 @@ impl Claims {
     }
 }
 
-pub(crate) async fn claim_in(
+pub(crate) async fn claim_for_handler(
+    connection: &mut MySqlConnection,
+    mode: Mode,
+    key: ClaimKey<'_>,
+    envelope: Uuid,
+    expires: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    if !claim_in(connection, mode, key, Some(envelope), expires).await? {
+        return Ok(false);
+    }
+    // Keep the logical key on commit, but retire the recovery owner in the
+    // same transaction as the effects. Rollback restores an existing owner.
+    let sql = format!(
+        "UPDATE {} SET envelope_id=NULL WHERE tenant=? AND namespace=? AND claim_key=?",
+        mode.table()
+    );
+    let query = sqlx::query(&sql)
+        .bind(key.tenant.as_bytes())
+        .bind(key.namespace.as_bytes());
+    let query = match mode.identity(key.id) {
+        Identity::Hash(key) => query.bind(key.to_vec()),
+        Identity::String(key) => query.bind(key),
+    };
+    query.execute(connection).await?;
+    Ok(true)
+}
+
+async fn claim_in(
     connection: &mut MySqlConnection,
     mode: Mode,
     key: ClaimKey<'_>,
