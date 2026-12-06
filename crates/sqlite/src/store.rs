@@ -10,8 +10,10 @@ use crate::clock::Clock;
 use crate::execution::Execution;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
 
+mod clear;
 mod scheduled;
 mod state;
+pub use clear::ClearedCustody;
 pub use scheduled::{Schedule, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector};
 pub use state::{CustodyCounts, DeliveryStatus};
 
