@@ -9,6 +9,7 @@ mod cache;
 mod contract;
 mod endpoint;
 mod input;
+mod offline_openapi;
 mod problem;
 mod rate;
 mod response;
