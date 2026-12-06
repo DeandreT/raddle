@@ -8,9 +8,13 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+sqlserver-external-tables = ["dep:raddle-sqlserver"]
+
 [dependencies]
 raddle.workspace = true
 raddle-postgres.workspace = true
+raddle-sqlserver = { path = "../sqlserver", version = "0.1.0", optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 

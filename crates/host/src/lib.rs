@@ -9,6 +9,8 @@ mod postgres;
 mod service;
 
 pub use external_tables::postgres_external_table;
+#[cfg(feature = "sqlserver-external-tables")]
+pub use external_tables::sqlserver_external_table;
 pub use host::{Host, HostError, HostHandle, Snapshot};
 pub use postgres::{PollSettings, postgres_outbox, postgres_worker};
 pub use service::{
