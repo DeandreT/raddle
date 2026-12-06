@@ -5,6 +5,7 @@
 
 mod clock;
 mod execution;
+pub mod external_tables;
 mod model;
 mod scope;
 mod store;
