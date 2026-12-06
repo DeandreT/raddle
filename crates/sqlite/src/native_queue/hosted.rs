@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+    time::Duration,
+};
 
 use chrono::Utc;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
@@ -57,6 +61,8 @@ impl HostedReceiver {
     /// The factory binds an ordinary worker to this tenant's file and the
     /// configured destination. Newly enrolled tenants get the same queue and
     /// handler configuration on the next discovery scan, without host restart.
+    /// If a tenant database is unavailable, its work is retried on a later
+    /// scan. The service reports not ready while other tenant files can proceed.
     pub fn register<F>(
         self,
         host: &mut Host,
@@ -83,6 +89,7 @@ impl HostedReceiver {
         let mut listeners = BTreeMap::new();
         loop {
             let mut after = None;
+            let mut ready = true;
             while !*shutdown.borrow() {
                 let keys = self
                     .registry
@@ -96,36 +103,55 @@ impl HostedReceiver {
                     if *shutdown.borrow() {
                         return Ok(());
                     }
-                    let (tenant, handler) = match listeners.entry(key.clone()) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let tenant = self
-                                .registry
-                                .resolve(key)
-                                .await
-                                .map_err(service_failure)?
-                                .ok_or(ServiceFailure::Transient)?;
-                            self.queue
-                                .provision(tenant.store())
-                                .await
-                                .map_err(service_failure)?;
-                            let handler =
-                                worker(&tenant, &self.destination).map_err(service_failure)?;
-                            entry.insert((tenant, handler))
-                        }
-                    };
-                    self.poll(tenant, handler, &shutdown)
+                    match self
+                        .poll_tenant(&mut listeners, key, worker, &shutdown)
                         .await
-                        .map_err(service_failure)?;
+                    {
+                        Ok(()) => {}
+                        Err(ServiceFailure::Transient) => ready = false,
+                        Err(error) => return Err(error),
+                    }
                 }
                 after = keys.into_iter().last();
             }
-            context.set_ready(true);
+            context.set_ready(ready);
             tokio::select! {
                 () = context.cancelled() => return Ok(()),
                 () = tokio::time::sleep(self.interval) => {}
             }
         }
+    }
+
+    async fn poll_tenant<F>(
+        &self,
+        listeners: &mut BTreeMap<String, (Tenant, Worker)>,
+        key: &str,
+        worker: &F,
+        shutdown: &tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ServiceFailure>
+    where
+        F: Fn(&Tenant, &str) -> Result<Worker, Error>,
+    {
+        let (tenant, handler) = match listeners.entry(key.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let tenant = self
+                    .registry
+                    .resolve(key)
+                    .await
+                    .map_err(service_failure)?
+                    .ok_or(ServiceFailure::Transient)?;
+                self.queue
+                    .provision(tenant.store())
+                    .await
+                    .map_err(service_failure)?;
+                let handler = worker(&tenant, &self.destination).map_err(service_failure)?;
+                entry.insert((tenant, handler))
+            }
+        };
+        self.poll(tenant, handler, shutdown)
+            .await
+            .map_err(service_failure)
     }
 
     async fn poll(
