@@ -10,6 +10,10 @@ use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 
 mod registry;
 pub use registry::{Registry, Tenant};
+#[cfg(feature = "host")]
+mod hosted;
+#[cfg(feature = "host")]
+pub use hosted::HostedReceiver;
 
 /// The transport table prefix and queue name within a SQLite file.
 #[derive(Clone, Debug)]
