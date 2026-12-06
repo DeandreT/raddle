@@ -13,6 +13,7 @@ use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
+mod hosted_publish;
 mod response;
 mod routed;
 mod streaming;
@@ -38,6 +39,13 @@ pub enum BusError {
     /// Underlying confirmed transport error; acceptance may be uncertain.
     #[error("message transport failed")]
     Transport(#[from] TransportError),
+    /// Host stop interrupted a non-durable send. External acceptance is unknown
+    /// if publishing already began; the bus has no outbox entry to replay.
+    #[error("volatile send interrupted by host shutdown")]
+    SendInterrupted,
+    /// An opt-in outgoing circuit is paused; no publish was attempted.
+    #[error("volatile send circuit is paused")]
+    SendingPaused,
     /// Invalid/duplicate/unsupported configuration; no partial registration is applied.
     #[error("invalid message bus configuration: {0}")]
     Invalid(&'static str),
@@ -118,7 +126,7 @@ pub(crate) trait Publisher: Send + Sync {
         &'a self,
         destination: &'a str,
         envelope: &'a Envelope,
-    ) -> BoxFuture<'a, Result<(), TransportError>>;
+    ) -> BoxFuture<'a, Result<(), BusError>>;
 }
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
@@ -126,8 +134,8 @@ impl<T: Transport> Publisher for TypedPublisher<T> {
         &'a self,
         destination: &'a str,
         envelope: &'a Envelope,
-    ) -> BoxFuture<'a, Result<(), TransportError>> {
-        Box::pin(self.0.publish(destination, envelope))
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move { Ok(self.0.publish(destination, envelope).await?) })
     }
 }
 
@@ -231,6 +239,27 @@ impl BusBuilder {
         transport: T,
     ) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
+    }
+    /// Adds a volatile remote Send/Publish route observing the supplied Host.
+    /// Shutdown interrupts unconfirmed sends without sampling the circuit.
+    /// There is no automatic retry. An optional dedicated sending circuit
+    /// serializes sends for this route and refuses admission while paused.
+    /// The caller owns the send future; use a Host service for joined shutdown.
+    pub fn remote_for_host<T: Transport + 'static>(
+        &mut self,
+        name: &str,
+        transport: T,
+        host: &raddle_host::HostHandle,
+        circuit: Option<raddle_policies::CircuitBreaker>,
+    ) -> Result<(), BusError> {
+        self.endpoint(
+            name,
+            Endpoint::Remote(Arc::new(hosted_publish::HostedPublisher::new(
+                transport,
+                host.subscribe_shutdown(),
+                circuit,
+            ))),
+        )
     }
     /// Sets the public remote invocation adapter and global remote fallback switch.
     pub fn remote_invoker(&mut self, remote: Arc<dyn RemoteInvoker>, enabled: bool) {

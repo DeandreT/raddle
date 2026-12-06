@@ -66,6 +66,11 @@ impl HostHandle {
         self.shutdown.send_replace(true);
     }
 
+    /// Subscribes to cooperative shutdown for caller-polled operations.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
+    }
+
     /// Samples service state; this is not a transactional cross-service snapshot.
     pub fn snapshot(&self) -> Snapshot {
         let running = *self.running.borrow() && !*self.shutdown.borrow();
