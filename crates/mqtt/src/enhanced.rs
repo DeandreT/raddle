@@ -209,7 +209,7 @@ impl AuthenticatedSession {
     }
 
     fn check_method(&self, method: Option<&AuthenticationMethod>) -> Result<(), Error> {
-        if !method.is_some_and(|method| method.value == self.method) {
+        if method.is_none_or(|method| method.value != self.method) {
             return Err(Error::Refused);
         }
         Ok(())
