@@ -1,5 +1,12 @@
 # raddle-testkit
 
+With the `event-model` feature, `event_model::scaffold::write_missing` writes
+Rust command, query, automation and aggregate skeletons into a selected
+directory. Pass the IDs of slices that the application already implements, and
+declare each remaining slice's shape explicitly. It reports unknown triggers
+and duplicate IDs, and never replaces existing files. The generated functions
+return `Unimplemented`; the application owns their behavior and registration.
+
 Deterministic test support for raddle: an explicit manual clock, bounded scripted
 transport outcomes, and shared durable-custody checks. It starts no background
 tasks and retains acceptance identities rather than message bodies.
