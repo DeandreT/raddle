@@ -270,6 +270,23 @@ impl Connection {
         open_receiver(consumer, SubType::KeyShared).await
     }
 
+    /// Opens a named durable Failover subscription on one persistent topic.
+    ///
+    /// The broker elects an active consumer for each physical partition.
+    /// Another consumer can take over an unsettled delivery when the active
+    /// consumer leaves. This receiver uses individual acknowledgments.
+    pub async fn receiver_failover(
+        &self,
+        topic: &Topic,
+        subscription: &str,
+        position: InitialPosition,
+    ) -> Result<Receiver, Error> {
+        let consumer = self
+            .consumer(subscription, position)?
+            .with_topic(topic.as_str());
+        open_receiver(consumer, SubType::Failover).await
+    }
+
     /// Opens a Shared or Key_Shared subscription that moves records to a
     /// distinct configured DLQ in the source namespace on budget exhaustion.
     ///
