@@ -10,11 +10,12 @@ separate application attempt counter. A copy and a source ACK are separate.
 This policy does not add scheduled retry tiers or handler exception headers.
 
 For a broker-registered JSON or Avro schema, open `publisher_with_schema`
-with a configured producer name and send matching bytes with `publish_native`.
+with a configured producer name prefix and send matching bytes with `publish_native`.
 `HeldMessage::native_schema` resolves the writer version carried by each
 delivery; `decode_with` can map its payload and native metadata while holding
-the original for settlement. A stable producer name does not establish
-application resend deduplication: publish sequences are assigned by the SDK.
+the original for settlement. Each open has a fresh physical producer name,
+so a reset SDK sequence does not suppress new work under broker deduplication.
+Application resends across opens have no producer deduplication guarantee.
 
 Publish canonical Raddle envelopes with a broker send receipt. Configure a
 publisher with one application alias and a fully qualified

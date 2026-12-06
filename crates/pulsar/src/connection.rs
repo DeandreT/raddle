@@ -137,18 +137,19 @@ impl Connection {
         self.open_publisher(alias, topic, None).await
     }
 
-    /// Opens a native JSON or Avro publisher with an explicit broker producer
-    /// name. Pulsar registers or verifies schema compatibility on connect.
-    /// Names are stable configuration; this API does not assign send sequences.
+    /// Opens a native JSON or Avro publisher with a configured name prefix.
+    /// Pulsar registers or verifies schema compatibility on connect.
+    /// Each new publisher has its own physical name because the SDK starts a
+    /// new sequence; reopening must not make new sends look like old repeats.
     pub async fn publisher_with_schema(
         &self,
         alias: &str,
         topic: &Topic,
-        producer_name: &str,
+        name_prefix: &str,
         schema: NativeSchema,
     ) -> Result<Publisher, Error> {
-        if !valid_name_part(producer_name)
-            || producer_name.len() > 128
+        if !valid_name_part(name_prefix)
+            || name_prefix.len() > 95
             || !(1..=native::MAX_SCHEMA_BYTES).contains(&schema.schema_data.len())
             || !matches!(
                 NativeSchemaType::try_from(schema.r#type),
@@ -157,7 +158,8 @@ impl Connection {
         {
             return Err(Error::Invalid("invalid native producer name or schema"));
         }
-        self.open_publisher(alias, topic, Some((producer_name, schema)))
+        let name = format!("{name_prefix}.{}", uuid::Uuid::new_v4().simple());
+        self.open_publisher(alias, topic, Some((name, schema)))
             .await
     }
 
@@ -165,7 +167,7 @@ impl Connection {
         &self,
         alias: &str,
         topic: &Topic,
-        native: Option<(&str, NativeSchema)>,
+        native: Option<(String, NativeSchema)>,
     ) -> Result<Publisher, Error> {
         let alias =
             SubscriptionName::try_new(alias).map_err(|_| Error::Invalid("invalid route alias"))?;

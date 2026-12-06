@@ -50,6 +50,38 @@ fn schema(format: NativeSchemaType, evolved: bool) -> NativeSchema {
 async fn json_and_avro_use_broker_validated_schemas_and_exact_writer_versions() {
     let broker = std::env::var("RADDLE_PULSAR_TEST_URI").unwrap();
     let namespace = std::env::var("RADDLE_PULSAR_TEST_NAMESPACE").unwrap();
+    assert!(namespace.starts_with("public/raddle-native-fixture-"));
+    let admin = url::Url::parse(&std::env::var("RADDLE_PULSAR_TEST_ADMIN_URL").unwrap()).unwrap();
+    assert_eq!(admin.scheme(), "http");
+    assert_eq!(admin.host_str(), Some("127.0.0.1"));
+    let policy = admin
+        .join(&format!("/admin/v2/namespaces/{namespace}/deduplication"))
+        .unwrap();
+    let management = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap();
+    management
+        .post(policy.clone())
+        .json(&true)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(
+        management
+            .get(policy)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<bool>()
+            .await
+            .unwrap()
+    );
     let suffix = Uuid::new_v4().simple();
     let json = Topic::try_new(&format!("persistent://{namespace}/schema-json-{suffix}")).unwrap();
     let avro = Topic::try_new(&format!("persistent://{namespace}/schema-avro-{suffix}")).unwrap();
@@ -78,6 +110,7 @@ async fn json_and_avro_use_broker_validated_schemas_and_exact_writer_versions() 
     let v2 = schema(NativeSchemaType::Json, true);
     let props = BTreeMap::from([("content-type".into(), "application/json".into())]);
     let canonical = Envelope::encode(&Order { value: 41 }).unwrap();
+    let mut names = Vec::new();
     for body in [b"{\"value\":41}".as_slice(), b"{\"value\":42}"] {
         let publisher = raddle
             .publisher_with_schema("work", &json, "stable-orders", v1.clone())
@@ -104,7 +137,13 @@ async fn json_and_avro_use_broker_validated_schemas_and_exact_writer_versions() 
             .unwrap()
             .unwrap();
         assert_eq!(message.payload.data, body);
-        assert_eq!(message.metadata().producer_name, "stable-orders");
+        assert!(
+            message
+                .metadata()
+                .producer_name
+                .starts_with("stable-orders.")
+        );
+        names.push(message.metadata().producer_name.clone());
         assert_eq!(message.metadata().partition_key.as_deref(), Some("orders"));
         assert!(
             message
@@ -115,6 +154,7 @@ async fn json_and_avro_use_broker_validated_schemas_and_exact_writer_versions() 
         );
         observer.ack(&message).await.unwrap();
     }
+    assert_ne!(names[0], names[1]);
     observer.close().await.unwrap();
 
     let mut evolved = foreign
@@ -206,6 +246,6 @@ async fn json_and_avro_use_broker_validated_schemas_and_exact_writer_versions() 
     reader.close().await.unwrap();
     publisher.close().await.unwrap();
     println!(
-        "broker registered JSON/Avro; old JSON deliveries resolved the old writer after evolution; native producer name and properties survived reopening"
+        "broker registered JSON/Avro; old JSON deliveries resolved the old writer after evolution; dedup-enabled reopen delivered new work under a distinct physical producer name"
     );
 }
