@@ -13,6 +13,7 @@ use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
+mod inline;
 mod routed;
 mod streaming;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
@@ -164,6 +165,7 @@ pub struct BusBuilder {
     remote: Option<Arc<dyn RemoteInvoker>>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
+    invocation_policies: BTreeMap<std::any::TypeId, raddle_policies::PolicySet>,
     allow_remote: bool,
     propagated: BTreeSet<String>,
     execution: Option<LocalQueue>,
@@ -185,6 +187,7 @@ impl BusBuilder {
             remote: None,
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
+            invocation_policies: BTreeMap::new(),
             allow_remote: true,
             propagated: BTreeSet::new(),
             execution: None,
@@ -500,12 +503,7 @@ impl MessageBus {
         validate_timeout(options.remote_timeout)?;
         let execution = async {
             if self.0.runtime.has_request::<M>() {
-                return self
-                    .0
-                    .runtime
-                    .invoke(message)
-                    .await
-                    .map_err(InvokeError::Local);
+                return self.invoke_local(message, context.envelope()).await;
             }
             if !options.allow_remote || !self.0.allow_remote {
                 return Err(BusError::RemoteDisabled.into());

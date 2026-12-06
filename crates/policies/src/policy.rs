@@ -237,10 +237,48 @@ impl PolicySet {
         let message = (direction == Direction::Handling)
             .then(|| self.messages.get(contract))
             .flatten();
+        self.first_match(
+            message.map(Vec::as_slice),
+            self.endpoints.get(endpoint).map(Vec::as_slice),
+            error,
+        )
+    }
+
+    /// Selects the delay for a caller-owned invocation. Message rules precede
+    /// globals; an invocation has no receiving endpoint. A matched queue-only
+    /// action is final and returns no retry rather than trying another rule.
+    ///
+    /// The caller must authorize replay and supply the failed attempt number,
+    /// including the original call.
+    pub fn inline_retry_delay(
+        &self,
+        contract: &str,
+        error: &(dyn Error + 'static),
+        attempt: u64,
+        jitter_sample: u64,
+    ) -> Result<Option<Duration>, PolicyErrorCode> {
+        let Some(plan) =
+            self.first_match(self.messages.get(contract).map(Vec::as_slice), None, error)
+        else {
+            return Ok(None);
+        };
+        Ok(match plan.step(attempt, jitter_sample)?.action {
+            Action::Immediate => Some(Duration::ZERO),
+            Action::Cooldown(delay) => Some(delay),
+            _ => None,
+        })
+    }
+
+    fn first_match(
+        &self,
+        message: Option<&[Rule]>,
+        endpoint: Option<&[Rule]>,
+        error: &(dyn Error + 'static),
+    ) -> Option<&Plan> {
         message
             .into_iter()
             .flatten()
-            .chain(self.endpoints.get(endpoint).into_iter().flatten())
+            .chain(endpoint.into_iter().flatten())
             .chain(&self.global)
             .find(|rule| rule.filter.matches(error))
             .map(|rule| &rule.plan)
