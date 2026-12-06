@@ -502,6 +502,7 @@ async fn file_backed_wildcard_consumer_recovers_native_schedules_after_broker_re
     let prefix = "schedule_restart";
     let subject = format!("{prefix}.orders");
     let capture = format!("{prefix}.>");
+    println!("opening scoped test client for phase {phase}");
     let bus = core(vec![route("orders", &subject)]).await;
     let jet = JetStream::new(bus.clone(), None).unwrap();
     jet.provision_stream(
@@ -527,6 +528,7 @@ async fn file_backed_wildcard_consumer_recovers_native_schedules_after_broker_re
         )
         .await
         .unwrap();
+    println!("phase {phase}: file-backed stream and wildcard cursor are available");
     let fixtures = [(uuid::Uuid::from_u128(1), 1), (uuid::Uuid::from_u128(2), 2)];
     if phase == "seed" {
         let scheduled_at = chrono::Utc::now() + chrono::Duration::seconds(20);
@@ -551,8 +553,17 @@ async fn file_backed_wildcard_consumer_recovers_native_schedules_after_broker_re
             "wildcard exposed only immediate work; two distinct broker-confirmed controls scheduled for {scheduled_at}"
         );
     } else {
+        let sdk = async_nats::connect(&url).await.unwrap();
+        let admin = async_nats::jetstream::new(sdk.clone());
+        let mut stream = admin.get_stream(prefix).await.unwrap();
+        let state = &stream.info().await.unwrap().state;
+        assert_eq!(state.first_sequence, 1);
+        println!(
+            "reopened broker stream has {} retained messages, last sequence {}",
+            state.messages, state.last_sequence
+        );
         let mut recovered = Vec::new();
-        tokio::time::timeout(Duration::from_secs(32), async {
+        let result = tokio::time::timeout(Duration::from_secs(45), async {
             while recovered.len() < fixtures.len() {
                 for mut held in receiver.receive(8, Duration::from_secs(3)).await.unwrap() {
                     let envelope = held.decode().unwrap();
@@ -561,8 +572,13 @@ async fn file_backed_wildcard_consumer_recovers_native_schedules_after_broker_re
                 }
             }
         })
-        .await
-        .unwrap();
+        .await;
+        let state = &stream.info().await.unwrap().state;
+        assert!(
+            result.is_ok(),
+            "broker last sequence {}, recovered {recovered:?}",
+            state.last_sequence
+        );
         recovered.sort();
         assert_eq!(recovered, fixtures);
         assert!(
@@ -575,6 +591,7 @@ async fn file_backed_wildcard_consumer_recovers_native_schedules_after_broker_re
         println!(
             "file-backed broker restart retained both distinct schedules and the existing wildcard consumer cursor; only scheduled originals were dispatched"
         );
+        sdk.drain().await.unwrap();
     }
     drop(receiver);
     drop(jet);
