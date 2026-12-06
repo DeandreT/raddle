@@ -1,7 +1,9 @@
-//! Deterministic fault injection without background tasks, sleeps, or real brokers.
+//! Deterministic clocks, custody checks, fault injection, and application test helpers.
 
 mod clock;
 pub mod conformance;
+#[cfg(feature = "tracked-http")]
+pub mod http;
 mod transport;
 
 pub use clock::{ClockError, ManualClock};

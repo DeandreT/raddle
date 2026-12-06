@@ -9,6 +9,13 @@ confirmation after acceptance. Exhausting a script rejects subsequent sends;
 it never silently makes them successful. The shared custody contract checks
 deduplication, tenant separation, and immutable-content conflicts.
 
+The opt-in `tracked-http` feature runs a caller-supplied HTTP request inside a
+dedicated bus tracking session. `http::track_call` gives the request and local
+delivery wait separate deadlines and reports the HTTP response, delivery
+result, and bounded history together. The caller owns the HTTP client and
+server, and can use an application correlation ID to identify its messages
+in the history.
+
 - [Qualification and fuzzing procedures](https://github.com/DeandreT/raddle/blob/main/docs/qualification.md)
 - [Clock and fault-script examples](https://github.com/DeandreT/raddle/blob/main/crates/testkit/tests/faults.rs)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
