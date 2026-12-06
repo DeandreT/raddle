@@ -455,9 +455,14 @@ impl MessageBus {
 
     /// Starts a test session for ordinary local handlers registered with
     /// [`BusBuilder::handle`]. Bus clones share one active session, and
-    /// dropping it stops recording without stopping the bus.
+    /// dropping it stops recording without stopping the bus. Use
+    /// [`crate::tracking::TrackedSession::also_track`] to enroll another bus.
     pub fn track_activity(&self) -> Result<crate::tracking::TrackedSession, BusError> {
         self.1.start()
+    }
+
+    pub(crate) fn activity_tracker(&self) -> &Arc<ActivityTracker> {
+        &self.1
     }
 
     /// Local-first typed invocation. Remote serialization is opt-in through WireMessage.
