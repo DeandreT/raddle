@@ -1,9 +1,13 @@
 //! Explicit native request metadata flowing into a committed event and delivery.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{Next, from_fn};
 use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
@@ -17,6 +21,11 @@ use raddle_postgres::events::{EventStream, ExpectedRevision};
 use raddle_postgres::{Delivery, DeliveryKind, Scope, Store};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+use tracing::field::{Field, Visit};
+use tracing::instrument::WithSubscriber;
+use tracing::span::{Attributes, Id, Record};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::{Layer, Registry};
 use uuid::Uuid;
 
 const CORRELATION: &str = "x-correlation-id";
@@ -64,6 +73,65 @@ fn internal(_: impl std::error::Error) -> Problem {
 
 struct RecordReservation;
 
+#[derive(Default)]
+struct RequestTrace {
+    active: HashMap<Id, TraceFields>,
+    finished: Vec<TraceFields>,
+}
+
+#[derive(Default)]
+struct TraceFields {
+    values: HashMap<&'static str, String>,
+    committed: bool,
+}
+
+impl Visit for TraceFields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.values.insert(field.name(), format!("{value:?}"));
+    }
+}
+
+struct CollectRequestTrace(Arc<Mutex<RequestTrace>>);
+
+impl<S: tracing::Subscriber + for<'span> tracing_subscriber::registry::LookupSpan<'span>> Layer<S>
+    for CollectRequestTrace
+{
+    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, _: Context<'_, S>) {
+        if attributes.metadata().name() == "native_http_request" {
+            let mut fields = TraceFields::default();
+            attributes.record(&mut fields);
+            self.0.lock().unwrap().active.insert(id.clone(), fields);
+        }
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
+        if let Some(fields) = self.0.lock().unwrap().active.get_mut(id) {
+            values.record(fields);
+        }
+    }
+
+    fn on_event(&self, event: &tracing::Event<'_>, context: Context<'_, S>) {
+        if event.metadata().target() == "fixture_reservation_committed" {
+            let span = context.event_span(event).unwrap();
+            assert_eq!(span.name(), "native_http_request");
+            self.0
+                .lock()
+                .unwrap()
+                .active
+                .get_mut(&span.id())
+                .unwrap()
+                .committed = true;
+        }
+    }
+
+    fn on_close(&self, id: Id, _: Context<'_, S>) {
+        let mut traces = self.0.lock().unwrap();
+        if let Some(fields) = traces.active.remove(&id) {
+            traces.finished.push(fields);
+        }
+    }
+}
+
 struct DeliveryWriter<'a> {
     principal: &'a Principal,
     scope: &'a mut Scope<'static>,
@@ -105,7 +173,7 @@ impl Endpoint for RecordReservation {
     async fn authorize(
         &self,
         context: &mut EndpointContext,
-        (reservation, _): &Self::Input,
+        (reservation, correlation): &Self::Input,
     ) -> Result<(), Problem> {
         assert!(
             context.scope().is_err(),
@@ -114,6 +182,7 @@ impl Endpoint for RecordReservation {
         if reservation.seats == 0 {
             return Err(Problem::new(StatusCode::FORBIDDEN));
         }
+        context.record_trace_correlation(*correlation);
         Ok(())
     }
 
@@ -157,6 +226,7 @@ impl Endpoint for RecordReservation {
             "the committed business session remained available"
         );
         assert_eq!(context.principal().unwrap().subject(), "member-a");
+        tracing::debug!(target: "fixture_reservation_committed", "reservation committed");
         Ok(())
     }
 
@@ -195,11 +265,21 @@ async fn mounted_http_authorizes_before_session_and_nested_writer_uses_the_same_
         EndpointRegistration::prepare(&mut runtime, contract, RecordReservation).unwrap();
     let mut api = NativeApiBuilder::new(runtime.build(), authenticate);
     api.endpoint(endpoint).unwrap();
+    let traces = Arc::new(Mutex::new(RequestTrace::default()));
+    let trace_subscriber =
+        tracing::Dispatch::new(Registry::default().with(CollectRequestTrace(Arc::clone(&traces))));
+    let router = api
+        .build()
+        .router()
+        .layer(from_fn(move |request: Request, next: Next| {
+            let trace_subscriber = trace_subscriber.clone();
+            async move { next.run(request).with_subscriber(trace_subscriber).await }
+        }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        axum::serve(listener, api.build().router())
+        axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = shutdown.await;
             })
@@ -360,4 +440,26 @@ async fn mounted_http_authorizes_before_session_and_nested_writer_uses_the_same_
         .unwrap()
         .unwrap();
     pool.close().await;
+    let traces = traces.lock().unwrap();
+    let committed: Vec<_> = traces
+        .finished
+        .iter()
+        .filter(|trace| trace.committed)
+        .collect();
+    let [committed] = committed.as_slice() else {
+        panic!("exactly one request must commit");
+    };
+    assert_eq!(committed.values["endpoint"], "\"reserve\"");
+    assert_eq!(committed.values["method"], "\"POST\"");
+    assert_eq!(committed.values["authenticated"], "true");
+    assert_eq!(committed.values["correlation_id"], correlation.to_string());
+    assert_eq!(
+        traces
+            .finished
+            .iter()
+            .filter(|trace| trace.values.contains_key("correlation_id"))
+            .count(),
+        2,
+        "only the authorized request and its replay may record the selected ID"
+    );
 }

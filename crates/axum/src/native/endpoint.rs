@@ -17,6 +17,8 @@ use raddle_postgres::{Scope, Store};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tracing::{Instrument, Span, field};
+use uuid::Uuid;
 
 use super::{
     CsrfPolicy, EndpointContract, EndpointResponse, Problem, RequestInput, ResourceWriter,
@@ -174,6 +176,7 @@ pub struct EndpointContext {
     /// replay intentionally does not restore these; version/cache policy headers
     /// are recomputed separately for every response.
     pub response_headers: HeaderMap,
+    request_span: Span,
     scope: Option<Scope<'static>>,
     // Context ownership keeps concurrency admission through Finally and header
     // postprocessing, not only through the handler/cache phase.
@@ -184,6 +187,13 @@ impl EndpointContext {
     /// Identity already verified by the application-supplied authenticator.
     pub fn principal(&self) -> Option<&Principal> {
         self.principal.as_ref()
+    }
+    /// Records an application-selected correlation ID on the native request span.
+    /// The application remains responsible for validating the value and choosing
+    /// where to persist or forward it; this does not grant authority or alter routing.
+    pub fn record_trace_correlation(&self, correlation: Uuid) {
+        self.request_span
+            .record("correlation_id", field::display(correlation));
     }
     /// The exact enrolled replay/business transaction, never a hidden second scope.
     pub fn scope(&mut self) -> Result<&mut Scope<'static>, Problem> {
@@ -338,39 +348,51 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         .map(|config| config.select(&input, url_version.as_deref()))
         .transpose()?
         .flatten();
+    let request_span = tracing::debug_span!(
+        "native_http_request",
+        endpoint = contract.name.as_str(),
+        method = contract.method.as_str(),
+        authenticated = field::Empty,
+        correlation_id = field::Empty,
+    );
     let mut context = EndpointContext {
         principal: None,
         api_version: selected.clone(),
         uri: input.uri.clone(),
         headers: input.parameters.headers().clone(),
         response_headers: HeaderMap::new(),
+        request_span: request_span.clone(),
         scope: None,
         _rate: None,
         lifecycle_started: false,
     };
-    let result = execute_inner(
-        endpoint.as_ref(),
-        &contract,
-        &auth,
-        &mut input,
-        &mut context,
-        writers.as_slice(),
-    )
-    .await;
-    let mut response = match result {
-        Ok(response) => response,
-        Err(problem) => problem.into_response(),
-    };
-    if context.lifecycle_started {
-        endpoint.finally(&mut context, response.status()).await;
+    async {
+        let result = execute_inner(
+            endpoint.as_ref(),
+            &contract,
+            &auth,
+            &mut input,
+            &mut context,
+            writers.as_slice(),
+        )
+        .await;
+        let mut response = match result {
+            Ok(response) => response,
+            Err(problem) => problem.into_response(),
+        };
+        if context.lifecycle_started {
+            endpoint.finally(&mut context, response.status()).await;
+        }
+        if let Some(config) = &contract.versioning {
+            config.apply(selected.as_deref(), &mut response)?;
+        }
+        if let Some(cache) = &contract.response_cache {
+            cache.apply(&mut response)?;
+        }
+        Ok(response)
     }
-    if let Some(config) = &contract.versioning {
-        config.apply(selected.as_deref(), &mut response)?;
-    }
-    if let Some(cache) = &contract.response_cache {
-        cache.apply(&mut response)?;
-    }
-    Ok(response)
+    .instrument(request_span)
+    .await
 }
 
 async fn execute_inner<E: Endpoint>(
@@ -392,6 +414,9 @@ async fn execute_inner<E: Endpoint>(
             .map_err(|_| Problem::new(StatusCode::FORBIDDEN))?;
         context.principal = Some(principal);
     }
+    context
+        .request_span
+        .record("authenticated", context.principal.is_some());
     context._rate = contract
         .rate
         .as_ref()
