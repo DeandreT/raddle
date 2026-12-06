@@ -64,6 +64,29 @@ async fn quantity(pool: &MySqlPool, tenant: &str, destination: &str, id: Uuid) -
     .unwrap()
 }
 
+async fn terminal_before_upgrade(
+    pool: &MySqlPool,
+    tenant: &str,
+    destination: &str,
+    id: Uuid,
+    code: &str,
+) {
+    // Seed the exact terminal state written by the previous worker schema.
+    let result = sqlx::query(
+        "UPDATE raddle_mysql_native_queue_items
+         SET work_state='dead', failed_at=UTC_TIMESTAMP(6), failure_code=?, failure_episode=1
+         WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='ready'",
+    )
+    .bind(code.as_bytes())
+    .bind(tenant.as_bytes())
+    .bind(destination.as_bytes())
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(result.rows_affected(), 1);
+}
+
 fn worker(
     queue: &NativeQueue,
     tenant: &'static str,
@@ -276,6 +299,22 @@ async fn interrupted_native_handler_retries_same_inbox_identity_without_blocking
     assert_eq!(quantity(&fresh, "tenant-a", "orders", id).await, None);
     assert_eq!(queue.delivery_state(id).await.unwrap(), Some(State::Ready));
     assert_eq!(queue.admit_once().await.unwrap(), None);
+    // Closing the client socket does not wait for the server's rollback.
+    let mut barrier = fresh.begin().await.unwrap();
+    let lock_released = sqlx::query_scalar::<_, Uuid>(
+        "SELECT envelope_id FROM raddle_mysql_native_queue_items
+         WHERE tenant='tenant-a' AND destination='orders' AND envelope_id=? FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(&mut *barrier);
+    assert_eq!(
+        tokio::time::timeout(WAIT, lock_released)
+            .await
+            .unwrap()
+            .unwrap(),
+        id
+    );
+    barrier.rollback().await.unwrap();
     let restarted = worker(&queue, "tenant-a", "orders", interrupted, false);
     assert_eq!(restarted.run_once().await.unwrap(), Outcome::Completed(id));
     assert_eq!(
@@ -374,17 +413,12 @@ async fn a_filtered_native_page_replays_only_its_previewed_episodes() {
         recipient.provision().await.unwrap();
         let id = send(&store, tenant, destination, envelope.clone()).await;
         assert_eq!(recipient.admit_once().await.unwrap(), Some(id));
-        let reject = worker(&recipient, tenant, destination, envelope.clone(), true);
-        assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+        terminal_before_upgrade(&pool, tenant, destination, id, "handler-rejected").await;
         assert_eq!(quantity(&pool, tenant, destination, id).await, None);
     }
     let id = send(&store, "tenant-a", "orders", different_code.clone()).await;
     assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-    let rejecting = worker(&queue, "tenant-a", "orders", first.clone(), true);
-    assert_eq!(
-        rejecting.run_once().await.unwrap(),
-        Outcome::DeadLettered(id)
-    );
+    terminal_before_upgrade(&pool, "tenant-a", "orders", id, "unregistered-contract").await;
     store.migrate().await.unwrap();
     assert_eq!(
         queue.dead_letter(id).await.unwrap().unwrap().code(),
@@ -728,19 +762,12 @@ async fn replay_requests_survive_reopen_without_dispatch_until_recovered() {
     ] {
         let id = send(&store, tenant, "orders", envelope.clone()).await;
         assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-        let reject = worker(queue, tenant, "orders", envelope.clone(), true);
-        assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+        terminal_before_upgrade(&pool, tenant, "orders", id, "handler-rejected").await;
         assert_eq!(quantity(&pool, tenant, "orders", id).await, None);
     }
     let id = send(&store, "tenant-a", "orders", other.clone()).await;
     assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-    let mut reject = Worker::for_native_queue(&queue, WAIT).unwrap();
-    reject
-        .handle::<OtherContract, _>(Codecs::default(), |_, _| {
-            Box::pin(async { Err(HandlerFailure::Reject) })
-        })
-        .unwrap();
-    assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+    terminal_before_upgrade(&pool, "tenant-a", "orders", id, "handler-rejected").await;
     store.migrate().await.unwrap();
     assert_eq!(
         queue.dead_letter(id).await.unwrap().unwrap().code(),

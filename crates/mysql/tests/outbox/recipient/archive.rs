@@ -6,7 +6,7 @@ use sqlx::migrate::Migrator;
 
 use super::{
     Envelope, MySqlPool, Order, Outcome, State, Store, Uuid, create_effects, database, misleading,
-    quantity, send, worker,
+    quantity, send, terminal_before_upgrade, worker,
 };
 
 #[tokio::test]
@@ -14,10 +14,12 @@ use super::{
 async fn archived_native_episode_survives_reopen_and_restores_without_replay() {
     static MIGRATIONS: Migrator = sqlx::migrate!();
     let pool = database().await;
-    let (previous, _) = MIGRATIONS.migrations.split_last().unwrap();
-    assert_eq!(previous.version, 202612030014);
+    let archive = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 202612030014)
+        .unwrap();
     Migrator {
-        migrations: Cow::Borrowed(&MIGRATIONS.migrations[..MIGRATIONS.migrations.len() - 1]),
+        migrations: Cow::Borrowed(&MIGRATIONS.migrations[..archive]),
         ..Migrator::DEFAULT
     }
     .run(&pool)
@@ -42,10 +44,7 @@ async fn archived_native_episode_survives_reopen_and_restores_without_replay() {
             id
         );
         assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-        let refusing = worker(queue, tenant, destination, original.clone(), true);
-        assert!(
-            matches!(refusing.run_once().await.unwrap(), Outcome::DeadLettered(found) if found == id)
-        );
+        terminal_before_upgrade(&pool, tenant, destination, id, "handler-rejected").await;
     }
     store.migrate().await.unwrap();
     let before = selected.dead_letter(id).await.unwrap().unwrap();
