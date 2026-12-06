@@ -426,14 +426,8 @@ impl EndpointContract {
                 return Err(Problem::invalid("output cache method"));
             }
         }
-        if let Some(cache) = &self.response_cache
-            && (cache.vary.len() > 64
-                || cache
-                    .vary
-                    .iter()
-                    .any(|name| axum::http::HeaderName::try_from(name).is_err()))
-        {
-            return Err(Problem::invalid("response cache headers"));
+        if let Some(cache) = &self.response_cache {
+            cache.validate()?;
         }
         if let Some(replay) = &self.replay {
             replay.validate()?;
