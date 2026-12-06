@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -13,6 +13,7 @@ pub struct Principal {
     tenant: String,
     subject: String,
     permissions: BTreeSet<String>,
+    additional_tenants: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Principal {
@@ -23,26 +24,40 @@ impl Principal {
         subject: &str,
         permissions: &[&str],
     ) -> Result<Self, ConfigurationError> {
-        if !identity(tenant) || !identity(subject) || permissions.len() > 128 {
+        if !identity(tenant) || !identity(subject) {
             return Err(ConfigurationError::InvalidPrincipal);
-        }
-        let mut allowed = BTreeSet::new();
-        for permission in permissions {
-            if permission.len() > 128
-                || SubscriptionName::try_new(*permission).is_err()
-                || !allowed.insert((*permission).to_owned())
-            {
-                return Err(ConfigurationError::InvalidPrincipal);
-            }
         }
         Ok(Self {
             tenant: tenant.into(),
             subject: subject.into(),
-            permissions: allowed,
+            permissions: permissions_set(permissions)?,
+            additional_tenants: BTreeMap::new(),
         })
     }
 
+    /// Adds one verified tenant membership with its own exact method permissions.
+    /// Call from the credential verifier using trusted grants for this subject.
+    /// The original tenant remains the default. At most 32 additional tenants
+    /// can be granted; duplicates and the default tenant are rejected.
+    pub fn with_tenant_grant(
+        mut self,
+        tenant: &str,
+        permissions: &[&str],
+    ) -> Result<Self, ConfigurationError> {
+        if !identity(tenant)
+            || tenant == self.tenant
+            || self.additional_tenants.len() >= 32
+            || self.additional_tenants.contains_key(tenant)
+        {
+            return Err(ConfigurationError::InvalidPrincipal);
+        }
+        self.additional_tenants
+            .insert(tenant.to_owned(), permissions_set(permissions)?);
+        Ok(self)
+    }
+
     /// Trusted tenant determined by credential validation, not caller metadata.
+    /// An explicitly configured selector may choose another verifier-granted tenant.
     pub fn tenant(&self) -> &str {
         &self.tenant
     }
@@ -54,10 +69,37 @@ impl Principal {
     pub fn allows(&self, permission: &str) -> bool {
         self.permissions.contains(permission)
     }
+
+    pub(crate) fn select_tenant(mut self, requested: Option<&str>) -> Option<Self> {
+        if let Some(requested) = requested
+            && requested != self.tenant
+        {
+            self.permissions = self.additional_tenants.remove(requested)?;
+            self.tenant = requested.to_owned();
+        }
+        self.additional_tenants.clear();
+        Some(self)
+    }
 }
 
-fn identity(value: &str) -> bool {
+pub(crate) fn identity(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn permissions_set(permissions: &[&str]) -> Result<BTreeSet<String>, ConfigurationError> {
+    if permissions.len() > 128 {
+        return Err(ConfigurationError::InvalidPrincipal);
+    }
+    let mut allowed = BTreeSet::new();
+    for permission in permissions {
+        if permission.len() > 128
+            || SubscriptionName::try_new(*permission).is_err()
+            || !allowed.insert((*permission).to_owned())
+        {
+            return Err(ConfigurationError::InvalidPrincipal);
+        }
+    }
+    Ok(allowed)
 }
 
 /// Credential rejection or verifier unavailability, without secret error details.
