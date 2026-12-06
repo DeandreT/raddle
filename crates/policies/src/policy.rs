@@ -269,12 +269,12 @@ impl PolicySet {
         })
     }
 
-    fn first_match(
-        &self,
-        message: Option<&[Rule]>,
-        endpoint: Option<&[Rule]>,
+    fn first_match<'a>(
+        &'a self,
+        message: Option<&'a [Rule]>,
+        endpoint: Option<&'a [Rule]>,
         error: &(dyn Error + 'static),
-    ) -> Option<&Plan> {
+    ) -> Option<&'a Plan> {
         message
             .into_iter()
             .flatten()
