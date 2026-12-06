@@ -178,6 +178,12 @@ async fn direct_only_partitioned_handler_refuses_invoke_and_scoped_but_send_to_o
     let explanation = bus.explain::<Work>().unwrap();
     assert!(explanation.routes.is_empty());
     assert!(explanation.invocation.is_empty());
+    assert!(matches!(
+        bus.receiving_endpoint("direct", origin()),
+        Err(BusError::Invalid(
+            "grouped ingress requires a resolved publication route"
+        ))
+    ));
     let mut host = Host::new(Duration::from_secs(5)).unwrap();
     runner.attach(&mut host, "direct").unwrap();
     let shutdown = host.handle();
