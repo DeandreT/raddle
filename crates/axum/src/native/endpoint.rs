@@ -19,8 +19,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    CsrfPolicy, EndpointContract, EndpointResponse, Problem, RequestInput, ResourceWriter,
-    Validation,
+    CsrfPolicy, EndpointContract, EndpointResponse, MissingResponse, Problem, RequestInput,
+    ResourceWriter, Validation,
 };
 use crate::{Authenticator, Permission, Principal};
 
@@ -99,6 +99,12 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Evaluated once during preparation; metadata and requests share that frozen list.
     fn writers(&self) -> Vec<ResourceWriter<Self::Resource>> {
         Vec::new()
+    }
+    /// Endpoint-type default for a missing returned resource. An explicit
+    /// registration policy wins. The application default applies if both
+    /// inherit. This policy does not govern entity loading or binding failures.
+    fn missing_response_default(&self) -> MissingResponse {
+        MissingResponse::Inherit
     }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
     /// roll back committed work and must retain the response claim. In separate
@@ -247,9 +253,12 @@ impl<E: Endpoint> EndpointRegistration<E> {
     /// use distinct newtypes for independent definitions of the same business code.
     pub fn prepare(
         runtime: &mut RuntimeBuilder,
-        contract: EndpointContract,
+        mut contract: EndpointContract,
         endpoint: E,
     ) -> Result<Self, Problem> {
+        if contract.missing == MissingResponse::Inherit {
+            contract.missing = endpoint.missing_response_default();
+        }
         contract.validate()?;
         let writers = endpoint.writers();
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {

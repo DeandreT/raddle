@@ -38,6 +38,7 @@ pub struct NativeApiBuilder {
     paths: Map<String, Value>,
     schemas: Map<String, Value>,
     cookie_auth: bool,
+    missing_response_default: MissingResponse,
 }
 
 impl NativeApiBuilder {
@@ -55,6 +56,7 @@ impl NativeApiBuilder {
             paths: Map::new(),
             schemas,
             cookie_auth: false,
+            missing_response_default: MissingResponse::NotFound,
         }
     }
 
@@ -66,6 +68,22 @@ impl NativeApiBuilder {
         builder
     }
 
+    /// Sets the application default for a missing GET/QUERY response. Call
+    /// before mounting any endpoints. Explicit endpoint/type defaults take
+    /// precedence, and other methods continue to default to 404.
+    pub fn missing_response_default(
+        &mut self,
+        policy: MissingResponse,
+    ) -> Result<&mut Self, Problem> {
+        if !self.routes.is_empty() {
+            return Err(Problem::invalid(
+                "set missing response default before mounting endpoints",
+            ));
+        }
+        self.missing_response_default = policy;
+        Ok(self)
+    }
+
     /// Mounts prepared routes with deterministic duplicate/conflict rejection.
     /// The router and schema are updated together, never partially on failure.
     pub fn endpoint<E: Endpoint>(
@@ -74,9 +92,19 @@ impl NativeApiBuilder {
     ) -> Result<&mut Self, Problem> {
         let EndpointRegistration {
             endpoint,
-            contract,
+            mut contract,
             writers,
         } = registration;
+        if contract.missing == MissingResponse::Inherit {
+            let missing = if contract.method.supports_empty_missing()
+                && self.missing_response_default == MissingResponse::NoContent
+            {
+                MissingResponse::NoContent
+            } else {
+                MissingResponse::NotFound
+            };
+            Arc::make_mut(&mut contract).missing = missing;
+        }
         let paths = contract.paths()?;
         let url_reader = contract.versioning.as_ref().is_some_and(|config| {
             !config.neutral

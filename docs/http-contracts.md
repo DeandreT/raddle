@@ -110,9 +110,13 @@ acceptance are not silently switched to native defaults.
 `EndpointResponse` makes JSON, text, explicit status, empty 204, missing 404, created
 201, accepted 202 and started/custom responses distinct. Created/accepted results
 carry validated Location headers and optional JSON resources. A started response
-preserves the application's status/body. `MissingResponse::NoContent` is legal only
-for GET/QUERY. Required entity loading remains separate application authorization/
-binding behavior, not an automatic persistence integration.
+preserves the application's status/body. A missing resource uses the explicit
+`EndpointContract::missing` policy, then `Endpoint::missing_response_default`,
+then the `NativeApiBuilder` application default (404 unless configured).
+An explicit `MissingResponse::NoContent` is legal only for GET/QUERY. An
+application-wide 204 affects only those methods; explicit `NotFound` can opt out.
+Required entity loading remains separate application authorization/binding
+behavior, not an automatic persistence integration.
 
 `EndpointOutput` separates the primary response from secondary `EndpointEffect`s;
 `(response, effects).into()` never serializes a tuple as the resource. Effects run
@@ -242,7 +246,7 @@ this durable contract reference.
 | HTTP-06–08 | Aliases/defaults/nullable/scalar/collection query/header bindings and schemas; `route_ids_aliases_collections_defaults_typed_headers_and_named_problems` | Closed explicit native binding subset; automatic record/property/middleware inference remains partial |
 | HTTP-09–12 | One-reader typed mixed-source binding, buffered form/files and shared incremental cursor; `native_uploads` | Partial: automatic model/service construction, temp-file buffering policies and every disconnect edge remain |
 | HTTP-13–15 | Optional/required Serde JSON over real HTTP/1 and HTTP/2; `optional_json_transport_presence_over_chunked_http1_and_real_http2` | Partial: exhaustive HTTP/2 empty-stream distinctions; .NET serializer identities/overrides remain open |
-| HTTP-16–17 | Typed primary response/effects, Location/status/text/empty/missing/started behavior; `return_categories_validation_and_configured_writer_negotiation_match_wire` | Partial: scope-wide missing-policy precedence and required-store-loader integration remain |
+| HTTP-16–17 | Typed primary response/effects, Location/status/text/empty/missing/started behavior, registration/type/application missing-policy precedence | Partial: required-store-loader integration remains |
 | HTTP-18–19 | Actual writer branches and exact request-media dispatch; native socket negotiation/media tests | Closed configured native subset; arbitrary user writer metadata remains explicit |
 | HTTP-20 | No invented ReadsAttribute consumer | Declaration-only in pinned standard HTTP, not an automatic native reader requirement; later runtime negative counterpart remains distinct from explicit reading/media dispatch |
 | HTTP-21–22 | Verified identities/Invoke/resource authorization, explicit anonymous flag, real sessions/header CSRF; `native_policies` | Partial: global/named claims policies, async auth and .NET middleware identity remain |

@@ -576,6 +576,112 @@ async fn return_categories_validation_and_configured_writer_negotiation_match_wi
     let _ = task.await;
 }
 
+struct MissingProbe<const N: u8>(MissingResponse);
+
+impl<const N: u8> Endpoint for MissingProbe<N> {
+    type Input = ();
+    type Resource = String;
+    type Error = Infallible;
+
+    async fn bind(&self, _: &mut RequestInput) -> Result<(), Problem> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: &mut EndpointContext,
+        (): (),
+    ) -> Result<EndpointOutput<String>, Infallible> {
+        Ok(EndpointResponse::Missing.into())
+    }
+
+    fn missing_response_default(&self) -> MissingResponse {
+        self.0
+    }
+}
+
+fn prepare_missing<const N: u8>(
+    runtime: &mut RuntimeBuilder,
+    method: HttpMethod,
+    name: &str,
+    policy: MissingResponse,
+    type_default: MissingResponse,
+) -> Result<EndpointRegistration<MissingProbe<N>>, Problem> {
+    let mut contract = EndpointContract::new(method, &format!("/{name}"), name);
+    contract.responses = vec![ResponseKind::Missing];
+    contract.missing = policy;
+    EndpointRegistration::prepare(runtime, contract, MissingProbe(type_default))
+}
+
+#[tokio::test]
+async fn missing_response_precedence_and_startup_guards_agree_with_wire_and_schema() {
+    use HttpMethod::{Get, Post, Query};
+    use MissingResponse::{Inherit, NoContent, NotFound};
+
+    let mut runtime = RuntimeBuilder::default();
+    let global = prepare_missing::<0>(&mut runtime, Get, "global", Inherit, Inherit).unwrap();
+    let query = prepare_missing::<1>(&mut runtime, Query, "query", Inherit, Inherit).unwrap();
+    let typed = prepare_missing::<2>(&mut runtime, Get, "typed", Inherit, NotFound).unwrap();
+    let explicit =
+        prepare_missing::<3>(&mut runtime, Get, "explicit", NoContent, NotFound).unwrap();
+    let opt_out = prepare_missing::<4>(&mut runtime, Get, "opt-out", NotFound, NoContent).unwrap();
+    let command = prepare_missing::<5>(&mut runtime, Post, "command", Inherit, Inherit).unwrap();
+    assert!(
+        prepare_missing::<6>(&mut runtime, Post, "invalid-explicit", NoContent, NotFound).is_err()
+    );
+    assert!(prepare_missing::<6>(&mut runtime, Post, "invalid-type", Inherit, NoContent).is_err());
+    let command_override =
+        prepare_missing::<6>(&mut runtime, Post, "command-override", NotFound, NoContent).unwrap();
+
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder
+        .missing_response_default(NoContent)
+        .unwrap()
+        .endpoint(global)
+        .unwrap()
+        .endpoint(query)
+        .unwrap()
+        .endpoint(typed)
+        .unwrap()
+        .endpoint(explicit)
+        .unwrap()
+        .endpoint(opt_out)
+        .unwrap()
+        .endpoint(command)
+        .unwrap()
+        .endpoint(command_override)
+        .unwrap();
+    assert!(builder.missing_response_default(NotFound).is_err());
+    let api = builder.build();
+    let (url, task) = serve(&api).await;
+    let client = reqwest::Client::new();
+    for (method, operation, path, status) in [
+        ("GET", "get", "/global", 204),
+        ("QUERY", "x-http-query-operation", "/query", 204),
+        ("GET", "get", "/typed", 404),
+        ("GET", "get", "/explicit", 204),
+        ("GET", "get", "/opt-out", 404),
+        ("POST", "post", "/command", 404),
+        ("POST", "post", "/command-override", 404),
+    ] {
+        let reply = client
+            .request(method.parse().unwrap(), format!("{url}{path}"))
+            .bearer_auth("allowed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), status, "{path}");
+        assert!(reply.bytes().await.unwrap().is_empty());
+        let responses = &api.specification()["paths"][path][operation]["responses"];
+        assert_eq!(responses["204"].is_object(), status == 204, "{path}");
+        if status == 204 {
+            assert!(responses["204"]["content"].is_null());
+        }
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn optional_json_transport_presence_over_chunked_http1_and_real_http2() {
     let mut runtime = RuntimeBuilder::default();
