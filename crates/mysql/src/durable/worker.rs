@@ -33,6 +33,7 @@ pub struct Scope<'a> {
     tenant: &'a str,
     native_destination: Option<&'a str>,
     staging_failed: &'a mut bool,
+    pub(super) saga_id: Option<Uuid>,
 }
 
 impl Scope<'_> {
@@ -43,6 +44,7 @@ impl Scope<'_> {
             tenant: self.tenant,
             native_destination: self.native_destination,
             staging_failed: self.staging_failed,
+            saga_id: self.saga_id,
         }
     }
 
@@ -55,17 +57,37 @@ impl Scope<'_> {
         self.connection
     }
 
-    /// Stages an unchanged envelope for a provisioned native destination in
+    /// Stages an envelope for a provisioned native destination in
     /// the configured tenant. Staging shares the handler's transaction and
     /// commits with successful input settlement. Native handoff runs separately.
     ///
-    /// Use a trusted destination alias. Failed or cancelled staging prevents
+    /// A saga's current identity supplies a missing `saga-id` header. Use a
+    /// trusted destination alias. Failed or cancelled staging prevents
     /// successful settlement even if the handler catches the error.
     pub async fn stage_native(
         &mut self,
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), HandlerFailure> {
+        let inherited;
+        let envelope = match self.saga_id {
+            Some(id)
+                if envelope
+                    .headers()
+                    .get(super::saga::SAGA_ID_HEADER)
+                    .is_none_or(String::is_empty) =>
+            {
+                inherited = envelope
+                    .clone()
+                    .with_header(super::saga::SAGA_ID_HEADER.into(), id.to_string())
+                    .map_err(|error| {
+                        *self.staging_failed = true;
+                        outbox::Error::from(error)
+                    })?;
+                &inherited
+            }
+            _ => envelope,
+        };
         outbox::stage_native(
             self.connection,
             self.staging_failed,
@@ -328,6 +350,7 @@ impl Worker {
             tenant: &self.tenant,
             native_destination,
             staging_failed: &mut staging_failed,
+            saga_id: None,
         })
         .await;
         match decision {

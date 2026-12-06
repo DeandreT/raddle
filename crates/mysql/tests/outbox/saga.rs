@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Envelope, MySqlPool, Store, Uuid, WAIT, WireMessage, database};
 
+#[path = "saga/lifecycle.rs"]
+mod lifecycle;
 #[path = "saga/outbox.rs"]
 mod outbox;
 
