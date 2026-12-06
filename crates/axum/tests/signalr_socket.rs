@@ -14,7 +14,8 @@ use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_axum::signalr::Hub;
 use raddle_messaging::{
-    BusBuilder, LocalQueue, MessageContext, QueueError, QueueMode, QueueSettings, TrustedOrigin,
+    BusBuilder, LocalQueue, MessageBus, MessageContext, QueueError, QueueMode, QueueSettings,
+    TrustedOrigin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,11 +60,15 @@ async fn hub_handshake(mut peer: Peer) -> Peer {
 }
 
 async fn notice(peer: &mut Peer) -> Value {
+    notice_on(peer, "ReceiveMessage").await
+}
+
+async fn notice_on(peer: &mut Peer, operation: &str) -> Value {
     let frame = peer.next().await.unwrap().unwrap().into_text().unwrap();
     let record = frame.strip_suffix('\x1e').unwrap();
     let invocation: Value = serde_json::from_str(record).unwrap();
     assert_eq!(invocation["type"], 1);
-    assert_eq!(invocation["target"], "ReceiveMessage");
+    assert_eq!(invocation["target"], operation);
     assert!(invocation.get("invocationId").is_none());
     let arguments = invocation["arguments"].as_array().unwrap();
     assert_eq!(arguments.len(), 1);
@@ -354,6 +359,11 @@ async fn configured_receive_message_dispatches_the_typed_body_with_host_origin()
 
 fn orders_ingress() -> (Router, mpsc::Receiver<(OrderNotice, MessageContext)>) {
     let hub = Hub::new("order-service").unwrap();
+    let (bus, messages) = orders_bus();
+    (hub.router_with_ingress::<OrderNotice>(bus), messages)
+}
+
+fn orders_bus() -> (MessageBus, mpsc::Receiver<(OrderNotice, MessageContext)>) {
     let (seen, messages) = mpsc::channel(4);
     let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
     let (queue, _runner) = LocalQueue::new(QueueSettings {
@@ -372,10 +382,123 @@ fn orders_ingress() -> (Router, mpsc::Receiver<(OrderNotice, MessageContext)>) {
         }
     })
     .unwrap();
-    (
-        hub.router_with_ingress::<OrderNotice>(bus.build()),
-        messages,
-    )
+    (bus.build(), messages)
+}
+
+#[cfg(feature = "signalr-client")]
+#[tokio::test]
+async fn configured_publication_operation_reaches_only_its_registered_handler() {
+    use raddle_axum::signalr::{
+        Error as SignalRError,
+        client::{ClientEndpoint, ClientError},
+    };
+
+    const SPECIAL: &str = "ReceivePriorityOrder";
+    timeout(WAIT, async {
+        let hub = Hub::new("order-service").unwrap();
+        let priority = hub.clone().with_publication_operation(SPECIAL).unwrap();
+        assert!(matches!(
+            hub.clone()
+                .with_publication_operation("receivecoalescedmessages"),
+            Err(SignalRError::InvalidPublicationOperation)
+        ));
+        let (ingress, mut hub_received) = orders_bus();
+        let hub_origin = TrustedOrigin::authenticated("orders", "registered-hub", None).unwrap();
+        let router = Router::new().nest(
+            "/orders",
+            hub.router_with_ingress::<OrderNotice>(ingress)
+                .layer(Extension(hub_origin.clone())),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+        });
+        let endpoint = ClientEndpoint::new(&format!("http://{address}/orders"), "client").unwrap();
+        assert!(matches!(
+            endpoint
+                .clone()
+                .with_receive_operation("ReceiveCoalescedMessages"),
+            Err(ClientError::Envelope(
+                SignalRError::InvalidPublicationOperation
+            ))
+        ));
+        let priority_endpoint = endpoint.clone().with_receive_operation(SPECIAL).unwrap();
+        let (priority_bus, mut priority_messages) = orders_bus();
+        let (default_bus, mut default_messages) = orders_bus();
+        let priority_origin = TrustedOrigin::authenticated("orders", "priority", None).unwrap();
+        let default_origin = TrustedOrigin::authenticated("orders", "default", None).unwrap();
+        let mut priority_client = priority_endpoint
+            .connect_with_ingress::<OrderNotice>(priority_bus, priority_origin.clone())
+            .await
+            .unwrap();
+        let mut default_client = endpoint
+            .connect_with_ingress::<OrderNotice>(default_bus, default_origin.clone())
+            .await
+            .unwrap();
+        let mut wire = connect(&format!("ws://{address}/orders")).await;
+
+        let outbound = Envelope::encode(&OrderNotice {
+            text: "client still calls ReceiveMessage".into(),
+        })
+        .unwrap();
+        priority_client.publish(&outbound).await.unwrap();
+        let (message, context) = hub_received.try_recv().unwrap();
+        assert_eq!(message.text, "client still calls ReceiveMessage");
+        assert_eq!(context.envelope().id(), outbound.id());
+        assert_eq!(context.origin(), &hub_origin);
+
+        for (publisher, operation, body) in [
+            (&hub, "ReceiveMessage", "ordinary order"),
+            (&priority, SPECIAL, "priority order"),
+            (&hub, "ReceiveMessage", "ordinary control"),
+        ] {
+            let envelope = Envelope::encode(&OrderNotice { text: body.into() })
+                .unwrap()
+                .with_header("topic".into(), "untrusted-operation".into())
+                .unwrap();
+            assert_eq!(publisher.publish(&envelope).unwrap(), 3);
+            let event = notice_on(&mut wire, operation).await;
+            assert_eq!(event["id"], envelope.id().to_string());
+            assert_eq!(event["data"], json!({"text": body}));
+            assert!(event.get("topic").is_none());
+            let (client, messages, origin) = if operation == SPECIAL {
+                (
+                    &mut priority_client,
+                    &mut priority_messages,
+                    &priority_origin,
+                )
+            } else {
+                (&mut default_client, &mut default_messages, &default_origin)
+            };
+            client.receive().await.unwrap();
+            let (message, context) = messages.try_recv().unwrap();
+            assert_eq!(message.text, body);
+            assert_eq!(context.envelope().id(), envelope.id());
+            assert_eq!(context.origin(), origin);
+            println!(
+                "{operation}: {} reached only its matching registered handler",
+                envelope.id()
+            );
+        }
+        assert!(priority_messages.try_recv().is_err());
+        assert!(default_messages.try_recv().is_err());
+
+        let ((), priority_closed, default_closed) =
+            tokio::join!(close(wire), priority_client.close(), default_client.close());
+        priority_closed.unwrap();
+        default_closed.unwrap();
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+        drop(TcpListener::bind(address).await.unwrap());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

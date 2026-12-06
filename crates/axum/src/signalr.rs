@@ -33,6 +33,7 @@ const SEPARATOR: char = '\u{1e}';
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+const DEFAULT_PUBLICATION_OPERATION: &str = "ReceiveMessage";
 
 /// Maximum WebSocket text message size accepted from a client. The native
 /// client checks the same limit for an invocation, including its record separator.
@@ -45,6 +46,9 @@ pub enum Error {
     /// The configured CloudEvents source is empty, too long or contains controls.
     #[error("invalid SignalR event source")]
     InvalidSource,
+    /// A publication target is invalid or reserved for the batch protocol.
+    #[error("invalid SignalR publication operation")]
+    InvalidPublicationOperation,
     /// This JSON profile does not represent the supplied envelope.
     #[error("unsupported SignalR envelope")]
     Unsupported,
@@ -58,6 +62,7 @@ pub enum Error {
 #[derive(Clone)]
 pub struct Hub {
     source: Arc<str>,
+    publication_operation: Arc<str>,
     frames: broadcast::Sender<Utf8Bytes>,
     slots: Arc<Semaphore>,
 }
@@ -75,9 +80,22 @@ impl Hub {
         validate_source(&source)?;
         Ok(Self {
             source,
+            publication_operation: DEFAULT_PUBLICATION_OPERATION.into(),
             frames: broadcast::channel(16).0,
             slots: Arc::new(Semaphore::new(64)),
         })
+    }
+
+    /// Sets the ordinary server-to-client invocation target on this publisher.
+    /// Use a separate clone for each configured application route; clones
+    /// still share the connected audience. The setting does not rename
+    /// client-to-hub ingress or select which sockets can see a publication.
+    ///
+    /// Names are 1–128 ASCII letters, digits, dots, hyphens or underscores.
+    /// `ReceiveMessage` is the default, and `ReceiveCoalescedMessages` is reserved.
+    pub fn with_publication_operation(mut self, operation: &str) -> Result<Self, Error> {
+        self.publication_operation = publication_operation(operation)?;
+        Ok(self)
     }
 
     /// Returns a hub router for the application to nest and protect.
@@ -116,7 +134,7 @@ impl Hub {
     pub fn publish(&self, envelope: &Envelope) -> Result<usize, Error> {
         let mut frame = json!({
             "type": 1,
-            "target": "ReceiveMessage",
+            "target": self.publication_operation.as_ref(),
             "arguments": [event_json(&self.source, envelope)?],
         })
         .to_string();
@@ -126,6 +144,22 @@ impl Hub {
         }
         Ok(self.frames.send(frame.into()).unwrap_or(0))
     }
+}
+
+fn publication_operation(name: &str) -> Result<Arc<str>, Error> {
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || name.eq_ignore_ascii_case("ReceiveCoalescedMessages")
+    {
+        return Err(Error::InvalidPublicationOperation);
+    }
+    if name.eq_ignore_ascii_case(DEFAULT_PUBLICATION_OPERATION) {
+        return Ok(DEFAULT_PUBLICATION_OPERATION.into());
+    }
+    Ok(name.into())
 }
 
 fn validate_source(source: &str) -> Result<(), Error> {
