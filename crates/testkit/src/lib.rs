@@ -5,6 +5,8 @@ pub mod conformance;
 #[cfg(feature = "event-model")]
 pub mod event_model;
 #[cfg(feature = "scenarios")]
+pub mod projection;
+#[cfg(feature = "scenarios")]
 pub mod scenario;
 mod transport;
 
