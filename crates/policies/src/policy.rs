@@ -179,7 +179,7 @@ impl Plan {
             .ok()
             .and_then(|i| self.steps.get(i))
             .copied()
-            .unwrap_or_else(|| match self.tail {
+            .unwrap_or(match self.tail {
                 Tail::Terminal(action) => Step {
                     action,
                     pause: self.terminal_pause,
