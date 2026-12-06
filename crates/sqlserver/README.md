@@ -14,3 +14,32 @@ their own dispatch and scheduling.
 comparison mode. Provision that mode once. Logical reservations can be
 looked up, renewed by the same original envelope, released by their owner,
 or reaped after the retention deadline.
+
+## Native storage
+
+`storage::Store` uses a fresh, exclusively owned Tiberius client for each
+transaction. It checks the configured database and the absence of an ambient
+transaction before beginning. Provision explicitly, then select the tenant
+from trusted application configuration for `Store::transaction`.
+
+`Scope` stages wire envelopes into an inbox, outbox or separately addressed
+native queue. It can settle a due delivery, retry it at an explicit UTC
+instant, or retain a dead letter for episode-fenced replay. The callback uses
+the same connection for business writes, string saga changes, documents,
+events and outgoing work. `queue_publisher` implements Raddle's confirmed
+transport contract for an authorized destination. There is no implicit worker
+or cluster topology.
+
+Sequential layout is an explicit, checksummed additive migration over the
+legacy table. It retains backlog and orders visible timestamp ties by the
+existing identity sequence. It does not define global commit order.
+
+The portable event/document APIs use validated JSON text, exact stream
+revisions and per-stream checkpoints. They do not claim a native SQL Server
+2025 JSON storage profile or Polecat interoperability.
+
+Offline tests check configuration, wire/parameter mapping and connection
+failure. The ignored `storage` fixture requires an independently approved
+SQL Server loopback installation and disposable `raddle_native_storage_test`
+database. Compiling that fixture does not qualify SQL execution, recovery or
+the live upgrade.
