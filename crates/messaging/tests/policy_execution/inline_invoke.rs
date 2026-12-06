@@ -7,7 +7,7 @@ use super::*;
 
 #[derive(Debug, thiserror::Error)]
 #[error("failed work {0}")]
-struct FailedWork(u32);
+pub(super) struct FailedWork(u32);
 
 impl Request for Work {
     type Reply = Work;
