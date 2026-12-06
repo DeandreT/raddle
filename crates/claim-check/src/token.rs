@@ -144,18 +144,15 @@ impl Token {
     }
 
     /// Providers must issue tokens for the submitted retention deadline.
-    #[cfg(feature = "tcp")]
     pub(crate) fn expiry_ms(&self) -> Result<i64, Error> {
         Ok(self.unverified_record()?.expires)
     }
 
     /// Use only after `Store::load` authenticated this exact token.
-    #[cfg(feature = "tcp")]
     pub(crate) fn reference_id(&self) -> Result<Uuid, Error> {
         Ok(self.unverified_record()?.id)
     }
 
-    #[cfg(feature = "tcp")]
     fn unverified_record(&self) -> Result<Record, Error> {
         if self.0.len() > MAX_TOKEN {
             return Err(Error::Token);
