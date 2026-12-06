@@ -8,8 +8,12 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+scripted-requests = ["dep:raddle-messaging"]
+
 [dependencies]
 raddle.workspace = true
+raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true

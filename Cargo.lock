@@ -3570,6 +3570,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-messaging",
  "serde",
  "thiserror 2.0.21",
  "tokio",
