@@ -29,7 +29,7 @@ registration example with separate typed request/resource schemas and a 201 resp
    `specification()` is available offline, without starting a listener or opening
    database/broker connections.
 
-Authentication, rate admission, CSRF, `before_bind`, binding, resource authorization,
+Authentication, rate admission, CSRF, `before_bind`, binding, input transformation, resource authorization,
 validation, cache lookup/fill, handling, `after`, effects, replay transaction work
 and `finally` run within the **same core admission permit** as ordinary requests.
 There is no second executor. Do not recursively invoke a runtime while holding its
@@ -44,6 +44,11 @@ unless `anonymous` is explicitly selected. Raw tenant hints never grant identity
 `Endpoint::authorize` runs on every request, **before cache lookup and response
 replay**, so a cached response cannot bypass revoked resource access. Anonymous
 handlers still receive no fabricated principal.
+
+`Endpoint::transform_input` can replace an immutable bound value before
+resource authorization and validation. It receives the verified request
+context and read-only binding metadata. A problem ends the call before the
+handler; the original bytes still determine the replay fingerprint.
 
 The legacy `ApiBuilder` is separate and unchanged: its bearer-only authentication,
 scalar binding, malformed-route 400, JSON strings, conditional GET and durable 202
