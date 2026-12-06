@@ -5,6 +5,7 @@ mod config;
 mod connection;
 mod delivery;
 mod documents;
+mod native;
 #[cfg(feature = "host-native-ack")]
 mod native_ack;
 mod receiver;
@@ -16,6 +17,7 @@ pub use config::{AckMode, Config, Durability, Error, Ownership, Route, Source};
 pub use connection::{Broker, Capabilities, Receipt};
 pub use delivery::HeldMessage;
 pub use documents::{DocumentError, DocumentStore};
+pub use native::NativeFields;
 #[cfg(feature = "host-native-ack")]
 pub use native_ack::{NativeAck, NativeAckSettings, NativeDisposition, NativeMessage};
 pub use receiver::{GroupStart, Pending, Receiver};

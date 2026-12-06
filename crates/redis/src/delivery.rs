@@ -2,7 +2,7 @@ use raddle::wire::{Envelope, WireError};
 use redis::streams::StreamId;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::{AckMode, Broker, Error, Source};
+use crate::{AckMode, Broker, Error, NativeFields, Source};
 
 const SETTLE: &str = r#"
 local p = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
@@ -26,7 +26,15 @@ end
 if redis.acl_check_cmd and not redis.acl_check_cmd(unpack(settle)) then
   return redis.error_reply('source settlement permission required')
 end
-local id = redis.call('XADD', KEYS[2], '*', 'body', ARGV[6], 'source-stream', KEYS[1], 'source-id', ARGV[2], 'attempt', ARGV[4], 'reason', ARGV[7])
+local copy = {'XADD', KEYS[2], '*'}
+for i = 7, #ARGV do
+  copy[#copy + 1] = ARGV[i]
+end
+local diagnostics = {'source-stream', KEYS[1], 'source-id', ARGV[2], 'attempt', ARGV[4], 'reason', ARGV[6]}
+for _, value in ipairs(diagnostics) do
+  copy[#copy + 1] = value
+end
+local id = redis.call(unpack(copy))
 redis.call(unpack(settle))
 return id
 "#;
@@ -119,28 +127,20 @@ impl HeldMessage {
     }
     /// Bounded raw native body. Other native fields have separate small metadata limits.
     pub fn body(&self) -> Result<&[u8], WireError> {
+        self.native_fields("body")?
+            .get("body")
+            .ok_or(WireError::Invalid("missing stream body"))
+    }
+    /// Borrows a foreign entry's explicit body field and its bounded metadata.
+    /// Read `source()` for trusted tenant/endpoint and `id()` for native identity.
+    pub fn native_fields(&self, body_field: &str) -> Result<NativeFields<'_>, WireError> {
         self.check()
             .map_err(|_| WireError::Invalid("settled Redis receipt"))?;
-        if self.entry.map.len() > 32 {
-            return Err(WireError::Invalid("stream fields"));
-        }
-        for (key, value) in &self.entry.map {
-            let redis::Value::BulkString(bytes) = value else {
-                return Err(WireError::Invalid("stream field type"));
-            };
-            let limit = if key == "body" {
-                self.broker.config.envelope.max_bytes
-            } else {
-                2048
-            };
-            if key.is_empty() || key.len() > 64 || bytes.len() > limit {
-                return Err(WireError::Invalid("stream metadata limit"));
-            }
-        }
-        match self.entry.map.get("body") {
-            Some(redis::Value::BulkString(bytes)) => Ok(bytes),
-            _ => Err(WireError::Invalid("missing stream body")),
-        }
+        NativeFields::new(
+            &self.entry.map,
+            body_field,
+            self.broker.config.envelope.max_bytes,
+        )
     }
     /// Physical stream identity for caller-owned native/foreign mapper scoping.
     pub fn stream(&self) -> &str {
@@ -157,6 +157,16 @@ impl HeldMessage {
         F: FnOnce(&[u8]) -> Result<Envelope, WireError>,
     {
         let envelope = mapper(self.body()?)?;
+        envelope.validate(self.broker.config.envelope)?;
+        Ok(envelope)
+    }
+    /// Applies application-owned mapping for a foreign Redis entry. The mapped
+    /// envelope still has to satisfy local bounds. Mapping does not settle receipt.
+    pub fn decode_native_with<F>(&self, body_field: &str, mapper: F) -> Result<Envelope, WireError>
+    where
+        F: FnOnce(NativeFields<'_>) -> Result<Envelope, WireError>,
+    {
+        let envelope = mapper(self.native_fields(body_field)?)?;
         envelope.validate(self.broker.config.envelope)?;
         Ok(envelope)
     }
@@ -189,16 +199,8 @@ impl HeldMessage {
     /// Redis 7+ checks settlement permission before copying. Retain mode on older
     /// servers requires a role authorized for both the copy and the ACK.
     pub async fn dead_letter(&mut self, alias: &str, reason: &str) -> Result<String, Error> {
-        self.check()?;
-        let target = self
-            .broker
-            .routes
-            .get(alias)
-            .ok_or(Error::Invalid("DLQ alias"))?;
-        if target == &self.stream {
-            return Err(Error::Invalid("DLQ must differ from source"));
-        }
-        crate::config::name(reason)?;
+        let script = redis::Script::new(DEAD_LETTER);
+        let mut copy = self.prepare_dead_letter(&script, alias, reason)?;
         // Inspect SDK-owned native bytes before `get` makes an owning copy.
         // Keep the conversion and final guard for its other accepted representations.
         if let Some(redis::Value::BulkString(body)) = self.entry.map.get("body")
@@ -213,23 +215,60 @@ impl HeldMessage {
         if body.len() > self.broker.config.envelope.max_bytes {
             return Err(Error::Invalid("DLQ body limit"));
         }
-        self.settled = true;
+        copy.arg("body").arg(body);
+        self.copy_dead_letter(&copy).await
+    }
+    /// Dead-letters a bounded foreign entry. The source fields are prefixed with
+    /// `original:` so publisher data cannot override the native DLQ diagnostics.
+    pub async fn dead_letter_native(
+        &mut self,
+        alias: &str,
+        reason: &str,
+        body_field: &str,
+    ) -> Result<String, Error> {
         let script = redis::Script::new(DEAD_LETTER);
-        let result: Option<String> = self
+        let mut copy = self.prepare_dead_letter(&script, alias, reason)?;
+        let fields = self
+            .native_fields(body_field)
+            .map_err(|_| Error::Invalid("DLQ native fields"))?;
+        for (key, value) in fields.iter() {
+            copy.arg(format!("original:{key}")).arg(value);
+        }
+        self.copy_dead_letter(&copy).await
+    }
+    fn prepare_dead_letter<'a>(
+        &self,
+        script: &'a redis::Script,
+        alias: &str,
+        reason: &str,
+    ) -> Result<redis::ScriptInvocation<'a>, Error> {
+        self.check()?;
+        let target = self
             .broker
-            .script(
-                script
-                    .key(&self.stream)
-                    .key(target)
-                    .arg(&self.group)
-                    .arg(&self.entry.id)
-                    .arg(&self.consumer)
-                    .arg(self.generation)
-                    .arg(self.mode())
-                    .arg(body)
-                    .arg(reason),
-            )
-            .await?;
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("DLQ alias"))?;
+        if target == &self.stream {
+            return Err(Error::Invalid("DLQ must differ from source"));
+        }
+        crate::config::name(reason)?;
+        let mut copy = script.prepare_invoke();
+        copy.key(&self.stream)
+            .key(target)
+            .arg(&self.group)
+            .arg(&self.entry.id)
+            .arg(&self.consumer)
+            .arg(self.generation)
+            .arg(self.mode())
+            .arg(reason);
+        Ok(copy)
+    }
+    async fn copy_dead_letter(
+        &mut self,
+        copy: &redis::ScriptInvocation<'_>,
+    ) -> Result<String, Error> {
+        self.settled = true;
+        let result: Option<String> = self.broker.script(copy).await?;
         self.permit.take();
         result.ok_or(Error::Lost)
     }

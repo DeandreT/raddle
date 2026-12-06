@@ -1,12 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, FromRedisValue};
 
-use crate::config;
 use crate::{AckMode, Config, Durability, Error, Route};
+use crate::{config, native};
 
 /// Actual startup observations. Redis acknowledgement is not a database commit.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,6 +125,46 @@ impl Broker {
                     .arg(envelope.id().to_string()),
             )
             .await?;
+        Ok(Receipt {
+            stream: stream.clone(),
+            id,
+        })
+    }
+    /// Publishes an explicitly mapped set of unique native fields and waits for
+    /// XADD. `body_field` selects the only field subject to the configured body
+    /// limit rather than the smaller metadata limit. Only the trusted alias
+    /// chooses the destination. Retrying an uncertain XADD can append a duplicate.
+    pub async fn send_native(
+        &self,
+        alias: &str,
+        body_field: &str,
+        fields: &[(&str, &[u8])],
+    ) -> Result<Receipt, Error> {
+        let stream = self
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        if fields.len() > native::MAX_FIELDS {
+            return Err(Error::Invalid("stream fields"));
+        }
+        let mut names = BTreeSet::new();
+        for &(key, value) in fields {
+            if !native::valid_field(key, value, body_field, self.config.envelope.max_bytes) {
+                return Err(Error::Invalid("stream metadata limit"));
+            }
+            if !names.insert(key) {
+                return Err(Error::Invalid("duplicate stream field"));
+            }
+        }
+        if !names.contains(body_field) {
+            return Err(Error::Invalid("missing stream body"));
+        }
+        let mut command = redis::cmd("XADD");
+        command.arg(stream).arg("*");
+        for (key, value) in fields {
+            command.arg(*key).arg(*value);
+        }
+        let id = self.query(&command).await?;
         Ok(Receipt {
             stream: stream.clone(),
             id,
