@@ -2,6 +2,7 @@
 
 mod clock;
 pub mod conformance;
+pub mod transaction;
 mod transport;
 
 pub use clock::{ClockError, ManualClock};
