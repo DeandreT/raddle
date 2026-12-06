@@ -3,13 +3,19 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, WireMessage};
 
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
 
+mod durability_pass;
 mod outbox_recovery;
+pub use durability_pass::{
+    DurabilityExtension, DurabilityPass, DurabilityPassOptions, DurabilityPassReport,
+    DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture,
+    PassRetention,
+};
 pub use outbox_recovery::OutboxRecoveryReport;
 
 /// Handler retry disposition. Domain error messages are not persisted.
@@ -88,22 +94,34 @@ impl Worker {
     /// claims belong to recovery, not this poller; other errors propagate after
     /// the current batch joins and leave remaining leases recoverable.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
+        self.run_registered(&self.destinations(), limit, Utc::now())
+            .await
+    }
 
-        let destinations = self
-            .handlers
+    fn destinations(&self) -> Vec<&str> {
+        self.handlers
             .keys()
             .map(|(destination, _)| destination.as_str())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    async fn run_registered(
+        &self,
+        destinations: &[&str],
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let claims = self
             .store
             .claim_registered(
-                &destinations,
+                destinations,
                 limit,
                 self.policy.timeout() + Duration::from_secs(5),
-                Utc::now(),
+                now,
             )
             .await?;
         let count = claims.len();

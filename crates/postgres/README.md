@@ -9,6 +9,13 @@ Workers and migrations are explicit. Confirmed remote publication remains
 at-least-once: a crash after broker acceptance can cause republishing, so consumers
 must be idempotent. PostgreSQL 14 or later is the supported database baseline.
 
+`DurabilityPass` is an explicit trigger for a store without ordinary pollers
+running against the same jobs. Register inbox handlers and run a bounded pass
+to recover outgoing and incoming work, including jobs that have become due.
+Optional tenant retention and application extension stages share the same
+transaction-scoped pass lock. A skipped lock, deadline, or stage error leaves
+the result open to a later pass; none confirms that the store was drained.
+
 The [durable example](https://github.com/DeandreT/raddle/blob/main/crates/postgres/examples/postgres_durable.rs)
 stages a purchase, commits its business row and completed saga together, and
 processes a durable receipt. Repeating it retains the original effects. It
