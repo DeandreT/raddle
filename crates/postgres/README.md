@@ -36,3 +36,8 @@ for the namespace and mode-switch rules.
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
 
 MIT licensed. Source versions are not evidence of a registry release.
+`Store::enable_logical_claim_recovery` adds an optional envelope owner to the
+selected logical claim table. Existing store-wide claims still block repeats.
+Use `reserve_logical_claim` with the original trusted envelope ID to renew a
+reservation after recovery. Handler-chain claims continue to use their
+existing transaction and namespace.

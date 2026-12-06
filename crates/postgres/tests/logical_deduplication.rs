@@ -496,3 +496,121 @@ async fn changing_comparison_preserves_but_does_not_share_claims(pool: PgPool) {
         "hash row unchanged across switch; same ID ran in string mode; returning to each mode suppressed its retained repeat"
     );
 }
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires a disposable PostgreSQL fixture"]
+async fn store_claims_recover_exact_envelope_after_explicit_legacy_upgrade(pool: PgPool) {
+    use raddle_postgres::LogicalDeduplicationMode::{CompareByHash, CompareByString};
+
+    for (mode, other_table) in [
+        (CompareByHash, "raddle_logical_deduplication"),
+        (CompareByString, "raddle_logical_deduplication_hashed"),
+    ] {
+        let store = Store::new(pool.clone()).with_logical_deduplication_mode(mode);
+        store.enable_logical_deduplication().await.unwrap();
+        let owner = Uuid::new_v4();
+        let competitor = Uuid::new_v4();
+        let now = Utc::now();
+        let early = now - chrono::TimeDelta::hours(1);
+        let later = now + chrono::TimeDelta::hours(1);
+        assert!(!store.logical_claim_exists("legacy").await.unwrap());
+        assert!(
+            store
+                .reserve_logical_claim("legacy", owner, later)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .reserve_logical_claim("legacy", owner, later)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .release_logical_claim("legacy", Some(owner))
+                .await
+                .unwrap()
+        );
+
+        store.enable_logical_claim_recovery().await.unwrap();
+        store.enable_logical_claim_recovery().await.unwrap();
+        let registered: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute
+             WHERE attrelid=pg_catalog.to_regclass($1) AND attname='envelope_id' AND NOT attisdropped)",
+        ).bind(other_table).fetch_one(&pool).await.unwrap();
+        assert_eq!(registered, mode == CompareByString);
+        let fresh = Store::new(pool.clone()).with_logical_deduplication_mode(mode);
+        assert!(fresh.logical_claim_exists("legacy").await.unwrap());
+        assert!(
+            !fresh
+                .reserve_logical_claim("legacy", owner, later)
+                .await
+                .unwrap()
+        );
+        assert!(fresh.release_logical_claim("legacy", None).await.unwrap());
+
+        let (a, b) = tokio::join!(
+            fresh.reserve_logical_claim("José", owner, early),
+            fresh.reserve_logical_claim("José", competitor, early)
+        );
+        let (winner, loser) = match (a.unwrap(), b.unwrap()) {
+            (true, false) => (owner, competitor),
+            (false, true) => (competitor, owner),
+            outcome => panic!("expected one claim owner: {outcome:?}"),
+        };
+        assert!(
+            fresh
+                .reserve_logical_claim("José", winner, later)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !fresh
+                .reserve_logical_claim("José", loser, later)
+                .await
+                .unwrap()
+        );
+        assert!(!fresh.release_logical_claim("José", None).await.unwrap());
+        assert!(
+            !fresh
+                .release_logical_claim("José", Some(loser))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            fresh.delete_expired_logical_claims(now, 4).await.unwrap(),
+            0
+        );
+        assert!(fresh.logical_claim_exists("José").await.unwrap());
+        assert!(
+            fresh
+                .reserve_logical_claim("jose", loser, early)
+                .await
+                .unwrap()
+        );
+        assert!(
+            fresh
+                .release_logical_claim("jose", Some(loser))
+                .await
+                .unwrap()
+        );
+        assert!(fresh.logical_claim_exists("José").await.unwrap());
+        assert!(
+            fresh
+                .release_logical_claim("José", Some(winner))
+                .await
+                .unwrap()
+        );
+        assert!(
+            fresh
+                .reserve_logical_claim("José", loser, early)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            fresh.delete_expired_logical_claims(now, 4).await.unwrap(),
+            1
+        );
+        assert!(!fresh.logical_claim_exists("José").await.unwrap());
+    }
+}

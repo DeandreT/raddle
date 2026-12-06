@@ -3,6 +3,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, Scope, Store};
 
+mod recovery;
+
 /// Comparison selected for a PostgreSQL store's opted-in logical handlers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -120,25 +122,27 @@ pub(crate) async fn try_claim(
     let expires_at = Utc::now()
         .checked_add_signed(window)
         .ok_or(Error::Invalid("logical deduplication expiry out of range"))?;
+    claim_without_owner(scope.connection(), mode, chain, id, expires_at).await
+}
+
+async fn claim_without_owner(
+    connection: &mut sqlx::PgConnection,
+    mode: LogicalDeduplicationMode,
+    chain: &str,
+    id: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<bool, Error> {
     let result = match mode {
         LogicalDeduplicationMode::CompareByHash => {
-            let mut digest = Sha256::new();
-            if !chain.is_empty() {
-                // NUL cannot occur in an admitted ID. An unscoped ID cannot
-                // produce a scoped key, and existing unscoped hashes stay valid.
-                digest.update(chain.as_bytes());
-                digest.update([0]);
-            }
-            digest.update(id.as_bytes());
-            let hash = digest.finalize();
+            let hash = claim_hash(chain, id);
             sqlx::query(
                 "INSERT INTO raddle_logical_deduplication_hashed (id_hash, logical_id, expires_at)
                  VALUES ($1, $2, $3) ON CONFLICT (id_hash) DO NOTHING",
             )
-            .bind(&hash[..])
+            .bind(hash.as_slice())
             .bind(id)
             .bind(expires_at)
-            .execute(scope.connection())
+            .execute(connection)
             .await?
         }
         LogicalDeduplicationMode::CompareByString => {
@@ -149,9 +153,21 @@ pub(crate) async fn try_claim(
             .bind(chain)
             .bind(id)
             .bind(expires_at)
-            .execute(scope.connection())
+            .execute(connection)
             .await?
         }
     };
     Ok(result.rows_affected() == 1)
+}
+
+fn claim_hash(chain: &str, id: &str) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    if !chain.is_empty() {
+        // NUL cannot occur in an admitted ID, so a store-wide claim cannot
+        // address a handler chain's key. Retain the existing unscoped hash.
+        digest.update(chain.as_bytes());
+        digest.update([0]);
+    }
+    digest.update(id.as_bytes());
+    digest.finalize().into()
 }
