@@ -7,7 +7,7 @@ use raddle::wire::{Envelope, WireMessage};
 use raddle::{Request, SubscriptionName};
 use raddle_messaging::{BusError, MessageContext, RemoteInvoker};
 
-use crate::{Receipt, ScriptError};
+use crate::{Observation, Receipt, ScriptError};
 
 /// One expected request and its typed response.
 pub struct ExpectedReply {
@@ -39,7 +39,7 @@ impl ExpectedReply {
 
 struct State {
     replies: VecDeque<ExpectedReply>,
-    receipts: Vec<Receipt>,
+    observations: Vec<Observation>,
 }
 
 /// Bounded FIFO responses for a bus's remote request route without network I/O.
@@ -59,7 +59,7 @@ impl ScriptedRequests {
         Ok(Self {
             state: Arc::new(Mutex::new(State {
                 replies,
-                receipts: Vec::new(),
+                observations: Vec::new(),
             })),
         })
     }
@@ -67,7 +67,22 @@ impl ScriptedRequests {
     /// Returns original identities and aliases of fulfilled requests, without
     /// retaining the request bodies or headers.
     pub fn receipts(&self) -> Result<Vec<Receipt>, ScriptError> {
-        Ok(self.state.lock().map_err(|_| ScriptError)?.receipts.clone())
+        let state = self.state.lock().map_err(|_| ScriptError)?;
+        Ok(state
+            .observations
+            .iter()
+            .map(|item| item.receipt.clone())
+            .collect())
+    }
+
+    /// Inspects fulfilled request lineage without collecting message bodies or headers.
+    pub fn observations(&self) -> Result<Vec<Observation>, ScriptError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| ScriptError)?
+            .observations
+            .clone())
     }
 }
 
@@ -102,10 +117,9 @@ impl RemoteInvoker for ScriptedRequests {
                 .clone()
                 .correlated(context.correlation_id(), request.id())?;
             state.replies.pop_front();
-            state.receipts.push(Receipt {
-                message_id: request.id(),
-                destination: destination.to_owned(),
-            });
+            state
+                .observations
+                .push(Observation::accepted(destination, request));
             Ok(reply)
         })
     }

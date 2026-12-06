@@ -9,4 +9,4 @@ mod transport;
 pub use clock::{ClockError, ManualClock};
 #[cfg(feature = "scripted-requests")]
 pub use requests::{ExpectedReply, ScriptedRequests};
-pub use transport::{Receipt, ScriptError, ScriptedTransport, SendOutcome};
+pub use transport::{Observation, Receipt, ScriptError, ScriptedTransport, SendOutcome};

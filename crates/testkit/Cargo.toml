@@ -19,8 +19,9 @@ uuid.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+raddle-host.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 
 [lints]
 workspace = true
