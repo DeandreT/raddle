@@ -5,7 +5,9 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
-use raddle_host::{Host, PollSettings, RestartPolicy, postgres_inbox_recovery};
+use raddle_host::{
+    Host, PollSettings, RestartPolicy, postgres_exclusive_store_sweep, postgres_inbox_recovery,
+};
 use raddle_postgres::{
     CoordinatedExclusiveRecoveryState as State, CoordinatedExclusiveRecoveryStore, Delivery,
     DeliveryKind, Error, ExclusiveRecoveryStore, HandlerFailure, JobStatus, RetryPolicy, Store,
@@ -15,7 +17,7 @@ use raddle_postgres::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use uuid::Uuid;
 
 const TENANT: &str = "shop";
@@ -122,6 +124,151 @@ async fn connect(variable: &str) -> PgPool {
         .connect(&std::env::var(variable).unwrap())
         .await
         .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires two empty disposable databases via DATABASE_URL and RADDLE_SECOND_DATABASE_URL"]
+async fn hosted_store_sweep_joins_work_and_releases_all_store_assignments() {
+    let primary = connect("DATABASE_URL").await;
+    let ancillary = connect("RADDLE_SECOND_DATABASE_URL").await;
+    let (first, _, _) = seed(&primary, 10, 1, 1).await;
+    let (next, _, _) = seed(&ancillary, 110, 1, 1).await;
+    let options = ClusterOptions::new(
+        "hosted-listener",
+        &["worker"],
+        vec![AgentSpec::exclusive_inbox("orders", "worker").unwrap()],
+    )
+    .unwrap();
+    let first_cluster = Cluster::connect(primary.clone(), options.clone())
+        .await
+        .unwrap();
+    let next_cluster = Cluster::connect(ancillary.clone(), options).await.unwrap();
+    let first_node = first_cluster
+        .register("listener", &["worker"])
+        .await
+        .unwrap();
+    let next_node = next_cluster
+        .register("listener", &["worker"])
+        .await
+        .unwrap();
+    let gate = Arc::new(Gate::default());
+    let first_inbox = worker(&first, "managed", None)
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap()
+        .coordinated(first_cluster.clone(), first_node.clone())
+        .unwrap();
+    let next_inbox = worker(&next, "managed", Some(gate.clone()))
+        .into_exclusive_inbox(TENANT, "orders")
+        .unwrap()
+        .coordinated(next_cluster.clone(), next_node.clone())
+        .unwrap();
+    let inboxes = Arc::new(Mutex::new(Some((first_inbox, next_inbox))));
+    let (enable, accepting) = watch::channel(false);
+    let (reports, mut observed) = mpsc::unbounded_channel();
+    let mut host = Host::new(WAIT).unwrap();
+    let settings = PollSettings::new(1, Duration::from_millis(15)).unwrap();
+    host.service("listener", RestartPolicy::NEVER, move |context| {
+        let (inboxes, accepting, reports) = (inboxes.clone(), accepting.clone(), reports.clone());
+        async move {
+            let (mut first, mut next) = inboxes.lock().await.take().unwrap();
+            let mut bindings = [
+                CoordinatedExclusiveRecoveryStore {
+                    name: "primary",
+                    inbox: &mut first,
+                },
+                CoordinatedExclusiveRecoveryStore {
+                    name: "ancillary",
+                    inbox: &mut next,
+                },
+            ];
+            postgres_exclusive_store_sweep(&mut bindings, settings, context, accepting, |report| {
+                let owned = report
+                    .iter()
+                    .all(|(_, state)| matches!(state, State::Owned));
+                let latched = report
+                    .iter()
+                    .all(|(_, state)| matches!(state, State::Latched));
+                reports.send((owned, latched)).unwrap();
+            })
+            .await
+        }
+    })
+    .unwrap();
+    let handle = host.handle();
+    let run = tokio::spawn(host.run());
+    let first_report = tokio::time::timeout(WAIT, observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_report, (false, true));
+    assert!(!handle.snapshot().ready);
+    assert!(effects(&primary).await.is_empty() && effects(&ancillary).await.is_empty());
+    enable.send_replace(true);
+    tokio::time::timeout(WAIT, gate.entered.notified())
+        .await
+        .unwrap();
+    assert!(!handle.snapshot().ready);
+    gate.release.notify_one();
+    tokio::time::timeout(WAIT, async {
+        while let Some((owned, _)) = observed.recv().await {
+            if owned {
+                return;
+            }
+        }
+        panic!("the service never acquired both bindings");
+    })
+    .await
+    .unwrap();
+    assert!(handle.snapshot().ready);
+
+    let mut scope = next.begin().await.unwrap();
+    let now = Utc::now();
+    scope
+        .stage(
+            "fixture",
+            TENANT,
+            &Envelope::encode(&Work(131)).unwrap(),
+            &[Delivery::new(DeliveryKind::ExclusiveInbox, "orders", now)],
+        )
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    tokio::time::timeout(WAIT, gate.entered.notified())
+        .await
+        .unwrap();
+    handle.shutdown();
+    assert!(!run.is_finished());
+    assert_eq!(
+        first_cluster.assignments(1).await.unwrap()[0].owner,
+        Some(first_node.instance())
+    );
+    assert_eq!(
+        next_cluster.assignments(1).await.unwrap()[0].owner,
+        Some(next_node.instance())
+    );
+    gate.release.notify_one();
+    tokio::time::timeout(WAIT, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_cluster.assignments(1).await.unwrap()[0].owner, None);
+    assert_eq!(next_cluster.assignments(1).await.unwrap()[0].owner, None);
+    assert_eq!(
+        effects(&primary).await,
+        [(30, "orders".into(), "managed".into())]
+    );
+    assert_eq!(
+        effects(&ancillary).await,
+        [
+            (130, "orders".into(), "managed".into()),
+            (131, "orders".into(), "managed".into()),
+        ]
+    );
+    first_cluster.leave(&first_node).await.unwrap();
+    next_cluster.leave(&next_node).await.unwrap();
+    primary.close().await;
+    ancillary.close().await;
 }
 
 #[tokio::test]

@@ -2,8 +2,11 @@ use std::time::Duration;
 
 use raddle::transport::Transport;
 use raddle_postgres::{
-    CoordinatedExclusiveInbox, InboxRecoveryPlan, OutboxWorker, Worker, cluster::ClusterError,
+    CoordinatedExclusiveInbox, CoordinatedExclusiveRecoveryState,
+    CoordinatedExclusiveRecoveryStore, InboxRecoveryPlan, OutboxWorker, Worker,
+    cluster::ClusterError, recover_coordinated_exclusive_stores,
 };
+use tokio::sync::watch;
 
 use crate::{HostError, ServiceContext, ServiceFailure};
 
@@ -74,6 +77,49 @@ pub async fn postgres_exclusive_inbox(
             _ = tokio::time::sleep(settings.interval) => {}
         }
     }
+}
+
+/// Hosts coordinated recovery for one listener across independently fenced
+/// stores. `accepting` is sampled before each pass. Per-store failures and
+/// standby bindings are reported without stopping the service. The service is
+/// ready once all configured stores report ownership in the same pass.
+///
+/// Cooperative shutdown joins the current pass, then deactivates every binding.
+/// The application owns membership and any supplied leadership assignments.
+pub async fn postgres_exclusive_store_sweep(
+    stores: &mut [CoordinatedExclusiveRecoveryStore<'_>],
+    settings: PollSettings,
+    mut context: ServiceContext,
+    accepting: watch::Receiver<bool>,
+    mut observe: impl FnMut(&[(&str, CoordinatedExclusiveRecoveryState)]) + Send,
+) -> Result<(), ServiceFailure> {
+    if stores.is_empty() {
+        return Ok(());
+    }
+    while !*context.shutdown().borrow() {
+        let accepting = *accepting.borrow();
+        let report = recover_coordinated_exclusive_stores(stores, settings.limit, accepting)
+            .await
+            .map_err(classify)?;
+        context.set_ready(
+            report
+                .iter()
+                .all(|(_, state)| matches!(state, CoordinatedExclusiveRecoveryState::Owned)),
+        );
+        observe(&report);
+        tokio::select! {
+            biased;
+            () = context.cancelled() => break,
+            () = tokio::time::sleep(settings.interval) => {}
+        }
+    }
+    let mut failure = None;
+    for binding in stores {
+        if let Err(error) = binding.inbox.deactivate().await {
+            failure.get_or_insert_with(|| classify(error));
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// Hosts general dormant inbox recovery for the worker's configured store.
