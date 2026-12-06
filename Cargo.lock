@@ -3605,7 +3605,10 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "futures-util",
+ "raddle",
  "raddle-policies",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "tiberius",
