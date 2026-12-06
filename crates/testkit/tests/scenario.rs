@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use raddle::wire::{Envelope, WireMessage};
-use raddle::{Request, RuntimeBuilder};
+use raddle::{ExecutionError, Request, RuntimeBuilder};
 use raddle_testkit::scenario::{Checks, Phase, ScenarioError, run};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -70,6 +70,75 @@ async fn scenario_runs_native_handler_and_preserves_all_independent_assertions()
         error.to_string(),
         "scenario assertions failed: unexpected reserved quantity; message correlation is missing"
     );
+}
+
+#[tokio::test]
+async fn keyed_checks_and_typed_refusals_report_only_fixture_mismatches() {
+    for correct_expectations in [true, false] {
+        let result =
+            run(
+                Duration::from_secs(5),
+                async {
+                    let mut builder = RuntimeBuilder::default();
+                    builder
+                        .handle(|request: Reserve| async move {
+                            if request.0 == 0 {
+                                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                            }
+                            Envelope::encode(&Reserved(request.0)).map_err(std::io::Error::other)
+                        })
+                        .unwrap();
+                    Ok::<_, std::io::Error>(builder.build())
+                },
+                |runtime| async move {
+                    let replies = [
+                        runtime.invoke(Reserve(2)).await.unwrap(),
+                        runtime.invoke(Reserve(1)).await.unwrap(),
+                        runtime.invoke(Reserve(2)).await.unwrap(),
+                    ];
+                    Ok((replies, runtime.invoke(Reserve(0)).await))
+                },
+                |(replies, refused)| async move {
+                    let mut checks = Checks::default();
+                    let (expected, kind) = if correct_expectations {
+                        ([1, 2, 2], std::io::ErrorKind::InvalidInput)
+                    } else {
+                        ([3, 2, 1], std::io::ErrorKind::PermissionDenied)
+                    };
+                    checks.keys(
+                        "reservations",
+                        &replies,
+                        |reply| reply.decode::<Reserved>().unwrap().0,
+                        expected,
+                    );
+                    checks.refused("zero quantity", &refused, |error| {
+                    matches!(error, ExecutionError::Handler(error) if error.kind() == kind)
+                });
+                    if !correct_expectations {
+                        let accepted = Ok::<_, std::io::Error>(&replies[0]);
+                        checks.refused("available stock", &accepted, |_| true);
+                    }
+                    checks
+                },
+            )
+            .await;
+        if correct_expectations {
+            result.unwrap();
+        } else {
+            let Err(ScenarioError::Assertions(reasons)) = result else {
+                panic!("expected structured assertion failures");
+            };
+            assert_eq!(
+                reasons,
+                [
+                    "reservations: key 2: expected 1, observed 2",
+                    "reservations: key 3: expected 1, observed 0",
+                    "zero quantity: refused with a different error",
+                    "available stock: succeeded instead of refusing",
+                ]
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

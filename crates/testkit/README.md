@@ -15,7 +15,9 @@ IDs. Use the returned issues to fail a test or serialize diagnostics for tooling
 
 With the `scenarios` feature, `scenario::run` applies one deadline to Given,
 When, and Then. The application owns the fixture and assertions; independent
-failed checks are returned together.
+failed checks are returned together. `Checks::keys` compares key counts and
+`Checks::refused` can match a typed failure. Handlers can append structured
+diagnostics to a `scenario::CaseEvents` collector owned by the current case.
 
 - [Qualification and fuzzing procedures](https://github.com/DeandreT/raddle/blob/main/docs/qualification.md)
 - [Clock and fault-script examples](https://github.com/DeandreT/raddle/blob/main/crates/testkit/tests/faults.rs)
