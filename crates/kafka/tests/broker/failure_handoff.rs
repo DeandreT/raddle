@@ -170,3 +170,168 @@ async fn failed_copy_leaves_the_offset_pending_and_confirmed_copy_is_never_repea
         "failed destination retained original offset; confirmed copy preserved bytes/key/headers, settled source once, and allowed neighbor progress"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Kafka 4 via RADDLE_KAFKA_TEST_BROKERS"]
+async fn process_exit_after_confirm_redelivers_source_and_can_repeat_the_copy() {
+    const CASE: &str =
+        "failure_handoff::process_exit_after_confirm_redelivers_source_and_can_repeat_the_copy";
+    const EXIT_AFTER_CONFIRM: i32 = 86;
+    let bounded = || {
+        let mut settings = config();
+        settings.set("session.timeout.ms", "6000");
+        settings.set("heartbeat.interval.ms", "1500");
+        ClientSettings::try_new(
+            settings,
+            Limits {
+                deadline: Duration::from_secs(20),
+                ..Limits::default()
+            },
+        )
+        .unwrap()
+    };
+    let subscribe = |group: &str, topic: &Topic, strategy| {
+        ConsumerSettings::try_new(
+            group,
+            vec![topic.clone()],
+            Membership::Classic,
+            None,
+            strategy,
+        )
+        .unwrap()
+        .from_beginning()
+    };
+    let cause = || Failure {
+        exception_type: "FixtureFailure",
+        message: "process loss control",
+        stack: "",
+        failed_at: Utc::now(),
+        attempts: 1,
+    };
+    if let Ok(group) = std::env::var("RADDLE_KAFKA_FIXTURE_CRASH_GROUP") {
+        let source =
+            Topic::try_new(std::env::var("RADDLE_KAFKA_FIXTURE_CRASH_SOURCE").unwrap()).unwrap();
+        let dead =
+            Topic::try_new(std::env::var("RADDLE_KAFKA_FIXTURE_CRASH_DLQ").unwrap()).unwrap();
+        let mut receiver = Receiver::connect_with_failure_routes(
+            bounded(),
+            subscribe(&group, &source, CommitStrategy::BatchCount(10)),
+            BTreeMap::from([("dead".into(), dead)]),
+        )
+        .await
+        .unwrap();
+        let mut original = next(&mut receiver).await;
+        let report = receiver
+            .handoff_failure(&mut original, "dead", cause())
+            .await
+            .unwrap();
+        assert_eq!(report.settlement, Ok(Settlement::Deferred));
+        assert_eq!(report.publication.offset, 0);
+        // Bypass all Rust destructors and the receiver's graceful flush.
+        std::process::exit(EXIT_AFTER_CONFIRM);
+    }
+    let source = name("crash-source");
+    let dead = name("crash-dead");
+    let specs =
+        [source.clone(), dead.clone()].map(|topic| TopicSpec::managed(topic, 1, 1).unwrap());
+    let admin = Admin::connect(&bounded()).await.unwrap();
+    for outcome in admin.declare(&specs).await.unwrap() {
+        assert_eq!(outcome.result, Ok(TopologyOutcome::Created));
+    }
+    let producer = Publisher::connect(bounded(), route(&source)).await.unwrap();
+    let original = Envelope::encode(&Input(73)).unwrap().to_vec().unwrap();
+    producer
+        .publish_record("input", Record::value(Some(b"order-key"), &original, &[]))
+        .await
+        .unwrap();
+    producer.shutdown().await.unwrap();
+
+    let group = format!("raddle-crash-{}", Uuid::new_v4());
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", CASE, "--ignored", "--nocapture"])
+        .env("RADDLE_KAFKA_FIXTURE_CRASH_GROUP", &group)
+        .env("RADDLE_KAFKA_FIXTURE_CRASH_SOURCE", source.as_str())
+        .env("RADDLE_KAFKA_FIXTURE_CRASH_DLQ", dead.as_str())
+        .status()
+        .unwrap();
+    assert_eq!(child.code(), Some(EXIT_AFTER_CONFIRM));
+    let inspector: BaseConsumer = config()
+        .set("group.id", &group)
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
+        .create()
+        .unwrap();
+    assert_eq!(
+        inspector
+            .fetch_watermarks(dead.as_str(), 0, Duration::from_secs(10))
+            .unwrap(),
+        (0, 1)
+    );
+    let mut offsets = TopicPartitionList::new();
+    offsets.add_partition(source.as_str(), 0);
+    let committed = inspector
+        .committed_offsets(offsets.clone(), Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(
+        committed
+            .find_partition(source.as_str(), 0)
+            .unwrap()
+            .offset(),
+        Offset::Invalid
+    );
+
+    let mut resumed = Receiver::connect_with_failure_routes(
+        bounded(),
+        subscribe(&group, &source, CommitStrategy::PerMessage),
+        BTreeMap::from([("dead".into(), dead.clone())]),
+    )
+    .await
+    .unwrap();
+    let mut original_again = next(&mut resumed).await;
+    assert_eq!(original_again.message().offset(), 0);
+    assert_eq!(
+        original_again.message().payload(),
+        Some(original.as_slice())
+    );
+    let report = resumed
+        .handoff_failure(&mut original_again, "dead", cause())
+        .await
+        .unwrap();
+    assert_eq!(report.settlement, Ok(Settlement::Committed));
+    resumed.shutdown().await.unwrap();
+    let committed = inspector
+        .committed_offsets(offsets, Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(
+        committed
+            .find_partition(source.as_str(), 0)
+            .unwrap()
+            .offset(),
+        Offset::Offset(1)
+    );
+    assert_eq!(
+        inspector
+            .fetch_watermarks(dead.as_str(), 0, Duration::from_secs(10))
+            .unwrap(),
+        (0, 2)
+    );
+    let mut assignment = TopicPartitionList::new();
+    assignment
+        .add_partition_offset(dead.as_str(), 0, Offset::Beginning)
+        .unwrap();
+    inspector.assign(&assignment).unwrap();
+    for offset in [0, 1] {
+        let copy = inspector.poll(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(copy.offset(), offset);
+        assert_eq!(copy.payload(), Some(original.as_slice()));
+        assert_eq!(copy.key(), Some(b"order-key".as_slice()));
+    }
+    drop(inspector);
+    for outcome in admin.delete_managed(&specs).await.unwrap() {
+        assert_eq!(outcome.result, Ok(TopologyOutcome::Deleted));
+    }
+    admin.shutdown().await.unwrap();
+    println!(
+        "hard exit after confirmed copy left no source commit; replacement received the original and settled it after a second identical copy"
+    );
+}
