@@ -108,51 +108,79 @@ impl PolicyExecutor {
             driver.transition(Transition::Retain).await?;
             return Ok(Transition::Retain);
         }
-        let step =
-            match self
-                .policies
-                .select(context.direction, context.endpoint, context.contract, error)
-            {
-                Some(plan) => plan
-                    .step(
-                        context.attempts.get(context.direction),
-                        context.jitter_sample,
-                    )
-                    .map_err(|_| DriverError::Invalid)?,
-                None => Step::new(Action::DeadLetter),
+        let plan =
+            self.policies
+                .select(context.direction, context.endpoint, context.contract, error);
+        let attempt = context.attempts.get(context.direction);
+        let authorized = context.replay.permits(context.direction);
+        if context.mode == ExecutionMode::Inline {
+            let run = async {
+                let Some(plan) = plan else {
+                    return Ok(Transition::StopInline);
+                };
+                let delay = plan
+                    .apply_inline(error, attempt, context.jitter_sample, authorized)
+                    .await?;
+                let Some(delay) = delay else {
+                    return Ok(Transition::StopInline);
+                };
+                if !delay.is_zero() {
+                    tokio::time::sleep_until(cooldown_deadline(delay)?).await;
+                }
+                Ok(Transition::RetryInline)
             };
-        if context.mode == ExecutionMode::Inline
-            && !matches!(step.action, Action::Immediate | Action::Cooldown(_))
-        {
-            driver.transition(Transition::StopInline).await?;
-            return Ok(Transition::StopInline);
-        }
-        let repeats = matches!(
-            step.action,
-            Action::Immediate | Action::Cooldown(_) | Action::Requeue | Action::Schedule(_)
-        );
-        if repeats && !context.replay.permits(context.direction) {
-            let transition = if context.mode == ExecutionMode::Inline {
-                Transition::StopInline
-            } else {
-                Transition::DeadLetter {
-                    replay_denied: true,
+            let transition = tokio::select! {
+                biased;
+                _ = wait_for_stop(stop) => Transition::Retain,
+                result = run => match result {
+                    Ok(transition) => transition,
+                    Err(error) => {
+                        driver.transition(Transition::Retain).await?;
+                        return Err(error);
+                    }
                 }
             };
             driver.transition(transition).await?;
             return Ok(transition);
         }
-        if let Some(pause) = step.pause
-            && context.mode == ExecutionMode::Queued
-        {
+        let step = match plan {
+            Some(plan) => plan
+                .step(attempt, context.jitter_sample)
+                .map_err(|_| DriverError::Invalid)?,
+            None => Step::new(Action::DeadLetter),
+        };
+        let repeats = matches!(
+            step.action,
+            Action::Immediate | Action::Cooldown(_) | Action::Requeue | Action::Schedule(_)
+        );
+        if repeats && !authorized {
+            let transition = Transition::DeadLetter {
+                replay_denied: true,
+            };
+            driver.transition(transition).await?;
+            return Ok(transition);
+        }
+        if let Some(recovery) = plan.and_then(|plan| plan.recovery(attempt)) {
+            let result = tokio::select! {
+                biased;
+                _ = wait_for_stop(stop) => {
+                    driver.transition(Transition::Retain).await?;
+                    return Ok(Transition::Retain);
+                }
+                result = recovery.run(error) => result,
+            };
+            if let Err(error) = result {
+                driver.transition(Transition::Retain).await?;
+                return Err(error);
+            }
+        }
+        if let Some(pause) = step.pause {
             driver
                 .pause_until(context.now.checked_add(pause).ok_or(DriverError::Invalid)?)
                 .await?;
         }
         if let Action::Cooldown(delay) = step.action {
-            let deadline = tokio::time::Instant::now()
-                .checked_add(delay)
-                .ok_or(DriverError::Invalid)?;
+            let deadline = cooldown_deadline(delay)?;
             tokio::select! {
                 biased;
                 _ = wait_for_stop(stop) => { driver.transition(Transition::Retain).await?; return Ok(Transition::Retain); }
@@ -177,6 +205,12 @@ impl PolicyExecutor {
         driver.transition(transition).await?;
         Ok(transition)
     }
+}
+
+fn cooldown_deadline(delay: Duration) -> Result<tokio::time::Instant, DriverError> {
+    tokio::time::Instant::now()
+        .checked_add(delay)
+        .ok_or(DriverError::Invalid)
 }
 
 pub(crate) fn stopped(stop: &watch::Receiver<bool>) -> bool {
