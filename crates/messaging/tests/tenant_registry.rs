@@ -1,6 +1,9 @@
 //! Routed documents, sagas and events against physically separate PostgreSQL databases.
 #![allow(clippy::unwrap_used)]
 
+#[path = "tenant_registry/registry_outage.rs"]
+mod registry_outage;
+
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
