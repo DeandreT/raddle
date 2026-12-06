@@ -22,6 +22,8 @@ mod custody;
 mod failure_handoff;
 #[path = "broker/membership.rs"]
 mod membership;
+#[path = "broker/retry_tiers.rs"]
+mod retry_tiers;
 #[path = "broker/transactions.rs"]
 mod transactions;
 

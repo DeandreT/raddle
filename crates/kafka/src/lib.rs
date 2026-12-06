@@ -13,6 +13,7 @@ mod offsets;
 mod publisher;
 mod receiver;
 mod record;
+mod retry;
 mod topology;
 
 pub use config::{ClientSettings, Limits, Topic};
@@ -24,4 +25,5 @@ pub use failure::{Failure, FailureHandoff};
 pub use publisher::{Publication, Publisher};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
+pub use retry::{RetryListener, RetryPlacement, RetryPlan};
 pub use topology::{Admin, TopicSpec, TopologyOutcome, TopologyResult};
