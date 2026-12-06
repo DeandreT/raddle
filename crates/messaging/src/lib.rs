@@ -22,6 +22,7 @@ pub mod scoped;
 
 pub use bus::ScopedRegistration;
 pub use bus::{BusBuilder, BusError, InvokeError, InvokeOptions, MessageBus, RemoteInvoker};
+mod wiretap;
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
 #[cfg(feature = "serialization-rpc")]
 pub use codec_rpc::SelectedRpc;
@@ -32,6 +33,7 @@ pub use policy::EndpointPolicies;
 pub use policy_queue::{PolicyQueue, PolicyQueueBuilder, PolicyQueueRunner, PolicyTimeout};
 pub use queue::{LocalQueue, QueueError, QueueMode, QueueRunner, QueueSettings, QueueSnapshot};
 pub use request_reply::{RemoteResponder, ReplyHubInvoker};
+pub use wiretap::{EndpointObservation, ObservedOperation};
 
 /// Boxed only at a reusable asynchronous extension boundary, never through `Any`.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

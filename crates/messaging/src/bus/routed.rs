@@ -113,6 +113,8 @@ impl MessageBus {
         failure.map_or(Ok(()), Err)
     }
     async fn admit(&self, destination: &str, context: MessageContext) -> Result<(), BusError> {
+        use crate::{EndpointObservation, ObservedOperation};
+
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
@@ -139,8 +141,24 @@ impl MessageBus {
                     .or_else(|| self.0.timeouts.get(&key).copied())
                     .unwrap_or(self.0.timeout);
                 let deadline = tokio::time::Instant::now() + timeout;
+                let observation = self.0.endpoint_taps.get(destination).map(|tap| {
+                    (
+                        Arc::clone(tap),
+                        EndpointObservation::new(
+                            destination,
+                            context.envelope(),
+                            ObservedOperation::Handle,
+                        ),
+                    )
+                });
                 queue
-                    .submit(async move { handler(context, deadline).await })
+                    .submit(async move {
+                        let result = handler(context, deadline).await;
+                        if let Some((tap, event)) = observation {
+                            event.record(&tap, result.is_ok());
+                        }
+                        result
+                    })
                     .await?;
             }
             Endpoint::Durable(store) => {
@@ -156,7 +174,16 @@ impl MessageBus {
                 scope.commit(Utc::now()).await?;
             }
             Endpoint::Remote(transport) => {
-                transport.publish(destination, context.envelope()).await?
+                let result = transport.publish(destination, context.envelope()).await;
+                if let Some(tap) = self.0.endpoint_taps.get(destination) {
+                    EndpointObservation::new(
+                        destination,
+                        context.envelope(),
+                        ObservedOperation::Publish,
+                    )
+                    .record(tap, result.is_ok());
+                }
+                result?;
             }
         }
         Ok(())

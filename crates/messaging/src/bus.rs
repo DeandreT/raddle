@@ -170,6 +170,7 @@ pub struct BusBuilder {
     pub(crate) combined: Vec<crate::handler_routing::CombinedHandlers>,
     pub(crate) selected_durable: BTreeMap<String, Key>,
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
+    endpoint_taps: BTreeMap<String, crate::wiretap::WireTap>,
 }
 
 impl BusBuilder {
@@ -191,6 +192,7 @@ impl BusBuilder {
             combined: Vec::new(),
             selected_durable: BTreeMap::new(),
             endpoint_timeouts: BTreeMap::new(),
+            endpoint_taps: BTreeMap::new(),
         }
     }
     fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
@@ -229,6 +231,29 @@ impl BusBuilder {
     pub fn remote_invoker(&mut self, remote: Arc<dyn RemoteInvoker>, enabled: bool) {
         self.remote = Some(remote);
         self.allow_remote = enabled;
+    }
+
+    /// Observes results at one registered local or remote endpoint. Local
+    /// observations follow the handler's returned result; remote ones follow
+    /// publication confirmation or refusal. Unconfigured endpoints emit none.
+    /// Supply a short synchronous callback, such as a nonblocking `try_send`.
+    pub fn wire_tap(
+        &mut self,
+        endpoint: &str,
+        tap: impl Fn(crate::EndpointObservation) + Send + Sync + 'static,
+    ) -> Result<(), BusError> {
+        if !matches!(
+            self.endpoints.get(endpoint),
+            Some(Endpoint::Local(_) | Endpoint::Remote(_))
+        ) || self.endpoint_taps.contains_key(endpoint)
+        {
+            return Err(BusError::Invalid(
+                "wire tap requires a unique local or remote registration",
+            ));
+        }
+        self.endpoint_taps
+            .insert(endpoint.to_owned(), Arc::new(tap));
+        Ok(())
     }
     /// Sets a global deadline, validated before freezing configuration.
     pub fn timeout(&mut self, timeout: Duration) -> Result<(), BusError> {
