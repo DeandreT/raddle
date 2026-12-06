@@ -165,7 +165,8 @@ pub struct BusBuilder {
     remote: Option<Arc<dyn RemoteInvoker>>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
-    invocation_policies: BTreeMap<std::any::TypeId, raddle_policies::PolicySet>,
+    invocation_policies:
+        BTreeMap<std::any::TypeId, (raddle_policies::PolicySet, raddle_policies::ReplaySafety)>,
     allow_remote: bool,
     propagated: BTreeSet<String>,
     execution: Option<LocalQueue>,

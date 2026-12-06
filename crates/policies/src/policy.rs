@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::ErrorFilter;
+use crate::{DriverError, ErrorFilter};
 
 /// Invalid policy configuration or exhausted arithmetic bounds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -135,12 +138,42 @@ impl Jitter {
     }
 }
 
+/// Explicit result of a custom action during a caller-owned invocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InlineRecovery {
+    /// Run the action and return the original typed error.
+    Stop,
+    /// Run the action and retry immediately if replay is authorized.
+    TryAgain,
+}
+
+/// Asynchronous application recovery performed after a failed attempt.
+pub type RecoveryFuture<'a> = Pin<Box<dyn Future<Output = Result<(), DriverError>> + Send + 'a>>;
+type RecoveryCallback =
+    dyn for<'a> Fn(&'a (dyn Error + Send + Sync + 'static)) -> RecoveryFuture<'a> + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) struct Recovery {
+    callback: Arc<RecoveryCallback>,
+    inline: Option<InlineRecovery>,
+}
+
+impl Recovery {
+    pub(crate) async fn run(
+        &self,
+        error: &(dyn Error + Send + Sync + 'static),
+    ) -> Result<(), DriverError> {
+        (self.callback)(error).await
+    }
+}
+
 /// Immutable validated finite slots plus an explicit terminal/indefinite tail.
 #[derive(Clone)]
 pub struct Plan {
     steps: Vec<Step>,
     tail: Tail,
     jitter: Jitter,
+    recovery: BTreeMap<usize, Recovery>,
 }
 impl Plan {
     /// Each slot applies after one failed execution, so N slots permit N+1
@@ -166,6 +199,109 @@ impl Plan {
             steps,
             tail,
             jitter,
+            recovery: BTreeMap::new(),
+        })
+    }
+
+    /// Runs a custom action before the existing queued transition at this
+    /// finite, one-based failed attempt. Inline calls skip the slot unless
+    /// explicitly given `Stop` or `TryAgain`. A failed action prevents replay.
+    pub fn with_recovery(
+        mut self,
+        attempt: usize,
+        action: impl for<'a> Fn(&'a (dyn Error + Send + Sync + 'static)) -> RecoveryFuture<'a>
+        + Send
+        + Sync
+        + 'static,
+        inline: Option<InlineRecovery>,
+    ) -> Result<Self, PolicyErrorCode> {
+        if !(1..=self.steps.len()).contains(&attempt) || self.recovery.contains_key(&attempt) {
+            return Err(PolicyErrorCode);
+        }
+        self.recovery.insert(
+            attempt,
+            Recovery {
+                callback: Arc::new(action),
+                inline,
+            },
+        );
+        Ok(self)
+    }
+
+    /// Runs the same recovery action before every immediate retry, through
+    /// either execution path. The bound of 2..=25 includes the original call;
+    /// after exhaustion, the queue dead-letters and Invoke returns its error.
+    pub fn do_then_retry(
+        max_attempts: usize,
+        action: impl for<'a> Fn(&'a (dyn Error + Send + Sync + 'static)) -> RecoveryFuture<'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, PolicyErrorCode> {
+        if !(2..=25).contains(&max_attempts) {
+            return Err(PolicyErrorCode);
+        }
+        let callback: Arc<RecoveryCallback> = Arc::new(action);
+        let mut plan = Self::new(
+            vec![Step::new(Action::Immediate); max_attempts - 1],
+            Tail::Terminal(Action::DeadLetter),
+            Jitter::None,
+        )?;
+        for attempt in 1..max_attempts {
+            plan.recovery.insert(
+                attempt,
+                Recovery {
+                    callback: callback.clone(),
+                    inline: Some(InlineRecovery::TryAgain),
+                },
+            );
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn recovery(&self, attempt: u64) -> Option<&Recovery> {
+        self.recovery.get(&usize::try_from(attempt).ok()?)
+    }
+
+    pub(crate) async fn apply_inline(
+        &self,
+        error: &(dyn Error + Send + Sync + 'static),
+        attempt: u64,
+        jitter_sample: u64,
+        replay: bool,
+    ) -> Result<Option<Duration>, DriverError> {
+        if attempt == 0 {
+            return Err(DriverError::Invalid);
+        }
+        if let Some(recovery) = self.recovery(attempt) {
+            return match recovery.inline {
+                Some(InlineRecovery::TryAgain) if replay => {
+                    recovery.run(error).await?;
+                    Ok(Some(Duration::ZERO))
+                }
+                Some(InlineRecovery::Stop) => {
+                    recovery.run(error).await?;
+                    Ok(None)
+                }
+                _ => Ok(None),
+            };
+        }
+        if !replay {
+            return Ok(None);
+        }
+        self.inline_delay(attempt, jitter_sample)
+            .map_err(|_| DriverError::Invalid)
+    }
+
+    fn inline_delay(
+        &self,
+        attempt: u64,
+        jitter_sample: u64,
+    ) -> Result<Option<Duration>, PolicyErrorCode> {
+        Ok(match self.step(attempt, jitter_sample)?.action {
+            Action::Immediate => Some(Duration::ZERO),
+            Action::Cooldown(delay) => Some(delay),
+            _ => None,
         })
     }
     /// Returns the slot for a 1-based actual attempt; zero is invalid. The same
@@ -246,7 +382,7 @@ impl PolicySet {
 
     /// Selects the delay for a caller-owned invocation. Message rules precede
     /// globals; an invocation has no receiving endpoint. A matched queue-only
-    /// action is final and returns no retry rather than trying another rule.
+    /// or custom action returns no plain retry rather than trying another rule.
     ///
     /// The caller must authorize replay and supply the failed attempt number,
     /// including the original call.
@@ -262,11 +398,35 @@ impl PolicySet {
         else {
             return Ok(None);
         };
-        Ok(match plan.step(attempt, jitter_sample)?.action {
-            Action::Immediate => Some(Duration::ZERO),
-            Action::Cooldown(delay) => Some(delay),
-            _ => None,
-        })
+        if plan.recovery(attempt).is_some() {
+            return Ok(None);
+        }
+        plan.inline_delay(attempt, jitter_sample)
+    }
+
+    /// Runs the selected local invocation action and returns its permitted delay,
+    /// if any. The caller must authorize repeat effects and enforce its total
+    /// invocation deadline across the action, delay and next attempt.
+    pub async fn apply_inline_recovery(
+        &self,
+        contract: &str,
+        error: &(dyn Error + Send + Sync + 'static),
+        attempt: u64,
+        jitter_sample: u64,
+        replay: crate::ReplaySafety,
+    ) -> Result<Option<Duration>, DriverError> {
+        let Some(plan) =
+            self.first_match(self.messages.get(contract).map(Vec::as_slice), None, error)
+        else {
+            return Ok(None);
+        };
+        plan.apply_inline(
+            error,
+            attempt,
+            jitter_sample,
+            replay.permits(Direction::Handling),
+        )
+        .await
     }
 
     fn first_match<'a>(

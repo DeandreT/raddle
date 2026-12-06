@@ -35,7 +35,7 @@ impl BusBuilder {
         let Entry::Vacant(entry) = self.invocation_policies.entry(TypeId::of::<M>()) else {
             return Err(BusError::Invalid("duplicate local invocation policy"));
         };
-        entry.insert(policies);
+        entry.insert((policies, replay));
         Ok(())
     }
 }
@@ -46,7 +46,7 @@ impl MessageBus {
         mut message: M,
         envelope: &Envelope,
     ) -> Result<M::Reply, InvokeError<M::Error>> {
-        let Some(policies) = self.0.invocation_policies.get(&TypeId::of::<M>()) else {
+        let Some((policies, replay)) = self.0.invocation_policies.get(&TypeId::of::<M>()) else {
             return self
                 .0
                 .runtime
@@ -64,8 +64,9 @@ impl MessageBus {
             let mut jitter = DefaultHasher::new();
             (envelope.id(), attempt).hash(&mut jitter);
             let delay = policies
-                .inline_retry_delay(M::NAME, &error, attempt, jitter.finish())
-                .map_err(|_| BusError::Policy(DriverError::Invalid))?;
+                .apply_inline_recovery(M::NAME, &error, attempt, jitter.finish(), *replay)
+                .await
+                .map_err(BusError::Policy)?;
             let Some(delay) = delay else {
                 return Err(InvokeError::Local(ExecutionError::Handler(error)));
             };
