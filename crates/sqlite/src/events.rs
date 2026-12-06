@@ -1,10 +1,17 @@
 //! Typed event streams on the existing single-file inbox/outbox transaction.
 
-use raddle::wire::{Envelope, EnvelopeLimits, WireError, WireMessage};
+use raddle::wire::{Codecs, Envelope, EnvelopeLimits, WireError, WireMessage};
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use crate::{Error, Scope};
+
+mod boundary;
+pub(super) use boundary::load_boundary;
+pub use boundary::{
+    Boundary, BoundaryDecision, BoundaryEvent, BoundaryExistence, LoadedBoundary, TaggedEvent,
+    TaggedWrite,
+};
 
 const MAX_EVENTS: usize = 256;
 
@@ -41,6 +48,21 @@ pub enum EventError {
     /// Events or revisions stored for this stream are inconsistent.
     #[error("event stream has a revision gap or inconsistent metadata")]
     RevisionGap,
+    /// The chosen fold budget would leave the aggregate incomplete.
+    #[error("event stream exceeds fold limit")]
+    FoldLimit,
+    /// The aggregate or application declined the transition.
+    #[error("event decision rejected: {0}")]
+    Rejected(&'static str),
+    /// No events matched when the boundary required an existing event.
+    #[error("event boundary has no matching events")]
+    BoundaryMissing,
+    /// A complete result exceeded the caller's fold budget.
+    #[error("event boundary exceeds load limit")]
+    BoundaryLimit,
+    /// A matching event was committed since the boundary was loaded.
+    #[error("event boundary changed since it was loaded")]
+    BoundaryConflict,
 }
 
 /// Explicit optimistic concurrency; unconditional append is unsupported.
@@ -82,6 +104,32 @@ impl EventStream {
             epoch,
         })
     }
+
+    /// Builds a stream using the aggregate's stable contract and epoch.
+    pub fn for_aggregate<A: Aggregate>(tenant: &str, id: Uuid) -> Result<Self, EventError> {
+        Self::new(tenant, id, A::NAME, A::EPOCH)
+    }
+}
+
+/// A deterministic typed state machine. Use a wire enum for multiple event kinds.
+pub trait Aggregate: Default {
+    /// Immutable aggregate contract.
+    const NAME: &'static str;
+    /// Immutable aggregate epoch.
+    const EPOCH: u32;
+    /// Versioned event wire contract.
+    type Event: WireMessage;
+
+    /// Folds one event without external effects.
+    fn apply(&mut self, event: Self::Event) -> Result<(), EventError>;
+}
+
+/// Folded state and the exact stream revision it represents.
+pub struct Rehydrated<A> {
+    /// Reconstituted application state.
+    pub state: A,
+    /// Last applied stream revision.
+    pub revision: u64,
 }
 
 /// One original event at its positive stream revision.
@@ -103,6 +151,84 @@ pub struct EventPage {
 }
 
 impl Scope<'_> {
+    /// Folds the stream on the current connection, including uncommitted events
+    /// in this scope. Never returns a partial aggregate. Use an explicit codec
+    /// registry to upcast older persisted events.
+    pub async fn rehydrate<A: Aggregate>(
+        &mut self,
+        stream: &EventStream,
+        codecs: &Codecs,
+        max_events: u32,
+    ) -> Result<Option<Rehydrated<A>>, EventError> {
+        if self.tenant().is_some_and(|tenant| tenant != stream.tenant) {
+            return Err(EventError::Invalid(
+                "event stream is outside the worker tenant",
+            ));
+        }
+        if stream.aggregate != A::NAME || stream.epoch != A::EPOCH {
+            return Err(EventError::AggregateMismatch);
+        }
+        if max_events == 0 {
+            return Err(EventError::Invalid("invalid event fold limit"));
+        }
+        let connection = self.connection();
+        let Some(revision) = stream_revision(connection, stream, &stream.id.to_string()).await?
+        else {
+            return Ok(None);
+        };
+        if revision > u64::from(max_events) {
+            return Err(EventError::FoldLimit);
+        }
+        let mut state = A::default();
+        let mut cursor = 0;
+        while cursor < revision {
+            let page = load_page(connection, stream, cursor, MAX_EVENTS as u32)
+                .await?
+                .filter(|page| page.revision == revision)
+                .ok_or(EventError::RevisionGap)?;
+            for event in page.events {
+                state.apply(codecs.decode::<A::Event>(&event.envelope)?)?;
+                cursor = event.revision;
+            }
+        }
+        Ok(Some(Rehydrated { state, revision }))
+    }
+
+    /// Loads an aggregate and appends the events returned by a pure decision.
+    /// The callback receives `None` for a new stream. An empty decision does
+    /// not create or advance a stream. Failures make this scope rollback-only.
+    pub async fn decide<A: Aggregate>(
+        &mut self,
+        stream: &EventStream,
+        codecs: &Codecs,
+        max_events: u32,
+        decision: impl FnOnce(Option<&A>) -> Result<Vec<A::Event>, EventError>,
+    ) -> Result<u64, EventError> {
+        let operation = self.write_operation()?;
+        let result = async {
+            let prior = operation
+                .scope
+                .rehydrate::<A>(stream, codecs, max_events)
+                .await?;
+            let events = decision(prior.as_ref().map(|value| &value.state))?;
+            let revision = prior.map_or(0, |value| value.revision);
+            if events.is_empty() {
+                return Ok(revision);
+            }
+            let expected = if revision == 0 {
+                ExpectedRevision::NoStream
+            } else {
+                ExpectedRevision::Exact(revision)
+            };
+            operation
+                .scope
+                .append_messages(stream, expected, &events)
+                .await
+        }
+        .await;
+        operation.finish(result)
+    }
+
     /// Starts or appends 1 through 256 typed messages on this exact transaction.
     /// Returns the new stream revision, which remains provisional until commit.
     /// Generates event UUIDs; use [`Self::append_events`] for caller-owned IDs.
@@ -120,7 +246,7 @@ impl Scope<'_> {
                 .iter()
                 .map(Envelope::encode)
                 .collect::<Result<Vec<_>, _>>()?;
-            append(operation.scope, stream, expected, &events).await
+            append(operation.scope, stream, expected, events.iter()).await
         }
         .await;
         operation.finish(result)
@@ -141,7 +267,7 @@ impl Scope<'_> {
         let operation = self.write_operation()?;
         let result = async {
             validate_append(expected, events.len())?;
-            append(operation.scope, stream, expected, events).await
+            append(operation.scope, stream, expected, events.iter()).await
         }
         .await;
         operation.finish(result)
@@ -159,11 +285,11 @@ fn validate_append(expected: ExpectedRevision, count: usize) -> Result<(), Event
     Ok(())
 }
 
-async fn append(
+async fn append<'event>(
     scope: &mut Scope<'_>,
     stream: &EventStream,
     expected: ExpectedRevision,
-    events: &[Envelope],
+    events: impl ExactSizeIterator<Item = &'event Envelope>,
 ) -> Result<u64, EventError> {
     if scope.tenant().is_some_and(|tenant| tenant != stream.tenant) {
         return Err(EventError::Invalid(
@@ -200,7 +326,7 @@ async fn append(
             .execute(&mut *connection)
             .await?;
     }
-    for (index, event) in events.iter().enumerate() {
+    for (index, event) in events.enumerate() {
         let bytes = event.to_vec()?;
         // Public constructors can accept envelopes the store's decoder rejects.
         decode_event(&bytes)?;

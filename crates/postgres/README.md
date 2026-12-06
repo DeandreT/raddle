@@ -31,6 +31,14 @@ inbox completion share one transaction. See
 [configuration and retention](https://github.com/DeandreT/raddle/blob/main/docs/postgres.md#logical-deduplication)
 for the namespace and mode-switch rules.
 
+### Store selection by tenant and module
+
+Use `tenancy::Registry` when independently configured stores serve different
+tenants or application modules. Its master database holds logical assignments.
+Resolve from the authenticated tenant and application module before enrolling a
+transaction. New bindings become visible without restarting the caller. An
+existing binding cannot be pointed at another store through this API.
+
 - [Transactions, workers, retention, and qualification](https://github.com/DeandreT/raddle/blob/main/docs/postgres.md)
 - [Saga and conversation contracts](https://github.com/DeandreT/raddle/blob/main/docs/orchestration.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)

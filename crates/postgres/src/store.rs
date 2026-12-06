@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -132,6 +132,9 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
+        if kind == DeliveryKind::ExclusiveInbox {
+            return Err(Error::Invalid("exclusive inbox requires a listener"));
+        }
         if !(1..=256).contains(&limit)
             || !(Duration::from_millis(1)..=Duration::from_secs(7200)).contains(&lease)
         {
@@ -163,12 +166,21 @@ impl Store {
         claim: &Claim,
         now: DateTime<Utc>,
     ) -> Result<Scope<'static>, Error> {
+        self.execution_in(self.pool.begin().await?, claim, now)
+            .await
+    }
+
+    pub(crate) async fn execution_in(
+        &self,
+        mut transaction: Transaction<'static, Postgres>,
+        claim: &Claim,
+        now: DateTime<Utc>,
+    ) -> Result<Scope<'static>, Error> {
         if claim.grouping_mode == Some(crate::grouping::Mode::Policy) {
             return Err(Error::Invalid(
                 "grouped policy job requires policy execution",
             ));
         }
-        let mut transaction = self.pool.begin().await?;
         if let Some(slot) = &claim.slot {
             slot.fence_transaction(&mut transaction).await?;
         }
@@ -225,10 +237,52 @@ impl Store {
         }
     }
 
+    /// Returns an interrupted outbox claim without recording a send outcome.
+    /// Only the current, unexpired owner can undo its own claim increment.
+    pub(crate) async fn release_interrupted_send(&self, claim: &Claim) -> Result<(), Error> {
+        let changed = sqlx::query(
+            "WITH owned AS MATERIALIZED (
+                SELECT id,lease_until FROM raddle_jobs
+                WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND kind='remote'
+                FOR UPDATE
+             )
+             UPDATE raddle_jobs j SET status='ready',attempts=j.attempts-1,owner=NULL,lease_until=NULL
+             FROM owned WHERE j.id=owned.id AND owned.lease_until > clock_timestamp()",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .execute(&self.pool)
+        .await?;
+        if changed.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(Error::StaleClaim)
+        }
+    }
+
     /// Records a classified failure or reschedules with deterministic bounded jitter.
     /// An expired lease cannot settle or release work, even before its next takeover.
     pub async fn fail(
         &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        policy: RetryPolicy,
+        code: &'static str,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        let now = if claim.grouping_mode.is_some() {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.pool)
+                .await?
+        } else {
+            now
+        };
+        Self::fail_on(&self.pool, claim, disposition, policy, code, now).await
+    }
+
+    pub(crate) async fn fail_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
         claim: &Claim,
         disposition: FailureDisposition,
         policy: RetryPolicy,
@@ -240,13 +294,6 @@ impl Store {
                 "grouped policy job requires policy settlement",
             ));
         }
-        let now = if claim.grouping_mode.is_some() {
-            sqlx::query_scalar("SELECT clock_timestamp()")
-                .fetch_one(&self.pool)
-                .await?
-        } else {
-            now
-        };
         let terminal =
             disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
         let due = if terminal {
@@ -267,7 +314,7 @@ impl Store {
                 FROM failed WHERE $8 AND job_id=failed.id
              ) SELECT count(*) FROM failed",
         )
-            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).bind(claim.grouping_mode.is_some()).fetch_one(&self.pool).await?;
+            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).bind(claim.grouping_mode.is_some()).fetch_one(executor).await?;
         if changed == 1 {
             Ok(())
         } else {

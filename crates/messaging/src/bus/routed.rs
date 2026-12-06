@@ -11,6 +11,28 @@ use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
+/// A trusted ingress bound to one registered receiving endpoint.
+#[derive(Clone)]
+pub struct ReceivingEndpoint {
+    bus: MessageBus,
+    destination: String,
+    origin: TrustedOrigin,
+}
+
+impl ReceivingEndpoint {
+    /// Admits an existing envelope through the endpoint's normal handling or
+    /// custody path. Admission to a buffered or durable endpoint is not handler
+    /// completion. The envelope is preserved and publication routes are bypassed.
+    pub async fn dispatch(&self, envelope: Envelope) -> Result<(), BusError> {
+        envelope.require_legacy_dispatch()?;
+        let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
+            .with_bus(self.bus.clone());
+        self.bus
+            .admit(&self.destination, context, None, None, &[], None)
+            .await
+    }
+}
+
 impl BusBuilder {
     /// Freezes declared layered publication plans and explanations. No I/O or
     /// tasks start here. Legacy route/handler registrations remain explicit pins;
@@ -157,6 +179,31 @@ impl MessageBus {
         )
         .await
     }
+    /// Binds an authenticated transport to an existing local, policy or durable
+    /// endpoint. A remote publication endpoint is never an ingress destination.
+    pub fn receiving_endpoint(
+        &self,
+        destination: &str,
+        origin: TrustedOrigin,
+    ) -> Result<ReceivingEndpoint, BusError> {
+        if self.0.is_partitioned(destination) {
+            return Err(BusError::Invalid(
+                "grouped ingress requires a resolved publication route",
+            ));
+        }
+        if !matches!(
+            self.0.endpoints.get(destination),
+            Some(Endpoint::Local(_) | Endpoint::Policy(_) | Endpoint::Durable(_))
+        ) {
+            return Err(BusError::Invalid("not a receiving endpoint"));
+        }
+        Ok(ReceivingEndpoint {
+            bus: self.clone(),
+            destination: destination.to_owned(),
+            origin,
+        })
+    }
+
     /// Frozen publication plan and exact legacy invocation view. This executes
     /// neither discovery nor conversion callbacks and promises no handler success.
     pub fn explain<M: WireMessage>(&self) -> Result<RoutingExplanation, BusError> {
@@ -302,7 +349,7 @@ impl MessageBus {
                         &route.destination,
                         context.clone().with_envelope(envelope),
                         buffered_parent,
-                        context.envelope(),
+                        Some(context.envelope()),
                         &path,
                         route_plan.as_ref(),
                     )
@@ -340,7 +387,7 @@ impl MessageBus {
         destination: &str,
         context: MessageContext,
         buffered_parent: Option<&LocalQueue>,
-        original: &Envelope,
+        original: Option<&Envelope>,
         path: &[(String, u32)],
         route_plan: Option<&[u8; 32]>,
     ) -> Result<(), BusError> {
@@ -415,6 +462,8 @@ impl MessageBus {
             Endpoint::Durable(store) => {
                 let delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
                 if let Some((grouping, contracts)) = self.0.grouped_durable.get(destination) {
+                    let original =
+                        original.ok_or(BusError::Invalid("grouped route root missing"))?;
                     if !contracts.contains(&key) {
                         return Err(BusError::Invalid(
                             "grouped durable target has no matching receiver",

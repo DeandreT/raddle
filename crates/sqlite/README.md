@@ -5,6 +5,11 @@ transactional fan-out, outbox publication, retries, scheduling, and audited repl
 share application-owned transactions. The built-in store uses WAL and full
 synchronization on a local filesystem.
 
+Tagged event boundaries read across streams in one trusted tenant. An
+append against a loaded boundary refuses newer matching events and rolls
+back the surrounding scope on a conflict. Load directly on the worker
+scope to include earlier, uncommitted writes in that transaction.
+
 SQLite has one active writer. Keep handlers short and free of network effects;
 use PostgreSQL when parallel writers or persisted sagas/conversations are needed.
 
@@ -25,6 +30,11 @@ on the worker's one SQLite connection. The returned revision is provisional
 until commit. A stale revision or other failed or cancelled append makes the
 scope rollback-only, even if the handler catches the error. This commits outbox
 custody; it does not publish to a broker from inside the transaction.
+
+`Scope::rehydrate` folds a typed aggregate up to an explicit event limit.
+`Scope::decide` applies a pure decision and appends its returned events at the
+observed revision in the same transaction as handler writes and outgoing
+messages. Register upcasters for older event versions.
 
 After commit, `Store::load_events` returns the stream head and a bounded ordered
 page after an exclusive revision. The read uses an application-authorized

@@ -17,6 +17,7 @@ mod saga;
 pub mod saga_dispatch;
 mod scope;
 mod store;
+pub mod tenancy;
 mod worker;
 
 pub use conversation::{
@@ -34,4 +35,6 @@ pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
 pub use scope::Scope;
 pub use store::Store;
-pub use worker::{HandlerFailure, HandlerFuture, OutboxWorker, Worker};
+pub use worker::{
+    CoordinatedExclusiveInbox, ExclusiveInbox, HandlerFailure, HandlerFuture, OutboxWorker, Worker,
+};

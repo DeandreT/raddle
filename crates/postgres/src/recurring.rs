@@ -424,6 +424,7 @@ async fn dispatch(
                 let kind = match route.kind.as_str() {
                     "local" => DeliveryKind::Local,
                     "remote" => DeliveryKind::Remote,
+                    "exclusive-inbox" => DeliveryKind::ExclusiveInbox,
                     _ => return Err(Error::Invalid("invalid recurring delivery kind")),
                 };
                 Ok(Delivery {

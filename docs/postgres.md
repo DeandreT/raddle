@@ -156,6 +156,31 @@ expired rows that have not been cleaned up.
 [pg-string]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.Postgresql/Schema/DeduplicationTable.cs#L20-L28
 [pg-separated]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/PostgresqlTests/deduplication_with_separated_handlers.cs#L24-L35
 
+## Solo exclusive inbox
+
+For a durable endpoint fed through PostgreSQL custody, register its typed
+handlers on a `Worker`, then bind it to a configured tenant and destination
+with `into_exclusive_inbox`. Stage incoming work using
+`DeliveryKind::ExclusiveInbox` with the same tenant and destination. Ordinary
+local workers never select this delivery kind, even if they share the alias.
+
+Call `ExclusiveInbox::run_once` to recover one due, unowned Ready row into the
+same handler transaction used by ordinary inbox execution. Its PostgreSQL
+endpoint lock spans claim and handler execution. `set_accepting(false)` latches
+the instance between polls without claiming or changing any inbox rows.
+Use a direct or session-affine PostgreSQL pool; transaction pooling cannot
+carry the session lock from claim to handler.
+
+An interrupted handler rolls back its transaction, but its committed claim
+remains Active. An accepting listener can call `release_abandoned(limit)` to
+return an expired page for its own binding to Ready. The endpoint lock protects
+a running listener; row locks also protect ongoing execution. Release leaves
+attempts and the claim generation intact. `run_once` then claims dormant work
+with a new generation or applies the normal expiry and attempt limits.
+
+This is the explicit, broker-free Solo route, with one store per listener.
+It does not assign listeners to cluster nodes or pin them to a leader.
+
 ## Local qualification
 
 The PostgreSQL tests are opt-in and allocate isolated test databases. Point

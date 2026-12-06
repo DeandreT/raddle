@@ -16,6 +16,10 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 
+#[cfg(feature = "replay")]
+#[path = "sdk_mock/replay.rs"]
+mod replay;
+
 fn settings(servers: &str) -> ClientSettings {
     configured_settings(servers, |_| {})
 }

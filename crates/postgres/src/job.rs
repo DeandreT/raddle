@@ -16,6 +16,8 @@ pub enum DeliveryKind {
     Local,
     /// An outbox destination alias.
     Remote,
+    /// A durable inbox addressed to an explicitly configured exclusive listener.
+    ExclusiveInbox,
 }
 
 /// Whether a failed attempt can run again.
@@ -33,6 +35,7 @@ impl DeliveryKind {
         match self {
             Self::Local => "local",
             Self::Remote => "remote",
+            Self::ExclusiveInbox => "exclusive-inbox",
         }
     }
 }
