@@ -204,8 +204,10 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn outbox_recovery_remaining(
+    pub(crate) async fn recovery_remaining(
         connection: &mut sqlx::PgConnection,
+        kind: DeliveryKind,
+        destinations: Option<&[&str]>,
         cutoff: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
@@ -216,9 +218,9 @@ impl Store {
                  SELECT 1 FROM raddle_jobs j
                  WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND ({TERMINAL} OR ({ELIGIBLE})))",
         ))
-        .bind(DeliveryKind::Remote.as_str())
+        .bind(kind.as_str())
         .bind(cutoff)
-        .bind(Option::<&[&str]>::None)
+        .bind(destinations)
         .bind(now)
         .bind(Option::<&str>::None)
         .bind(Option::<&[Uuid]>::None)
