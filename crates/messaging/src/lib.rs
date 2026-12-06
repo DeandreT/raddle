@@ -11,6 +11,8 @@ mod context;
 mod durable;
 mod durable_policy;
 pub mod effects;
+#[cfg(feature = "endpoint-metrics")]
+mod endpoint_metrics;
 pub mod handler_routing;
 mod ingress;
 mod policy;
@@ -28,6 +30,8 @@ pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
 pub use codec_rpc::SelectedRpc;
 pub use context::{Cancellation, HeaderError, MessageContext, TrustedOrigin};
 pub use durable::{DurableControl, DurableEndpoint};
+#[cfg(feature = "endpoint-metrics")]
+pub use endpoint_metrics::EndpointMetrics;
 pub use ingress::{IngressDecoder, IngressError, JsonIngress};
 pub use policy::EndpointPolicies;
 pub use policy_queue::{PolicyQueue, PolicyQueueBuilder, PolicyQueueRunner, PolicyTimeout};
