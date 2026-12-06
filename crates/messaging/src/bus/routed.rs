@@ -71,6 +71,7 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         if !self.0.endpoints.contains_key(endpoint) {
             return Err(BusError::Invalid("unknown endpoint"));
         }
@@ -169,6 +170,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
+        self.0.require_messaging()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         self.envelope_intents(envelope, context, required)
     }

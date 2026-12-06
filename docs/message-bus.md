@@ -61,6 +61,14 @@ independently authenticated `TrustedOrigin`, not authenticated payload claims.
 Codec failures remain `IngressError::Decode`; a transport must not acknowledge
 them as successful custody or run a handler on their ciphertext.
 
+## Mediator-only invocation
+
+Use `BusBuilder::mediator_only(runtime)` to keep typed local invocation and
+local streams without messaging endpoints. `send`, `publish`, direct and
+contextual dispatch, and outgoing intents return `BusError::MessagingDisabled`.
+The builder refuses local, durable and remote endpoints and managed execution
+queues. Missing local handlers cannot fall back to a remote adapter.
+
 ## Named local queues and host ownership
 
 `LocalQueue::new` returns a cloneable sending handle and one `QueueRunner`.
