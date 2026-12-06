@@ -34,6 +34,9 @@ pub enum BusError {
     /// A configured route cannot do request/reply or remote invocation is disabled.
     #[error("remote invocation is disabled or unavailable")]
     RemoteDisabled,
+    /// The application bus was configured for local typed invocation only.
+    #[error("messaging is disabled in mediator-only mode")]
+    MessagingDisabled,
     /// A remote peer reported handler failure (not a successful reply).
     #[error("remote handler failed")]
     RemoteFailure,
@@ -170,6 +173,7 @@ pub struct ScopedRegistration<M, H> {
 #[derive(Clone)]
 pub struct BusBuilder {
     runtime: Runtime,
+    mediator_only: bool,
     pub(crate) endpoints: BTreeMap<String, Endpoint>,
     pub(crate) routes: BTreeMap<Key, Vec<String>>,
     resolver: crate::routing::Resolver,
@@ -192,6 +196,7 @@ impl BusBuilder {
     pub fn new(runtime: Runtime) -> Self {
         Self {
             runtime,
+            mediator_only: false,
             endpoints: BTreeMap::new(),
             routes: BTreeMap::new(),
             resolver: crate::routing::Resolver::default(),
@@ -209,7 +214,26 @@ impl BusBuilder {
             endpoint_timeouts: BTreeMap::new(),
         }
     }
+
+    /// Builds a local-only mediator. Typed invocation and local streams are
+    /// available; endpoints, managed queues and outgoing messages are not.
+    pub fn mediator_only(runtime: Runtime) -> Self {
+        Self {
+            mediator_only: true,
+            allow_remote: false,
+            ..Self::new(runtime)
+        }
+    }
+
+    fn require_messaging(&self) -> Result<(), BusError> {
+        if self.mediator_only {
+            return Err(BusError::MessagingDisabled);
+        }
+        Ok(())
+    }
+
     fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
+        self.require_messaging()?;
         raddle::SubscriptionName::try_new(name)
             .map_err(|_| BusError::Invalid("invalid endpoint name"))?;
         if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
@@ -263,9 +287,12 @@ impl BusBuilder {
         )
     }
     /// Sets the public remote invocation adapter and global remote fallback switch.
+    /// A mediator-only builder never installs the adapter.
     pub fn remote_invoker(&mut self, remote: Arc<dyn RemoteInvoker>, enabled: bool) {
-        self.remote = Some(remote);
-        self.allow_remote = enabled;
+        if !self.mediator_only {
+            self.remote = Some(remote);
+            self.allow_remote = enabled;
+        }
     }
     /// Sets a global deadline, validated before freezing configuration.
     pub fn timeout(&mut self, timeout: Duration) -> Result<(), BusError> {
@@ -457,6 +484,7 @@ impl BusBuilder {
 
     /// Designates a separate bounded host-owned admission queue for scoped Invoke.
     pub fn execution_queue(&mut self, queue: LocalQueue) -> Result<(), BusError> {
+        self.require_messaging()?;
         if queue.mode() != QueueMode::Buffered {
             return Err(BusError::Invalid(
                 "scoped execution requires managed buffering",
@@ -596,6 +624,7 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         self.dispatch(context, true).await
     }
@@ -605,6 +634,7 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         self.dispatch(context, false).await
     }
@@ -626,6 +656,7 @@ impl MessageBus {
         require_route: bool,
         buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
@@ -647,6 +678,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Outgoing, BusError> {
+        self.0.require_messaging()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         let mut outgoing = self.envelope_intents(envelope.clone(), context, required)?;
         if outgoing.len() > 1 {
