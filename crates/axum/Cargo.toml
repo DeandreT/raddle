@@ -27,7 +27,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
 raddle-host.workspace = true
-raddle-messaging = { path = "../messaging", version = "0.1.0" }
+raddle-messaging = { path = "../messaging", version = "0.1.0", features = ["testkit"] }
 raddle-testkit = { workspace = true, features = ["tracked-http"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }
 tower.workspace = true

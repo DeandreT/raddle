@@ -76,6 +76,9 @@ pub enum ActivityKind {
     /// The direct remote publisher confirmed the endpoint's transport custody.
     /// This is not a business reply, downstream handler result or outbox settlement.
     Acknowledged,
+    /// The configured direct publication test endpoint discarded the message.
+    /// No provider received it and no remote handler ran.
+    Discarded,
     /// A delivery ended without a decoded handler outcome, such as when queue
     /// admission failed, the job was dropped, or its message could not be decoded.
     Abandoned,
@@ -476,13 +479,13 @@ impl ActivityTracker {
         })
     }
 
-    pub(crate) fn acknowledgement(
+    pub(crate) fn publication(
         &self,
         endpoint: &str,
         context: &MessageContext,
+        kind: ActivityKind,
     ) -> Option<ObservedHandler> {
-        let (session, activity) =
-            self.observation(endpoint, context, None, ActivityKind::Acknowledged)?;
+        let (session, activity) = self.observation(endpoint, context, None, kind)?;
         Some(ObservedHandler {
             session: Arc::downgrade(&session),
             activity,

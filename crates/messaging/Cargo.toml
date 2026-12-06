@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 default = []
+testkit = []
 crypto-ingress = ["dep:raddle-crypto"]
 serialization-ingress = ["dep:raddle-serialization"]
 serialization-rpc = ["dep:raddle-serialization"]

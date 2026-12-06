@@ -113,11 +113,33 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 }
 
 pub(crate) trait Publisher: Send + Sync {
+    fn discards(&self) -> bool {
+        false
+    }
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
         envelope: &'a Envelope,
     ) -> BoxFuture<'a, Result<(), TransportError>>;
+}
+
+#[cfg(feature = "testkit")]
+struct DiscardedPublication;
+
+#[cfg(feature = "testkit")]
+impl Publisher for DiscardedPublication {
+    fn discards(&self) -> bool {
+        true
+    }
+
+    fn publish<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Envelope,
+    ) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
@@ -237,6 +259,14 @@ impl BusBuilder {
         transport: T,
     ) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
+    }
+    /// Registers an external alias for a test that deliberately discards direct
+    /// publications. No transport is constructed and discarded sends are not
+    /// transport acknowledgements. Scoped outbox staging to this alias is
+    /// refused; this does not configure request/reply or a provider worker.
+    #[cfg(feature = "testkit")]
+    pub fn discard_direct_publications(&mut self, name: &str) -> Result<(), BusError> {
+        self.endpoint(name, Endpoint::Remote(Arc::new(DiscardedPublication)))
     }
     /// Sets the public remote invocation adapter and global remote fallback switch.
     pub fn remote_invoker(&mut self, remote: Arc<dyn RemoteInvoker>, enabled: bool) {
