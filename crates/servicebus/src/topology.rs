@@ -16,6 +16,37 @@ const MEDIA: &str = "application/atom+xml; charset=utf-8";
 const VERSION: &str = "2024-05";
 const MAX_DEFINITIONS: usize = 32;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
+const MAX_ENTITY_NAME: usize = 260;
+
+/// A namespace-local prefix for the ordinary queues an application uses for
+/// messaging infrastructure. Application queue and topic names stay independent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SystemQueuePrefix(String);
+
+impl SystemQueuePrefix {
+    /// An empty prefix preserves existing names. A nonempty prefix must be a
+    /// valid lowercase entity name; invalid input is refused rather than rewritten.
+    pub fn new(prefix: &str) -> Result<Self, TopologyError> {
+        if !prefix.is_empty() {
+            validate_name(prefix, MAX_ENTITY_NAME - 2)?;
+        }
+        Ok(Self(prefix.to_owned()))
+    }
+
+    /// Resolves the physical name to use in both a queue definition and its
+    /// AMQP routes. An explicit name (for example a dead-letter override) is
+    /// already fully qualified and is left as given.
+    pub fn resolve(&self, default: &str, explicit: Option<&str>) -> Result<String, TopologyError> {
+        let name = explicit.unwrap_or(default);
+        validate_name(name, MAX_ENTITY_NAME)?;
+        if explicit.is_some() || self.0.is_empty() {
+            return Ok(name.to_owned());
+        }
+        let qualified = format!("{}.{name}", self.0);
+        validate_name(&qualified, MAX_ENTITY_NAME)?;
+        Ok(qualified)
+    }
+}
 
 /// One ordinary entity in an application topology. The optional duplicate
 /// history is measured in whole seconds, from 20 seconds to seven days.
@@ -179,7 +210,11 @@ impl Topology {
         for entity in &definitions {
             validate_name(
                 entity.name(),
-                if entity.topic().is_some() { 50 } else { 260 },
+                if entity.topic().is_some() {
+                    50
+                } else {
+                    MAX_ENTITY_NAME
+                },
             )?;
             if entity
                 .history()
