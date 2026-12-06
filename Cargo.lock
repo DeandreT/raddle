@@ -4523,6 +4523,7 @@ dependencies = [
  "raddle",
  "raddle-messaging",
  "raddle-postgres",
+ "raddle-serialization",
  "rdkafka",
  "serde",
  "serde_json",

@@ -9,11 +9,13 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+cloudevents = ["dep:raddle-serialization"]
 replay = ["dep:raddle-messaging"]
 
 [dependencies]
 raddle.workspace = true
 raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true }
 rdkafka = { version = "=0.39.0", default-features = false, features = ["cmake-build", "tokio", "ssl", "libz"] }
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }

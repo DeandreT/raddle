@@ -4,6 +4,8 @@
 //! queue admission. Kafka idempotent production does not deduplicate separate
 //! application resubmissions. Durable consumers must retain original identities.
 
+#[cfg(feature = "cloudevents")]
+mod cloud_event;
 mod config;
 mod consumer_config;
 mod context;
@@ -16,8 +18,11 @@ mod record;
 #[cfg(feature = "replay")]
 mod replay;
 mod retry;
+mod schema;
 mod topology;
 
+#[cfg(feature = "cloudevents")]
+pub use cloud_event::{CloudEventFormat, CloudEventRecord};
 pub use config::{ClientSettings, Limits, Topic};
 pub use consumer_config::{
     CommitStrategy, ConfigurationWarning, ConsumerSettings, Membership, ResolvedConsumerConfig,
@@ -33,4 +38,5 @@ pub use replay::{
     replay_topic,
 };
 pub use retry::{RetryListener, RetryPlacement, RetryPlan};
+pub use schema::SchemaFrame;
 pub use topology::{Admin, TopicSpec, TopologyOutcome, TopologyResult};
