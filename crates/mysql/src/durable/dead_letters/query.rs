@@ -64,6 +64,11 @@ pub struct DeadLetterSummary {
     pub count: u64,
 }
 
+enum Mutation<'a> {
+    RequestReplay { actor: &'a str, reason: &'a str },
+    Discard,
+}
+
 impl NativeQueue {
     /// Applies every filter before producing a bounded page and coherent total.
     pub async fn query_dead_letters(
@@ -125,8 +130,24 @@ impl NativeQueue {
         actor: &str,
         reason: &str,
     ) -> Result<u64, Error> {
-        validate(filter)?;
         validate_replay_audit(actor, reason)?;
+        self.mutate_dead_letters(filter, Mutation::RequestReplay { actor, reason })
+            .await
+    }
+
+    /// Deletes the matching current terminal episodes in one transaction.
+    /// Authorize discard separately from listing. Set the archive filter
+    /// explicitly to discard archived episodes; replay history is retained.
+    pub async fn discard_dead_letters(&self, filter: &DeadLetterFilter) -> Result<u64, Error> {
+        self.mutate_dead_letters(filter, Mutation::Discard).await
+    }
+
+    async fn mutate_dead_letters(
+        &self,
+        filter: &DeadLetterFilter,
+        mutation: Mutation<'_>,
+    ) -> Result<u64, Error> {
+        validate(filter)?;
         tokio::time::timeout(OPERATION_TIMEOUT, async {
             let mut connection = self.store.pool.acquire().await?;
             connection.close_on_drop();
@@ -144,17 +165,39 @@ impl NativeQueue {
                         continue;
                     }
                     let failure = self.terminal_episode(after, row)?;
-                    let changed = apply_native_replay(
-                        &mut tx,
-                        &self.tenant,
-                        &self.destination,
-                        &failure,
-                        actor.as_bytes(),
-                        reason.as_bytes(),
-                        ReplayAction::Request,
-                    )
-                    .await?;
-                    affected += u64::from(changed);
+                    let changed = match mutation {
+                        Mutation::RequestReplay { actor, reason } => u64::from(
+                            apply_native_replay(
+                                &mut tx,
+                                &self.tenant,
+                                &self.destination,
+                                &failure,
+                                actor.as_bytes(),
+                                reason.as_bytes(),
+                                ReplayAction::Request,
+                            )
+                            .await?,
+                        ),
+                        Mutation::Discard => sqlx::query(
+                            "DELETE FROM raddle_mysql_native_queue_items
+                             WHERE tenant=? AND destination=? AND envelope_id=?
+                                   AND work_state='dead' AND failure_episode=?
+                                   AND failed_at=? AND archive_revision=?
+                                   AND (? IS NULL OR (replay_requested_at IS NOT NULL)=?)",
+                        )
+                        .bind(self.tenant.as_bytes())
+                        .bind(self.destination.as_bytes())
+                        .bind(failure.id)
+                        .bind(failure.episode)
+                        .bind(failure.failed_at.naive_utc())
+                        .bind(failure.archive_revision)
+                        .bind(filter.replayable)
+                        .bind(filter.replayable)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected(),
+                    };
+                    affected += changed;
                 }
                 if !full {
                     break;

@@ -246,13 +246,20 @@ impl Worker {
             .bind(source)
             .bind(key),
             WorkKey::Native(destination) => sqlx::query(
-                "UPDATE raddle_mysql_native_queue_items SET
-                     work_state=?, failure_episode=failure_episode+?,
+                "UPDATE raddle_mysql_native_queue_items AS item SET
+                     work_state=?, failure_episode=CASE WHEN ? THEN GREATEST(
+                        failure_episode, COALESCE((
+                            SELECT MAX(audit.failure_episode)
+                            FROM raddle_mysql_native_replay_audit AS audit
+                            WHERE audit.tenant=item.tenant AND audit.destination=item.destination
+                                  AND audit.envelope_id=item.envelope_id
+                        ),0)
+                     )+1 ELSE failure_episode END,
                      failed_at=CASE WHEN ? THEN UTC_TIMESTAMP(6) END, failure_code=?
                  WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='ready'",
             )
             .bind(state)
-            .bind(u8::from(failure.is_some()))
+            .bind(failure.is_some())
             .bind(failure.is_some())
             .bind(failure.map(str::as_bytes))
             .bind(self.tenant.as_bytes())

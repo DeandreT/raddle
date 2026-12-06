@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sqlx::{Connection, MySql, QueryBuilder};
 
 use super::{Binding, DeadLetter, Error, NativeQueue, OPERATION_TIMEOUT};
@@ -39,6 +40,35 @@ impl NativeQueue {
     /// eligible matches in one transaction and returns committed transitions.
     pub async fn restore_all_dead_letters_by_code(&self, code: &str) -> Result<u64, Error> {
         self.set_group_archive(code, false).await
+    }
+
+    /// Deletes a bounded page of archived episodes in this authorized queue.
+    /// Expiration uses archive time and leaves active episodes and replay
+    /// history untouched.
+    pub async fn prune_archived_dead_letters(
+        &self,
+        before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, Error> {
+        if !(1..=100).contains(&limit) {
+            return Err(Error::Invalid("invalid native archive retention page"));
+        }
+        let deleted = tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            sqlx::query(
+                "DELETE FROM raddle_mysql_native_queue_items
+                 WHERE tenant=? AND destination=? AND work_state='dead' AND archived_at<?
+                 ORDER BY archived_at, envelope_id LIMIT ?",
+            )
+            .bind(self.tenant.as_bytes())
+            .bind(self.destination.as_bytes())
+            .bind(before.naive_utc())
+            .bind(limit)
+            .execute(&self.store.pool),
+        )
+        .await
+        .map_err(|_| Error::Timeout)??;
+        Ok(deleted.rows_affected())
     }
 
     async fn set_group_archive(&self, code: &str, archive: bool) -> Result<u64, Error> {

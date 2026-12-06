@@ -1,4 +1,5 @@
 use chrono::{TimeDelta, Utc};
+use raddle_mysql::durable::{ArchiveFilter, DeadLetterFilter};
 
 use super::{Outcome, Store, Uuid, create_effects, database, misleading, quantity, send, worker};
 
@@ -71,4 +72,106 @@ async fn replay_history_survives_repeat_failure_and_expires_independently() {
     let archived = north.dead_letter(id).await.unwrap().unwrap();
     assert_eq!(archived.episode(), current.episode());
     assert!(archived.archived_at().is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn discard_and_archive_expiry_leave_history_and_other_tenants_intact() {
+    let pool = database().await;
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    create_effects(&pool).await;
+    let north = store.native_queue("north", "orders").unwrap();
+    let south = store.native_queue("south", "orders").unwrap();
+    north.provision().await.unwrap();
+    south.provision().await.unwrap();
+    let item = misleading(Uuid::new_v4(), 9)
+        .with_header("schedule".into(), "nightly".into())
+        .unwrap();
+    let other = misleading(Uuid::new_v4(), 8);
+    for (tenant, queue, envelope) in [
+        ("north", &north, &item),
+        ("north", &north, &other),
+        ("south", &south, &item),
+    ] {
+        send(&store, tenant, "orders", envelope.clone()).await;
+        assert_eq!(queue.admit_once().await.unwrap(), Some(envelope.id()));
+        let rejecting = worker(queue, tenant, "orders", envelope.clone(), true);
+        assert_eq!(
+            rejecting.run_once().await.unwrap(),
+            Outcome::DeadLettered(envelope.id())
+        );
+        let failed = queue.dead_letter(envelope.id()).await.unwrap().unwrap();
+        assert!(
+            store
+                .replay_dead_letter(&failed, "operator", "first review")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            rejecting.run_once().await.unwrap(),
+            Outcome::DeadLettered(envelope.id())
+        );
+        let failed = queue.dead_letter(envelope.id()).await.unwrap().unwrap();
+        assert!(queue.archive_dead_letter(&failed).await.unwrap());
+    }
+
+    let filter = DeadLetterFilter {
+        ids: Some(vec![item.id(), other.id()]),
+        archive: ArchiveFilter::Archived,
+        headers: [("schedule".into(), "nightly".into())].into(),
+        failed_from: Some(Utc::now() - TimeDelta::minutes(1)),
+        failed_until: Some(Utc::now() + TimeDelta::minutes(1)),
+        ..Default::default()
+    };
+    assert_eq!(north.discard_dead_letters(&filter).await.unwrap(), 1);
+    assert_eq!(north.discard_dead_letters(&filter).await.unwrap(), 0);
+    assert!(north.dead_letter(item.id()).await.unwrap().is_none());
+    assert!(south.dead_letter(item.id()).await.unwrap().is_some());
+    assert_eq!(
+        north.replay_history(item.id(), 0, 10).await.unwrap().len(),
+        1
+    );
+
+    send(&store, "north", "orders", item.clone()).await;
+    assert_eq!(north.admit_once().await.unwrap(), Some(item.id()));
+    let rejecting = worker(&north, "north", "orders", item.clone(), true);
+    assert_eq!(
+        rejecting.run_once().await.unwrap(),
+        Outcome::DeadLettered(item.id())
+    );
+    let failed = north.dead_letter(item.id()).await.unwrap().unwrap();
+    assert!(
+        store
+            .replay_dead_letter(&failed, "operator", "second review")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        rejecting.run_once().await.unwrap(),
+        Outcome::DeadLettered(item.id())
+    );
+    assert_eq!(
+        north.replay_history(item.id(), 0, 10).await.unwrap().len(),
+        2
+    );
+
+    let past = Utc::now() - TimeDelta::minutes(1);
+    let future = Utc::now() + TimeDelta::minutes(1);
+    assert_eq!(north.prune_archived_dead_letters(past, 1).await.unwrap(), 0);
+    assert_eq!(
+        north.prune_archived_dead_letters(future, 1).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        north.prune_archived_dead_letters(future, 1).await.unwrap(),
+        0
+    );
+    assert!(north.dead_letter(other.id()).await.unwrap().is_none());
+    assert!(north.dead_letter(item.id()).await.unwrap().is_some());
+    assert!(south.dead_letter(item.id()).await.unwrap().is_some());
+    assert_eq!(
+        north.replay_history(other.id(), 0, 10).await.unwrap().len(),
+        1
+    );
 }

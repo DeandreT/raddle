@@ -46,6 +46,7 @@ const ITEMS: &str = "CREATE TABLE IF NOT EXISTS raddle_mysql_native_queue_items 
     INDEX native_recipient_ready (tenant, destination, work_state, envelope_id),
     INDEX native_dead_letter_code (tenant, destination, work_state, failure_code, envelope_id),
     INDEX native_replay_pending (tenant, destination, work_state, replay_requested_at, envelope_id),
+    INDEX native_archive_retention (tenant, destination, work_state, archived_at, envelope_id),
     FOREIGN KEY (tenant, destination) REFERENCES raddle_mysql_native_queues (tenant, destination)
 ) ENGINE=InnoDB";
 
@@ -59,8 +60,9 @@ const REPLAY_AUDIT: &str = "CREATE TABLE IF NOT EXISTS raddle_mysql_native_repla
     actor VARBINARY(128) NOT NULL,
     reason VARBINARY(512) NOT NULL,
     PRIMARY KEY (tenant, destination, envelope_id, failure_episode),
-    FOREIGN KEY (tenant, destination, envelope_id)
-        REFERENCES raddle_mysql_native_queue_items (tenant, destination, envelope_id)
+    INDEX native_replay_retention (tenant, destination, replayed_at, envelope_id, failure_episode),
+    CONSTRAINT native_replay_queue
+        FOREIGN KEY (tenant, destination) REFERENCES raddle_mysql_native_queues (tenant, destination)
 ) ENGINE=InnoDB";
 
 impl Store {
