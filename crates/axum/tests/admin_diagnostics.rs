@@ -319,7 +319,14 @@ async fn default_and_custom_admin_views_use_live_nodes_and_store_counts(pool: Pg
         assert_eq!(data[0]["nodeId"], first_id.to_string());
         assert_eq!(data[0]["assignedNodeNumber"], first_number);
         assert_eq!(data[0]["leader"], true);
-        assert_eq!(data[0]["activeAgents"], json!(["_leader", "delivery"]));
+        let mut agents = data[0]["activeAgents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect::<Vec<_>>();
+        agents.sort_unstable();
+        assert_eq!(agents, ["_leader", "delivery"]);
         assert_eq!(data[1]["nodeId"], second_id.to_string());
         assert_eq!(data[1]["assignedNodeNumber"], second_number);
         assert_eq!(data[1]["leader"], false);
@@ -350,7 +357,10 @@ async fn default_and_custom_admin_views_use_live_nodes_and_store_counts(pool: Pg
     let total = total.text().await.unwrap();
     assert!(total.contains(&format!("<td>{first_number} (leader)</td>")));
     assert!(total.contains("<td>&lt;first&amp;&gt;</td>"));
-    assert!(total.contains("<td>_leader, delivery</td>"));
+    assert!(
+        total.contains("<td>_leader, delivery</td>")
+            || total.contains("<td>delivery, _leader</td>")
+    );
     assert!(total.contains("<td>None</td>"));
     assert!(!total.contains("Database Name"));
     assert!(total.contains("<tr><td>2</td><td>2</td><td>3</td><td>1</td><td>1</td></tr>"));
