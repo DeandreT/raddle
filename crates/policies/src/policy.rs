@@ -47,7 +47,8 @@ impl AttemptCounters {
 }
 
 /// One recovery operation. Listener pause is an orthogonal `Step` decoration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Action {
     /// Retry within the current execution, only with explicit replay safety.
@@ -65,7 +66,7 @@ pub enum Action {
 }
 
 /// A recovery action optionally pauses only this endpoint before transition.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Step {
     /// Queue or inline recovery operation.
     pub action: Action,
@@ -88,7 +89,8 @@ impl Step {
 }
 
 /// Explicit behavior after all finite recovery slots have been consumed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tail {
     /// A terminal action, validated to discard or dead-letter.
     Terminal(Action),
@@ -97,7 +99,8 @@ pub enum Tail {
 }
 
 /// A rule-wide additive jitter strategy; samples are supplied by the caller.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Jitter {
     /// Preserve base delay.
     #[default]
@@ -136,7 +139,7 @@ impl Jitter {
 }
 
 /// Immutable validated finite slots plus an explicit terminal/indefinite tail.
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Plan {
     steps: Vec<Step>,
     tail: Tail,
@@ -210,6 +213,28 @@ pub struct PolicySet {
     messages: BTreeMap<String, Vec<Rule>>,
 }
 impl PolicySet {
+    /// Configured handling rules in selection order without invoking filters.
+    /// Only plans applicable to this exact endpoint and wire contract are returned.
+    pub fn handling_rules(
+        &self,
+        endpoint: &str,
+        contract: &str,
+    ) -> impl Iterator<Item = (&'static str, &Rule)> {
+        self.messages
+            .get(contract)
+            .into_iter()
+            .flatten()
+            .map(|rule| ("message", rule))
+            .chain(
+                self.endpoints
+                    .get(endpoint)
+                    .into_iter()
+                    .flatten()
+                    .map(|rule| ("endpoint", rule)),
+            )
+            .chain(self.global.iter().map(|rule| ("global", rule)))
+    }
+
     /// Appends a global fall-through rule.
     pub fn global(&mut self, rule: Rule) {
         self.global.push(rule);

@@ -13,6 +13,7 @@ use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
+pub mod diagnostics;
 mod routed;
 mod streaming;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
