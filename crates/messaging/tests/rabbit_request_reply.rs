@@ -144,7 +144,7 @@ async fn plain_serverless_confirms_broker_send_without_a_reply_listener_or_local
         Err(InvokeError::Bus(BusError::RemoteDisabled))
     ));
     let empty = inspection
-        .queue_declare(&requests, passive, Default::default())
+        .queue_declare(requests.as_str().into(), passive, Default::default())
         .await
         .unwrap();
     assert_eq!((empty.message_count(), empty.consumer_count()), (0, 0));
@@ -152,7 +152,7 @@ async fn plain_serverless_confirms_broker_send_without_a_reply_listener_or_local
         .await
         .unwrap();
     let queued = inspection
-        .queue_declare(&requests, passive, Default::default())
+        .queue_declare(requests.as_str().into(), passive, Default::default())
         .await
         .unwrap();
     assert_eq!((queued.message_count(), queued.consumer_count()), (1, 0));
@@ -168,7 +168,7 @@ async fn plain_serverless_confirms_broker_send_without_a_reply_listener_or_local
     receiver.close().await.unwrap();
     drop(bus);
     inspection
-        .queue_delete(&requests, QueueDeleteOptions::default())
+        .queue_delete(requests.into(), QueueDeleteOptions::default())
         .await
         .unwrap();
     raw.close(200, "fixture complete".into()).await.unwrap();
