@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     CsrfPolicy, EndpointContract, EndpointResponse, Problem, RequestInput, ResourceWriter,
-    Validation,
+    ResponseCache, Validation,
 };
 use crate::{Authenticator, Permission, Principal};
 
@@ -99,6 +99,11 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Evaluated once during preparation; metadata and requests share that frozen list.
     fn writers(&self) -> Vec<ResourceWriter<Self::Resource>> {
         Vec::new()
+    }
+    /// Cache headers for this endpoint type when its route supplies no policy.
+    /// Evaluated at preparation so execution and OpenAPI share the decision.
+    fn response_cache(&self) -> Option<ResponseCache> {
+        None
     }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
     /// roll back committed work and must retain the response claim. In separate
@@ -247,9 +252,12 @@ impl<E: Endpoint> EndpointRegistration<E> {
     /// use distinct newtypes for independent definitions of the same business code.
     pub fn prepare(
         runtime: &mut RuntimeBuilder,
-        contract: EndpointContract,
+        mut contract: EndpointContract,
         endpoint: E,
     ) -> Result<Self, Problem> {
+        if contract.response_cache.is_none() {
+            contract.response_cache = endpoint.response_cache();
+        }
         contract.validate()?;
         let writers = endpoint.writers();
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {

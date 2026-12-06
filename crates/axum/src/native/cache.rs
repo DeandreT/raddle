@@ -304,6 +304,18 @@ pub struct ResponseCache {
 }
 
 impl ResponseCache {
+    pub(crate) fn validate(&self) -> Result<(), Problem> {
+        if self.vary.len() > 64
+            || self
+                .vary
+                .iter()
+                .any(|name| axum::http::HeaderName::try_from(name).is_err())
+        {
+            return Err(Problem::invalid("response cache headers"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply(&self, response: &mut Response) -> Result<(), Problem> {
         let value = match self.max_age {
             None => "no-store".into(),
