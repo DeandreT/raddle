@@ -5,7 +5,7 @@ use raddle::transport::Transport;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_nats::{
     Bounds, ConsumerConfig, Core, Error, JetStream, Provision, PublishOptions, RetentionPolicy,
-    Route, ScheduleResult, Source, StreamConfig,
+    Route, ScheduleResult, Source, StorageType, StreamConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -484,6 +484,99 @@ async fn native_schedules_scope_equal_uuids_and_unscoped_controls_never_replace(
     drop(receiver);
     drop(a);
     drop(b);
+    drop(jet);
+    bus.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires the two phases of an owned file-backed NATS broker restart fixture"]
+async fn file_backed_wildcard_consumer_recovers_native_schedules_after_broker_restart() {
+    let url = std::env::var("RADDLE_NATS_URL").unwrap();
+    assert!(url.starts_with("nats://127.0.0.1:"));
+    let phase = std::env::var("RADDLE_NATS_RESTART_PHASE").unwrap();
+    let mode = match phase.as_str() {
+        "seed" => Provision::Create,
+        "reopen" => Provision::Verify,
+        _ => panic!("invalid fixture phase"),
+    };
+    let prefix = "schedule_restart";
+    let subject = format!("{prefix}.orders");
+    let capture = format!("{prefix}.>");
+    let bus = core(vec![route("orders", &subject)]).await;
+    let jet = JetStream::new(bus.clone(), None).unwrap();
+    jet.provision_stream(
+        StreamConfig {
+            name: prefix.into(),
+            subjects: vec![capture.clone()],
+            allow_message_schedules: true,
+            storage: StorageType::File,
+            num_replicas: 1,
+            ..Default::default()
+        },
+        mode,
+    )
+    .await
+    .unwrap();
+    let mut receiver = jet
+        .receiver(
+            prefix,
+            consumer("after_restart", &capture),
+            mode,
+            source(),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+    let fixtures = [(uuid::Uuid::from_u128(1), 1), (uuid::Uuid::from_u128(2), 2)];
+    if phase == "seed" {
+        let scheduled_at = chrono::Utc::now() + chrono::Duration::seconds(20);
+        for (id, value) in fixtures {
+            let envelope = Envelope::with_identity(id, chrono::Utc::now(), &Order(value)).unwrap();
+            let ScheduleResult::Native(receipt) = jet
+                .schedule(prefix, "orders", &envelope, scheduled_at)
+                .await
+                .unwrap()
+            else {
+                panic!("expected native schedule confirmation");
+            };
+            assert!(!receipt.duplicate);
+        }
+        let immediate = Envelope::encode(&Order(0)).unwrap();
+        jet.publish("orders", &immediate).await.unwrap();
+        let mut observed = receiver.receive(8, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].decode().unwrap().id(), immediate.id());
+        observed[0].complete().await.unwrap();
+        println!(
+            "wildcard exposed only immediate work; two distinct broker-confirmed controls scheduled for {scheduled_at}"
+        );
+    } else {
+        let mut recovered = Vec::new();
+        tokio::time::timeout(Duration::from_secs(32), async {
+            while recovered.len() < fixtures.len() {
+                for mut held in receiver.receive(8, Duration::from_secs(3)).await.unwrap() {
+                    let envelope = held.decode().unwrap();
+                    recovered.push((envelope.id(), envelope.decode::<Order>().unwrap().0));
+                    held.complete().await.unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        recovered.sort();
+        assert_eq!(recovered, fixtures);
+        assert!(
+            receiver
+                .receive(8, Duration::from_millis(300))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        println!(
+            "file-backed broker restart retained both distinct schedules and the existing wildcard consumer cursor; only scheduled originals were dispatched"
+        );
+    }
+    drop(receiver);
     drop(jet);
     bus.close().await.unwrap();
 }
