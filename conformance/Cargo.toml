@@ -16,7 +16,7 @@ fe2o3-amqp-cbs = { path = "../vendor/fe2o3-amqp-cbs" }
 
 [dependencies]
 raddle = { path = "../crates/core" }
-raddle-servicebus = { path = "../crates/servicebus", features = ["emulator"] }
+raddle-servicebus = { path = "../crates/servicebus", features = ["atom-topology", "emulator"] }
 raddle-postgres = { path = "../crates/postgres" }
 chrono = "0.4.45"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
@@ -34,4 +34,5 @@ sw-protocol = { package = "protocol-amqp", git = "https://github.com/DeandreT/sw
 sw-auth = { package = "auth", git = "https://github.com/DeandreT/switchyard", rev = "c7556195c1ac9cec62167e78950cf93717e95ef4" }
 
 [dev-dependencies]
+raddle-host = { path = "../crates/host" }
 raddle-messaging = { path = "../crates/messaging" }
