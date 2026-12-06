@@ -56,18 +56,43 @@ impl Worker {
             + Sync
             + 'static,
     {
-        self.handle_saga_with_identity(codecs, move |message, _| Some(correlate(message)), handle)
+        self.register_saga(
+            codecs,
+            move |message, _| Some(correlate(message)),
+            handle,
+            false,
+        )
     }
 
     /// Registers a typed saga with an explicit identity selector. Returning
     /// `None` selects the incoming `saga-id` if it is a non-nil UUID.
     /// A selector can also use the envelope ID explicitly. The worker's
-    /// trusted tenant always scopes the state.
+    /// trusted tenant always scopes the state. Cascades staged by this
+    /// registration inherit the resolved ID when they omit the header.
     pub fn handle_saga_with_identity<M, S, C, F>(
         &mut self,
         codecs: Codecs,
         correlate: C,
         handle: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState,
+        C: Fn(&M, &Envelope) -> Option<Uuid> + Send + Sync + 'static,
+        F: for<'scope> Fn(M, Option<S>, Scope<'scope>) -> SagaFuture<'scope, S>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_saga(codecs, correlate, handle, true)
+    }
+
+    fn register_saga<M, S, C, F>(
+        &mut self,
+        codecs: Codecs,
+        correlate: C,
+        handle: F,
+        inherit_saga_id: bool,
     ) -> Result<(), Error>
     where
         M: WireMessage,
@@ -109,7 +134,7 @@ impl Worker {
                     .map(|json| serde_json::from_str::<S>(&json))
                     .transpose()
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-                scope.saga_id = Some(id);
+                scope.saga_id = inherit_saga_id.then_some(id);
                 let transition = handle(message, state, scope.reborrow()).await?;
                 match transition {
                     SagaTransition::Save(state) => {
