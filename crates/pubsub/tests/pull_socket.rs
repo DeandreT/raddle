@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{HandlerFailure, RetryPolicy, Store, Worker};
-use raddle_pubsub::{Code, Custody, DeliveryReport, Endpoint, Subscriber};
+use raddle_pubsub::{Code, Custody, DeliveryReport, Endpoint, Publisher, Subscriber};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -31,6 +31,8 @@ use protocol::{
 
 const A: &str = "projects/orders-alpha/subscriptions/incoming";
 const B: &str = "projects/orders-beta/subscriptions/incoming";
+const PUBLISH_TOPIC: &str = "projects/orders-alpha/topics/orders";
+const NATIVE_TYPE: &str = "application/vnd.raddle.envelope+json";
 
 #[derive(Deserialize, Serialize)]
 struct Order {
@@ -54,6 +56,7 @@ struct State {
     acknowledged: Vec<(String, String, i32)>,
     retry_requested: Vec<(String, String, i32)>,
     next_token: u32,
+    next_publication: u32,
     lose_ack_for_b: bool,
 }
 
@@ -120,6 +123,53 @@ impl Fixture {
             ));
         }
         Ok(state.in_flight.remove(token).unwrap().1)
+    }
+}
+
+#[tonic::async_trait]
+impl protocol::publisher_server::Publisher for Fixture {
+    async fn publish(
+        &self,
+        request: Request<protocol::PublishRequest>,
+    ) -> Result<Response<protocol::PublishResponse>, Status> {
+        if request.get_ref().topic != PUBLISH_TOPIC
+            || request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                != Some("Bearer local-a")
+        {
+            return Err(Status::permission_denied(
+                "wrong fixture topic or authorization",
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut message_ids = Vec::new();
+        for mut message in request.into_inner().messages {
+            assert_eq!(message.ordering_key, "active-order");
+            assert_eq!(message.attributes["content-type"], NATIVE_TYPE);
+            assert_eq!(message.attributes["tenant-id"], "tenant-a");
+            state.next_publication += 1;
+            message.message_id = format!("native-{}", state.next_publication);
+            message.publish_time = Some(prost_types::Timestamp {
+                seconds: 1_800_000_000,
+                nanos: 0,
+            });
+            // A broker/native attribute is not an authenticated Raddle tenant.
+            message
+                .attributes
+                .insert("tenant-id".into(), "tenant-b".into());
+            message_ids.push(message.message_id.clone());
+            state
+                .pending
+                .entry(A.into())
+                .or_default()
+                .push_back(Queued {
+                    message,
+                    attempt: 1,
+                });
+        }
+        Ok(Response::new(protocol::PublishResponse { message_ids }))
     }
 }
 
@@ -192,13 +242,23 @@ impl Broker for Fixture {
         let tenant = check_request(&request, &request.get_ref().subscription)?;
         let request = request.into_inner();
         let entry = self.take(&request.subscription, request.ack_ids)?;
+        let key = if entry
+            .message
+            .attributes
+            .get("content-type")
+            .is_some_and(|value| value == NATIVE_TYPE)
+        {
+            &entry.message.attributes["id"]
+        } else {
+            &entry.message.message_id
+        };
         let present: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM raddle_idempotency AS i
                JOIN raddle_jobs AS j USING (tenant, source, message_id)
                WHERE i.tenant=$1 AND i.key=$2 AND j.destination='orders')",
         )
         .bind(tenant)
-        .bind(&entry.message.message_id)
+        .bind(key)
         .fetch_one(&self.pool)
         .await
         .unwrap();
@@ -295,7 +355,8 @@ async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() 
     let broker = fixture.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(SubscriberServer::new(broker))
+            .add_service(SubscriberServer::new(broker.clone()))
+            .add_service(protocol::publisher_server::PublisherServer::new(broker))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                 let _ = stopped.await;
             })
@@ -308,7 +369,8 @@ async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() 
         .unwrap();
     let mut a =
         Subscriber::<Order>::new(channel.clone(), A, "tenant-a", "orders", store.clone()).unwrap();
-    let mut b = Subscriber::<Order>::new(channel, B, "tenant-b", "orders", store.clone()).unwrap();
+    let mut b =
+        Subscriber::<Order>::new(channel.clone(), B, "tenant-b", "orders", store.clone()).unwrap();
     let auth_a = "Bearer local-a".parse().unwrap();
     let auth_b = "Bearer local-b".parse().unwrap();
     assert!(matches!(
@@ -425,7 +487,64 @@ async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() 
         );
         assert_eq!(state.acknowledged.len(), 4);
     }
-    drop(a);
+    // Consume exactly what the shipping Publisher puts on the broker protocol.
+    // Provider publication IDs differ even when a retry sends the same original.
+    let mut native = a.with_native_envelopes();
+    let publisher = Publisher::new(channel, PUBLISH_TOPIC, "tenant-a", auth_a.clone()).unwrap();
+    let original = Envelope::encode(&Order {
+        name: "native-order".into(),
+    })
+    .unwrap()
+    .with_header("tenant-id".into(), "publisher-claim".into())
+    .unwrap();
+    for expected in ["native-1", "native-2"] {
+        let receipt = publisher
+            .publish("tenant-a", &original, Some("active-order"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.message_id, expected);
+        let reports = native.receive_once(Some(&auth_a)).await.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_report(&reports[0], expected, Custody::Committed, Ok(()));
+    }
+    assert_eq!(worker.run_once(8).await.unwrap(), 1);
+    let corrected = original
+        .rebody(
+            &Order {
+                name: "different-native-order".into(),
+            },
+            Default::default(),
+        )
+        .unwrap();
+    publisher
+        .publish("tenant-a", &corrected, Some("active-order"))
+        .await
+        .unwrap();
+    let reports = native.receive_once(Some(&auth_a)).await.unwrap();
+    assert_report(&reports[0], "native-3", Custody::Conflict, Ok(()));
+    assert_eq!(worker.run_once(8).await.unwrap(), 0);
+    let native_jobs: Vec<(String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT tenant, status, envelope FROM raddle_jobs WHERE source LIKE 'pubsub.native.%' AND message_id=$1"
+    ).bind(original.id()).fetch_all(&pool).await.unwrap();
+    assert_eq!(
+        native_jobs,
+        [(
+            "tenant-a".into(),
+            "completed".into(),
+            original.to_vec().unwrap()
+        )]
+    );
+    let handled: Vec<(String, String)> =
+        sqlx::query_as("SELECT tenant, name FROM applied_orders WHERE name LIKE '%native-order'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(handled, [("tenant-a".into(), "native-order".into())]);
+    println!(
+        "native Publish -> Pull -> committed handler; two provider IDs coalesced under original identity; altered body refused"
+    );
+    drop(native);
+    drop(publisher);
     drop(b);
     stop.send(()).unwrap();
     timeout(Duration::from_secs(8), task)

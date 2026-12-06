@@ -39,9 +39,7 @@ Wolverine V6.62.0's [inline publisher][upstream-publisher] uses the tenant's
 configured client and topic, and its [buffered publisher][upstream-batch] sends
 one Wolverine batch carrier and reports the result at the batch boundary.
 Raddle uses Google's repeated native message entries, with no Wolverine carrier
-format, automatic grouping or ordered-publisher scheduler. The typed JSON pull
-profile below does not decode this native envelope format or deduplicate
-distinct provider message IDs using its `id` attribute.
+format, automatic grouping or ordered-publisher scheduler.
 
 ## Pulling
 
@@ -83,10 +81,20 @@ subscription. The application owns credential refresh, poll backoff and a normal
 - The receipt is scoped to the exact subscription, trusted tenant and Pub/Sub
   message ID. The provider's acknowledgment handle and delivery-attempt count
   can change on redelivery. Publisher data and attributes cannot select the
-  tenant, contract, local destination or message ID. Keep the existing PostgreSQL
+  tenant, contract, local destination or message ID in this typed JSON mode. Keep
+  the existing PostgreSQL
   idempotency receipts through the broker's redelivery/replay window. Keep the
   destination binding stable for that window; matching duplicates retain their
   original custody and are not moved to a new destination.
+
+For a subscription fed by the Raddle publisher, use
+`Subscriber::new(…)?.with_native_envelopes()`. This mode requires the native
+content type and matching envelope ID and contract attributes. It retains the
+envelope bytes and uses the original validated ID in a separate custody namespace,
+so retries with different provider IDs still produce one job. Choose this mode
+only for subscriptions whose authorized publishers control application identities.
+The subscriber binding still owns tenant and local destination; changing a
+subscription's intake mode does not migrate existing receipts.
 
 The native profile covers the durable intake boundary of Wolverine V6.62.0's
 [`ListenToPubsubSubscription`][listening] with `UseDurableInbox()`. Wolverine uses

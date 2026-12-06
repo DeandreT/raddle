@@ -9,7 +9,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
 use uuid::Uuid;
 
-use crate::config::{bounded_id, routing_metadata, valid_resource};
+use crate::config::{NATIVE_CONTENT_TYPE, bounded_id, routing_metadata, valid_resource};
 use crate::protocol::publisher_client::PublisherClient;
 use crate::protocol::{PublishRequest, PubsubMessage};
 
@@ -17,7 +17,6 @@ const MAX_MESSAGES: usize = 8;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
-const CONTENT_TYPE: &str = "application/vnd.raddle.envelope+json";
 
 /// Facts from a complete Pub/Sub `PublishResponse`, in request order.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,7 +140,7 @@ impl Publisher {
                 Ok(PubsubMessage {
                     data,
                     attributes: BTreeMap::from([
-                        ("content-type".into(), CONTENT_TYPE.into()),
+                        ("content-type".into(), NATIVE_CONTENT_TYPE.into()),
                         ("id".into(), envelope.id().to_string()),
                         ("message-type".into(), envelope.contract().into()),
                         ("tenant-id".into(), self.tenant.clone()),

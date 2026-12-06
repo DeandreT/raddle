@@ -1,5 +1,7 @@
 use tonic::metadata::AsciiMetadataValue;
 
+pub(crate) const NATIVE_CONTENT_TYPE: &str = "application/vnd.raddle.envelope+json";
+
 pub(crate) fn bounded_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
 }

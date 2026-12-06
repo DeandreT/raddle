@@ -14,7 +14,7 @@ use tonic::transport::Channel;
 use tonic::{Code, Request};
 use uuid::Uuid;
 
-use crate::config::{bounded_id, routing_metadata, valid_resource};
+use crate::config::{NATIVE_CONTENT_TYPE, bounded_id, routing_metadata, valid_resource};
 use crate::protocol::subscriber_client::SubscriberClient;
 use crate::protocol::{
     AcknowledgeRequest, ModifyAckDeadlineRequest, PubsubMessage, PullRequest, ReceivedMessage,
@@ -49,7 +49,7 @@ pub enum Custody {
     Committed,
     /// The message cannot be mapped to the configured wire type.
     Invalid,
-    /// This provider message ID already has different immutable content in custody.
+    /// This intake identity already has different immutable content in custody.
     Conflict,
     /// Custody was not established, including a possibly uncertain commit.
     Unavailable,
@@ -78,6 +78,7 @@ pub struct Subscriber<M> {
     tenant: String,
     destination: String,
     source: String,
+    native_envelopes: bool,
     store: Store,
     contract: PhantomData<fn() -> M>,
 }
@@ -109,9 +110,24 @@ impl<M: WireMessage> Subscriber<M> {
             tenant: tenant.into(),
             destination: destination.into(),
             source: format!("pubsub.pull.{:x}", Sha256::digest(subscription.as_bytes())),
+            native_envelopes: false,
             store,
             contract: PhantomData,
         })
+    }
+
+    /// Selects canonical input from Raddle's native publisher. Configure this on
+    /// a subscription whose authorized producers control their envelope IDs.
+    /// Custody is scoped to the subscription and configured tenant, and reuses
+    /// the application envelope ID across multiple provider publication IDs.
+    /// This mode has a different receipt namespace from typed JSON intake.
+    pub fn with_native_envelopes(mut self) -> Self {
+        self.source = format!(
+            "pubsub.native.{:x}",
+            Sha256::digest(self.subscription.as_bytes())
+        );
+        self.native_envelopes = true;
+        self
     }
 
     /// Pulls up to eight deliveries and independently commits and settles each one.
@@ -166,11 +182,13 @@ impl<M: WireMessage> Subscriber<M> {
             .filter(|id| bounded_id(id))
             .map(str::to_owned);
         let custody = match item.message.and_then(|message| self.envelope(message)) {
-            Some(envelope) => match timeout(STORE_TIMEOUT, self.commit(&envelope)).await {
-                Ok(Ok(())) => Custody::Committed,
-                Ok(Err(StoreError::IdentityConflict)) => Custody::Conflict,
-                _ => Custody::Unavailable,
-            },
+            Some((envelope, key)) => {
+                match timeout(STORE_TIMEOUT, self.commit(&envelope, &key)).await {
+                    Ok(Ok(())) => Custody::Committed,
+                    Ok(Err(StoreError::IdentityConflict)) => Custody::Conflict,
+                    _ => Custody::Unavailable,
+                }
+            }
             None => Custody::Invalid,
         };
         let mut client = self.client.clone();
@@ -210,7 +228,7 @@ impl<M: WireMessage> Subscriber<M> {
         }
     }
 
-    fn envelope(&self, message: PubsubMessage) -> Option<Envelope> {
+    fn envelope(&self, message: PubsubMessage) -> Option<(Envelope, String)> {
         if !bounded_id(&message.message_id)
             || message.data.len() > EnvelopeLimits::default().max_bytes
         {
@@ -222,6 +240,20 @@ impl<M: WireMessage> Subscriber<M> {
             return None;
         }
         let created_at = DateTime::from_timestamp(timestamp.seconds, nanos)?;
+        if self.native_envelopes {
+            if message.attributes.get("content-type")?.as_str() != NATIVE_CONTENT_TYPE {
+                return None;
+            }
+            let envelope = Envelope::from_slice(&message.data, EnvelopeLimits::default()).ok()?;
+            envelope.decode::<M>().ok()?;
+            let key = envelope.id().to_string();
+            if message.attributes.get("id")? != &key
+                || message.attributes.get("message-type")?.as_str() != envelope.contract()
+            {
+                return None;
+            }
+            return Some((envelope, key));
+        }
         let decoded: M = serde_json::from_slice(&message.data).ok()?;
         let mut identity = Sha256::new();
         identity.update(b"raddle.pubsub.pull.v1\0");
@@ -239,7 +271,8 @@ impl<M: WireMessage> Subscriber<M> {
         content.update(
             serde_json::to_vec(&(created_at, message.attributes, message.ordering_key)).ok()?,
         );
-        Envelope::from_parts(
+        let key = message.message_id.clone();
+        let envelope = Envelope::from_parts(
             EnvelopeMetadata {
                 id: Uuid::from_bytes(id),
                 contract: M::NAME.into(),
@@ -258,25 +291,16 @@ impl<M: WireMessage> Subscriber<M> {
             serde_json::to_value(decoded).ok()?,
             EnvelopeLimits::default(),
         )
-        .ok()
+        .ok()?;
+        Some((envelope, key))
     }
 
-    async fn commit(&self, envelope: &Envelope) -> Result<(), StoreError> {
+    async fn commit(&self, envelope: &Envelope, key: &str) -> Result<(), StoreError> {
         let now = Utc::now();
         let mut scope = self.store.begin().await?;
         let delivery = Delivery::new(DeliveryKind::Local, &self.destination, now);
-        let provider_id = envelope
-            .headers()
-            .get("pubsub-message-id")
-            .ok_or(StoreError::Invalid("missing Pub/Sub message ID"))?;
         scope
-            .stage_idempotent(
-                &self.source,
-                &self.tenant,
-                provider_id,
-                envelope,
-                &[delivery],
-            )
+            .stage_idempotent(&self.source, &self.tenant, key, envelope, &[delivery])
             .await?;
         scope.commit(now).await
     }
