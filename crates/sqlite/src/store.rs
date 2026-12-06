@@ -10,6 +10,9 @@ use crate::clock::Clock;
 use crate::execution::Execution;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
 
+mod scheduled;
+pub use scheduled::{Schedule, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector};
+
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]
 pub struct Store {
@@ -141,7 +144,8 @@ impl Store {
             .push_bind(now)
             .push(")) AND NOT EXISTS(SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence<j.sequence AND previous.status NOT IN ('completed','dead')) ORDER BY j.sequence LIMIT ")
             .push_bind(i64::from(limit))
-            .push(") RETURNING id,generation,envelope,destination,tenant,attempts,max_attempts");
+            .push(") RETURNING id,generation,envelope,destination,tenant,attempts,max_attempts, \
+                 (scheduled_contract IS NOT NULL AND generation=1) AS promoted_schedule");
         let rows = selection.build().fetch_all(&mut *transaction).await?;
         let claims = rows
             .into_iter()
@@ -154,6 +158,7 @@ impl Store {
                     tenant: row.try_get("tenant")?,
                     attempts: row.try_get("attempts")?,
                     max_attempts: row.try_get("max_attempts")?,
+                    promoted_schedule: row.try_get("promoted_schedule")?,
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()?;

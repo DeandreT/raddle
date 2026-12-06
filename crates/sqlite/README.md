@@ -20,6 +20,13 @@ Repeat the command with the same file: the balance remains 25 and the second run
 reports `processed=false`. The example's fixed message identity and routing
 snapshot deliberately model redelivery; do not reuse them for different input.
 
+To book one-off work, call `Scope::stage_scheduled` with each delivery's due
+time. The booking commits with the application's writes. `Store::schedule`
+lists, summarizes, cancels and reschedules bookings within one trusted tenant,
+destination and delivery kind. Ordinary delayed jobs and retries stay outside
+booking management. The existing worker claims due work; the initial claim
+identifies the delivery as promoted from a booking.
+
 - [Backend guarantees and qualification](https://github.com/DeandreT/raddle/blob/main/docs/adapters.md)
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
