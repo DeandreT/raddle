@@ -91,6 +91,10 @@ impl RoutingConfig {
         &mut self.grouping
     }
 
+    pub(crate) fn propagates_group_key(&self) -> bool {
+        self.grouping.propagate
+    }
+
     /// Adds local topology routes and its ordered grouping rules atomically.
     /// Exclusions win before inclusion; one envelope can have only one rule owner.
     pub fn topology(

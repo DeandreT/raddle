@@ -134,7 +134,8 @@ impl GroupingConfig {
         Ok(())
     }
     /// Requests originating-group fallback for returned children's absent key.
-    /// Build refuses this policy until prepared returned custody is supported.
+    /// Applies to prepared PostgreSQL returned work; a build without any grouped
+    /// durable subscriptions refuses the policy.
     pub fn propagate_group_to_partition_key(&mut self) {
         self.propagate = true;
     }
@@ -163,11 +164,6 @@ impl GroupingPlans {
         messages: &BTreeMap<Key, MessageDeclaration>,
         handled: &BTreeSet<Key>,
     ) -> Result<Self, RoutingError> {
-        if config.propagate {
-            return Err(RoutingError::Invalid(
-                "group-to-key propagation requires prepared returned custody",
-            ));
-        }
         let mut plans = Self {
             programs: BTreeMap::new(),
         };
