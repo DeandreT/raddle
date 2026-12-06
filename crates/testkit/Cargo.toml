@@ -10,19 +10,22 @@ readme = "README.md"
 
 [features]
 event-model = ["dep:serde", "dep:tempfile"]
+event-model-monitor = ["event-model", "dep:reqwest"]
 
 [dependencies]
 raddle.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 serde = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 
 [lints]
 workspace = true
