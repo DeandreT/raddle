@@ -1,6 +1,7 @@
 //! Bounded, tenant-scoped claim checks for opaque binary payloads.
 
 mod filesystem;
+pub mod routing;
 mod token;
 
 #[cfg(feature = "nats")]

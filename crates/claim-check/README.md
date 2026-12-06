@@ -5,6 +5,14 @@ for Amazon S3, `postgres` for a dedicated SQLx PostgreSQL store, or `nats` for
 JetStream Object Store. The `tcp` feature adds property and whole-envelope
 offload over native Raddle TCP.
 
+For a broker with durable inbox custody, register the tenant's allowed stores
+with `routing::ClaimRoutes`. Prepare the whole envelope with an
+`EnvelopeRoute`, publish through the normal broker transport, and commit the
+carrier to the inbox before acknowledging it. In the durable worker, restore
+the original envelope using the carrier's persisted store key. Keep old keys
+and their store authorities available through the retry and dead-letter replay
+window. An uncertain publish or worker attempt does not delete the claim.
+
 See the [claim-check guide](https://github.com/DeandreT/raddle/blob/main/docs/claim-check.md)
 for retention, store configuration and the isolated fixture.
 The `message-data` feature reads a selected MassTransit MessageData property:
