@@ -84,12 +84,12 @@ independent streams into one application transaction when failure isolation is
 required. The host owns stream discovery, scheduling, retry policy, deadlines,
 and shutdown; this API starts no background worker.
 
-Rebuild a view using a new explicit projection name and separately owned view
-state. No hidden checkpoint reset or unrestricted rewind API exists. This is a
-small PostgreSQL event persistence and projection facility, not a complete event
-database product: it does not supply snapshots, event retention/deletion,
-automatic projection deployment, cross-stream atomic projection ordering, or
-exactly-once external delivery. Outbox transport remains at-least-once.
+`Store::rebuild_stream_projection` can replace derived state through an existing
+checkpoint in one transaction. Its reset and replay callbacks receive the SQL
+connection for view writes rather than the messaging scope. Events beyond that
+checkpoint remain pending for ordinary projection, and failed rebuilds leave
+the current view intact. Use a new explicit projection name and separate view
+state for a versioned rollout or a history beyond the bounded rebuild API.
 
 ## Registered event relay
 

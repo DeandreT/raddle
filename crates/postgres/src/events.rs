@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::{Error, Scope, Store};
 
+mod rebuild;
 mod relay;
 pub use relay::EventRelay;
 
@@ -502,37 +503,57 @@ impl<'connection> Scope<'connection> {
             }
             sqlx::query("INSERT INTO raddle_event_checkpoints(projection,tenant,stream_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
                 .bind(projection).bind(&stream.tenant).bind(stream.id).execute(operation.scope.connection()).await?;
-            // A tuple write fences old fixed snapshots, as with append admission.
-            let previous: i64 = sqlx::query_scalar("UPDATE raddle_event_checkpoints SET revision=revision WHERE projection=$1 AND tenant=$2 AND stream_id=$3 RETURNING revision")
-                .bind(projection).bind(&stream.tenant).bind(stream.id).fetch_one(operation.scope.connection()).await?;
+            let previous = operation.scope.lock_projection(projection, stream).await?.ok_or(EventError::RevisionGap)?;
             // Refresh the head after waiting for the checkpoint lock: another
             // projector may have advanced while this transaction was waiting.
             let head = operation.scope.stream_revision(stream).await?.ok_or(EventError::RevisionGap)?;
-            if previous as u64 > head {
+            if previous > head {
                 return Err(EventError::RevisionGap);
             }
-            let events = operation.scope.event_page(stream, previous as u64, head, limit).await?;
+            let events = operation.scope.event_page(stream, previous, head, limit).await?;
             for event in &events {
                 apply(event, operation.scope).await?;
             }
-            let revision = events.last().map_or(previous as u64, |event| event.revision);
-            let changed = sqlx::query("UPDATE raddle_event_checkpoints SET revision=$4 WHERE projection=$1 AND tenant=$2 AND stream_id=$3 AND revision=$5")
-                .bind(projection).bind(&stream.tenant).bind(stream.id).bind(revision as i64).bind(previous)
-                .execute(operation.scope.connection()).await?;
-            if changed.rows_affected() != 1 {
-                return Err(EventError::RevisionGap);
-            }
-            Ok(ProjectionProgress { previous_revision: previous as u64, revision, applied: events.len() as u32 })
+            let revision = events.last().map_or(previous, |event| event.revision);
+            operation.scope.set_projection_revision(projection, stream, previous, revision).await?;
+            Ok(ProjectionProgress { previous_revision: previous, revision, applied: events.len() as u32 })
         }.await;
         operation.finish(result)
+    }
+
+    async fn lock_projection(
+        &mut self,
+        projection: &str,
+        stream: &EventStream,
+    ) -> Result<Option<u64>, EventError> {
+        // A tuple write fences old fixed snapshots, as with append admission.
+        let previous: Option<i64> = sqlx::query_scalar("UPDATE raddle_event_checkpoints SET revision=revision WHERE projection=$1 AND tenant=$2 AND stream_id=$3 RETURNING revision")
+            .bind(projection).bind(&stream.tenant).bind(stream.id).fetch_optional(self.connection()).await?;
+        Ok(previous.map(|revision| revision as u64))
+    }
+
+    async fn set_projection_revision(
+        &mut self,
+        projection: &str,
+        stream: &EventStream,
+        previous: u64,
+        revision: u64,
+    ) -> Result<(), EventError> {
+        let changed = sqlx::query("UPDATE raddle_event_checkpoints SET revision=$4 WHERE projection=$1 AND tenant=$2 AND stream_id=$3 AND revision=$5")
+            .bind(projection).bind(&stream.tenant).bind(stream.id).bind(revision as i64).bind(previous as i64)
+            .execute(self.connection()).await?;
+        if changed.rows_affected() != 1 {
+            return Err(EventError::RevisionGap);
+        }
+        Ok(())
     }
 }
 
 impl Store {
     /// Opens and commits one bounded, stream-isolated projection page.
     /// The host owns iteration, retry, scheduling, and error reporting. There is
-    /// no implicit skip/dead-letter policy and no checkpoint-reset operation.
-    /// Replay uses a new explicit projection name and separately owned view state.
+    /// no implicit skip/dead-letter policy. A view-only rebuild may use
+    /// [`Self::rebuild_stream_projection`] without resetting other checkpoints.
     pub async fn project_stream<F>(
         &self,
         projection: &str,
