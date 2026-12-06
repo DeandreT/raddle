@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 default = []
+execution-metrics = ["raddle/execution-metrics"]
 messaging = ["dep:chrono", "dep:raddle-messaging", "dep:raddle-postgres", "dep:sqlx"]
 
 [dependencies]
@@ -40,6 +41,8 @@ prost-build = "0.14"
 protoc-bin-vendored = "3"
 
 [dev-dependencies]
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 raddle-host.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

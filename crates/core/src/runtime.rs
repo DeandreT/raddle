@@ -5,6 +5,8 @@ use std::sync::Arc;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "execution-metrics")]
+use crate::execution_metrics::ExecutionMetrics;
 use crate::handler::{self, ErasedRequest, Subscriber};
 use crate::{Event, ExecutionContext, ExecutionError, PublishReport, Request, SubscriptionOutcome};
 
@@ -12,6 +14,8 @@ struct Registry {
     requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
     events: HashMap<TypeId, Vec<Subscriber>>,
     admission: Semaphore,
+    #[cfg(feature = "execution-metrics")]
+    execution_metrics: Option<ExecutionMetrics>,
 }
 
 /// An immutable registry and bounded local executor.
@@ -32,12 +36,15 @@ impl Runtime {
         requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
         events: HashMap<TypeId, Vec<Subscriber>>,
         concurrency: usize,
+        #[cfg(feature = "execution-metrics")] execution_metrics: Option<ExecutionMetrics>,
     ) -> Self {
         Self {
             registry: Arc::new(Registry {
                 requests,
                 events,
                 admission: Semaphore::new(concurrency),
+                #[cfg(feature = "execution-metrics")]
+                execution_metrics,
             }),
         }
     }
@@ -89,6 +96,12 @@ impl Runtime {
             message = any::type_name::<M>(),
             otel.status_code = tracing::field::Empty,
         );
+        #[cfg(feature = "execution-metrics")]
+        let measurement = self
+            .registry
+            .execution_metrics
+            .as_ref()
+            .map(|metrics| (metrics, std::time::Instant::now()));
         let result = handler
             .call(Box::new(message), context)
             .instrument(span.clone())
@@ -98,6 +111,13 @@ impl Runtime {
             "otel.status_code",
             if result.is_ok() { "OK" } else { "ERROR" },
         );
+        #[cfg(feature = "execution-metrics")]
+        if let Some((metrics, started)) = measurement {
+            metrics.record::<M>(
+                started.elapsed(),
+                matches!(&result, Err(ExecutionError::Handler(_))),
+            );
+        }
         result
     }
 

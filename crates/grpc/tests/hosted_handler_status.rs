@@ -1,5 +1,9 @@
-//! Observe a registered handler's result separately from its hosted gRPC call.
+//! Compare hosted unary transport outcomes and per-call spans with opt-in handler metrics.
 #![allow(clippy::unwrap_used)]
+
+#[cfg(feature = "execution-metrics")]
+#[path = "support/handler_metrics.rs"]
+mod handler_metrics;
 
 #[path = "../examples/support/telemetry.rs"]
 #[allow(dead_code)] // Only the shared unary handler types are used here.
@@ -96,6 +100,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Observe {
 async fn hosted_generated_unary_reports_the_handlers_own_outcome() {
     let (send, mut spans) = mpsc::unbounded_channel();
     let _subscriber = tracing::subscriber::set_default(Registry::default().with(Observe(send)));
+    #[cfg(feature = "execution-metrics")]
+    let (metrics, mut runtime) = handler_metrics::Probe::configure(RuntimeBuilder::default());
+    #[cfg(not(feature = "execution-metrics"))]
     let mut runtime = RuntimeBuilder::default();
     runtime
         .handle(|request: Authenticated<LookupRequest>| async move {
@@ -153,8 +160,8 @@ async fn hosted_generated_unary_reports_the_handlers_own_outcome() {
             .unwrap();
 
         for (sensor, handler_status, grpc_status) in [
-            ("reject", "ERROR", Code::FailedPrecondition),
             ("available", "OK", Code::Ok),
+            ("reject", "ERROR", Code::FailedPrecondition),
         ] {
             let mut call = GrpcCall::new(BEARER, WAIT).unwrap();
             let request = call.request(LookupRequest {
@@ -181,6 +188,13 @@ async fn hosted_generated_unary_reports_the_handlers_own_outcome() {
             assert_eq!(rpc.fields.rpc_status, Some(i64::from(grpc_status as i32)));
             assert!(handler.fields.rpc_status.is_none());
             assert!(rpc.fields.handler_status.is_none());
+
+            #[cfg(feature = "execution-metrics")]
+            if grpc_status == Code::Ok {
+                metrics.assert_cumulative(1, 0);
+            } else {
+                metrics.assert_cumulative(2, 1);
+            }
         }
         assert!(spans.try_recv().is_err());
         drop(client);
@@ -189,4 +203,6 @@ async fn hosted_generated_unary_reports_the_handlers_own_outcome() {
     })
     .await
     .unwrap();
+    #[cfg(feature = "execution-metrics")]
+    metrics.shutdown();
 }
