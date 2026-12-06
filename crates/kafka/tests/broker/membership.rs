@@ -10,7 +10,7 @@ use rdkafka::message::Message;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use uuid::Uuid;
 
-use super::{config, name, next, settings};
+use super::{config, custody::committed, name, next, settings};
 
 async fn cli(script: &str, arguments: Vec<String>) -> String {
     let container = std::env::var("RADDLE_KAFKA_TEST_CONTAINER").unwrap();
@@ -179,4 +179,97 @@ async fn classic_cooperative_and_kip848_join_with_broker_observed_group_types() 
         .unwrap();
     admin.delete_managed(&specs).await.unwrap();
     admin.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires owned Kafka 4 container via conformance/kafka/run.py"]
+async fn replacement_of_static_classic_member_preserves_its_uncommitted_original() {
+    let topic = name("static-membership");
+    let group = format!("raddle-static-{}", Uuid::new_v4());
+    let instance = format!("raddle-instance-{}", Uuid::new_v4());
+    let spec = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
+    let admin = Admin::connect(&settings()).await.unwrap();
+    admin.declare(&spec).await.unwrap();
+    let producer: FutureProducer = config().create().unwrap();
+    for payload in [b"stationary".as_slice(), b"follower".as_slice()] {
+        producer
+            .send(
+                FutureRecord::<(), [u8]>::to(topic.as_str())
+                    .partition(0)
+                    .payload(payload),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+    }
+    let subscribe = || {
+        ConsumerSettings::try_new(
+            &group,
+            vec![topic.clone()],
+            Membership::Classic,
+            Some(instance.clone()),
+            CommitStrategy::PerMessage,
+        )
+        .unwrap()
+        .from_beginning()
+    };
+    let mut original = Receiver::connect(settings(), subscribe()).await.unwrap();
+    let old = next(&mut original).await;
+    assert_eq!(old.message().payload(), Some(b"stationary".as_slice()));
+
+    let mut replacement = Receiver::connect(settings(), subscribe()).await.unwrap();
+    let new = next(&mut replacement).await;
+    assert_eq!(new.message().offset(), old.message().offset());
+    assert_eq!(new.message().payload(), old.message().payload());
+    let stale = original.complete(&old).await;
+    assert!(
+        matches!(
+            stale,
+            Err(Error::Stale | Error::Uncertain | Error::ReceiverFenced)
+        ),
+        "{stale:?}"
+    );
+    assert_eq!(committed(&group, &topic, 0).await, None);
+
+    let members = cli(
+        "kafka-consumer-groups.sh",
+        vec![
+            "--describe".into(),
+            "--group".into(),
+            group.clone(),
+            "--members".into(),
+            "--verbose".into(),
+        ],
+    )
+    .await;
+    let matches = members
+        .lines()
+        .filter(|line| line.split_whitespace().any(|value| value == instance))
+        .count();
+    assert_eq!(matches, 1, "{members}");
+    assert_eq!(
+        replacement.complete(&new).await.unwrap(),
+        Settlement::Committed
+    );
+    let follower = next(&mut replacement).await;
+    assert_eq!(follower.message().payload(), Some(b"follower".as_slice()));
+    assert_eq!(
+        replacement.complete(&follower).await.unwrap(),
+        Settlement::Committed
+    );
+    assert_eq!(committed(&group, &topic, 0).await, Some(2));
+    let old_close = original.shutdown().await;
+    assert!(matches!(
+        old_close,
+        Ok(()) | Err(Error::Uncertain | Error::Stale | Error::ReceiverFenced)
+    ));
+    replacement.shutdown().await.unwrap();
+    tokio::task::spawn_blocking(move || drop(producer))
+        .await
+        .unwrap();
+    admin.delete_managed(&spec).await.unwrap();
+    admin.shutdown().await.unwrap();
+    println!(
+        "broker observed one static instance; old member settlement {stale:?}; offset stayed absent until replacement recovered both originals and committed 2"
+    );
 }
