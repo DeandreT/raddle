@@ -9,13 +9,14 @@ use axum::routing::{any, get};
 use axum::{Json, Router};
 use futures_util::future::BoxFuture;
 use raddle::{ExecutionError, Runtime};
+use schemars::JsonSchema;
 use schemars::generate::Contract as SchemaContract;
 use serde_json::{Map, Value, json};
 
 use super::endpoint::NativeCall;
 use super::{
-    BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpMethod, MissingResponse,
-    Problem, ResponseKind, VersionReader,
+    BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpEndpointDescriptor, HttpMethod,
+    MissingResponse, Problem, ResponseKind, VersionReader,
 };
 use crate::{Api, Authenticator};
 
@@ -26,6 +27,7 @@ struct Entry {
     contract: Arc<EndpointContract>,
     version: Option<String>,
     action: Action,
+    resource: Option<Arc<str>>,
 }
 
 /// Native registration router and OpenAPI producer; never creates another runtime.
@@ -198,6 +200,10 @@ impl NativeApiBuilder {
                 Ok(response)
             })
         });
+        let resource = contract
+            .responses
+            .contains(&ResponseKind::Json)
+            .then(|| Arc::from(E::Resource::schema_name().as_ref()));
         for (path, version) in pending {
             let mut operation = operation.clone();
             operation["x-native-route-template"] = json!(path);
@@ -254,11 +260,28 @@ impl NativeApiBuilder {
                 contract: Arc::clone(&contract),
                 version,
                 action: Arc::clone(&action),
+                resource: resource.clone(),
             });
         }
         self.names.insert(contract.name.clone());
         self.schemas = schemas;
         Ok(self)
+    }
+
+    /// Describes the successfully mounted native endpoint variants from the
+    /// same entries used for dispatch. Does not invoke an endpoint, verifier,
+    /// database or transport. Infrastructure routes such as OpenAPI are excluded.
+    pub fn endpoint_descriptors(&self) -> impl Iterator<Item = HttpEndpointDescriptor> + '_ {
+        self.routes.iter().flat_map(|(path, entries)| {
+            entries.iter().map(|entry| {
+                HttpEndpointDescriptor::describe(
+                    &entry.contract,
+                    path,
+                    entry.version.as_deref(),
+                    entry.resource.as_deref(),
+                )
+            })
+        })
     }
 
     /// Builds an offline document for one declared application API version.
