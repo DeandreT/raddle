@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use futures_util::stream::{Stream, StreamExt};
 use raddle::wire::Envelope;
 use raddle_postgres::{Delivery, Scope};
@@ -15,6 +16,17 @@ pub struct Outgoing {
     pub envelope: Envelope,
     /// Independent local inbox/outbox deliveries.
     pub deliveries: Vec<Delivery>,
+}
+
+impl Outgoing {
+    /// Sets the due time of every destination before the effects are staged.
+    #[must_use]
+    pub fn with_available_at(mut self, available_at: DateTime<Utc>) -> Self {
+        for delivery in &mut self.deliveries {
+            delivery.available_at = available_at;
+        }
+        self
+    }
 }
 
 /// Failure of an inline action, without converting it into an independent child retry.
@@ -156,6 +168,15 @@ impl<S> Effects<S> {
         self.0.push(effect);
         Ok(())
     }
+    /// Inspects outgoing intents in return order without running inline
+    /// actions, staging deliveries, or invoking a transport.
+    pub fn outgoing(&self) -> impl Iterator<Item = &Outgoing> {
+        self.0.iter().filter_map(|effect| match effect {
+            Effect::Outgoing(intent) => Some(intent),
+            _ => None,
+        })
+    }
+
     /// Collects an explicit async stream under cancellation and the same budget.
     /// Nothing is persisted until the complete stream succeeds, so cancellation
     /// rolls back the root rather than losing a partially acknowledged return.
