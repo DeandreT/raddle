@@ -17,6 +17,17 @@ the original for settlement. Each open has a fresh physical producer name,
 so a reset SDK sequence does not suppress new work under broker deduplication.
 Application resends across opens have no producer deduplication guarantee.
 
+`Connection::retry_letter_receiver` opens an explicit source, retry-letter
+topic and dead-letter topic in one namespace. On handler failure, call
+`RetryDelivery::fail` to request the next native delay, or a terminal copy
+after the configured delays run out. Use broker strict delayed delivery when
+a delay must be a floor. Keep the retry topic writable only by the trusted
+retry producers and use the same plan for all subscribers.
+
+The retry copies preserve the canonical envelope bytes and native key.
+The SDK queues the original ACK only after a copy receipt. Interrupted sends
+or ACKs can leave an original to redeliver and a copy already present.
+
 Publish canonical Raddle envelopes with a broker send receipt. Configure a
 publisher with one application alias and a fully qualified
 `persistent://tenant/namespace/topic` name. A receiver uses the same topic,
