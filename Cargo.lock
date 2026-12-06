@@ -3366,6 +3366,7 @@ dependencies = [
  "chrono",
  "raddle",
  "raddle-postgres",
+ "raddle-serialization",
  "rdkafka",
  "serde",
  "serde_json",

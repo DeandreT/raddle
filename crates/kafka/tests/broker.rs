@@ -30,6 +30,8 @@ mod retry_tiers;
 mod tenant_failure;
 #[path = "broker/transactions.rs"]
 mod transactions;
+#[path = "broker/wire_interop.rs"]
+mod wire_interop;
 
 fn config() -> ClientConfig {
     let servers = std::env::var("RADDLE_KAFKA_TEST_BROKERS").unwrap();

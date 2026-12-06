@@ -11,10 +11,10 @@ use rdkafka::util::Timeout;
 use tokio::sync::{RwLock, Semaphore};
 use tokio_util::task::TaskTracker;
 
-use crate::Error;
 use crate::config::{ClientSettings, Limits, Topic};
 use crate::context::QuietContext;
 use crate::record::Record;
+use crate::{Error, Header, SchemaFrame};
 
 /// Positively observed Kafka delivery. It does not attest consumer execution or
 /// replication beyond the topic's configured in-sync replica requirements.
@@ -130,6 +130,30 @@ impl Publisher {
             partition: receipt.partition,
             offset: receipt.offset,
         })
+    }
+
+    /// Publishes a numeric schema-ID frame around already encoded body bytes.
+    /// The same native key, headers and broker-confirmation contract apply as
+    /// for an ordinary record. This does not register or resolve a schema.
+    pub async fn publish_schema(
+        &self,
+        destination: &str,
+        key: Option<&[u8]>,
+        frame: SchemaFrame<'_>,
+        headers: &[Header],
+    ) -> Result<Publication, Error> {
+        if frame.payload.len()
+            > self
+                .limits
+                .max_record_bytes
+                .saturating_sub(SchemaFrame::PREFIX_BYTES)
+            || self.limits.max_record_bytes < SchemaFrame::PREFIX_BYTES
+        {
+            return Err(Error::Rejected);
+        }
+        let bytes = frame.encode();
+        self.publish_record(destination, Record::value(key, &bytes, headers))
+            .await
     }
 
     async fn ensure_topic(
