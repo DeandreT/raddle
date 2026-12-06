@@ -28,13 +28,15 @@ tokio = { workspace = true, features = ["sync", "time"] }
 [dev-dependencies]
 raddle-host.workspace = true
 raddle-messaging = { path = "../messaging", version = "0.1.0" }
-raddle-testkit = { workspace = true, features = ["tracked-http"] }
+raddle-tcp = { path = "../tcp", version = "0.1.0" }
+raddle-testkit = { workspace = true, features = ["scenarios", "tracked-http"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }
 tower.workspace = true
 http-body-util.workspace = true
 sqlx.workspace = true
 jsonschema = { version = "0.33", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "http2", "multipart"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [lints]
 workspace = true

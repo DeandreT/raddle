@@ -9,6 +9,8 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+event-model = ["dep:serde"]
+scenarios = ["dep:tokio"]
 tracked-http = ["dep:raddle-messaging"]
 
 [dependencies]
@@ -17,10 +19,13 @@ raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
+serde = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

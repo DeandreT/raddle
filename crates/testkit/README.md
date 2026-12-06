@@ -21,6 +21,17 @@ completion condition on a caller-configured session. The condition can select
 correlated handler results on enrolled buses and check committed application
 state with its remaining time budget.
 
+With the `event-model` feature, `event_model::reconcile` checks a Rust
+specification manifest against declared slices and their expected specification
+IDs. Use the returned issues to fail a test or serialize diagnostics for tooling.
+
+With the `scenarios` feature, `scenario::run` applies one deadline to Given,
+When, and Then. The application owns the fixture and assertions; independent
+failed checks are returned together.
+`projection::wait_for_checkpoints` can observe named, committed revisions
+through application-supplied read-only probes. It reports checkpoints that did
+not catch up and skips zero-revision targets.
+
 - [Qualification and fuzzing procedures](https://github.com/DeandreT/raddle/blob/main/docs/qualification.md)
 - [Clock and fault-script examples](https://github.com/DeandreT/raddle/blob/main/crates/testkit/tests/faults.rs)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
