@@ -366,7 +366,9 @@ where
 fn deadline(value: DateTime<Utc>) -> Result<i64, Error> {
     value
         .timestamp_micros()
-        .checked_add(i64::from(value.timestamp_subsec_nanos() % 1_000 != 0))
+        .checked_add(i64::from(
+            !value.timestamp_subsec_nanos().is_multiple_of(1_000),
+        ))
         .ok_or(Error::Invalid("availability timestamp"))
 }
 
