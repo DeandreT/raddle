@@ -23,9 +23,11 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+raddle-tcp = { path = "../tcp", version = "0.1.0" }
 raddle-testkit.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
 
 [lints]

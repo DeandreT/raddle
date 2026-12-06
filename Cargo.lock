@@ -3538,6 +3538,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-tcp",
  "raddle-testkit",
  "serde",
  "serde_json",
@@ -3546,6 +3547,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

@@ -3,6 +3,7 @@
 mod checkpoint;
 mod clock;
 pub mod conformance;
+pub mod inbox;
 mod reply;
 mod transport;
 
