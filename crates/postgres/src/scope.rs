@@ -91,6 +91,7 @@ impl<'connection> Scope<'connection> {
         }
         let operation = StagingOperation::new(self);
         let result = async {
+            envelope.require_legacy_dispatch()?;
             if source.is_empty() || source.len() > 128 || tenant.is_empty() || tenant.len() > 128 || key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) { return Err(Error::Invalid("invalid idempotency key")); }
             let envelope = operation.scope.apply_saga_header(envelope)?;
             let fingerprint = Sha256::digest(envelope.content_bytes()?).to_vec();
@@ -201,6 +202,7 @@ impl<'connection> Scope<'connection> {
         deliveries: &[Delivery],
         received: bool,
     ) -> Result<Vec<Uuid>, Error> {
+        envelope.require_legacy_dispatch()?;
         if source.is_empty()
             || source.len() > 128
             || tenant.is_empty()
