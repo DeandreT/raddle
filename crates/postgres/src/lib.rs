@@ -10,6 +10,7 @@ pub mod external_tables;
 pub mod http_responses;
 mod job;
 pub mod operations;
+pub mod rate_limits;
 pub mod recurring;
 mod saga;
 pub mod saga_dispatch;
