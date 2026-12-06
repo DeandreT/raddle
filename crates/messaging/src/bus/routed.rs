@@ -124,12 +124,11 @@ impl MessageBus {
                     .await?
             }
             Endpoint::Local(queue) => {
-                let handler = Arc::clone(
-                    self.0
-                        .handlers
-                        .get(&(destination.into(), key.clone()))
-                        .ok_or(BusError::Invalid("local route has no handler"))?,
-                );
+                let Some(handler) = self.0.handlers.get(&(destination.into(), key.clone())) else {
+                    self.1.no_handler(destination, &context);
+                    return Err(BusError::Invalid("local route has no handler"));
+                };
+                let handler = Arc::clone(handler);
                 let context = context.with_cancellation(Cancellation::new());
                 let timeout = self
                     .0

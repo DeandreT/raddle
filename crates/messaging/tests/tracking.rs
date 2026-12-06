@@ -62,6 +62,65 @@ fn queue(mode: QueueMode) -> QueueSettings {
 }
 
 #[tokio::test(start_paused = true)]
+async fn missing_local_handler_preserves_actual_destination_and_does_not_match_wait() {
+    let (local, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("fixture", local).unwrap();
+    builder
+        .handle("fixture", |_: Child, _| async { Ok(()) })
+        .unwrap();
+    builder.route::<EarlierChild>("fixture").unwrap();
+    let bus = builder.build();
+    let session = bus
+        .track_activity_with(
+            TrackingOptions::default().ignore(|_, ctx| ctx.origin().tenant() == "ignored"),
+        )
+        .unwrap();
+    assert!(matches!(
+        bus.send_to("unknown", &EarlierChild(1), origin("seen"))
+            .await,
+        Err(BusError::Invalid("unknown endpoint"))
+    ));
+    let correlation = Uuid::new_v4();
+    let causation = Uuid::new_v4();
+    let earlier = Envelope::encode(&EarlierChild(1))
+        .unwrap()
+        .correlated(correlation, causation)
+        .unwrap();
+    for tenant in ["ignored", "seen"] {
+        let input = MessageContext::new(origin(tenant), earlier.clone(), Utc::now());
+        assert!(matches!(
+            bus.dispatch(input, true).await,
+            Err(BusError::Invalid("local route has no handler"))
+        ));
+    }
+    let history = session.history();
+    let [record] = history.records.as_slice() else {
+        panic!("expected one missing-handler record: {history:?}");
+    };
+    assert_eq!(record.kind, ActivityKind::NoHandler);
+    assert_eq!(record.endpoint, "fixture");
+    assert_eq!(record.message_id, earlier.id());
+    assert_eq!(record.contract, EarlierChild::NAME);
+    assert_eq!(record.version, EarlierChild::VERSION);
+    assert_eq!(record.correlation_id, Some(correlation));
+    assert_eq!(record.causation_id, Some(causation));
+    assert!(matches!(
+        session
+            .wait_for_message::<EarlierChild>(Duration::from_millis(10))
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
+
+    bus.send_to("fixture", &Child(2), origin("seen"))
+        .await
+        .unwrap();
+    let handled = session.wait_for_message::<Child>(BUDGET).await.unwrap();
+    assert_eq!(handled.kind, ActivityKind::Succeeded);
+    assert_eq!(handled.endpoint, "fixture");
+}
+
+#[tokio::test(start_paused = true)]
 async fn local_routed_projection_tracks_the_transformed_contract_and_causation() {
     let (projection_queue, runner) = LocalQueue::new(queue(QueueMode::Buffered)).unwrap();
     let mut host = Host::new(BUDGET).unwrap();

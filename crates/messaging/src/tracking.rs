@@ -16,7 +16,7 @@ pub(crate) type ActivityFilter = Arc<dyn Fn(&str, &MessageContext) -> bool + Sen
 
 /// Observation filters for a tracking session. Models wire contracts and
 /// local endpoint aliases rather than runtime assemblies. A filter affects
-/// both the entry and the outcome of each matching execution.
+/// both the entry and the outcome of matching executions, and missing handlers.
 #[derive(Default)]
 #[must_use]
 pub struct TrackingOptions {
@@ -25,7 +25,7 @@ pub struct TrackingOptions {
 }
 
 impl TrackingOptions {
-    /// Ignore an execution when the predicate matches its endpoint or
+    /// Ignore an observation when the predicate matches its endpoint or
     /// context. Use a synchronous, side-effect-free predicate. A panic in a
     /// predicate is treated as no match, without changing the handler result.
     pub fn ignore(
@@ -51,7 +51,7 @@ impl TrackingOptions {
     }
 }
 
-/// A recorded point in a message's local handler execution.
+/// A recorded point in local message dispatch or handler execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ActivityKind {
@@ -66,6 +66,9 @@ pub enum ActivityKind {
     /// An endpoint policy placed a retry back in its queue. The delivery can be
     /// due immediately or at a future time; memory queues do not persist it.
     RetryScheduled,
+    /// The selected local route had no handler for the resulting contract and
+    /// version. This does not satisfy a typed wait for handler completion.
+    NoHandler,
 }
 
 /// Payload-free activity observed at a bus.
@@ -74,6 +77,8 @@ pub enum ActivityKind {
 pub struct Activity {
     /// Point in local execution.
     pub kind: ActivityKind,
+    /// Configured receiving endpoint alias.
+    pub endpoint: String,
     /// Envelope identity.
     pub message_id: Uuid,
     /// PostgreSQL delivery identity for a durable observation. A fanout
@@ -128,9 +133,10 @@ pub enum WaitError {
     BusNotTracked,
 }
 
-/// One bounded history of local handler executions across enrolled buses.
+/// One bounded history of local handler executions and missing handlers
+/// across enrolled buses.
 ///
-/// The session records executions that start after the bus is enrolled
+/// The session records activity that starts after the bus is enrolled
 /// and retains up to 1024 records in total. Other origins and conversations on
 /// the selected bus can satisfy a typed wait. The session neither drives nor
 /// drains queues; a matching outcome does not imply idleness.
@@ -160,9 +166,9 @@ impl TrackedSession {
 
     /// Waits for the first success or failure with `M`'s exact contract and
     /// version at the bus that started this session, including outcomes already
-    /// recorded in this session. Receipt, explicit cancellation, and scheduled
-    /// retries do not satisfy the wait. Timeout does not stop the session or
-    /// cancel application work.
+    /// recorded in this session. Receipt, explicit cancellation, scheduled
+    /// retries and a missing handler do not satisfy the wait. Timeout does not
+    /// stop the session or cancel application work.
     pub async fn wait_for_message<M: WireMessage>(
         &self,
         timeout: Duration,
@@ -285,6 +291,30 @@ impl ActivityTracker {
         context: &MessageContext,
         delivery_id: Option<Uuid>,
     ) -> Option<ObservedHandler> {
+        let (session, activity) =
+            self.observation(endpoint, context, delivery_id, ActivityKind::Received)?;
+        session.record(activity.clone());
+        Some(ObservedHandler {
+            session: Arc::downgrade(&session),
+            activity,
+        })
+    }
+
+    pub(crate) fn no_handler(&self, endpoint: &str, context: &MessageContext) {
+        if let Some((session, activity)) =
+            self.observation(endpoint, context, None, ActivityKind::NoHandler)
+        {
+            session.record(activity);
+        }
+    }
+
+    fn observation(
+        &self,
+        endpoint: &str,
+        context: &MessageContext,
+        delivery_id: Option<Uuid>,
+        kind: ActivityKind,
+    ) -> Option<(Arc<SessionState>, Activity)> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let options = &session.options;
         let matches = |filter: &ActivityFilter| {
@@ -297,7 +327,8 @@ impl ActivityTracker {
         }
         let envelope = context.envelope();
         let activity = Activity {
-            kind: ActivityKind::Received,
+            kind,
+            endpoint: endpoint.to_owned(),
             message_id: envelope.id(),
             delivery_id,
             contract: envelope.contract().into(),
@@ -306,11 +337,7 @@ impl ActivityTracker {
             causation_id: envelope.causation_id(),
             bus_id: self.id,
         };
-        session.record(activity.clone());
-        Some(ObservedHandler {
-            session: Arc::downgrade(&session),
-            activity,
-        })
+        Some((session, activity))
     }
 }
 
