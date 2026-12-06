@@ -39,7 +39,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let endpoint = std::env::var("RADDLE_FLOCI_ENDPOINT").unwrap();
-        let url = url::Url::parse(&endpoint).unwrap();
+        Self::at(&endpoint, format!("raddle-{}", Uuid::new_v4().simple()))
+    }
+
+    fn at(endpoint: &str, id: String) -> Self {
+        let url = url::Url::parse(endpoint).unwrap();
         assert_eq!(url.scheme(), "http");
         assert_eq!(url.host_str(), Some("127.0.0.1"));
         assert!(url.port().is_some() && url.path() == "/");
@@ -60,7 +64,7 @@ impl Fixture {
                     None,
                     "raddle-floci",
                 ))
-                .endpoint_url(&endpoint)
+                .endpoint_url(endpoint)
                 .build(),
         );
         let sns = aws_sdk_sns::Client::from_conf(
@@ -78,7 +82,7 @@ impl Fixture {
                 .build(),
         );
         Self {
-            id: format!("raddle-{}", Uuid::new_v4().simple()),
+            id,
             queues: raddle_sqs::Topology::new(sqs.clone(), Timing::default()),
             topics: raddle_sns::Topology::new(sns.clone(), Timing::default()),
             sqs,
@@ -102,6 +106,100 @@ impl Fixture {
     fn receive(&self, queue: &Queue, options: ReceiveSettings) -> Receiver {
         Receiver::new(self.sqs.clone(), queue.clone(), options).unwrap()
     }
+}
+
+async fn redrive_route(fixture: &Fixture) -> (Queue, Queue, raddle_sns::Publisher, String) {
+    let dead = fixture.queue("dead").await;
+    let attributes = fixture
+        .queues
+        .attributes(&dead, vec![QueueAttributeName::QueueArn])
+        .await
+        .unwrap();
+    let mut source = QueueDefinition::new(QueueName::new(fixture.name("source")).unwrap());
+    source.redrive = Some(Redrive {
+        target_arn: attributes[&QueueAttributeName::QueueArn].clone(),
+        max_receives: 2,
+    });
+    let source = fixture.queues.declare(source).await.unwrap();
+    let topic = fixture
+        .topics
+        .declare(TopicDefinition::new(fixture.name("topic")).unwrap())
+        .await
+        .unwrap();
+    let subscription = fixture
+        .topics
+        .subscribe_sqs(
+            &topic,
+            &fixture.queues,
+            &source,
+            SubscriptionOptions {
+                grant_queue_send: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(subscription, Subscription::Confirmed(_)));
+    let arn = topic.arn().to_owned();
+    let publisher = raddle_sns::Publisher::new(
+        fixture.sns.clone(),
+        BTreeMap::from([("events".into(), raddle_sns::Route::new(topic))]),
+        Timing::default(),
+    )
+    .unwrap();
+    (source, dead, publisher, arn)
+}
+
+#[tokio::test]
+#[ignore = "requires two separate isolated Floci processes on distinct loopback ports"]
+async fn same_names_on_independent_endpoints_keep_fanout_and_redrive_local() {
+    let endpoint_a = std::env::var("RADDLE_FLOCI_ENDPOINT").unwrap();
+    let endpoint_b = std::env::var("RADDLE_FLOCI_SECOND_ENDPOINT").unwrap();
+    assert_ne!(endpoint_a, endpoint_b);
+    let id = format!("raddle-{}", Uuid::new_v4().simple());
+    let left = Fixture::at(&endpoint_a, id.clone());
+    let right = Fixture::at(&endpoint_b, id);
+    let (source_a, dead_a, sender_a, arn_a) = redrive_route(&left).await;
+    let (source_b, dead_b, sender_b, arn_b) = redrive_route(&right).await;
+    assert_eq!(arn_a, arn_b);
+    assert_eq!(source_a.name(), source_b.name());
+    assert_eq!(dead_a.name(), dead_b.name());
+
+    let polling = ReceiveSettings {
+        wait_seconds: 0,
+        wrapped_sns_topic: Some(arn_a),
+        ..Default::default()
+    };
+    let mut receiver_a = left.receive(&source_a, polling.clone());
+    let mut receiver_b = right.receive(&source_b, polling.clone());
+    let mut archive_a = left.receive(&dead_a, polling.clone());
+    let mut archive_b = right.receive(&dead_b, polling);
+    let failed = Envelope::encode(&Event("left-original".into())).unwrap();
+    let healthy = Envelope::encode(&Event("right-original".into())).unwrap();
+    sender_a.publish("events", &failed).await.unwrap();
+    assert!(receiver_b.receive().await.unwrap().is_empty());
+    sender_b.publish("events", &healthy).await.unwrap();
+
+    let mut first = read(&mut receiver_a, 1).await.remove(0);
+    assert_eq!(first.envelope().unwrap().id(), failed.id());
+    let mut neighbor = read(&mut receiver_b, 1).await.remove(0);
+    assert_eq!(neighbor.envelope().unwrap().id(), healthy.id());
+    receiver_b.complete(&mut neighbor).await.unwrap();
+    receiver_a.retry_after(&mut first, 0).await.unwrap();
+
+    let mut retry = read(&mut receiver_a, 1).await.remove(0);
+    assert_eq!(retry.envelope().unwrap().id(), failed.id());
+    assert_eq!(retry.receive_count(), Some(2));
+    receiver_a.retry_after(&mut retry, 0).await.unwrap();
+    assert!(receiver_a.receive().await.unwrap().is_empty());
+    let mut dead = read(&mut archive_a, 1).await.remove(0);
+    assert_eq!(dead.envelope().unwrap().id(), failed.id());
+    archive_a.complete(&mut dead).await.unwrap();
+    assert!(archive_b.receive().await.unwrap().is_empty());
+    assert!(receiver_b.receive().await.unwrap().is_empty());
+    println!(
+        "identical SNS ARN and SQS names stayed endpoint-local; left original redrove while the right settled normally"
+    );
 }
 
 async fn read(receiver: &mut Receiver, count: usize) -> Vec<Delivery> {
