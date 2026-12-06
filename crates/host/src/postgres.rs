@@ -1,9 +1,13 @@
 use std::time::Duration;
 
 use raddle::transport::Transport;
-use raddle_postgres::{DurabilityStore, DurabilityStoresReport, OutboxWorker, Worker};
+use raddle_postgres::{
+    DurabilityStore, DurabilityStoresReport, OutboxWorker, RecurringScheduler, Worker,
+};
 
-use crate::{HostError, HostHandle, RuntimeMode, ServiceContext, ServiceFailure};
+use crate::{
+    Host, HostError, HostHandle, RestartPolicy, RuntimeMode, ServiceContext, ServiceFailure,
+};
 
 /// Refusal to start a durability pass, or invalid pass configuration.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +53,41 @@ impl PollSettings {
             return Err(HostError::Invalid("invalid PostgreSQL polling bounds"));
         }
         Ok(Self { limit, interval })
+    }
+}
+
+impl Host {
+    /// Registers a PostgreSQL recurring scheduler in a managed messaging host.
+    /// A scheduler and the ordinary inbox worker are both needed to execute
+    /// local occurrences. Configure and migrate the store before running it.
+    pub fn postgres_recurring(
+        &mut self,
+        name: &str,
+        scheduler: RecurringScheduler,
+        settings: PollSettings,
+        restart: RestartPolicy,
+    ) -> Result<(), HostError> {
+        let scheduler = std::sync::Arc::new(scheduler);
+        self.messaging_service(name, restart, move |mut context| {
+            let scheduler = scheduler.clone();
+            async move {
+                loop {
+                    if *context.shutdown().borrow() {
+                        return Ok(());
+                    }
+                    scheduler
+                        .run_once(settings.limit, settings.limit)
+                        .await
+                        .map_err(classify)?;
+                    context.set_ready(true);
+                    tokio::select! {
+                        biased;
+                        _ = context.cancelled() => return Ok(()),
+                        _ = tokio::time::sleep(settings.interval) => {}
+                    }
+                }
+            }
+        })
     }
 }
 
