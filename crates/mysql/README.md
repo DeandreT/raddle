@@ -86,3 +86,11 @@ regardless of producer headers. The same `durable::Worker` can also poll the
 durable inbox of an external-table listener. Authorize each binding before
 operating on it; handler transactions do not make external network effects
 atomic.
+### Tenant custody maintenance
+
+Stop admission and drain workers for the selected tenant before running
+maintenance. `Store::clear_envelope_storage` removes staged and scheduled
+outbox rows and external inbox custody, leaving native queue records in place.
+`Store::clear_all_custody` also removes native queue records in the same
+transaction. Both require the exact database name and retain routing
+definitions and application tables.

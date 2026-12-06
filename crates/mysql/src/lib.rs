@@ -2,6 +2,7 @@
 
 pub mod durable;
 pub mod external_tables;
+pub mod operations;
 pub mod outbox;
 
 use sqlx::MySqlPool;

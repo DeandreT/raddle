@@ -1,11 +1,12 @@
 use std::{borrow::Cow, future, sync::Arc, time::Duration};
 
 use chrono::Utc;
-use raddle::wire::Codecs;
+use raddle::wire::{Codecs, Envelope};
 use raddle_mysql::{
     Store,
     durable::{Error, HandlerFailure, Outcome, Scope, Worker},
     external_tables::Config,
+    operations::ClearedCustody,
 };
 use sqlx::{MySqlPool, migrate::Migrator, mysql::MySqlDatabaseError};
 use tokio::sync::Notify;
@@ -14,6 +15,138 @@ use uuid::Uuid;
 use super::{Order, controlled, empty_fixture, fixture, insert, listener};
 
 const WAIT: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure() {
+    let (pool, config) = fixture().await;
+    let store = Store::new(pool.clone());
+    let database: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let source = listener(&pool, config.clone(), controlled());
+    source.provision_source().await.unwrap();
+    create_effects(&pool).await;
+    let failed = Uuid::new_v4();
+    insert(&pool, &config, failed, br#"{"quantity":7}"#, None).await;
+    assert_eq!(source.poll_once(Utc::now()).await.unwrap().accepted, 1);
+    assert_eq!(
+        worker(&pool, &config, true).run_once().await.unwrap(),
+        Outcome::DeadLettered(failed)
+    );
+    let record = store
+        .dead_letter(&config.tenant, &config.source, failed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .replay_dead_letter(&config.tenant, &record, "operator", "retry")
+            .await
+            .unwrap()
+    );
+    let ready = worker(&pool, &config, false);
+    assert_eq!(ready.run_once().await.unwrap(), Outcome::Completed(failed));
+
+    let envelope = Envelope::encode(&Order { quantity: 8 }).unwrap();
+    let id = envelope.id();
+    let future = Envelope::encode(&Order { quantity: 9 }).unwrap();
+    let due = Utc::now() + chrono::TimeDelta::hours(1);
+    let selected = store
+        .native_queue(&config.tenant, &config.destination)
+        .unwrap();
+    let neighbor = store.native_queue("neighbor", &config.destination).unwrap();
+    for (tenant, queue) in [(&*config.tenant, &selected), ("neighbor", &neighbor)] {
+        queue.provision().await.unwrap();
+        let destination = config.destination.clone();
+        let (immediate, booked) = (envelope.clone(), future.clone());
+        store
+            .outbox_transaction(tenant, |mut scope| {
+                Box::pin(async move {
+                    scope.stage_native(&destination, &immediate).await?;
+                    scope.stage_native_at(&destination, &booked, due).await
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(queue.handoff_once().await.unwrap(), Some(id));
+        assert_eq!(queue.handoff_once().await.unwrap(), None);
+    }
+
+    assert!(
+        store
+            .clear_all_custody("wrong-database", &config.tenant)
+            .await
+            .is_err()
+    );
+    sqlx::query(
+        "CREATE TRIGGER refuse_queue_clear BEFORE DELETE ON raddle_mysql_native_queue_items
+                 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture refusal'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        store
+            .clear_all_custody(&database, &config.tenant)
+            .await
+            .is_err()
+    );
+    assert!(source.admitted(failed).await.unwrap().is_some());
+    sqlx::query("DROP TRIGGER refuse_queue_clear")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .clear_envelope_storage(&database, &config.tenant)
+            .await
+            .unwrap(),
+        ClearedCustody {
+            outgoing: 1,
+            external: 1,
+            external_audits: 1,
+            queued: 0
+        },
+    );
+    assert!(selected.received(id).await.unwrap().is_some());
+    assert!(source.admitted(failed).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .clear_all_custody(&database, &config.tenant)
+            .await
+            .unwrap(),
+        ClearedCustody {
+            queued: 1,
+            ..ClearedCustody::default()
+        },
+    );
+    assert_eq!(
+        store
+            .clear_all_custody(&database, &config.tenant)
+            .await
+            .unwrap(),
+        ClearedCustody::default()
+    );
+    assert!(selected.received(id).await.unwrap().is_none());
+    assert!(neighbor.received(id).await.unwrap().is_some());
+    assert_eq!(quantity(&pool, &config.tenant, failed).await, Some(7));
+    let remaining: Vec<Vec<u8>> = sqlx::query_scalar("SELECT tenant FROM raddle_mysql_outbox")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, [b"neighbor".to_vec()]);
+    let destination = config.destination.clone();
+    store
+        .outbox_transaction(&config.tenant, |mut scope| {
+            Box::pin(async move { scope.stage_native(&destination, &envelope).await })
+        })
+        .await
+        .unwrap();
+    assert_eq!(selected.handoff_once().await.unwrap(), Some(id));
+    pool.close().await;
+}
 
 async fn create_effects(pool: &MySqlPool) {
     sqlx::query(
