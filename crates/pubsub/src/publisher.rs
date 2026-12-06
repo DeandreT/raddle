@@ -9,7 +9,9 @@ use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
 use uuid::Uuid;
 
-use crate::config::{NATIVE_CONTENT_TYPE, bounded_id, routing_metadata, valid_resource};
+use crate::config::{
+    NATIVE_CONTENT_TYPE, bounded_id, routing_metadata, valid_bearer, valid_resource,
+};
 use crate::protocol::publisher_client::PublisherClient;
 use crate::protocol::{PublishRequest, PubsubMessage};
 
@@ -70,17 +72,7 @@ impl Publisher {
         tenant: &str,
         mut authorization: AsciiMetadataValue,
     ) -> Result<Self, PublishError> {
-        if !valid_resource(topic, "topics")
-            || !bounded_id(tenant)
-            || !authorization
-                .to_str()
-                .ok()
-                .and_then(|header| header.split_once(' '))
-                .is_some_and(|(scheme, token)| {
-                    scheme.eq_ignore_ascii_case("bearer")
-                        && (1..=4096).contains(&token.len())
-                        && token.bytes().all(|byte| byte.is_ascii_graphic())
-                })
+        if !valid_resource(topic, "topics") || !bounded_id(tenant) || !valid_bearer(&authorization)
         {
             return Err(PublishError::Invalid);
         }

@@ -9,12 +9,45 @@ import "google/protobuf/timestamp.proto";
 
 service Publisher {
   rpc Publish(PublishRequest) returns (PublishResponse);
+  rpc CreateTopic(Topic) returns (Topic);
+  rpc GetTopic(GetTopicRequest) returns (Topic);
 }
 
 service Subscriber {
   rpc Pull(PullRequest) returns (PullResponse);
   rpc Acknowledge(AcknowledgeRequest) returns (google.protobuf.Empty);
   rpc ModifyAckDeadline(ModifyAckDeadlineRequest) returns (google.protobuf.Empty);
+  rpc CreateSubscription(Subscription) returns (Subscription);
+  rpc GetSubscription(GetSubscriptionRequest) returns (Subscription);
+}
+
+message Topic { string name = 1; }
+message GetTopicRequest { string topic = 1; }
+message GetSubscriptionRequest { string subscription = 1; }
+
+message Subscription {
+  string name = 1;
+  string topic = 2;
+  PushConfig push_config = 4;
+  int32 ack_deadline_seconds = 5;
+  bool enable_message_ordering = 10;
+  string filter = 12;
+  DeadLetterPolicy dead_letter_policy = 13;
+  bool detached = 15;
+  bool enable_exactly_once_delivery = 16;
+  BigQueryConfig bigquery_config = 18;
+  CloudStorageConfig cloud_storage_config = 22;
+  BigtableConfig bigtable_config = 27;
+}
+
+message PushConfig { string push_endpoint = 1; }
+message BigQueryConfig {}
+message CloudStorageConfig {}
+message BigtableConfig {}
+
+message DeadLetterPolicy {
+  string dead_letter_topic = 1;
+  int32 max_delivery_attempts = 2;
 }
 
 message PublishRequest {

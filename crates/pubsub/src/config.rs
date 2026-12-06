@@ -6,6 +6,26 @@ pub(crate) fn bounded_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+pub(crate) fn valid_project(project: &str) -> bool {
+    !project.is_empty()
+        && project.len() <= 128
+        && project
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
+}
+
+pub(crate) fn valid_bearer(header: &AsciiMetadataValue) -> bool {
+    header
+        .to_str()
+        .ok()
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && (1..=4096).contains(&token.len())
+                && token.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+}
+
 pub(crate) fn valid_resource(resource: &str, collection: &str) -> bool {
     let mut segments = resource.split('/');
     match (
@@ -17,11 +37,7 @@ pub(crate) fn valid_resource(resource: &str, collection: &str) -> bool {
     ) {
         (Some("projects"), Some(project), Some(kind), Some(name), None) => {
             kind == collection
-                && !project.is_empty()
-                && project.len() <= 128
-                && project
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
+                && valid_project(project)
                 && (3..=255).contains(&name.len())
                 && name.as_bytes()[0].is_ascii_alphabetic()
                 && !name.starts_with("goog")

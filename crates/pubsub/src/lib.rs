@@ -3,6 +3,7 @@
 mod config;
 mod publisher;
 mod subscriber;
+mod topology;
 
 #[allow(dead_code, missing_docs, clippy::all)]
 mod protocol {
@@ -14,3 +15,4 @@ pub use subscriber::{Custody, DeliveryReport, Error, Subscriber};
 pub use tonic::Code;
 pub use tonic::metadata::AsciiMetadataValue;
 pub use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+pub use topology::{DeadLetters, Provision, PullDefinition, Topology, TopologyError};

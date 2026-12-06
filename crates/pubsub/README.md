@@ -41,6 +41,16 @@ one Wolverine batch carrier and reports the result at the batch boundary.
 Raddle uses Google's repeated native message entries, with no Wolverine carrier
 format, automatic grouping or ordered-publisher scheduler.
 
+## Provisioning
+
+`Topology` pins a project, application prefix and caller-owned credential.
+Owned resource names use the prefix; external names are read as given in the
+same project. Creating a pull subscription checks the configured topic, initial
+acknowledgment deadline, ordering, filter, and optional dead-letter policy.
+Existing resources are verified, and incompatible settings are reported as
+drift without updates. Create source or dead-letter topics separately. Pub/Sub
+IAM grants for native dead-letter forwarding are the operator's responsibility.
+
 ## Pulling
 
 Pull typed JSON from an existing Google Pub/Sub subscription and acknowledge it
@@ -66,8 +76,8 @@ Call `receive_once` from the application's consumer loop. The operator supplies
 the authenticated TLS channel and current `Bearer …` metadata value, and selects
 the tenant authorized to consume the configured subscription. Use a separate
 binding per tenant. `None` is for a trusted local endpoint without bearer
-authentication. The crate never looks up credentials or provisions a topic or
-subscription. The application owns credential refresh, poll backoff and a normal
+authentication. The crate does not look up credentials or provision resources
+implicitly. The application owns credential refresh, poll backoff and a normal
 `raddle_postgres::Worker` registered for the destination.
 
 - Each unary `Pull` requests up to eight messages. An empty response is valid
