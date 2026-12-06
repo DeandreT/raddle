@@ -8,7 +8,10 @@ use crate::{Error, Scope};
 
 mod boundary;
 pub(super) use boundary::load_boundary;
-pub use boundary::{Boundary, BoundaryEvent, BoundaryExistence, LoadedBoundary, TaggedEvent};
+pub use boundary::{
+    Boundary, BoundaryDecision, BoundaryEvent, BoundaryExistence, LoadedBoundary, TaggedEvent,
+    TaggedWrite,
+};
 
 const MAX_EVENTS: usize = 256;
 

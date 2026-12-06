@@ -1,11 +1,13 @@
-use raddle::wire::Envelope;
+use std::sync::Arc;
+
+use raddle::wire::{Codecs, Envelope, WireMessage};
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 use uuid::Uuid;
 
 use super::{
     EventError, EventStream, ExpectedRevision, MAX_EVENTS, append, decode_event, validate_append,
 };
-use crate::Scope;
+use crate::{Delivery, Error, FailureDisposition, Scope, Worker};
 
 /// One event with explicit application tags, independent of envelope headers.
 #[derive(Clone, Copy)]
@@ -14,6 +16,26 @@ pub struct TaggedEvent<'a> {
     pub envelope: &'a Envelope,
     /// Between one and sixteen exact tags.
     pub tags: &'a [&'a str],
+}
+
+/// An event and explicit application tags returned by a checked handler.
+pub struct TaggedWrite {
+    /// The original event envelope.
+    pub envelope: Envelope,
+    /// Exact tags assigned by the application.
+    pub tags: Vec<String>,
+}
+
+/// Events and outgoing effects that must commit with the boundary decision.
+pub struct BoundaryDecision {
+    /// Target stream, which must belong to the worker's tenant.
+    pub stream: EventStream,
+    /// Optimistic concurrency rule for the stream.
+    pub expected: ExpectedRevision,
+    /// Events and tags to append.
+    pub events: Vec<TaggedWrite>,
+    /// Envelopes and independently configured destinations to stage.
+    pub outgoing: Vec<(Envelope, Vec<Delivery>)>,
 }
 
 /// Policy for a load whose tag query yields no events.
@@ -155,6 +177,86 @@ impl<'connection> Scope<'connection> {
         let operation = self.write_operation()?;
         let result = write(operation.scope, stream, expected, events, Some(boundary)).await;
         operation.finish(result)
+    }
+}
+
+impl Worker {
+    /// Registers a typed handler that loads the command's tag query before
+    /// deciding. The normal inbox worker supplies the tenant and enrolls the
+    /// boundary check, stream append and outgoing effects in its transaction.
+    pub fn handle_boundary<M, Q, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        existence: BoundaryExistence,
+        limit: u32,
+        query: Q,
+        decide: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        Q: Fn(&M) -> Vec<String> + Send + Sync + 'static,
+        F: Fn(M, &[BoundaryEvent]) -> Result<BoundaryDecision, FailureDisposition>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if !(1..=MAX_EVENTS as u32).contains(&limit) {
+            return Err(Error::Invalid("invalid boundary handler load limit"));
+        }
+        let query = Arc::new(query);
+        let decide = Arc::new(decide);
+        let source = subscription.to_owned();
+        self.handle::<M, _>(subscription, codecs, move |command, scope| {
+            let query = query.clone();
+            let decide = decide.clone();
+            let source = source.clone();
+            Box::pin(async move {
+                let tenant = scope.tenant().ok_or(FailureDisposition::Reject)?.to_owned();
+                let tags = query(&command);
+                let tags = tags.iter().map(String::as_str).collect::<Vec<_>>();
+                let boundary = scope
+                    .load_boundary(&tenant, &tags, existence, limit)
+                    .await
+                    .map_err(disposition)?;
+                let decision = decide(command, boundary.events())?;
+                let tags = decision
+                    .events
+                    .iter()
+                    .map(|event| event.tags.iter().map(String::as_str).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                let append = decision
+                    .events
+                    .iter()
+                    .zip(&tags)
+                    .map(|(event, tags)| TaggedEvent {
+                        envelope: &event.envelope,
+                        tags,
+                    })
+                    .collect::<Vec<_>>();
+                boundary
+                    .append(&decision.stream, decision.expected, &append)
+                    .await
+                    .map_err(disposition)?;
+                for (envelope, deliveries) in decision.outgoing {
+                    scope
+                        .stage(&source, &tenant, &envelope, &deliveries)
+                        .await
+                        .map_err(|_| FailureDisposition::Retry)?;
+                }
+                Ok(())
+            })
+        })
+    }
+}
+
+fn disposition(error: EventError) -> FailureDisposition {
+    match error {
+        EventError::Database(_)
+        | EventError::Transaction(_)
+        | EventError::BoundaryConflict
+        | EventError::RevisionConflict { .. } => FailureDisposition::Retry,
+        _ => FailureDisposition::Reject,
     }
 }
 
