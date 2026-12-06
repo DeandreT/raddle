@@ -2,8 +2,8 @@
 #![cfg(feature = "pubsub-push")]
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -24,6 +24,7 @@ use uuid::Uuid;
 const WAIT: Duration = Duration::from_secs(20);
 const A: &str = "projects/tenant-a-project/subscriptions/orders";
 const B: &str = "projects/tenant-b-project/subscriptions/orders";
+const BATCH: &str = "projects/tenant-b-project/subscriptions/batch-orders";
 const WRONG_SUBJECT: &str = "projects/tenant-a-project/subscriptions/private-orders";
 
 #[derive(Serialize, Deserialize)]
@@ -89,6 +90,7 @@ async fn push_scope_and_disposition_follow_actual_commit_on_independent_hosts() 
     let token_b = Uuid::new_v4().to_string();
     let tokens = (format!("Bearer {token_a}"), format!("Bearer {token_b}"));
     let mapped = Arc::new(AtomicUsize::new(0));
+    let batch_attempts = Arc::new(Mutex::new(Vec::new()));
     let router = || {
         let tokens = tokens.clone();
         let mut push = PubsubPush::new(store.clone(), move |headers: &HeaderMap| {
@@ -117,6 +119,15 @@ async fn push_scope_and_disposition_follow_actual_commit_on_independent_hosts() 
         .unwrap();
         push.subscribe::<Order>(B, "tenant-b", "publisher-b", "orders")
             .unwrap();
+        push.subscribe_batch_with(BATCH, "tenant-b", "publisher-b", "batch-orders", {
+            let attempts = Arc::clone(&batch_attempts);
+            move |message| {
+                attempts.lock().unwrap().push(message.delivery_attempt());
+                serde_json::from_slice::<Vec<Order>>(message.data())
+                    .map_err(|_| ApiError::invalid())
+            }
+        })
+        .unwrap();
         push.subscribe::<Order>(WRONG_SUBJECT, "tenant-a", "different-identity", "orders")
             .unwrap();
         assert!(
@@ -350,6 +361,69 @@ async fn push_scope_and_disposition_follow_actual_commit_on_independent_hosts() 
         assert_eq!(envelope.id(), row.3);
         assert_eq!(envelope.decode::<Order>().unwrap().number, number);
     }
+    let mut batch = wrapped(BATCH, "native-batch-1", 0);
+    batch["message"]["data"] = json!(STANDARD.encode(br#"[{"number":17},{"number":18}]"#));
+    store.set_capacity("tenant-b", 2).await.unwrap();
+    assert_eq!(
+        post(0, &token_b)
+            .json(&batch)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let batch_jobs = || {
+        sqlx::query_as::<_, (Uuid, Vec<u8>, String)>(
+        "SELECT message_id,envelope,partition_key FROM raddle_jobs WHERE destination='batch-orders' ORDER BY sequence",
+    ).fetch_all(&pool)
+    };
+    assert!(batch_jobs().await.unwrap().is_empty(), "no partial custody");
+    store.set_capacity("tenant-b", 3).await.unwrap();
+    batch["deliveryAttempt"] = json!("7");
+    assert_eq!(
+        post(1, &token_b)
+            .json(&batch)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let committed = batch_jobs().await.unwrap();
+    assert_eq!(committed.len(), 2);
+    assert_ne!(committed[0].0, committed[1].0);
+    assert_eq!(committed[0].2, committed[1].2);
+    for (row, number) in committed.iter().zip([17, 18]) {
+        let envelope = Envelope::from_slice(&row.1, Default::default()).unwrap();
+        assert_eq!(envelope.id(), row.0);
+        assert_eq!(envelope.decode::<Order>().unwrap().number, number);
+    }
+    batch["deliveryAttempt"] = json!(15);
+    assert_eq!(
+        post(0, &token_b)
+            .json(&batch)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(batch_jobs().await.unwrap(), committed);
+    assert_eq!(*batch_attempts.lock().unwrap(), [Some(1), Some(7)]);
+    batch["message"]["data"] = json!(STANDARD.encode(br#"[{"number":17},{"number":19}]"#));
+    assert_eq!(
+        post(0, &token_b)
+            .json(&batch)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    println!(
+        "one push batch: partial staging rolled back on quota, attempt 7 committed ordered jobs, attempt 15 reused HTTP receipt, changed content conflicted"
+    );
     assert_eq!(
         client
             .get(format!("{}/healthy", addresses[0]))
