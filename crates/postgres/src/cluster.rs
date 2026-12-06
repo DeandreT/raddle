@@ -21,6 +21,9 @@ use crate::events::ProjectionVersion;
 mod stale_nodes;
 pub use stale_nodes::StaleNodeObserver;
 
+mod identity;
+pub use identity::{NodeIdentity, NodeRecord};
+
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
 
@@ -69,6 +72,9 @@ pub enum ClusterError {
     /// The namespace has no capacity for another live member.
     #[error("cluster member capacity exhausted")]
     Capacity,
+    /// The caller-supplied logical node already has a live incarnation.
+    #[error("cluster node identity is already registered")]
+    NodeAlreadyRegistered,
     /// A node is expired, unknown, or belongs to another namespace.
     #[error("cluster member is not live")]
     DeadMember,
@@ -460,6 +466,16 @@ impl Cluster {
         roles: &[&str],
         mode: MemberMode,
     ) -> Result<Node, ClusterError> {
+        self.register_member(label, roles, mode, None).await
+    }
+
+    async fn register_member(
+        &self,
+        label: &str,
+        roles: &[&str],
+        mode: MemberMode,
+        identity: Option<&NodeIdentity>,
+    ) -> Result<Node, ClusterError> {
         if label.is_empty()
             || label.len() > 128
             || label.chars().any(char::is_control)
@@ -470,7 +486,13 @@ impl Cluster {
         if roles.iter().any(|role| !self.options.roles.contains(*role)) {
             return Err(ClusterError::Invalid("unapproved role"));
         }
-        let roles: BTreeSet<_> = roles.iter().map(|role| (*role).to_owned()).collect();
+        let roles: Vec<_> = roles
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         // Serving registration also works on the prior schema and takes the
         // migration's default on the new schema.
         let (mode_column, mode_value) = match mode {
@@ -501,9 +523,14 @@ impl Cluster {
                 .bind(&self.options.namespace).bind(prune).fetch_one(&mut *tx).await?;
             if count >= i64::from(self.options.max_members) { return Err(ClusterError::Capacity); }
             let node = Node { namespace: self.options.namespace.clone(), instance: Uuid::new_v4(), mode };
-            sqlx::query(&registration)
-                .bind(&node.namespace).bind(node.instance).bind(label).bind(roles.into_iter().collect::<Vec<_>>())
-                .bind(milliseconds(self.options.member_ttl, 7_200_000)?).execute(&mut *tx).await?;
+            let ttl = milliseconds(self.options.member_ttl, 7_200_000)?;
+            if let Some(identity) = identity {
+                self.write_identity(&mut tx, identity, label, &roles, &node, ttl).await?;
+            } else {
+                sqlx::query(&registration)
+                    .bind(&node.namespace).bind(node.instance).bind(label).bind(&roles)
+                    .bind(ttl).execute(&mut *tx).await?;
+            }
             tx.commit().await?;
             Ok(node)
         }).await
