@@ -131,19 +131,40 @@ impl LocalQueue {
         self.settings.mode
     }
 
+    /// The waiting-buffer limit of this local queue, separate from the
+    /// number of active jobs and any transport's prefetch or batch bound.
+    /// Inline execution has no waiting buffer.
+    pub fn buffer_limit(&self) -> Option<usize> {
+        (self.settings.mode == QueueMode::Buffered).then_some(self.settings.capacity)
+    }
+
+    /// Subscribes to the current pause state of a buffered queue and future
+    /// changes. This samples the control state, not an acknowledgement that an
+    /// already active job has stopped.
+    pub fn watch_pause(&self) -> Result<watch::Receiver<bool>, QueueError> {
+        if self.settings.mode == QueueMode::Inline {
+            return Err(QueueError::Invalid);
+        }
+        Ok(self.state.paused.subscribe())
+    }
+
     /// Stops taking buffered work into execution, without dropping accepted work.
     /// Inline execution has no receiving block, so pause is rejected explicitly.
     pub fn pause(&self) -> Result<(), QueueError> {
         if self.settings.mode == QueueMode::Inline {
             return Err(QueueError::Invalid);
         }
-        self.state.paused.send_replace(true);
+        self.state
+            .paused
+            .send_if_modified(|paused| !std::mem::replace(paused, true));
         Ok(())
     }
 
     /// Idempotently resumes a paused buffered receiver.
     pub fn resume(&self) {
-        self.state.paused.send_replace(false);
+        self.state
+            .paused
+            .send_if_modified(|paused| std::mem::replace(paused, false));
     }
 
     /// Samples queue counters, not a transactional cross-counter snapshot.
