@@ -38,6 +38,7 @@ pub use store::Store;
 pub use worker::{
     CoordinatedExclusiveInbox, DurabilityExtension, DurabilityPass, DurabilityPassOptions,
     DurabilityPassReport, DurabilityProgress, DurabilityStage, DurabilityStageOutcome,
-    DurabilityStepFuture, ExclusiveInbox, HandlerFailure, HandlerFuture, OutboxRecoveryReport,
-    OutboxWorker, PassRetention, Worker,
+    DurabilityStepFuture, DurabilityStore, DurabilityStoresReport, ExclusiveInbox, HandlerFailure,
+    HandlerFuture, OutboxRecoveryReport, OutboxWorker, PassRetention, Worker,
+    run_durability_stores,
 };

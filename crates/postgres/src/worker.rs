@@ -21,7 +21,7 @@ mod outbox_recovery;
 pub use durability_pass::{
     DurabilityExtension, DurabilityPass, DurabilityPassOptions, DurabilityPassReport,
     DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture,
-    PassRetention,
+    DurabilityStore, DurabilityStoresReport, PassRetention, run_durability_stores,
 };
 pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
 pub use outbox_recovery::OutboxRecoveryReport;
