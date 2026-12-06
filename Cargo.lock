@@ -3571,6 +3571,7 @@ dependencies = [
  "chrono",
  "raddle",
  "raddle-messaging",
+ "raddle-tcp",
  "serde",
  "thiserror 2.0.21",
  "tokio",

@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
-scripted-requests = ["dep:raddle-messaging"]
+scripted-requests = ["dep:raddle-messaging", "raddle-messaging/testkit"]
 
 [dependencies]
 raddle.workspace = true
@@ -19,8 +19,9 @@ uuid.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+raddle-tcp = { path = "../tcp", version = "0.1.0" }
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "time"] }
 
 [lints]
 workspace = true

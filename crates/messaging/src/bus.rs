@@ -162,6 +162,8 @@ pub struct BusBuilder {
     pub(crate) routed_receivers: BTreeMap<Key, BTreeSet<String>>,
     handlers: BTreeMap<(String, Key), Handler>,
     remote: Option<Arc<dyn RemoteInvoker>>,
+    #[cfg(feature = "testkit")]
+    publication_stub: Option<Arc<dyn Publisher>>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
     allow_remote: bool,
@@ -183,6 +185,8 @@ impl BusBuilder {
             routed_receivers: BTreeMap::new(),
             handlers: BTreeMap::new(),
             remote: None,
+            #[cfg(feature = "testkit")]
+            publication_stub: None,
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
             allow_remote: true,
@@ -223,8 +227,29 @@ impl BusBuilder {
         name: &str,
         transport: T,
     ) -> Result<(), BusError> {
+        #[cfg(feature = "testkit")]
+        if let Some(stub) = &self.publication_stub {
+            return self.endpoint(name, Endpoint::Remote(Arc::clone(stub)));
+        }
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
     }
+
+    /// Replaces direct bus publication for every remote alias, including future
+    /// registrations on this builder. The original routing plans and local
+    /// handlers still apply. For test isolation, also configure a scripted
+    /// remote invoker and omit real listeners or outbox senders in the fixture.
+    /// This cannot prevent a caller from connecting while building an adapter.
+    #[cfg(feature = "testkit")]
+    pub fn stub_remote_publications(&mut self, replacement: impl Transport + 'static) {
+        let stub: Arc<dyn Publisher> = Arc::new(TypedPublisher(replacement));
+        for endpoint in self.endpoints.values_mut() {
+            if let Endpoint::Remote(publisher) = endpoint {
+                *publisher = Arc::clone(&stub);
+            }
+        }
+        self.publication_stub = Some(stub);
+    }
+
     /// Sets the public remote invocation adapter and global remote fallback switch.
     pub fn remote_invoker(&mut self, remote: Arc<dyn RemoteInvoker>, enabled: bool) {
         self.remote = Some(remote);
