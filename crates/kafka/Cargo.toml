@@ -11,6 +11,7 @@ readme = "README.md"
 [features]
 cloudevents = ["dep:raddle-serialization"]
 listener = ["dep:raddle-messaging"]
+raw-json = ["dep:raddle-serialization"]
 replay = ["dep:raddle-messaging"]
 
 [dependencies]

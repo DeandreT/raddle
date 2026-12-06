@@ -1,7 +1,7 @@
 //! Interoperability with an independent native Kafka SDK producer and consumer.
 
 use raddle_kafka::SchemaFrame;
-#[cfg(feature = "cloudevents")]
+#[cfg(any(feature = "cloudevents", feature = "raw-json"))]
 use rdkafka::message::Header as NativeHeader;
 use rdkafka::message::{OwnedHeaders, OwnedMessage};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -80,9 +80,144 @@ async fn consumer(topic: &Topic, group: &str) -> Receiver {
     Receiver::connect(settings(), subscription).await.unwrap()
 }
 
-#[cfg(feature = "cloudevents")]
+#[cfg(any(feature = "cloudevents", feature = "raw-json"))]
 fn write_header(headers: OwnedHeaders, key: &str, value: Option<&[u8]>) -> OwnedHeaders {
     headers.insert(NativeHeader { key, value })
+}
+
+#[cfg(feature = "raw-json")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable native Kafka 4 fixture"]
+async fn raw_json_keeps_configured_projection_and_scoped_foreign_id_on_rewind() {
+    use raddle_kafka::{ForeignScope, RawJson};
+    use raddle_serialization::{EndpointCodecs, Limits as CodecLimits, Registry};
+    use std::sync::Arc;
+
+    let topic = name("foreign-json");
+    let specs = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
+    let admin = Admin::connect(&settings()).await.unwrap();
+    assert_eq!(
+        admin.declare(&specs).await.unwrap()[0].result,
+        Ok(TopologyOutcome::Created)
+    );
+    let peer: FutureProducer = config().create().unwrap();
+    let input = VersionTwo {
+        order: 8,
+        region: "west".into(),
+    };
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let wire_id = Uuid::new_v4().to_string();
+    let stamp = chrono::Utc::now().timestamp_millis() - 1_000;
+    let mut headers = OwnedHeaders::new();
+    for (name, value) in [
+        ("Tenant_ID", "off-route"),
+        ("saga-id", "foreign-saga"),
+        ("ID", wire_id.as_str()),
+        ("correlation-id", wire_id.as_str()),
+        ("Wolverine.Protocol-Version", "999"),
+        ("request-label", "wanted"),
+    ] {
+        headers = write_header(headers, name, Some(value.as_bytes()));
+    }
+    peer.send(
+        FutureRecord::to(topic.as_str())
+            .partition(0)
+            .key(b"foreign-key")
+            .payload(&bytes)
+            .headers(headers)
+            .timestamp(stamp),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let mut registry = Registry::default();
+    registry.json::<VersionTwo>().unwrap();
+    let codecs = Arc::new(EndpointCodecs::new(Arc::new(registry), CodecLimits::default()).unwrap());
+    assert!(matches!(
+        RawJson::new::<VersionTwo>(Arc::clone(&codecs), ["Tenant-ID".into()]),
+        Err(raddle_serialization::Error::Configuration)
+    ));
+    let mapper = RawJson::new::<VersionTwo>(codecs, ["request-label".into()]).unwrap();
+    let group = format!("raddle-foreign-{}", Uuid::new_v4());
+    let scope = ForeignScope::new("a-cluster", "own-tenant", &group).unwrap();
+    let fallback = chrono::DateTime::from_timestamp(0, 0).unwrap();
+    let mut first = consumer(&topic, &group).await;
+    let original = next(&mut first).await;
+    let mapped = mapper
+        .decode(&original, &scope, None, fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(mapped.decode::<VersionTwo>().unwrap(), input);
+    assert_eq!(mapped.created_at().timestamp_millis(), stamp);
+    assert_ne!(mapped.id().to_string(), wire_id);
+    assert_eq!(
+        mapped.headers(),
+        &BTreeMap::from([("request-label".into(), "wanted".into())])
+    );
+    assert!(mapped.metadata().correlation_id.is_none());
+    assert_eq!(committed(&group, &topic, 0).await, None);
+    first.shutdown().await.unwrap();
+
+    let mut rewind = consumer(&topic, &group).await;
+    let redelivery = next(&mut rewind).await;
+    assert_eq!(redelivery.message().offset(), original.message().offset());
+    assert_eq!(scope.id(&redelivery), mapped.id());
+    let other_group = format!("raddle-foreign-other-{}", Uuid::new_v4());
+    let mut independent = consumer(&topic, &other_group).await;
+    let the_same_record = next(&mut independent).await;
+    for other_scope in [
+        ForeignScope::new("other-cluster", "own-tenant", &group).unwrap(),
+        ForeignScope::new("a-cluster", "other-tenant", &group).unwrap(),
+        ForeignScope::new("a-cluster", "own-tenant", &other_group).unwrap(),
+    ] {
+        assert_ne!(other_scope.id(&the_same_record), mapped.id());
+    }
+    let verified = Uuid::new_v4();
+    let overridden = mapper
+        .decode(&redelivery, &scope, Some(verified), fallback)
+        .unwrap()
+        .unwrap();
+    assert_eq!(overridden.id(), verified);
+    assert_eq!(
+        rewind.complete(&redelivery).await.unwrap(),
+        Settlement::Committed
+    );
+    assert_eq!(committed(&group, &topic, 0).await, Some(1));
+    assert_eq!(committed(&other_group, &topic, 0).await, None);
+    rewind.shutdown().await.unwrap();
+    independent.shutdown().await.unwrap();
+
+    let headers = [Header::try_new("out-label", Some(b"value".to_vec())).unwrap()];
+    let json = mapper.encode(&mapped, &headers).unwrap();
+    let forbidden = [Header::try_new("raddle_protocol_version", None).unwrap()];
+    assert!(matches!(
+        mapper.encode(&mapped, &forbidden),
+        Err(raddle_serialization::Error::Reserved)
+    ));
+    let publisher = Publisher::connect(settings(), route(&topic)).await.unwrap();
+    let ack = publisher
+        .publish_record("input", Record::value(Some(b"user-key"), &json, &headers))
+        .await
+        .unwrap();
+    let output = native_read(&topic, ack.offset, 1).await;
+    assert_eq!(output[0].key(), Some(b"user-key".as_slice()));
+    assert_eq!(
+        serde_json::from_slice::<VersionTwo>(output[0].payload().unwrap()).unwrap(),
+        input
+    );
+    let native = output[0].headers().unwrap();
+    assert_eq!(native.count(), 1);
+    assert_eq!(native.get(0).key, "out-label");
+    assert_eq!(native.get(0).value, Some(b"value".as_slice()));
+    publisher.shutdown().await.unwrap();
+    tokio::task::spawn_blocking(move || drop(peer))
+        .await
+        .unwrap();
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
+    println!(
+        "raw JSON reserved headers did not become authority; rewind retained identity, group/tenant/broker scopes differed; native output had only explicit application header"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

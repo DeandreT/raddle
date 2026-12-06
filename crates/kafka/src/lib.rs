@@ -15,6 +15,8 @@ mod failure;
 mod listener;
 mod offsets;
 mod publisher;
+#[cfg(feature = "raw-json")]
+mod raw_json;
 mod receiver;
 mod record;
 #[cfg(feature = "replay")]
@@ -36,6 +38,8 @@ pub use failure::{Failure, FailureHandoff};
 #[cfg(feature = "listener")]
 pub use listener::{Listener, ListenerError};
 pub use publisher::{Publication, Publisher};
+#[cfg(feature = "raw-json")]
+pub use raw_json::{ForeignScope, RawJson};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
 #[cfg(feature = "replay")]
