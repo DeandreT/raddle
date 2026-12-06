@@ -1,5 +1,6 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::{Error, Scope, Store};
 
@@ -118,43 +119,72 @@ pub(crate) async fn try_claim(
     chain: &str,
     id: &str,
     window: TimeDelta,
+    envelope: Uuid,
 ) -> Result<bool, Error> {
     let expires_at = Utc::now()
         .checked_add_signed(window)
         .ok_or(Error::Invalid("logical deduplication expiry out of range"))?;
-    claim_without_owner(scope.connection(), mode, chain, id, expires_at).await
+    let connection = scope.connection();
+    let owner = mode
+        .has_envelope_column(connection)
+        .await?
+        .then_some(envelope);
+    claim_in(connection, mode, chain, id, expires_at, owner).await
 }
 
-async fn claim_without_owner(
+async fn claim_in(
     connection: &mut sqlx::PgConnection,
     mode: LogicalDeduplicationMode,
     chain: &str,
     id: &str,
     expires_at: DateTime<Utc>,
+    owner: Option<Uuid>,
 ) -> Result<bool, Error> {
+    let conflict = match (owner, mode) {
+        // The successful business transaction turns a recoverable reservation
+        // into an ordinary claim. Rolling it back restores the exact owner.
+        (Some(_), LogicalDeduplicationMode::CompareByHash) => {
+            "DO UPDATE SET envelope_id=NULL,
+                expires_at=GREATEST(raddle_logical_deduplication_hashed.expires_at, EXCLUDED.expires_at)
+             WHERE raddle_logical_deduplication_hashed.envelope_id=$4"
+        }
+        (Some(_), LogicalDeduplicationMode::CompareByString) => {
+            "DO UPDATE SET envelope_id=NULL,
+                expires_at=GREATEST(raddle_logical_deduplication.expires_at, EXCLUDED.expires_at)
+             WHERE raddle_logical_deduplication.envelope_id=$4"
+        }
+        (None, _) => "DO NOTHING",
+    };
     let result = match mode {
         LogicalDeduplicationMode::CompareByHash => {
             let hash = claim_hash(chain, id);
-            sqlx::query(
+            let sql = format!(
                 "INSERT INTO raddle_logical_deduplication_hashed (id_hash, logical_id, expires_at)
-                 VALUES ($1, $2, $3) ON CONFLICT (id_hash) DO NOTHING",
-            )
-            .bind(hash.as_slice())
-            .bind(id)
-            .bind(expires_at)
-            .execute(connection)
-            .await?
+                 VALUES ($1, $2, $3) ON CONFLICT (id_hash) {conflict}"
+            );
+            let query = sqlx::query(&sql)
+                .bind(hash.as_slice())
+                .bind(id)
+                .bind(expires_at);
+            let query = if let Some(owner) = owner {
+                query.bind(owner)
+            } else {
+                query
+            };
+            query.execute(connection).await?
         }
         LogicalDeduplicationMode::CompareByString => {
-            sqlx::query(
+            let sql = format!(
                 "INSERT INTO raddle_logical_deduplication (chain, logical_id, expires_at)
-                 VALUES ($1, $2, $3) ON CONFLICT (chain, logical_id) DO NOTHING",
-            )
-            .bind(chain)
-            .bind(id)
-            .bind(expires_at)
-            .execute(connection)
-            .await?
+                 VALUES ($1, $2, $3) ON CONFLICT (chain, logical_id) {conflict}"
+            );
+            let query = sqlx::query(&sql).bind(chain).bind(id).bind(expires_at);
+            let query = if let Some(owner) = owner {
+                query.bind(owner)
+            } else {
+                query
+            };
+            query.execute(connection).await?
         }
     };
     Ok(result.rows_affected() == 1)

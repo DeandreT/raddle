@@ -1,6 +1,9 @@
 //! Logical claims through registered workers on independent PostgreSQL sessions.
 #![allow(clippy::unwrap_used)]
 
+#[path = "logical_deduplication/worker_recovery.rs"]
+mod worker_recovery;
+
 use std::{sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};

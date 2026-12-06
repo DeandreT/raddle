@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{LogicalDeduplicationMode, claim_hash, claim_without_owner};
+use super::{LogicalDeduplicationMode, claim_hash, claim_in};
 use crate::{Error, Store};
 
 impl Store {
@@ -36,7 +36,7 @@ impl Store {
         }
         let mut connection = self.pool.acquire().await?;
         if !mode.has_envelope_column(&mut connection).await? {
-            return claim_without_owner(&mut connection, mode, "", id, expires_at).await;
+            return claim_in(&mut connection, mode, "", id, expires_at, None).await;
         }
         let result = match mode {
             LogicalDeduplicationMode::CompareByHash => {
@@ -153,7 +153,10 @@ impl LogicalDeduplicationMode {
         Ok(())
     }
 
-    async fn has_envelope_column(self, connection: &mut PgConnection) -> Result<bool, Error> {
+    pub(super) async fn has_envelope_column(
+        self,
+        connection: &mut PgConnection,
+    ) -> Result<bool, Error> {
         Ok(sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
              WHERE attrelid=pg_catalog.to_regclass($1) AND attname='envelope_id' AND NOT attisdropped)",

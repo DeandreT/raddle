@@ -66,8 +66,15 @@ impl Registration {
             if mode == LogicalDeduplicationMode::CompareByString && id.chars().count() > 250 {
                 return Ok(Err(HandlerFailure::Reject));
             }
-            match logical_deduplication::try_claim(scope, mode, &claim.chain, id, claim.window)
-                .await
+            match logical_deduplication::try_claim(
+                scope,
+                mode,
+                &claim.chain,
+                id,
+                claim.window,
+                envelope.id(),
+            )
+            .await
             {
                 Ok(true) => {}
                 Ok(false) => return Ok(Ok(())),
@@ -128,8 +135,10 @@ impl Worker {
     /// store schema. Hash mode keys on the SHA-256 of the exact UTF-8 ID;
     /// string mode compares IDs using PostgreSQL's column collation.
     /// A retained claim completes the inbox job without invoking the handler.
-    /// The claim, scoped writes and inbox completion share one transaction;
-    /// a rollback discards the claim. Expiry alone does not remove the claim.
+    /// The claim, scoped writes and inbox completion share one transaction.
+    /// A migrated table lets this worker finish an independent reservation made
+    /// by the exact envelope. A rollback restores that reservation rather than
+    /// consuming it. Expiry alone does not remove a claim.
     pub fn handle_deduplicated<M, F>(
         &mut self,
         subscription: &str,
