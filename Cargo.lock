@@ -4122,6 +4122,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "raddle",
+ "raddle-messaging",
  "serde",
  "serde_json",
  "sha2 0.10.9",
