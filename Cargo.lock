@@ -3986,6 +3986,7 @@ dependencies = [
  "percent-encoding",
  "raddle",
  "raddle-crypto",
+ "raddle-host",
  "raddle-postgres",
  "raddle-rabbitmq",
  "raddle-tcp",
@@ -3997,6 +3998,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
  "url",
  "uuid",
 ]
