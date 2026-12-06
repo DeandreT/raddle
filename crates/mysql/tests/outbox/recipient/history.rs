@@ -26,7 +26,7 @@ async fn replay_history_survives_repeat_failure_and_expires_independently() {
             let failed = queue.dead_letter(id).await.unwrap().unwrap();
             assert!(
                 store
-                    .replay_dead_letter(&failed, "operator", "reviewed")
+                    .replay_dead_letter(tenant, &failed, "operator", "reviewed")
                     .await
                     .unwrap()
             );
@@ -104,7 +104,7 @@ async fn discard_and_archive_expiry_leave_history_and_other_tenants_intact() {
         let failed = queue.dead_letter(envelope.id()).await.unwrap().unwrap();
         assert!(
             store
-                .replay_dead_letter(&failed, "operator", "first review")
+                .replay_dead_letter(tenant, &failed, "operator", "first review")
                 .await
                 .unwrap()
         );
@@ -143,7 +143,7 @@ async fn discard_and_archive_expiry_leave_history_and_other_tenants_intact() {
     let failed = north.dead_letter(item.id()).await.unwrap().unwrap();
     assert!(
         store
-            .replay_dead_letter(&failed, "operator", "second review")
+            .replay_dead_letter("north", &failed, "operator", "second review")
             .await
             .unwrap()
     );
