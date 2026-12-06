@@ -40,6 +40,100 @@ fn binding(exchange: &str, queue: &str, key: &str) -> Binding {
 }
 
 #[tokio::test]
+#[ignore = "requires one disposable RabbitMQ with two separately authorized loopback vhosts"]
+async fn same_names_in_two_vhosts_keep_delivery_and_reopen_isolated() -> Result<(), Box<dyn Error>>
+{
+    let left_uri = std::env::var("RADDLE_RABBITMQ_LEFT_VHOST_URI")?;
+    let right_uri = std::env::var("RADDLE_RABBITMQ_RIGHT_VHOST_URI")?;
+    let mut left_on_right = url::Url::parse(&left_uri)?;
+    let right_url = url::Url::parse(&right_uri)?;
+    assert_eq!(left_on_right.scheme(), "amqp");
+    assert_eq!(left_on_right.host_str(), Some("127.0.0.1"));
+    assert_eq!(left_on_right.host(), right_url.host());
+    assert_eq!(left_on_right.port(), right_url.port());
+    assert_ne!(left_on_right.path(), right_url.path());
+    assert_ne!(left_on_right.username(), right_url.username());
+    left_on_right.set_path(right_url.path());
+    assert!(matches!(
+        Connection::connect(left_on_right.as_str()).await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+
+    let left = Connection::connect(&left_uri).await?;
+    let right = Connection::connect(&right_uri).await?;
+    let id = uuid::Uuid::new_v4().simple();
+    let source = format!("raddle-owned-source-{id}");
+    let topic = format!("raddle-owned-topic-{id}");
+    let topology = Topology::new(
+        vec![exchange(&topic, ExchangeKind::Direct)],
+        vec![queue(&source)],
+        vec![binding(&topic, &source, "work")],
+    )?;
+    left.declare_topology(&topology).await?;
+    right.declare_topology(&topology).await?;
+    let route = || {
+        [Route {
+            alias: "input".into(),
+            exchange: topic.clone(),
+            routing_key: "work".into(),
+        }]
+    };
+    let left_sender = left.publisher(route()).await?;
+    let right_sender = right.publisher(route()).await?;
+    let left_input = Envelope::encode(&Probe)?.with_header("tenant".into(), "right".into())?;
+    let right_input = Envelope::encode(&Probe)?;
+    let mut left_listener = left.receiver(&source, 1).await?;
+    let mut right_listener = right.receiver(&source, 1).await?;
+    left_sender.publish("input", &left_input).await?;
+    assert!(
+        right_listener
+            .receive(Duration::from_millis(250))
+            .await?
+            .is_none()
+    );
+    let held = left_listener
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("left original missing")?;
+    assert_eq!(held.decode()?.id(), left_input.id());
+    drop(held);
+    left_listener.close().await?;
+    left_sender.close().await?;
+    left.close().await?;
+
+    right_sender.publish("input", &right_input).await?;
+    let mut neighbor = right_listener
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("right original missing")?;
+    assert_eq!(neighbor.decode()?.id(), right_input.id());
+    neighbor.complete().await?;
+    let reopened = Connection::connect(&left_uri).await?;
+    let mut successor = reopened.receiver(&source, 1).await?;
+    let mut original = successor
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("left original lost after reopen")?;
+    assert_eq!(original.decode()?.id(), left_input.id());
+    original.complete().await?;
+    assert!(
+        right_listener
+            .receive(Duration::from_millis(250))
+            .await?
+            .is_none()
+    );
+    successor.close().await?;
+    reopened.close().await?;
+    right_listener.close().await?;
+    right_sender.close().await?;
+    right.close().await?;
+    println!(
+        "identically named routes stayed vhost-local; broker refused cross-vhost credentials; held original reopened only in its configured vhost"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires disposable RabbitMQ with separate application and fixture-admin users"]
 async fn idle_removal_only_affects_the_explicit_owned_resources() -> Result<(), Box<dyn Error>> {
     let admin = AmqpConnection::connect(
