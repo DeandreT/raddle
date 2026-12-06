@@ -15,6 +15,33 @@ struct Partition {
     isr: Vec<i32>,
 }
 
+fn surviving_settings(lost: i32) -> ClientSettings {
+    let mut native = config();
+    let addresses: Vec<_> = native
+        .get("bootstrap.servers")
+        .unwrap()
+        .split(',')
+        .collect();
+    assert_eq!(addresses.len(), 3);
+    // quorum.py advertises node IDs 1..=3 in this order. A fresh receiver
+    // does not bootstrap through the endpoint we know we just killed.
+    let survivors = addresses
+        .into_iter()
+        .zip(1..=3)
+        .filter_map(|(address, node)| (node != lost).then_some(address))
+        .collect::<Vec<_>>()
+        .join(",");
+    native.set("bootstrap.servers", survivors);
+    ClientSettings::try_new(
+        native,
+        Limits {
+            deadline: Duration::from_secs(20),
+            ..Limits::default()
+        },
+    )
+    .unwrap()
+}
+
 async fn wait_partition(
     topic: &Topic,
     partition: i32,
@@ -221,9 +248,9 @@ async fn replica_loss_fences_dlq_publication_while_rf3_source_keeps_custody() {
             .unwrap();
     }
     let group = format!("raddle-quorum-{}", Uuid::new_v4());
-    let connect = || {
+    let connect = |settings| {
         Receiver::connect_with_failure_routes(
-            settings(),
+            settings,
             ConsumerSettings::try_new(
                 &group,
                 vec![source.clone()],
@@ -238,7 +265,7 @@ async fn replica_loss_fences_dlq_publication_while_rf3_source_keeps_custody() {
     };
     let mut original = None;
     let mut neighbor = None;
-    let mut receiver = connect().await.unwrap();
+    let mut receiver = connect(settings()).await.unwrap();
     for _ in 0..3 {
         let input = next(&mut receiver).await;
         match (input.message().partition(), input.message().offset()) {
@@ -286,9 +313,15 @@ async fn replica_loss_fences_dlq_publication_while_rf3_source_keeps_custody() {
     assert!(controller > 0 && controller != lost);
 
     // Rejoin with stable coordinator ownership before measuring the handoff;
-    // the killed node could also have coordinated the original group.
+    // the killed node could also have coordinated the original group. The
+    // adapter can explicitly fence a poll error, so recover through the
+    // surviving endpoints rather than treating every error as ignorable.
+    let offsets = Topic::try_new("__consumer_offsets").unwrap();
+    for partition in 0..3 {
+        wait_partition(&offsets, partition, 3, 2, Some(lost)).await;
+    }
     let _ = receiver.shutdown().await;
-    let mut worker = connect().await.unwrap();
+    let mut worker = connect(surviving_settings(lost)).await.unwrap();
     let [first, second] = [next(&mut worker).await, next(&mut worker).await];
     let (mut held, independent) = if first.message().partition() == 0 {
         (first, second)
@@ -301,6 +334,9 @@ async fn replica_loss_fences_dlq_publication_while_rf3_source_keeps_custody() {
     assert_eq!(
         independent.message().payload(),
         neighbor.message().payload()
+    );
+    println!(
+        "reopened the same group on the two surviving bootstrap endpoints; fetched both uncommitted originals"
     );
     let cause = Failure {
         exception_type: "FixtureError",
