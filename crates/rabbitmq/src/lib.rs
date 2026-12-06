@@ -8,11 +8,13 @@
 mod connection;
 mod delivery;
 mod error;
+mod native;
 mod topology;
 
 pub use connection::{Connection, Publisher, Receiver, Route};
-pub use delivery::{HeldMessage, Requeue};
+pub use delivery::{DeadLetterFailure, DeadLetterReport, HeldMessage, Requeue};
 pub use error::Error;
+pub use lapin::BasicProperties as NativeProperties;
 pub use topology::{
     Binding, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, Queue, QueueKind, QueueOptions,
     Topology, TopologyOptions,
