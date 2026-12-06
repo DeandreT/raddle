@@ -6,7 +6,9 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use raddle::{Request, RuntimeBuilder, wire::WireMessage};
-use raddle_grpc::{AuthenticationError, ClientError, GrpcBuilder, GrpcClient, Principal};
+use raddle_grpc::{
+    AuthenticationError, ClientError, GrpcBuilder, GrpcClient, GrpcService, Principal,
+};
 use raddle_host::{
     Host, HostHandle, PostgresAgentPlacement, PostgresAgentPlacementPass, PostgresStartEndpoint,
     RelinquishPostgresAgent, RelinquishRequestRefused, RemotePostgresAgentStart, RestartPolicy,
@@ -35,6 +37,9 @@ use uuid::Uuid;
 const NAMESPACE: &str = "agents";
 const PERMISSION: &str = "postgres-agent.start";
 const RELINQUISH: &str = "postgres-agent.relinquish";
+
+#[path = "postgres_agent_placement/commands.rs"]
+mod commands;
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
@@ -1535,7 +1540,10 @@ async fn registered_endpoint(
     if relocate {
         grpc.request::<RelinquishPostgresAgent>(RELINQUISH).unwrap();
     }
-    let service = grpc.build();
+    serve_control(host, grpc.build()).await
+}
+
+async fn serve_control(host: &mut Host, service: GrpcService) -> GrpcClient {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let listener = Arc::new(Mutex::new(Some(listener)));

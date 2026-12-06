@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use crate::{HostError, PostgresAgentStart};
 
+mod command;
+pub use command::{PostgresAgentCommand, PostgresAgentCommandError, PostgresAgentCommandRefused};
+
 /// Starts an explicitly registered name on the addressed node incarnation.
 /// The authenticated principal supplies the requesting incarnation.
 #[derive(Serialize, Deserialize)]

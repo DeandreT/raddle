@@ -129,3 +129,13 @@ separate operations. Availability is a preflight, not a reservation.
 Factories must stop cooperatively, and the application must keep live
 leases renewed through drain. Vacant work can still use ordinary placement
 and expiry recovery.
+
+### Commands for the current owner
+
+Use `PostgresAgentPlacement::forward_command` to address an application command
+to the incarnation currently running a named agent. Bind the receiver with
+`PostgresStartEndpoint::register_commands` and give the command contract its own
+gRPC permission. The receiver checks the authenticated sender's live membership
+and fences the exact assignment in the same scope as the handler's SQL effects.
+An acknowledgment confirms commit. A call with an unconfirmed result is never
+redirected or retried automatically.

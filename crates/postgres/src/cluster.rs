@@ -931,6 +931,27 @@ impl Scope<'_> {
         cluster: &Cluster,
         lease: &Lease,
     ) -> Result<(), ClusterError> {
+        self.enforce_agent_for(cluster, lease, None).await
+    }
+
+    /// Fences the local agent generation and checks the authenticated sender's
+    /// current membership in the same scope. The caller must authenticate the
+    /// sender and check its permission before passing its incarnation here.
+    pub async fn enforce_agent_command(
+        &mut self,
+        cluster: &Cluster,
+        lease: &Lease,
+        sender: Uuid,
+    ) -> Result<(), ClusterError> {
+        self.enforce_agent_for(cluster, lease, Some(sender)).await
+    }
+
+    async fn enforce_agent_for(
+        &mut self,
+        cluster: &Cluster,
+        lease: &Lease,
+        sender: Option<Uuid>,
+    ) -> Result<(), ClusterError> {
         // Drop also poisons the scope when the caller cancels this future while
         // PostgreSQL is processing a statement. Partial validation is never success.
         let mut validation = Validation {
@@ -945,6 +966,9 @@ impl Scope<'_> {
             let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM raddle_cluster_agents a WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp()) FOR UPDATE")
                 .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner).bind(lease.epoch).fetch_optional(validation.scope.connection()).await?;
             if epoch.is_none() { return Err(ClusterError::StaleLease); }
+            if let Some(sender) = sender.filter(|sender| *sender != lease.owner) {
+                cluster.live_member(validation.scope.connection(), sender).await?;
+            }
             Ok(())
         }).await;
         validation.accepted = result.is_ok();

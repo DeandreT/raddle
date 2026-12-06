@@ -9,9 +9,10 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
-postgres-agent-grpc = ["dep:raddle-grpc", "dep:serde", "dep:uuid"]
+postgres-agent-grpc = ["dep:chrono", "dep:raddle-grpc", "dep:serde", "dep:uuid"]
 
 [dependencies]
+chrono = { workspace = true, optional = true }
 raddle.workspace = true
 raddle-grpc = { workspace = true, optional = true }
 raddle-postgres.workspace = true
