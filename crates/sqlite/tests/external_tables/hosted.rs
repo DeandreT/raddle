@@ -46,6 +46,45 @@ fn host(listener: Listener) -> Host {
 }
 
 #[tokio::test]
+async fn vendor_null_timestamp_and_non_utf8_alias_do_not_abort_healthy_transfer() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("vendor.db"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let mut setup = store.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE vendor_owned (
+             pk TEXT PRIMARY KEY NOT NULL, message_body TEXT NOT NULL,
+             added TEXT, message_kind TEXT
+         );
+         INSERT INTO vendor_owned VALUES
+             ('00000000-0000-0000-0000-000000000001', '1', NULL, NULL),
+             ('00000000-0000-0000-0000-000000000002', '2', '2026-01-01T00:00:00Z', X'FF'),
+             ('00000000-0000-0000-0000-000000000003', '3', '2026-01-01T00:00:00Z', 'stock');",
+    )
+    .execute(setup.connection())
+    .await
+    .unwrap();
+    setup.commit(Utc::now()).await.unwrap();
+
+    let report = configured(store.clone(), "vendor_owned")
+        .poll_once(None, 3)
+        .await
+        .unwrap();
+    assert_eq!(report.transferred, 1);
+    assert_eq!(report.retained, 2);
+    let mut check = store.begin().await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM vendor_owned")
+            .fetch_one(check.connection())
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn independent_host_pollers_preserve_external_ownership_and_recover_atomic_transfer() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("vendor.db");

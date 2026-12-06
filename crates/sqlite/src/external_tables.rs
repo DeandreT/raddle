@@ -194,8 +194,9 @@ impl Listener {
             "SELECT \"{id}\" AS source_id,
                     CASE WHEN length(CAST(\"{body}\" AS BLOB)) <= 1048576
                          THEN CAST(\"{body}\" AS BLOB) END AS body,
-                    \"{timestamp}\" AS source_time,
-                    CASE WHEN length(CAST({alias} AS BLOB)) <= 128 THEN {alias} END AS source_alias,
+                    CAST(\"{timestamp}\" AS BLOB) AS source_time,
+                    CASE WHEN length(CAST({alias} AS BLOB)) <= 128
+                         THEN CAST({alias} AS BLOB) END AS source_alias,
                     COALESCE(length(CAST({alias} AS BLOB)) > 128, 0) AS oversized_alias
              FROM main.\"{name}\" WHERE (?1 IS NULL OR \"{id}\" > ?1)
              ORDER BY \"{id}\" LIMIT ?2",
@@ -253,13 +254,12 @@ impl Listener {
             return None;
         }
         let decode = match row.source_alias.as_deref() {
-            None | Some("") => self.default?,
-            Some(alias) => *self.aliases.get(alias)?,
+            None | Some(b"") => self.default?,
+            Some(alias) => *self.aliases.get(std::str::from_utf8(alias).ok()?)?,
         };
         let id = Uuid::parse_str(&row.source_id).ok()?;
-        let timestamp = DateTime::parse_from_rfc3339(&row.source_time)
-            .ok()?
-            .to_utc();
+        let time = std::str::from_utf8(row.source_time.as_deref()?).ok()?;
+        let timestamp = DateTime::parse_from_rfc3339(time).ok()?.to_utc();
         let envelope = decode(id, timestamp, row.body.as_deref()?)?;
         Some((envelope, timestamp))
     }
@@ -269,8 +269,8 @@ impl Listener {
 struct SourceRow {
     source_id: String,
     body: Option<Vec<u8>>,
-    source_time: String,
-    source_alias: Option<String>,
+    source_time: Option<Vec<u8>>,
+    source_alias: Option<Vec<u8>>,
     oversized_alias: bool,
 }
 
