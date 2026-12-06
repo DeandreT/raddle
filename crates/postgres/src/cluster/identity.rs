@@ -58,6 +58,49 @@ pub struct NodeRecord {
 }
 
 impl Cluster {
+    /// Clears the inactive namespace's node records and assignment owners.
+    /// Use when retiring a Balanced deployment before starting in Solo mode.
+    /// A live member refuses the entire operation. Agent definitions and
+    /// fence counters remain so no old capability can regain authority.
+    pub async fn clear_inactive_node_records(&self) -> Result<(), ClusterError> {
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            self.lock(&mut tx, false).await?;
+            let namespace = &self.options.namespace;
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM raddle_cluster_members
+                    WHERE namespace=$1 AND expires_at>clock_timestamp()
+                 )",
+            )
+            .bind(namespace)
+            .fetch_one(&mut *tx)
+            .await?;
+            if live {
+                return Err(ClusterError::LiveMembers);
+            }
+            sqlx::query(
+                "UPDATE raddle_cluster_agents SET owner=NULL,lease_until=NULL
+                 WHERE namespace=$1 AND owner IS NOT NULL",
+            )
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM raddle_cluster_members WHERE namespace=$1")
+                .bind(namespace)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM raddle_cluster_node_profiles WHERE namespace=$1")
+                .bind(namespace)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Registers a fresh incarnation for a described node. A live incarnation
     /// cannot be replaced. After ejection or departure the number is reused,
     /// but prior capabilities never renew or regain an assignment automatically.

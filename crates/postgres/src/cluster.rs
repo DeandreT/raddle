@@ -75,6 +75,9 @@ pub enum ClusterError {
     /// The caller-supplied logical node already has a live incarnation.
     #[error("cluster node identity is already registered")]
     NodeAlreadyRegistered,
+    /// Membership cannot be cleared while the namespace has a live node.
+    #[error("cannot clear node records while cluster members are live")]
+    LiveMembers,
     /// A node is expired, unknown, or belongs to another namespace.
     #[error("cluster member is not live")]
     DeadMember,

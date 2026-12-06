@@ -242,3 +242,126 @@ async fn stable_node_profile_outlives_ejection_without_restoring_the_old_fence(p
         "round-tripped a 500-byte URI, retained the node number through ejection, and required a fresh incarnation and fence"
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn a_successor_clears_inactive_records_without_resetting_fences_or_touching_neighbors(
+    pool: PgPool,
+) {
+    let options = |namespace| {
+        ClusterOptions::new(
+            namespace,
+            &["worker"],
+            vec![
+                AgentSpec::new("first", "worker").unwrap(),
+                AgentSpec::new("second", "worker").unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+    let stopped = options("stopped-cluster");
+    let cluster = Cluster::connect(pool.clone(), stopped.clone())
+        .await
+        .unwrap();
+    let neighbor = Cluster::connect(pool.clone(), options("other-cluster"))
+        .await
+        .unwrap();
+    cluster.clear_inactive_node_records().await.unwrap();
+    let first_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let first_profile = NodeIdentity::new(first_id, "dbcontrol://first", "1.0").unwrap();
+    let second_profile = NodeIdentity::new(second_id, "dbcontrol://second", "1.0").unwrap();
+    let first = cluster
+        .register_identified(&first_profile, "first", &["worker"])
+        .await
+        .unwrap();
+    let second = cluster
+        .register_identified(&second_profile, "second", &["worker"])
+        .await
+        .unwrap();
+    let survives = neighbor
+        .register_identified(&first_profile, "neighbor", &["worker"])
+        .await
+        .unwrap();
+    let first_lease = cluster.acquire(&first, "first").await.unwrap().unwrap();
+    let second_lease = cluster.acquire(&second, "second").await.unwrap().unwrap();
+    let peer_lease = neighbor.acquire(&survives, "first").await.unwrap().unwrap();
+    assert!(matches!(
+        cluster.clear_inactive_node_records().await,
+        Err(ClusterError::LiveMembers)
+    ));
+    assert_eq!(cluster.members(2).await.unwrap().len(), 2);
+    assert!(
+        cluster
+            .assignments(2)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.live)
+    );
+
+    sqlx::query("UPDATE raddle_cluster_members SET expires_at=clock_timestamp()-interval '1 second' WHERE namespace=$1")
+        .bind("stopped-cluster")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let independent = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let successor = Cluster::connect(independent.clone(), stopped)
+        .await
+        .unwrap();
+    successor.clear_inactive_node_records().await.unwrap();
+    successor.clear_inactive_node_records().await.unwrap();
+    assert!(cluster.node_record(first_id).await.unwrap().is_none());
+    assert!(cluster.node_record(second_id).await.unwrap().is_none());
+    assert_eq!(cluster.expire_dead(2).await.unwrap(), 0);
+    let assignments = cluster.assignments(2).await.unwrap();
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|row| (row.owner, row.epoch))
+            .collect::<Vec<_>>(),
+        [(None, first_lease.epoch()), (None, second_lease.epoch())],
+    );
+    assert_eq!(
+        neighbor
+            .node_record(first_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_instance,
+        Some(survives.instance())
+    );
+    neighbor.renew(&peer_lease).await.unwrap();
+    let registered = successor
+        .register_identified(&first_profile, "replacement", &["worker"])
+        .await
+        .unwrap();
+    assert!(
+        successor
+            .assignments(2)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.owner.is_none())
+    );
+    let lease = successor
+        .acquire(&registered, "first")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.epoch(), first_lease.epoch() + 1);
+    assert!(matches!(
+        cluster.release(&first_lease).await,
+        Err(ClusterError::StaleLease)
+    ));
+    successor.leave(&registered).await.unwrap();
+    neighbor.leave(&survives).await.unwrap();
+    independent.close().await;
+    eprintln!(
+        "refused a live cluster, cleared both inactive profiles and assignment owners, preserved neighbor and retained the epoch"
+    );
+}
