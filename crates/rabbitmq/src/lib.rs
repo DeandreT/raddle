@@ -13,4 +13,7 @@ mod topology;
 pub use connection::{Connection, Publisher, Receiver, Route};
 pub use delivery::{HeldMessage, Requeue};
 pub use error::Error;
-pub use topology::{Binding, Exchange, ExchangeKind, Queue, Topology};
+pub use topology::{
+    Binding, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, Queue, QueueKind, QueueOptions,
+    Topology, TopologyOptions,
+};

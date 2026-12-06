@@ -4,12 +4,18 @@
 use std::error::Error;
 use std::time::Duration;
 
-use lapin::options::{ExchangeDeclareOptions, ExchangeDeleteOptions, QueueDeleteOptions};
+use lapin::options::{
+    ExchangeDeclareOptions, ExchangeDeleteOptions, QueueBindOptions, QueueDeclareOptions,
+    QueueDeleteOptions,
+};
 use lapin::types::FieldTable;
 use lapin::{Connection as AmqpConnection, ConnectionProperties};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireMessage};
-use raddle_rabbitmq::{Binding, Connection, Exchange, ExchangeKind, Queue, Route, Topology};
+use raddle_rabbitmq::{
+    Binding, Connection, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, Queue, QueueKind,
+    QueueOptions, Requeue, Route, Topology, TopologyOptions,
+};
 use serde::{Deserialize, Serialize};
 
 fn exchange(name: &str, kind: ExchangeKind) -> Exchange {
@@ -31,6 +37,157 @@ fn binding(exchange: &str, queue: &str, key: &str) -> Binding {
         queue: queue.into(),
         routing_key: key.into(),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable RabbitMQ fixture with separately scoped application and fixture-admin users"]
+async fn typed_queue_arguments_exchange_chain_and_externally_owned_objects()
+-> Result<(), Box<dyn Error>> {
+    let admin = AmqpConnection::connect(
+        &std::env::var("RADDLE_RABBITMQ_TEST_URI")?,
+        ConnectionProperties::default(),
+    )
+    .await?;
+    let operator = admin.create_channel().await?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let operator_exchange = format!("raddle-external-dead-{suffix}");
+    let operator_queue = format!("raddle-external-audit-{suffix}");
+    operator
+        .exchange_declare(
+            operator_exchange.clone().into(),
+            lapin::ExchangeKind::Direct,
+            ExchangeDeclareOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .queue_declare(
+            operator_queue.clone().into(),
+            QueueDeclareOptions {
+                durable: true,
+                ..QueueDeclareOptions::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .queue_bind(
+            operator_queue.clone().into(),
+            operator_exchange.clone().into(),
+            "terminal".into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+    let owned = |kind: &str| format!("raddle-owned-{kind}-{suffix}");
+    let ingress = owned("ingress");
+    let routing = owned("routing");
+    let orders = owned("quorum");
+    let stream = owned("stream");
+    let control = owned("classic");
+    let plan = |limit| {
+        Topology::new_with_options(
+            [
+                exchange(&ingress, ExchangeKind::Topic),
+                exchange(&routing, ExchangeKind::Direct),
+            ],
+            [queue(&orders), queue(&stream), queue(&control)],
+            [
+                binding(&routing, &orders, "market.order"),
+                binding(&routing, &stream, "retain"),
+            ],
+            TopologyOptions {
+                default_queue_kind: Some(QueueKind::Quorum),
+                queues: [
+                    (
+                        orders.clone(),
+                        QueueOptions {
+                            delivery_limit: Some(limit),
+                            dead_letter: Some(DeadLetter {
+                                exchange: operator_exchange.clone(),
+                                routing_key: Some("terminal".into()),
+                            }),
+                            ..QueueOptions::default()
+                        },
+                    ),
+                    (
+                        stream.clone(),
+                        QueueOptions {
+                            kind: Some(QueueKind::Stream),
+                            ..QueueOptions::default()
+                        },
+                    ),
+                    (
+                        control.clone(),
+                        QueueOptions {
+                            kind: Some(QueueKind::Classic),
+                            ..QueueOptions::default()
+                        },
+                    ),
+                ]
+                .into(),
+                exchange_bindings: vec![ExchangeBinding {
+                    source: ingress.clone(),
+                    destination: routing.clone(),
+                    routing_key: "market.*".into(),
+                }],
+                external_queues: vec![
+                    operator_queue.clone(),
+                    format!("raddle-external-missing-{suffix}"),
+                ],
+                external_exchanges: vec![operator_exchange.clone()],
+            },
+        )
+    };
+    let connection = Connection::connect(&std::env::var("RADDLE_RABBITMQ_APP_URI")?).await?;
+    let configured = plan(25)?;
+    connection.declare_topology(&configured).await?;
+    connection.declare_topology(&configured).await?;
+    assert!(connection.declare_topology(&plan(26)?).await.is_err());
+    let publisher = connection
+        .publisher([
+            Route {
+                alias: "orders".into(),
+                exchange: ingress.clone(),
+                routing_key: "market.order".into(),
+            },
+            Route {
+                alias: "wrong".into(),
+                exchange: ingress,
+                routing_key: "other.order".into(),
+            },
+            Route {
+                alias: "archive".into(),
+                exchange: routing,
+                routing_key: "retain".into(),
+            },
+        ])
+        .await?;
+    let mut source = connection.receiver(&orders, 1).await?;
+    let mut control = connection.receiver(&operator_queue, 1).await?;
+    let original = Envelope::encode(&Probe)?;
+    assert_eq!(
+        publisher.publish("wrong", &original).await,
+        Err(TransportError::Rejected)
+    );
+    publisher.publish("orders", &original).await?;
+    let mut delivery = source.receive(Duration::from_secs(5)).await?.unwrap();
+    assert_eq!(delivery.decode()?.id(), original.id());
+    delivery.reject(Requeue::No).await?;
+    let mut terminal = control.receive(Duration::from_secs(5)).await?.unwrap();
+    assert_eq!(terminal.decode()?.id(), original.id());
+    terminal.complete().await?;
+    publisher.publish("archive", &original).await?;
+    source.close().await?;
+    control.close().await?;
+    publisher.close().await?;
+    connection.close().await?;
+    operator.close(200, "complete".into()).await?;
+    admin.close(200, "complete".into()).await?;
+    println!(
+        "topology_suffix={suffix}: managed E2E routing, confirmed stream publish, external DLX/queue received the original, identical redeclare accepted and quorum drift refused"
+    );
+    Ok(())
 }
 
 #[test]
