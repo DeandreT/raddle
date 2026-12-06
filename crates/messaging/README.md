@@ -16,3 +16,11 @@ The application bus also supports caller-polled typed output streams and
 input-stream aggregation. Both require local registration and never fall back to
 remote routing. See [local streaming](../../docs/local-streaming.md) for source
 ownership, backpressure, cancellation and timeout boundaries.
+
+### Application heartbeats
+
+Route `ApplicationHeartbeat` with the normal bus builder and opt in through
+`MessageBus::attach_heartbeats`. The default interval is 30 seconds. Each
+message reports the configured service and node, UTC send time, and elapsed
+uptime. With no subscriber, the heartbeat is a no-op. Set
+`HeartbeatPolicy::enabled` to `false` to disable it per environment.
