@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -42,6 +42,7 @@ pub struct Accepted {
 pub struct Api {
     pub(crate) router: Router,
     pub(crate) specification: Value,
+    pub(crate) native_routes: BTreeMap<String, Arc<crate::native::EndpointContract>>,
 }
 
 impl Api {
@@ -52,6 +53,36 @@ impl Api {
     /// Returns the generated OpenAPI 3.1 contract.
     pub fn specification(&self) -> &Value {
         &self.specification
+    }
+
+    /// Builds a link to a mounted native route by its exact registration name.
+    /// Optional captures may be omitted. URL-versioned routes require an
+    /// explicitly supported `version` capture.
+    pub fn native_link(
+        &self,
+        name: &str,
+        values: &BTreeMap<&str, &str>,
+    ) -> Result<String, crate::native::Problem> {
+        let route = self
+            .native_routes
+            .get(name)
+            .ok_or_else(|| crate::native::Problem::new(StatusCode::NOT_FOUND))?;
+        if let Some(versioning) = &route.versioning
+            && !versioning.neutral
+            && versioning
+                .readers
+                .iter()
+                .any(|reader| matches!(reader, crate::native::VersionReader::UrlSegment))
+            && !values.get("version").is_some_and(|value| {
+                versioning
+                    .values()
+                    .iter()
+                    .any(|supported| supported.as_str() == *value)
+            })
+        {
+            return Err(crate::native::Problem::invalid("version"));
+        }
+        route.link(values)
     }
 }
 
@@ -437,6 +468,7 @@ impl ApiBuilder {
         Api {
             router,
             specification: document,
+            native_routes: BTreeMap::new(),
         }
     }
 }

@@ -38,7 +38,8 @@ pub struct NativeApiBuilder {
     runtime: Runtime,
     auth: Arc<dyn Authenticator>,
     routes: BTreeMap<String, Vec<Entry>>,
-    names: HashSet<String>,
+    names: BTreeMap<String, Arc<EndpointContract>>,
+    operation_ids: BTreeMap<String, (String, HttpMethod)>,
     paths: Map<String, Value>,
     version_paths: BTreeMap<Option<String>, Map<String, Value>>,
     schemas: Map<String, Value>,
@@ -56,7 +57,8 @@ impl NativeApiBuilder {
             runtime,
             auth: Arc::new(auth),
             routes: BTreeMap::new(),
-            names: HashSet::new(),
+            names: BTreeMap::new(),
+            operation_ids: BTreeMap::new(),
             paths: Map::new(),
             version_paths: BTreeMap::new(),
             schemas,
@@ -70,6 +72,21 @@ impl NativeApiBuilder {
         let mut builder = Self::new(runtime, sessions);
         builder.cookie_auth = true;
         builder
+    }
+
+    /// Mounts an explicitly prepared candidate only when the application
+    /// includes its declaration. Selection runs once, before router and
+    /// OpenAPI registration; excluded candidates never own an HTTP route.
+    pub fn endpoint_if<E: Endpoint>(
+        &mut self,
+        registration: EndpointRegistration<E>,
+        include: impl FnOnce(&EndpointContract) -> bool,
+    ) -> Result<&mut Self, Problem> {
+        if include(&registration.contract) {
+            self.endpoint(registration)
+        } else {
+            Ok(self)
+        }
     }
 
     /// Mounts prepared routes with deterministic duplicate/conflict rejection.
@@ -107,7 +124,7 @@ impl NativeApiBuilder {
                 pending.push((path, version.clone()));
             }
         }
-        if self.names.contains(&contract.name) {
+        if self.names.contains_key(&contract.name) {
             return Err(Problem::invalid("duplicate route name"));
         }
         // Validate with Axum's pinned matcher before invoking its panic-on-invalid
@@ -159,6 +176,29 @@ impl NativeApiBuilder {
                 }
             }
         }
+        let expanded = pending
+            .iter()
+            .map(|(path, _)| path)
+            .collect::<HashSet<_>>()
+            .len()
+            > 1;
+        let pending: Vec<_> = pending
+            .into_iter()
+            .map(|(path, version)| {
+                let id = operation_id(&contract, &path, expanded);
+                (path, version, id)
+            })
+            .collect();
+        for (path, _, id) in &pending {
+            if matches!(id.as_str(), "openapi" | "openapi-head")
+                || self
+                    .operation_ids
+                    .get(id)
+                    .is_some_and(|(owner, method)| owner != path || *method != contract.method)
+            {
+                return Err(Problem::invalid("duplicate operation ID"));
+            }
+        }
         let mut schemas = self.schemas.clone();
         let operation = operation(
             endpoint.as_ref(),
@@ -207,17 +247,9 @@ impl NativeApiBuilder {
             .responses
             .contains(&ResponseKind::Json)
             .then(|| Arc::from(E::Resource::schema_name().as_ref()));
-        for (path, version) in pending {
+        for (path, version, operation_id) in pending {
             let mut operation = operation.clone();
             operation["x-native-route-template"] = json!(path);
-            // The hex suffix is an injective path encoding, not an expansion
-            // index: IDs stay unique and stable across optional/version paths.
-            let path_id: String = path
-                .as_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let operation_id = format!("{}.{path_id}", contract.name);
             operation["operationId"] = json!(operation_id);
             // Optional route expansion removes absent path members from metadata.
             if let Some(parameters) = operation["parameters"].as_array_mut() {
@@ -260,6 +292,8 @@ impl NativeApiBuilder {
                 contract.method,
                 operation,
             );
+            self.operation_ids
+                .insert(operation_id.clone(), (path.clone(), contract.method));
             self.routes.entry(path).or_default().push(Entry {
                 contract: Arc::clone(&contract),
                 operation_id,
@@ -269,7 +303,7 @@ impl NativeApiBuilder {
                 forwarding: Arc::clone(&forwarding),
             });
         }
-        self.names.insert(contract.name.clone());
+        self.names.insert(contract.name.clone(), contract);
         self.schemas = schemas;
         Ok(self)
     }
@@ -343,8 +377,25 @@ impl NativeApiBuilder {
         Api {
             router,
             specification,
+            native_routes: self.names,
         }
     }
+}
+
+fn operation_id(contract: &EndpointContract, path: &str, expanded: bool) -> String {
+    if let Some(id) = &contract.operation_id
+        && !expanded
+    {
+        return id.clone();
+    }
+    // The path encoding is injective and independent of expansion order.
+    let suffix: String = path
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let base = contract.operation_id.as_deref().unwrap_or(&contract.name);
+    format!("{base}.{suffix}")
 }
 
 fn native_specification(paths: Value, schemas: Value, cookie_auth: bool, version: &str) -> Value {
