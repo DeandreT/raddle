@@ -43,3 +43,20 @@ failure. The ignored `storage` fixture requires an independently approved
 SQL Server loopback installation and disposable `raddle_native_storage_test`
 database. Compiling that fixture does not qualify SQL execution, recovery or
 the live upgrade.
+
+## External tables
+
+`storage::external_tables::ExternalTableListener` reads an existing user table
+in the same database as its configured inbox. The application owns source DDL,
+grants `SELECT` and `DELETE`, and configures the trusted tenant, source and inbox
+destination. The source needs a `uniqueidentifier` single-column primary key,
+a `varbinary` JSON body, a UTC `datetime2` input time, and optionally an
+`nvarchar` alias. Register the allowed typed aliases explicitly.
+
+Each accepted row is locked, admitted to the inbox, and deleted in one
+transaction. Malformed or conflicting rows remain with the source owner.
+Polling is bounded by page size, body size and a deadline; the listener's
+in-memory cursor lets subsequent rounds pass retained rows and wrap back.
+Provision the native inbox separately. Host applications can register
+`raddle_host::sqlserver_external_table` with the `sqlserver-external-tables`
+feature, or drive `poll_once` themselves.
