@@ -25,6 +25,13 @@ held delivery attempts only acknowledgment. A process loss between those
 operations can produce a duplicate on reopening. This mode bypasses broker DLX;
 use `reject(Requeue::No)` to apply a configured broker DLX policy instead.
 
+`Connection::dead_letter_recovery` attaches a single-prefetch consumer to an
+explicit recovery queue. Return success from the sink only once custody is
+committed. A refused or timed-out sink keeps the delivery pending; reopening
+can redeliver it. Keep the sink idempotent within the configured tenant and
+stable source identity. The archive, its retention, and authorization to replay
+are owned by the caller.
+
 Production connections require TLS. Plaintext is limited to numeric loopback
 fixtures. RabbitMQ does not provide the Service Bus session/lock-renewal contract.
 
