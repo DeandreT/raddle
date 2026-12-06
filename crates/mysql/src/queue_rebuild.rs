@@ -42,11 +42,15 @@ const ITEMS: &str = "CREATE TABLE IF NOT EXISTS raddle_mysql_native_queue_items 
     replay_requested_reason VARBINARY(512),
     archived_at DATETIME(6),
     archive_revision BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    diagnostic_category VARBINARY(128),
+    diagnostic_message VARBINARY(2048),
+    failure_fingerprint BINARY(32),
     PRIMARY KEY (tenant, destination, envelope_id),
     INDEX native_recipient_ready (tenant, destination, work_state, envelope_id),
     INDEX native_dead_letter_code (tenant, destination, work_state, failure_code, envelope_id),
     INDEX native_replay_pending (tenant, destination, work_state, replay_requested_at, envelope_id),
     INDEX native_archive_retention (tenant, destination, work_state, archived_at, envelope_id),
+    INDEX native_failure_group (tenant, destination, work_state, failure_fingerprint, envelope_id),
     FOREIGN KEY (tenant, destination) REFERENCES raddle_mysql_native_queues (tenant, destination)
 ) ENGINE=InnoDB";
 

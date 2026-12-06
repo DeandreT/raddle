@@ -1,8 +1,16 @@
 use chrono::{TimeDelta, Utc};
-use raddle::wire::WireMessage;
-use raddle_mysql::durable::{ArchiveFilter, DeadLetterFilter};
+use raddle::{
+    SubscriptionName,
+    wire::{Codecs, Envelope, WireMessage},
+};
+use raddle_mysql::durable::{
+    ArchiveFilter, DeadLetterFilter, Diagnostic, DiagnosticText, FailureGroup, HandlerFailure,
+    Worker,
+};
 
-use super::{Order, Outcome, Store, Uuid, create_effects, database, misleading, send, worker};
+use super::{
+    Order, Outcome, Store, Uuid, WAIT, create_effects, database, misleading, send, worker,
+};
 
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
@@ -141,5 +149,153 @@ async fn query_and_replay_compose_headers_time_pages_and_exact_tenant() {
             .unwrap()
             .total,
         0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn diagnostic_groups_are_persisted_and_legacy_delivery_time_remains_selectable() {
+    let pool = database().await;
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    let queue = store.native_queue("north", "orders").unwrap();
+    queue.provision().await.unwrap();
+    let mut rejecting = Worker::for_native_queue(&queue, WAIT).unwrap();
+    rejecting
+        .handle::<Order, _>(Codecs::default(), |order, _| {
+            Box::pin(async move {
+                let diagnostic = Diagnostic::new(
+                    SubscriptionName::try_new("inventory").unwrap(),
+                    SubscriptionName::try_new(if order.0 < 3 { "reserve" } else { "confirm" })
+                        .unwrap(),
+                    Some(format!("stock {}%", order.0)),
+                )
+                .unwrap();
+                Err(HandlerFailure::RejectWithDiagnostic(diagnostic))
+            })
+        })
+        .unwrap();
+    let mut ids = Vec::new();
+    for index in 1..=3 {
+        let envelope = misleading(Uuid::new_v4(), index);
+        let id = send(&store, "north", "orders", envelope).await;
+        assert_eq!(queue.admit_once().await.unwrap(), Some(id));
+        assert_eq!(
+            rejecting.run_once().await.unwrap(),
+            Outcome::DeadLettered(id)
+        );
+        ids.push(id);
+    }
+
+    let legacy_id = Uuid::new_v4();
+    let discarded_legacy_id = Uuid::new_v4();
+    let sent = Utc::now() - TimeDelta::days(10);
+    for id in [legacy_id, discarded_legacy_id] {
+        let legacy = Envelope::with_identity(id, sent, &Order(0)).unwrap();
+        sqlx::query(
+            "INSERT INTO raddle_mysql_native_queue_items
+             (tenant,destination,envelope_id,envelope,work_state,failure_episode,failure_code,diagnostic_category)
+             VALUES ('north','orders',?,?,'dead',1,'handler-rejected','legacy-type')",
+        )
+        .bind(id)
+        .bind(legacy.to_vec().unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let reopened = Store::new(pool).native_queue("north", "orders").unwrap();
+    let mut filter = DeadLetterFilter {
+        contract: Some(Order::NAME.into()),
+        ..Default::default()
+    };
+    let summary = reopened.summarize_dead_letters(&filter).await.unwrap();
+    assert_eq!(summary.len(), 3);
+    let grouped = summary
+        .iter()
+        .find(|group| group.count == 2 && matches!(group.group, FailureGroup::Fingerprint(_)))
+        .unwrap();
+    assert_eq!(grouped.destination, "orders");
+    assert_eq!(grouped.contract.as_deref(), Some(Order::NAME));
+    assert!(matches!(grouped.group, FailureGroup::Fingerprint(_)));
+    assert!(
+        summary
+            .iter()
+            .any(|row| row.group == FailureGroup::Category("legacy-type".into()))
+    );
+    filter.group = Some(grouped.group.clone());
+    filter.diagnostic = Some(DiagnosticText::Contains("%".into()));
+    assert_eq!(
+        reopened
+            .query_dead_letters(&filter, None, 10)
+            .await
+            .unwrap()
+            .total,
+        2
+    );
+    filter.diagnostic = Some(DiagnosticText::Exact("stock 1%".into()));
+    assert_eq!(
+        reopened
+            .query_dead_letters(&filter, None, 10)
+            .await
+            .unwrap()
+            .items[0]
+            .id(),
+        ids[0]
+    );
+    assert_eq!(
+        reopened
+            .request_replay_matching(&filter, "operator", "approved")
+            .await
+            .unwrap(),
+        1
+    );
+    filter.diagnostic = Some(DiagnosticText::Contains("STOCK".into()));
+    assert_eq!(reopened.discard_dead_letters(&filter).await.unwrap(), 0);
+    filter.diagnostic = Some(DiagnosticText::Contains("%".into()));
+    filter.replayable = Some(false);
+    assert_eq!(reopened.discard_dead_letters(&filter).await.unwrap(), 1);
+    assert_eq!(reopened.recover_replay_once().await.unwrap(), Some(ids[0]));
+    assert!(reopened.dead_letter(ids[2]).await.unwrap().is_some());
+
+    let mut legacy_filter = DeadLetterFilter {
+        ids: Some(vec![legacy_id]),
+        group: Some(FailureGroup::Category("legacy-type".into())),
+        failed_from: Some(sent - TimeDelta::seconds(1)),
+        failed_until: Some(sent + TimeDelta::seconds(1)),
+        ..Default::default()
+    };
+    let page = reopened
+        .query_dead_letters(&legacy_filter, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].failed_at(), sent);
+    assert_eq!(
+        reopened
+            .request_replay_matching(&legacy_filter, "operator", "legacy")
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        reopened.recover_replay_once().await.unwrap(),
+        Some(legacy_id)
+    );
+    legacy_filter.ids = None;
+    assert_eq!(
+        reopened.discard_dead_letters(&legacy_filter).await.unwrap(),
+        1
+    );
+    assert!(
+        reopened
+            .dead_letter(discarded_legacy_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let audit = reopened.replay_history(legacy_id, 0, 1).await.unwrap();
+    assert_eq!(
+        audit[0].failed_at.timestamp_micros(),
+        sent.timestamp_micros()
     );
 }

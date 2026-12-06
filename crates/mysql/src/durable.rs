@@ -5,8 +5,8 @@ mod native;
 mod worker;
 
 pub use dead_letters::{
-    ArchiveFilter, DeadLetter, DeadLetterFilter, DeadLetterPage, DeadLetterSummary,
-    NativeDeadLetterPage, ReplayRecord,
+    ArchiveFilter, DeadLetter, DeadLetterFilter, DeadLetterPage, DeadLetterSummary, Diagnostic,
+    DiagnosticText, FailureGroup, NativeDeadLetterPage, ReplayRecord,
 };
 pub use native::NativeDeliveryState;
 pub use worker::{HandlerFailure, HandlerFuture, Outcome, Scope, Worker};

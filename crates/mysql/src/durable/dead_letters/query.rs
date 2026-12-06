@@ -6,8 +6,8 @@ use sqlx::{Connection, MySql, QueryBuilder, Row, mysql::MySqlRow};
 use uuid::Uuid;
 
 use super::{
-    DeadLetter, Error, NativeQueue, OPERATION_TIMEOUT, REPLAY_SCAN_BATCH_SIZE, ReplayAction,
-    apply_native_replay, validate_replay_audit,
+    DeadLetter, DiagnosticText, Error, FailureGroup, NativeQueue, OPERATION_TIMEOUT,
+    REPLAY_SCAN_BATCH_SIZE, ReplayAction, apply_native_replay, validate_replay_audit,
 };
 use crate::external_tables::bounded;
 
@@ -32,6 +32,10 @@ pub struct DeadLetterFilter {
     pub contract: Option<String>,
     /// Exact stored terminal code.
     pub code: Option<String>,
+    /// Exact persisted fingerprint, legacy category, or terminal-only group.
+    pub group: Option<FailureGroup>,
+    /// Exact or substring match against an operator-supplied diagnostic.
+    pub diagnostic: Option<DiagnosticText>,
     /// Exact original header key/value pairs (all required).
     pub headers: BTreeMap<String, String>,
     /// Include failures at or after this UTC instant.
@@ -60,6 +64,10 @@ pub struct DeadLetterSummary {
     pub contract: Option<String>,
     /// The terminal code, independent of the contract.
     pub code: String,
+    /// The queue endpoint these failures belong to.
+    pub destination: String,
+    /// Persisted diagnostic fingerprint or legacy grouping fallback.
+    pub group: FailureGroup,
     /// Number of matching episodes in this group.
     pub count: u64,
 }
@@ -83,7 +91,7 @@ impl NativeQueue {
         let mut items = Vec::new();
         let mut more = false;
         let total = self
-            .scan_dead_letters(filter, |failure, _| {
+            .scan_dead_letters(filter, |failure, _, _| {
                 if failure.id > after.unwrap_or(Uuid::nil()) {
                     if items.len() < limit as usize {
                         items.push(failure);
@@ -106,16 +114,18 @@ impl NativeQueue {
         filter: &DeadLetterFilter,
     ) -> Result<Vec<DeadLetterSummary>, Error> {
         let mut counts = BTreeMap::new();
-        self.scan_dead_letters(filter, |failure, envelope| {
+        self.scan_dead_letters(filter, |failure, envelope, group| {
             let contract = envelope.map(|value| value.contract().to_owned());
-            *counts.entry((contract, failure.code)).or_insert(0) += 1;
+            *counts.entry((contract, failure.code, group)).or_insert(0) += 1;
         })
         .await?;
         Ok(counts
             .into_iter()
-            .map(|((contract, code), count)| DeadLetterSummary {
+            .map(|((contract, code, group), count)| DeadLetterSummary {
                 contract,
                 code,
+                destination: self.destination.clone(),
+                group,
                 count,
             })
             .collect())
@@ -165,6 +175,9 @@ impl NativeQueue {
                         continue;
                     }
                     let failure = self.terminal_episode(after, row)?;
+                    if !matches_time(filter, failure.failed_at()) {
+                        continue;
+                    }
                     let changed = match mutation {
                         Mutation::RequestReplay { actor, reason } => u64::from(
                             apply_native_replay(
@@ -182,14 +195,14 @@ impl NativeQueue {
                             "DELETE FROM raddle_mysql_native_queue_items
                              WHERE tenant=? AND destination=? AND envelope_id=?
                                    AND work_state='dead' AND failure_episode=?
-                                   AND failed_at=? AND archive_revision=?
+                                   AND failed_at <=> ? AND archive_revision=?
                                    AND (? IS NULL OR (replay_requested_at IS NOT NULL)=?)",
                         )
                         .bind(self.tenant.as_bytes())
                         .bind(self.destination.as_bytes())
                         .bind(failure.id)
                         .bind(failure.episode)
-                        .bind(failure.failed_at.naive_utc())
+                        .bind(failure.recorded_failed_at)
                         .bind(failure.archive_revision)
                         .bind(filter.replayable)
                         .bind(filter.replayable)
@@ -213,7 +226,7 @@ impl NativeQueue {
     async fn scan_dead_letters(
         &self,
         filter: &DeadLetterFilter,
-        mut visit: impl FnMut(DeadLetter, Option<Envelope>),
+        mut visit: impl FnMut(DeadLetter, Option<Envelope>, FailureGroup),
     ) -> Result<u64, Error> {
         validate(filter)?;
         tokio::time::timeout(OPERATION_TIMEOUT, async {
@@ -230,8 +243,12 @@ impl NativeQueue {
                     after = row.try_get("envelope_id")?;
                     let envelope = decode(&row, after)?;
                     if matches_envelope(filter, envelope.as_ref()) {
-                        total += 1;
-                        visit(self.terminal_episode(after, row)?, envelope);
+                        let group = read_group(&row)?;
+                        let failure = self.terminal_episode(after, row)?;
+                        if matches_time(filter, failure.failed_at()) {
+                            total += 1;
+                            visit(failure, envelope, group);
+                        }
                     }
                 }
                 if !full {
@@ -253,6 +270,7 @@ impl NativeQueue {
     ) -> Result<Vec<MySqlRow>, Error> {
         let mut query = QueryBuilder::<MySql>::new(
             "SELECT envelope_id, failure_episode, failed_at, failure_code, archived_at, archive_revision,
+                    diagnostic_category, failure_fingerprint,
                     CASE WHEN OCTET_LENGTH(envelope)<=",
         );
         query
@@ -290,11 +308,48 @@ impl NativeQueue {
         if let Some(code) = &filter.code {
             query.push(" AND failure_code=").push_bind(code.as_bytes());
         }
+        match &filter.group {
+            Some(FailureGroup::Fingerprint(hash)) => {
+                query
+                    .push(" AND failure_fingerprint=")
+                    .push_bind(hash.as_slice());
+            }
+            Some(FailureGroup::Category(category)) => {
+                query
+                    .push(" AND failure_fingerprint IS NULL AND diagnostic_category=")
+                    .push_bind(category.as_bytes());
+            }
+            Some(FailureGroup::Code(code)) => {
+                query.push(" AND failure_fingerprint IS NULL AND diagnostic_category IS NULL AND failure_code=")
+                    .push_bind(code.as_bytes());
+            }
+            None => {}
+        }
+        match &filter.diagnostic {
+            Some(DiagnosticText::Exact(text)) => {
+                query
+                    .push(" AND diagnostic_message=")
+                    .push_bind(text.as_bytes());
+            }
+            Some(DiagnosticText::Contains(text)) => {
+                query
+                    .push(" AND LOCATE(")
+                    .push_bind(text.as_bytes())
+                    .push(", diagnostic_message)>0");
+            }
+            None => {}
+        }
         if let Some(from) = filter.failed_from {
-            query.push(" AND failed_at>=").push_bind(from.naive_utc());
+            query
+                .push(" AND (failed_at IS NULL OR failed_at>=")
+                .push_bind(from.naive_utc())
+                .push(")");
         }
         if let Some(until) = filter.failed_until {
-            query.push(" AND failed_at<=").push_bind(until.naive_utc());
+            query
+                .push(" AND (failed_at IS NULL OR failed_at<=")
+                .push_bind(until.naive_utc())
+                .push(")");
         }
         if let Some(marked) = filter.replayable {
             query
@@ -327,6 +382,9 @@ fn validate(filter: &DeadLetterFilter) -> Result<(), Error> {
             .as_ref()
             .is_some_and(|contract| raddle::SubscriptionName::try_new(contract).is_err())
         || filter.code.as_ref().is_some_and(|code| !bounded(code, 32))
+        || matches!(&filter.group, Some(FailureGroup::Category(value)) if !bounded(value, 128))
+        || matches!(&filter.group, Some(FailureGroup::Code(value)) if !bounded(value, 32))
+        || matches!(&filter.diagnostic, Some(DiagnosticText::Exact(value) | DiagnosticText::Contains(value)) if value.len() > 2048)
         || filter.headers.len() > 16
         || filter
             .headers
@@ -337,6 +395,22 @@ fn validate(filter: &DeadLetterFilter) -> Result<(), Error> {
         return Err(Error::Invalid("invalid native dead-letter filter"));
     }
     Ok(())
+}
+
+fn read_group(row: &MySqlRow) -> Result<FailureGroup, Error> {
+    if let Some(fingerprint) = row.try_get::<Option<&[u8]>, _>("failure_fingerprint")? {
+        return Ok(FailureGroup::Fingerprint(
+            fingerprint.try_into().map_err(|_| Error::Conflict)?,
+        ));
+    }
+    if let Some(category) = row.try_get::<Option<Vec<u8>>, _>("diagnostic_category")? {
+        return Ok(FailureGroup::Category(
+            String::from_utf8(category).map_err(|_| Error::Conflict)?,
+        ));
+    }
+    Ok(FailureGroup::Code(
+        String::from_utf8(row.try_get("failure_code")?).map_err(|_| Error::Conflict)?,
+    ))
 }
 
 fn decode(row: &MySqlRow, id: Uuid) -> Result<Option<Envelope>, Error> {
@@ -360,4 +434,9 @@ fn matches_envelope(filter: &DeadLetterFilter, envelope: Option<&Envelope>) -> b
                 .iter()
                 .all(|(key, expected)| value.headers().get(key) == Some(expected))
     })
+}
+
+fn matches_time(filter: &DeadLetterFilter, time: DateTime<Utc>) -> bool {
+    filter.failed_from.is_none_or(|from| time >= from)
+        && filter.failed_until.is_none_or(|until| time <= until)
 }

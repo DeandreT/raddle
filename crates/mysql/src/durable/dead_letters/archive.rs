@@ -130,8 +130,8 @@ impl NativeQueue {
                     .push_bind(failure.id)
                     .push(" AND failure_episode=")
                     .push_bind(failure.episode)
-                    .push(" AND failed_at=")
-                    .push_bind(failure.failed_at.naive_utc())
+                    .push(" AND failed_at <=> ")
+                    .push_bind(failure.recorded_failed_at)
                     .push(" AND archive_revision=")
                     .push_bind(failure.archive_revision);
             }

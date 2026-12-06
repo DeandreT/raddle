@@ -12,9 +12,11 @@ use super::{Error, source_id};
 use crate::{Store, external_tables::bounded, outbox::NativeQueue};
 
 mod archive;
+mod diagnostics;
 mod history;
 mod query;
 
+pub use diagnostics::{Diagnostic, DiagnosticText, FailureGroup};
 pub use history::ReplayRecord;
 pub use query::{ArchiveFilter, DeadLetterFilter, DeadLetterPage, DeadLetterSummary};
 
@@ -38,6 +40,7 @@ pub struct DeadLetter {
     id: Uuid,
     episode: u64,
     failed_at: DateTime<Utc>,
+    recorded_failed_at: Option<NaiveDateTime>,
     code: String,
     archived_at: Option<DateTime<Utc>>,
     archive_revision: u64,
@@ -52,7 +55,19 @@ enum Binding {
 impl DeadLetter {
     fn from_row(tenant: &str, binding: Binding, id: Uuid, row: MySqlRow) -> Result<Self, Error> {
         let code: Vec<u8> = row.try_get("failure_code")?;
-        let failed_at: NaiveDateTime = row.try_get("failed_at")?;
+        let recorded_failed_at: Option<NaiveDateTime> = row.try_get("failed_at")?;
+        let failed_at = match recorded_failed_at {
+            Some(time) => time.and_utc(),
+            None if matches!(binding, Binding::Native { .. }) => {
+                let bytes: Option<&[u8]> = row.try_get("envelope")?;
+                bytes
+                    .and_then(|bytes| Envelope::from_slice(bytes, EnvelopeLimits::default()).ok())
+                    .filter(|envelope| envelope.id() == id)
+                    .map(|envelope| envelope.created_at())
+                    .ok_or(Error::Conflict)?
+            }
+            None => return Err(Error::Conflict),
+        };
         let (archived_at, archive_revision) = match binding {
             Binding::Native { .. } => (
                 row.try_get::<Option<NaiveDateTime>, _>("archived_at")?
@@ -66,7 +81,8 @@ impl DeadLetter {
             binding,
             id,
             episode: row.try_get("failure_episode")?,
-            failed_at: failed_at.and_utc(),
+            failed_at,
+            recorded_failed_at,
             code: String::from_utf8(code).map_err(|_| Error::Conflict)?,
             archived_at,
             archive_revision,
@@ -83,7 +99,8 @@ impl DeadLetter {
         self.episode
     }
 
-    /// Database UTC time at the terminal transition.
+    /// Database UTC time at the terminal transition, or the legacy message
+    /// creation time when no failure time was recorded.
     pub fn failed_at(&self) -> DateTime<Utc> {
         self.failed_at
     }
@@ -170,10 +187,12 @@ impl NativeQueue {
         }
         tokio::time::timeout(OPERATION_TIMEOUT, async {
             let row = sqlx::query(
-                "SELECT failure_episode, failed_at, failure_code, archived_at, archive_revision
+                "SELECT failure_episode, failed_at, failure_code, archived_at, archive_revision,
+                        CASE WHEN failed_at IS NULL AND OCTET_LENGTH(envelope)<=? THEN envelope END AS envelope
                  FROM raddle_mysql_native_queue_items
                  WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'",
             )
+            .bind(EnvelopeLimits::default().max_bytes as u64)
             .bind(self.tenant.as_bytes())
             .bind(self.destination.as_bytes())
             .bind(id)
@@ -202,12 +221,14 @@ impl NativeQueue {
         }
         tokio::time::timeout(OPERATION_TIMEOUT, async {
             let rows = sqlx::query(
-                "SELECT envelope_id, failure_episode, failed_at, failure_code, archived_at, archive_revision
+                "SELECT envelope_id, failure_episode, failed_at, failure_code, archived_at, archive_revision,
+                        CASE WHEN failed_at IS NULL AND OCTET_LENGTH(envelope)<=? THEN envelope END AS envelope
                  FROM raddle_mysql_native_queue_items
                  WHERE tenant=? AND destination=? AND work_state='dead' AND failure_code=?
                        AND archived_at IS NULL AND envelope_id>?
                  ORDER BY envelope_id LIMIT ?",
             )
+            .bind(EnvelopeLimits::default().max_bytes as u64)
             .bind(self.tenant.as_bytes())
             .bind(self.destination.as_bytes())
             .bind(code.as_bytes())
@@ -310,12 +331,14 @@ impl NativeQueue {
             let mut tx = connection.begin().await?;
             let row = sqlx::query(
                 "SELECT envelope_id, failure_episode, failed_at, failure_code, archived_at, archive_revision,
-                        replay_requested_by, replay_requested_reason
+                        replay_requested_by, replay_requested_reason,
+                        CASE WHEN failed_at IS NULL AND OCTET_LENGTH(envelope)<=? THEN envelope END AS envelope
                  FROM raddle_mysql_native_queue_items
                  WHERE tenant=? AND destination=? AND work_state='dead'
                        AND archived_at IS NULL AND replay_requested_at IS NOT NULL
                  ORDER BY replay_requested_at, envelope_id LIMIT 1 FOR UPDATE SKIP LOCKED",
             )
+            .bind(EnvelopeLimits::default().max_bytes as u64)
             .bind(self.tenant.as_bytes())
             .bind(self.destination.as_bytes())
             .fetch_optional(&mut *tx)
@@ -478,16 +501,17 @@ async fn apply_native_replay(
         ReplayAction::Reopen => sqlx::query(
             "UPDATE raddle_mysql_native_queue_items
              SET work_state='ready', failed_at=NULL, failure_code=NULL,
+                 diagnostic_category=NULL, diagnostic_message=NULL, failure_fingerprint=NULL,
                  replay_requested_at=NULL, replay_requested_by=NULL, replay_requested_reason=NULL
              WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
-                   AND failure_episode=? AND failed_at=? AND failure_code=?
+                    AND failure_episode=? AND failed_at <=> ? AND failure_code=?
                    AND archived_at IS NULL AND archive_revision=?",
         ),
         ReplayAction::Request => sqlx::query(
             "UPDATE raddle_mysql_native_queue_items
              SET replay_requested_at=UTC_TIMESTAMP(6), replay_requested_by=?, replay_requested_reason=?
              WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
-                   AND failure_episode=? AND failed_at=? AND failure_code=?
+                    AND failure_episode=? AND failed_at <=> ? AND failure_code=?
                    AND archived_at IS NULL AND archive_revision=? AND replay_requested_at IS NULL",
         )
         .bind(actor)
@@ -498,7 +522,7 @@ async fn apply_native_replay(
         .bind(destination.as_bytes())
         .bind(failure.id)
         .bind(failure.episode)
-        .bind(failure.failed_at.naive_utc())
+        .bind(failure.recorded_failed_at)
         .bind(failure.code.as_bytes())
         .bind(failure.archive_revision)
         .execute(&mut *tx)

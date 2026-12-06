@@ -26,6 +26,37 @@ async fn replay_history_survives_repeat_failure_and_expires_independently() {
     create_effects(&pool).await;
     let original = misleading(Uuid::new_v4(), 9);
     let id = original.id();
+    let legacy = store.native_queue("legacy", "orders").unwrap();
+    legacy.provision().await.unwrap();
+    sqlx::query(
+        "INSERT INTO raddle_mysql_native_queue_items
+         (tenant,destination,envelope_id,envelope,work_state,failure_episode,failed_at,failure_code)
+         VALUES ('legacy','orders',?,?,'dead',2,UTC_TIMESTAMP(6),'handler-rejected')",
+    )
+    .bind(id)
+    .bind(original.to_vec().unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO raddle_mysql_native_replay_audit
+         (tenant,destination,envelope_id,failure_episode,failed_at,replayed_at,actor,reason)
+         VALUES ('legacy','orders',?,1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),'pre-upgrade','kept')",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let checksums = "SELECT version, checksum FROM _sqlx_migrations ORDER BY version";
+    let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    store.migrate().await.unwrap();
+    let after: Vec<(i64, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
+    assert_eq!(&after[..before.len()], &before);
+    assert_eq!(after[before.len()].0, 202612060020);
+    assert_eq!(
+        legacy.replay_history(id, 0, 10).await.unwrap()[0].actor,
+        "pre-upgrade"
+    );
     for tenant in ["north", "south"] {
         let queue = store.native_queue(tenant, "orders").unwrap();
         queue.provision().await.unwrap();
@@ -51,12 +82,6 @@ async fn replay_history_survives_repeat_failure_and_expires_independently() {
         );
         assert_eq!(quantity(&pool, tenant, "orders", id).await, None);
     }
-    let checksums = "SELECT version, checksum FROM _sqlx_migrations ORDER BY version";
-    let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
-    store.migrate().await.unwrap();
-    let after: Vec<(i64, Vec<u8>)> = sqlx::query_as(checksums).fetch_all(&pool).await.unwrap();
-    assert_eq!(&after[..before.len()], &before);
-    assert_eq!(after[before.len()].0, 202612060020);
     let reopened = Store::new(pool.clone());
     let north = reopened.native_queue("north", "orders").unwrap();
     let south = reopened.native_queue("south", "orders").unwrap();
