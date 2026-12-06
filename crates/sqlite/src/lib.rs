@@ -4,6 +4,7 @@
 //! rather than pretending to have PostgreSQL's independent row-level locks.
 
 mod clock;
+pub mod dead_letters;
 mod execution;
 mod model;
 mod scope;

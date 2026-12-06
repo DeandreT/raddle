@@ -13,7 +13,7 @@ use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 impl Store {
     /// Opens an embedded database without silently running schema migrations.
@@ -120,9 +120,12 @@ impl Store {
             .checked_add(lease.as_millis() as i64)
             .ok_or(Error::Invalid("lease overflow"))?;
         let mut expired = QueryBuilder::<Sqlite>::new(
-            "UPDATE raddle_jobs SET status='dead',last_error='expired-or-exhausted',lease_until=NULL WHERE kind=",
+            "UPDATE raddle_jobs SET status='dead',last_error='expired-or-exhausted',lease_until=NULL,failed_at=",
         );
-        expired.push_bind(kind.as_str());
+        expired
+            .push_bind(now)
+            .push(" WHERE kind=")
+            .push_bind(kind.as_str());
         restrict_destinations(&mut expired, "destination", destinations);
         expired.push(" AND (expires_at<=").push_bind(now)
             .push(" OR attempts>=max_attempts) AND (status='ready' OR (status='active' AND lease_until<=")
@@ -229,8 +232,8 @@ impl Store {
         let due = now
             .checked_add(delay)
             .ok_or(Error::Invalid("retry overflow"))?;
-        let result=sqlx::query("UPDATE raddle_jobs SET status=?,available_at=?,lease_until=NULL,last_error=? WHERE id=? AND generation=? AND status='active' AND lease_until>?")
-            .bind(if terminal{"dead"}else{"ready"}).bind(due).bind(if terminal{"rejected-or-exhausted"}else{"retry"}).bind(&claim.id).bind(claim.generation).bind(now).execute(&mut *transaction).await?;
+        let result=sqlx::query("UPDATE raddle_jobs SET status=?,available_at=?,lease_until=NULL,last_error=?,failed_at=? WHERE id=? AND generation=? AND status='active' AND lease_until>?")
+            .bind(if terminal{"dead"}else{"ready"}).bind(due).bind(if terminal{"rejected-or-exhausted"}else{"retry"}).bind(terminal.then_some(now)).bind(&claim.id).bind(claim.generation).bind(now).execute(&mut *transaction).await?;
         if result.rows_affected() == 1 {
             transaction.commit().await?;
             Ok(())
@@ -269,7 +272,7 @@ impl Store {
             return Err(Error::Invalid("invalid audit"));
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let replayable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_jobs WHERE tenant=? AND id=? AND status='dead' AND (expires_at IS NULL OR expires_at>?))")
+        let replayable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_jobs WHERE tenant=? AND id=? AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>?))")
             .bind(tenant).bind(id.to_string()).bind(now.timestamp_millis()).fetch_one(&mut *transaction).await?;
         if !replayable {
             return Ok(false);
@@ -279,7 +282,7 @@ impl Store {
         if pending >= capacity {
             return Err(Error::Capacity);
         }
-        let result=sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=?,attempts=0,last_error=NULL WHERE tenant=? AND id=? AND status='dead' AND (expires_at IS NULL OR expires_at>?)")
+        let result=sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=?,attempts=0,last_error=NULL,failed_at=NULL WHERE tenant=? AND id=? AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>?)")
             .bind(now.timestamp_millis()).bind(tenant).bind(id.to_string()).bind(now.timestamp_millis()).execute(&mut *transaction).await?;
         if result.rows_affected() == 0 {
             return Ok(false);
