@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use axum::http::{Method, StatusCode};
+use axum::http::Method;
 
 use super::{
     BindingPolicy, CsrfPolicy, MissingResponse, Negotiation, OutputCachePolicy, Parameter,
@@ -361,7 +361,10 @@ impl EndpointContract {
                 || parameter.name.len() > 128
                 || !parameters.insert((
                     format!("{:?}", parameter.source),
-                    if parameter.source == ParameterSource::Header {
+                    if matches!(
+                        parameter.source,
+                        ParameterSource::Header | ParameterSource::Form
+                    ) {
                         parameter.name.to_ascii_lowercase()
                     } else {
                         parameter.name.clone()
@@ -376,11 +379,29 @@ impl EndpointContract {
             {
                 return Err(Problem::invalid("header"));
             }
+            if parameter.source == ParameterSource::Form
+                && (!matches!(self.body, BodyMode::Form(_))
+                    || parameter.schema == serde_json::Value::Bool(false))
+            {
+                return Err(Problem::invalid("form parameter"));
+            }
         }
         if let Some(media) = &self.accepts
             && (!media.contains('/') || media.contains(';') || media.len() > 128)
         {
             return Err(Problem::invalid("media type"));
+        }
+        if let Some(media) = self.accepts.as_deref()
+            && match self.body {
+                BodyMode::Form(_) => !matches!(
+                    media,
+                    "multipart/form-data" | "application/x-www-form-urlencoded"
+                ),
+                BodyMode::Multipart(_) => media != "multipart/form-data",
+                _ => false,
+            }
+        {
+            return Err(Problem::invalid("body reader media type"));
         }
         if let Some(versioning) = &self.versioning {
             versioning.validate()?;
@@ -410,13 +431,6 @@ impl EndpointContract {
             if matches!(self.body, BodyMode::Form(_) | BodyMode::Multipart(_)) {
                 return Err(Problem::invalid("replay body reader"));
             }
-        }
-        if matches!(self.body, BodyMode::Form(_))
-            && self.parameters.iter().any(|p| {
-                p.source == ParameterSource::Form && p.schema == serde_json::Value::Bool(false)
-            })
-        {
-            return Err(Problem::new(StatusCode::BAD_REQUEST));
         }
         Ok(())
     }

@@ -380,6 +380,39 @@ async fn dispatch(entries: Arc<Vec<Entry>>, request: Request) -> Response {
     response
 }
 
+fn declared_form_schema(
+    contract: &EndpointContract,
+    schemas: &mut Map<String, Value>,
+) -> Option<Value> {
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    for (index, field) in contract
+        .parameters
+        .iter()
+        .filter(|field| field.source == super::ParameterSource::Form)
+        .enumerate()
+    {
+        properties.insert(
+            field.name.clone(),
+            crate::specification::value_schema(
+                field.schema.clone(),
+                &format!("Form_{}_{index}", contract.name),
+                schemas,
+            ),
+        );
+        if field.required {
+            required.push(&field.name);
+        }
+    }
+    (!properties.is_empty()).then(|| {
+        let mut schema = json!({"type":"object","properties":properties});
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        schema
+    })
+}
+
 fn operation<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
@@ -392,11 +425,10 @@ fn operation<E: Endpoint>(
         SchemaContract::Serialize,
         schemas,
     );
-    let body_schema = crate::specification::value_schema(
-        endpoint.body_schema(),
-        &format!("Body_{}", contract.name),
-        schemas,
-    );
+    let body = endpoint.body_schema();
+    let unannotated_body = body.as_object().is_some_and(Map::is_empty);
+    let body_schema =
+        crate::specification::value_schema(body, &format!("Body_{}", contract.name), schemas);
     let mut responses = Map::new();
     for code in [400, 401, 403, 404, 405, 409, 413, 415, 422, 429, 500, 503] {
         responses.insert(code.to_string(),json!({"description":StatusCode::from_u16(code).ok().and_then(|status|status.canonical_reason()).unwrap_or("Problem"),"content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}}}));
@@ -514,9 +546,25 @@ fn operation<E: Endpoint>(
         BodyMode::Json { optional, .. } => Some(
             json!({"required":!optional,"content":{contract.accepts.as_deref().unwrap_or("application/json"):{"schema":if *optional {json!({"anyOf":[body_schema,{"type":"null"}]})}else{body_schema.clone()}}}}),
         ),
-        BodyMode::Form(_) => Some(
-            json!({"required":true,"content":{"application/x-www-form-urlencoded":{"schema":body_schema},"multipart/form-data":{"schema":body_schema}}}),
-        ),
+        BodyMode::Form(_) => {
+            let declared = declared_form_schema(contract, schemas);
+            let schema = match declared {
+                Some(form) if unannotated_body => form,
+                Some(form) => json!({"allOf":[body_schema, form]}),
+                None => body_schema,
+            };
+            let mut content = Map::new();
+            for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+                if contract
+                    .accepts
+                    .as_deref()
+                    .is_none_or(|selected| selected == media)
+                {
+                    content.insert(media.into(), json!({"schema":schema}));
+                }
+            }
+            Some(json!({"required":true,"content":content}))
+        }
         BodyMode::Multipart(_) => {
             Some(json!({"required":true,"content":{"multipart/form-data":{"schema":body_schema}}}))
         }

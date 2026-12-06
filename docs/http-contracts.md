@@ -97,13 +97,19 @@ acceptance are not silently switched to native defaults.
   `bind`; services are explicit endpoint-owned dependencies, not inferred bodies.
 - `Form` buffers bounded URL-encoded/multipart input once, preserving repeated
   aliases, metadata and named files. `before_bind` and `bind` share that buffer.
-  Filenames and media types are untrusted metadata, never filesystem paths.
+  `ParameterSource::Form` declares fields and required aliases on that body;
+  form fields do not appear as query or path parameters. Declared aliases match
+  ASCII case-insensitively. Typed form accessors reject malformed present values.
+  Named file matches retain wire order. The handler can take the first match,
+  collect duplicates or reject a missing file. Filenames and media types are
+  untrusted metadata, never filesystem paths.
 - `Multipart` exposes one shared `MultipartReader` cursor. Middleware can consume
   the first field and the binder consumes subsequent fields without rewinding or
   whole-body buffering. Limits apply to total wire bytes, section bytes and section
   count; malformed boundaries return 400, non-multipart 415, exceeded bounds 413.
-  Fields must be dropped/consumed before requesting another field. Cancellation
-  drops the body/reader; no framework temp files or producer tasks are created.
+  Fields must be dropped/consumed before requesting another field. A streaming
+  cursor cannot switch to buffered form or JSON binding. Cancellation drops the
+  body/reader; no framework temp files or producer tasks are created.
 
 ## Responses, errors and versions
 
