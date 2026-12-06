@@ -20,6 +20,9 @@ pub enum Error {
     /// The worker no longer owns the claimed generation.
     #[error("claim was lost or expired")]
     StaleClaim,
+    /// Membership or the hosted exclusive listener assignment could not be used.
+    #[error("exclusive inbox coordination failed")]
+    Cluster(#[from] crate::cluster::ClusterError),
     /// A failed operation made this transaction unsafe to commit.
     #[error("transaction is rollback-only")]
     RollbackOnly,

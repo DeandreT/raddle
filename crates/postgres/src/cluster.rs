@@ -60,6 +60,13 @@ impl AgentSpec {
         Self::build(name, required_role)
     }
 
+    /// Defines the singleton for a hosted PostgreSQL inbox endpoint.
+    /// Its identity is the PostgreSQL transport plus endpoint name within
+    /// the cluster namespace. All hosts of that endpoint use the same spec.
+    pub fn exclusive_inbox(destination: &str, required_role: &str) -> Result<Self, ClusterError> {
+        Self::new(&exclusive_inbox_agent(destination)?, required_role)
+    }
+
     /// Defines the reserved leadership agent with an explicit eligible role.
     pub fn leader(required_role: &str) -> Result<Self, ClusterError> {
         Self::build(LEADER_AGENT, required_role)
@@ -72,6 +79,14 @@ impl AgentSpec {
             role: role.into(),
         })
     }
+}
+
+pub(crate) fn exclusive_inbox_agent(destination: &str) -> Result<String, ClusterError> {
+    raddle::SubscriptionName::try_new(destination)
+        .map_err(|_| ClusterError::Invalid("invalid exclusive inbox destination"))?;
+    let name = format!("listener.pg-inbox.{destination}");
+    identifier(&name)?;
+    Ok(name)
 }
 
 /// Validated namespace policy, shared by every process using that namespace.
@@ -596,6 +611,24 @@ impl Cluster {
         }
         Ok(())
     }
+
+    pub(crate) async fn fence(
+        &self,
+        connection: &mut PgConnection,
+        lease: &Lease,
+        fail_fast: bool,
+    ) -> Result<(), ClusterError> {
+        self.bounded(async {
+            self.lease_namespace(lease)?;
+            self.deadlines(connection).await?;
+            self.lock(connection, fail_fast).await?;
+            self.live_member(connection, lease.owner).await.map_err(|error| match error { ClusterError::DeadMember => ClusterError::StaleLease, other => other })?;
+            let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM raddle_cluster_agents a WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp()) FOR UPDATE")
+                .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner).bind(lease.epoch).fetch_optional(connection).await?;
+            if epoch.is_none() { return Err(ClusterError::StaleLease); }
+            Ok(())
+        }).await
+    }
 }
 
 impl Scope<'_> {
@@ -620,16 +653,9 @@ impl Scope<'_> {
             scope: self,
             accepted: false,
         };
-        let result = cluster.bounded(async {
-            cluster.lease_namespace(lease)?;
-            cluster.deadlines(validation.scope.connection()).await?;
-            cluster.lock(validation.scope.connection(), true).await?;
-            cluster.live_member(validation.scope.connection(), lease.owner).await.map_err(|error| match error { ClusterError::DeadMember => ClusterError::StaleLease, other => other })?;
-            let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM raddle_cluster_agents a WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp()) FOR UPDATE")
-                .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner).bind(lease.epoch).fetch_optional(validation.scope.connection()).await?;
-            if epoch.is_none() { return Err(ClusterError::StaleLease); }
-            Ok(())
-        }).await;
+        let result = cluster
+            .fence(validation.scope.connection(), lease, true)
+            .await;
         validation.accepted = result.is_ok();
         result
     }
