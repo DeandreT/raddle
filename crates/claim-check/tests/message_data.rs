@@ -11,6 +11,115 @@ use raddle_claim_check::{
 };
 use serde_json::json;
 
+#[cfg(feature = "s3")]
+#[tokio::test]
+#[ignore = "requires a task-owned loopback S3 fixture"]
+async fn shared_s3_materializes_only_the_configured_repository() {
+    use std::{net::SocketAddr, time::Duration};
+
+    use aws_sdk_s3::{
+        Client,
+        config::{BehaviorVersion, Credentials, Region},
+        primitives::ByteStream,
+    };
+    use raddle_claim_check::message_data::SharedS3;
+
+    let address: SocketAddr = std::env::var("RADDLE_S3_PERSISTENCE_FIXTURE")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(address.ip().is_loopback());
+    let client = Client::from_conf(
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .credentials_provider(Credentials::new(
+                "fixture", "fixture", None, None, "fixture",
+            ))
+            .region(Region::new("us-east-1"))
+            .force_path_style(true)
+            .endpoint_url(format!("http://{address}"))
+            .build(),
+    );
+    let bucket = format!("foreign-data-{}", uuid::Uuid::new_v4().simple());
+    client.create_bucket().bucket(&bucket).send().await.unwrap();
+    let expected = b"north payload\0\xff";
+    let other = b"south payload";
+    let expanded = [b'a'; 128];
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(&expanded).unwrap();
+    let compressed = gzip.finish().unwrap();
+    for (key, content) in [
+        ("north/dated/MyFile", expected.to_vec()),
+        ("south/dated/MyFile", other.to_vec()),
+        ("north/dated/compressed.gz", compressed.clone()),
+    ] {
+        client
+            .put_object()
+            .bucket(&bucket)
+            .key(key)
+            .body(ByteStream::from(content))
+            .send()
+            .await
+            .unwrap();
+    }
+    let north = SharedS3::new(client.clone(), &bucket, "north/", Duration::from_secs(5)).unwrap();
+    let south = SharedS3::new(client.clone(), &bucket, "south/", Duration::from_secs(5)).unwrap();
+    let read = |address: &str| {
+        let MessageData::External(reference) = decode(
+            &json!({"data-ref":address}),
+            Plain::Binary,
+            Repository::FileKey,
+            1024,
+        )
+        .unwrap() else {
+            panic!("expected external reference");
+        };
+        reference
+    };
+    let file = read("urn:file:dated:MyFile");
+    assert_eq!(north.load(&file, 1024).await.unwrap(), expected);
+    assert_eq!(south.load(&file, 1024).await.unwrap(), other);
+    assert_eq!(north.load(&file, 1).await, Err(Error::Rejected));
+    assert_eq!(
+        north.load(&read("urn:file:dated:unavailable"), 1024).await,
+        Err(Error::Missing)
+    );
+    let zipped = read("urn:file:dated:compressed.gz");
+    assert_eq!(north.load(&zipped, 128).await.unwrap(), expanded);
+    assert_eq!(
+        north.load(&zipped, compressed.len()).await,
+        Err(Error::Rejected)
+    );
+
+    let MessageData::External(blob) = decode(
+        &json!({"data-ref":"https://app.example/container/dated/MyFile"}),
+        Plain::Binary,
+        Repository::Blob {
+            host: "app.example",
+            container: "container",
+        },
+        1024,
+    )
+    .unwrap() else {
+        panic!("expected blob reference");
+    };
+    assert_eq!(north.load(&blob, 1024).await, Err(Error::Rejected));
+    for key in [
+        "north/dated/MyFile",
+        "south/dated/MyFile",
+        "north/dated/compressed.gz",
+    ] {
+        client
+            .delete_object()
+            .bucket(&bucket)
+            .key(key)
+            .send()
+            .await
+            .unwrap();
+    }
+    client.delete_bucket().bucket(&bucket).send().await.unwrap();
+}
+
 #[test]
 fn inline_forms_preempt_unavailable_references() {
     let value = json!({"DATA-REF": "urn:msgdata:remote-only", "data": "bGF0ZXI=", "TEXT": "café"});

@@ -13,3 +13,7 @@ HTTPS blob host and container. Foreign references never choose a network
 endpoint. Use a tenant-specific read-only directory for shared files or pass
 the validated object key to the application’s configured object reader. Both
 stored bytes and gzip expansion are bounded.
+
+With `message-data` and `s3` enabled together, `SharedS3` resolves `urn:file`
+references from a configured bucket and prefix using the application's SDK
+client. It never writes to the shared repository.
