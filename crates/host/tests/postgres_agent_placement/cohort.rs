@@ -37,7 +37,7 @@ async fn joining_member_rebalances_live_agents_without_changing_leadership(pool:
     let mut hosts = Vec::new();
     let mut placement =
         PostgresAgentPlacement::new(first.cluster.clone(), first.node.clone(), Vec::new());
-    let mut initial = BTreeMap::new();
+    let mut initial = BTreeMap::<String, (Uuid, i64)>::new();
 
     for added_member in [false, true] {
         let joining;
