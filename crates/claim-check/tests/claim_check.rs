@@ -417,6 +417,62 @@ mod native {
         .await;
     }
 
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    #[ignore = "requires an isolated PostgreSQL Unix-socket fixture"]
+    async fn postgres_bytea_offload_rehydrates_over_normal_tcp_publication() {
+        use raddle_claim_check::Postgres;
+        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+        let socket = std::path::PathBuf::from(std::env::var_os("RADDLE_CLAIM_PG_SOCKET").unwrap());
+        assert!(socket.is_absolute());
+        let port = std::env::var("RADDLE_CLAIM_PG_PORT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let options = PgConnectOptions::new()
+            .socket(socket)
+            .port(port)
+            .username("raddle")
+            .database("postgres");
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query_scalar::<_, Option<String>>("SELECT inet_server_addr()::text")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let schema = format!("claims_tcp_{}", Uuid::new_v4().simple());
+        let store = Postgres::new(
+            pool.clone(),
+            super::authority(Uuid::new_v4()),
+            &schema,
+            "payloads",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        store.provision().await.unwrap();
+        let count_sql = format!("SELECT count(*) FROM \"{schema}\".payloads");
+        tcp_roundtrip(Arc::new(store), async || {
+            let count: i64 = sqlx::query_scalar(&count_sql)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            usize::try_from(count).unwrap()
+        })
+        .await;
+        sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
     struct ReturnAfterExpiry(Arc<Filesystem>);
 
     impl Store for ReturnAfterExpiry {
