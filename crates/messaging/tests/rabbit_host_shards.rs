@@ -23,6 +23,8 @@ use uuid::Uuid;
 #[cfg(target_os = "linux")]
 #[path = "rabbit_host_shards/process_loss.rs"]
 mod process_loss;
+#[path = "rabbit_host_shards/socket_loss.rs"]
+mod socket_loss;
 
 const WAIT: Duration = Duration::from_secs(35);
 const TENANT: &str = "shard-fixture";
