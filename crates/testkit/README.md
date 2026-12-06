@@ -1,5 +1,11 @@
 # raddle-testkit
 
+For connections that normally open during bus setup, register the adapter with
+`BusBuilder::remote_with` and choose `stub_remote_publications` first in the
+test profile. Setup then installs the replacement without running the
+connection factory. Host listeners and durable outbox senders are configured
+through their own APIs.
+
 Deterministic test support for raddle: an explicit manual clock, bounded scripted
 transport outcomes, and shared durable-custody checks. It starts no background
 tasks and retains acceptance identities rather than message bodies.

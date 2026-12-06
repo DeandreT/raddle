@@ -197,12 +197,17 @@ impl BusBuilder {
             endpoint_timeouts: BTreeMap::new(),
         }
     }
-    fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
+    fn validate_endpoint(&self, name: &str) -> Result<(), BusError> {
         raddle::SubscriptionName::try_new(name)
             .map_err(|_| BusError::Invalid("invalid endpoint name"))?;
         if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
             return Err(BusError::Invalid("duplicate endpoint or capacity exceeded"));
         }
+        Ok(())
+    }
+
+    fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
+        self.validate_endpoint(name)?;
         self.endpoints.insert(name.to_owned(), endpoint);
         Ok(())
     }
@@ -234,11 +239,28 @@ impl BusBuilder {
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
     }
 
+    /// Opens and registers a direct publication adapter during bus setup.
+    /// Invalid aliases are rejected before opening the adapter. An active
+    /// testkit publication stub is installed without calling `connect`.
+    pub async fn remote_with<T, F, Fut>(&mut self, name: &str, connect: F) -> Result<(), BusError>
+    where
+        T: Transport + 'static,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, TransportError>>,
+    {
+        self.validate_endpoint(name)?;
+        #[cfg(feature = "testkit")]
+        if let Some(stub) = &self.publication_stub {
+            return self.endpoint(name, Endpoint::Remote(Arc::clone(stub)));
+        }
+        self.remote(name, connect().await?)
+    }
+
     /// Replaces direct bus publication for every remote alias, including future
     /// registrations on this builder. The original routing plans and local
     /// handlers still apply. For test isolation, also configure a scripted
     /// remote invoker and omit real listeners or outbox senders in the fixture.
-    /// This cannot prevent a caller from connecting while building an adapter.
+    /// Use [`Self::remote_with`] to skip the connection factory during setup.
     #[cfg(feature = "testkit")]
     pub fn stub_remote_publications(&mut self, replacement: impl Transport + 'static) {
         let stub: Arc<dyn Publisher> = Arc::new(TypedPublisher(replacement));
