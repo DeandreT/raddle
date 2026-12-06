@@ -3,6 +3,7 @@
 pub mod durable;
 pub mod external_tables;
 pub mod outbox;
+pub mod session_lock;
 
 use sqlx::MySqlPool;
 
