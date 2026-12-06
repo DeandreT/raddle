@@ -45,7 +45,7 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["met
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 raddle-host.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14.9", features = ["tls-ring"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

@@ -5,6 +5,10 @@
 #[allow(dead_code)]
 mod telemetry;
 
+#[cfg(feature = "messaging")]
+#[path = "trace_socket/process_context.rs"]
+mod process_context;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
