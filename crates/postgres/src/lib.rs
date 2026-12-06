@@ -9,6 +9,7 @@ pub mod events;
 pub mod external_tables;
 pub mod http_responses;
 mod job;
+pub mod listener_registry;
 pub mod operations;
 pub mod recurring;
 mod saga;
