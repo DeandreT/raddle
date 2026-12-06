@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -17,7 +17,7 @@ use raddle_policies::{
     Step, Tail,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 #[derive(Serialize, Deserialize)]
 struct Work(u32);
@@ -184,6 +184,112 @@ async fn message_rule_precedes_endpoint_and_global_and_scheduled_counter_survive
     assert_eq!(states[0].attempts.handling, 2);
     handle.shutdown();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_schedule_and_listener_pause_share_one_additive_jitter_sample() {
+    let base = Duration::from_millis(500);
+    let pause = Duration::from_millis(50);
+    let slack = Duration::from_millis(5);
+    let (observed, mut events) = mpsc::unbounded_channel();
+    for (jitter, maximum) in [
+        (Jitter::Full, Duration::from_millis(1000)),
+        (Jitter::BoundedPercent(25), Duration::from_millis(625)),
+        (Jitter::Exponential, Duration::from_millis(1500)),
+    ] {
+        let mut policies = PolicySet::default();
+        policies.global(Rule {
+            filter: ErrorFilter::typed::<TypedFailure>(),
+            plan: Plan::new(
+                vec![Step::new(Action::Schedule(base)).pausing(pause)],
+                Tail::Terminal(Action::DeadLetter),
+                jitter,
+            )
+            .unwrap(),
+        });
+        let mut builder = PolicyQueueBuilder::new(
+            "orders",
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(policies),
+        )
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let observed = observed.clone();
+        let failed_attempts = Arc::new(AtomicUsize::new(0));
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |Work(value), context| {
+                    let first_failure =
+                        value == 0 && failed_attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                    observed
+                        .send((value, context.envelope().id(), started.elapsed()))
+                        .unwrap();
+                    async move {
+                        if first_failure {
+                            return Err(TypedFailure);
+                        }
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Idempotent,
+            )
+            .unwrap();
+        let (queue, runner) = builder.build().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>("orders").unwrap();
+        let bus = bus.build();
+        bus.send(&Work(0), origin()).await.unwrap();
+        bus.send(&Work(1), origin()).await.unwrap();
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        runner.attach(&mut host, "orders").unwrap();
+        let handle = host.handle();
+        let run = tokio::spawn(host.run());
+        let states = wait(&queue, |states| {
+            states.iter().any(|delivery| {
+                delivery.attempts.handling == 1
+                    && delivery.status == MemoryStatus::Ready
+                    && !delivery.due.is_zero()
+            })
+        })
+        .await;
+        let (_, failed_id, failed_at) = events.try_recv().unwrap();
+        let original = states
+            .iter()
+            .find(|delivery| delivery.envelope.id() == failed_id)
+            .unwrap();
+        let delay = original.due - failed_at;
+        assert!((base..=maximum).contains(&delay), "{jitter:?}: {delay:?}");
+        let (healthy, _, healthy_at) = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(healthy, 1);
+        let expected_pause = delay / 10;
+        assert!((expected_pause..=expected_pause + slack).contains(&(healthy_at - failed_at)));
+        let (retried, retry_id, retry_at) =
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!((retried, retry_id), (0, failed_id));
+        assert!((original.due..=original.due + slack).contains(&retry_at));
+        let done = wait(&queue, |states| {
+            states
+                .iter()
+                .all(|delivery| delivery.status == MemoryStatus::Completed)
+        })
+        .await;
+        assert_eq!(
+            done.iter()
+                .map(|delivery| delivery.attempts.handling)
+                .sum::<u64>(),
+            3
+        );
+        handle.shutdown();
+        run.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
