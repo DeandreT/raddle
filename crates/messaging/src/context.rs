@@ -116,6 +116,71 @@ impl TrustedOrigin {
     }
 }
 
+/// Casing used to turn trusted selectors and configured defaults into store keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TenantCase {
+    /// Preserve the authorized spelling.
+    Exact,
+    /// Use Unicode lowercase without changing whitespace or other characters.
+    Lowercase,
+}
+
+/// An ingress tenant policy. It never grants access or treats a wire header as
+/// authority. Configure registry bindings using the resulting canonical keys.
+#[derive(Clone, Debug)]
+pub struct TenantPolicy {
+    casing: TenantCase,
+    default: Option<String>,
+}
+
+impl TenantPolicy {
+    /// Configures casing and an optional, already authorized, default tenant.
+    /// Without a default, an absent authenticated selector is rejected.
+    pub fn new(casing: TenantCase, default: Option<&str>) -> Result<Self, WireError> {
+        Ok(Self {
+            casing,
+            default: default.map(|id| canonical_tenant(id, casing)).transpose()?,
+        })
+    }
+
+    /// Creates a context for `MessageBus::execute_tenant` using an independently
+    /// authorized selector. The original wire `tenant` header is replaced with
+    /// the diagnostic copy of the canonical key; it never selects the store.
+    pub fn context(
+        &self,
+        tenant: Option<&str>,
+        source: impl Into<String>,
+        username: Option<String>,
+        envelope: Envelope,
+        now: DateTime<Utc>,
+    ) -> Result<MessageContext, WireError> {
+        let tenant = match tenant {
+            Some(id) => canonical_tenant(id, self.casing)?,
+            None => self
+                .default
+                .clone()
+                .ok_or(WireError::Invalid("tenant is required"))?,
+        };
+        let origin = TrustedOrigin::authenticated(tenant.clone(), source, username)?;
+        let envelope = envelope.with_header("tenant".into(), tenant)?;
+        Ok(MessageContext::new(origin, envelope, now))
+    }
+}
+
+fn canonical_tenant(id: &str, casing: TenantCase) -> Result<String, WireError> {
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+        return Err(WireError::Invalid("invalid tenant selector"));
+    }
+    let key = match casing {
+        TenantCase::Exact => id.to_owned(),
+        TenantCase::Lowercase => id.to_lowercase(),
+    };
+    if key.len() > 128 {
+        return Err(WireError::Invalid("invalid tenant selector"));
+    }
+    Ok(key)
+}
+
 /// Header binding failure, without disclosing the value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum HeaderError {
