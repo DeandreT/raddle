@@ -3390,6 +3390,7 @@ dependencies = [
  "prost",
  "raddle",
  "raddle-crypto",
+ "raddle-grpc",
  "raddle-host",
  "raddle-policies",
  "raddle-postgres",
@@ -3403,7 +3404,9 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tonic",
  "tracing",
  "uuid",
 ]

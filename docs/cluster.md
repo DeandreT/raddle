@@ -203,3 +203,12 @@ An abrupt subprocess-exit check verifies rollback of fenced business work and
 restart with a fresh incarnation and higher retained epoch.
 Controlled test-only SQL expires rows in each test's own isolated database;
 there is no caller-clock override in the production API.
+
+### Broadcast after a scoped commit
+
+A transactional `raddle-messaging` handler can prepare the broadcast envelope
+in its scoped resources, then call `PostgresNodeInbox::broadcast` from
+`ScopedHandler::after_commit`. That hook runs after the root transaction and
+its confirmed outbox flush succeed. The broadcast stays volatile: a
+post-commit error leaves the root committed, and the framework does not replay
+the broadcast as part of the root transaction.
