@@ -217,6 +217,156 @@ async fn verifies_external_resources_and_reopens_named_progress_without_rewritin
 }
 
 #[tokio::test]
+#[ignore = "requires an isolated JetStream broker in the closure domain"]
+async fn native_topology_mirror_and_filtered_source_preserve_their_declared_boundaries() {
+    use async_nats::jetstream::stream::Source as StreamSource;
+
+    let prefix = format!("native_{}", uuid::Uuid::new_v4().simple());
+    let primary = format!("{prefix}_primary");
+    let subject = format!("{prefix}.orders");
+    let ignored = format!("{prefix}.ignored");
+    let client = core(options("north"), &subject, 8).await;
+    let jet = JetStream::new(client.clone(), Some(DOMAIN)).unwrap();
+    let intake = StreamConfig {
+        name: primary.clone(),
+        subjects: vec![subject.clone(), ignored.clone()],
+        ..Default::default()
+    };
+    let mirror = StreamConfig {
+        name: format!("{prefix}_mirror"),
+        mirror: Some(StreamSource {
+            name: primary.clone(),
+            start_sequence: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sourced = StreamConfig {
+        name: format!("{prefix}_source"),
+        sources: Some(vec![StreamSource {
+            name: primary,
+            filter_subject: Some(subject.clone()),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+    for config in [intake, mirror.clone(), sourced.clone()] {
+        jet.provision_stream(config.clone(), Provision::Create)
+            .await
+            .unwrap();
+        jet.provision_stream(config, Provision::Verify)
+            .await
+            .unwrap();
+    }
+    let original = [
+        (subject.as_str(), Envelope::encode(&Order(1)).unwrap()),
+        (ignored.as_str(), Envelope::encode(&Order(2)).unwrap()),
+        (subject.as_str(), Envelope::encode(&Order(3)).unwrap()),
+    ];
+    for (index, (subject, envelope)) in original.iter().enumerate() {
+        let receipt = jet
+            .send_subject(subject, envelope, PublishOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(receipt.sequence, (index + 1) as u64);
+    }
+    for (config, expected) in [(mirror, [1, 2]), (sourced, [0, 2])] {
+        let mut receiver = jet
+            .receiver(
+                &config.name,
+                consumer("observe", ""),
+                Provision::Create,
+                source("north"),
+                LEASE_BUDGET,
+            )
+            .await
+            .unwrap();
+        for index in expected {
+            let mut held = receiver.receive(1, WAIT).await.unwrap().pop().unwrap();
+            assert_eq!(held.decode().unwrap().id(), original[index].1.id());
+            held.complete().await.unwrap();
+        }
+        assert!(receiver.receive(1, IDLE).await.unwrap().is_empty());
+    }
+    drop(jet);
+    client.close().await.unwrap();
+    println!(
+        "mirror starts at original sequence 2; filtered source excludes the unrelated subject; both preserve message identity"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated JetStream broker in the closure domain"]
+async fn native_topology_interest_and_work_queue_retain_work_under_different_conditions() {
+    use raddle_nats::RetentionPolicy;
+
+    let prefix = format!("retention_{}", uuid::Uuid::new_v4().simple());
+    let client = core(options("north"), "unused", 8).await;
+    let jet = JetStream::new(client.clone(), Some(DOMAIN)).unwrap();
+    let peer = options("north")
+        .connect(std::env::var("RADDLE_NATS_URL").unwrap())
+        .await
+        .unwrap();
+    let inspect = async_nats::jetstream::with_domain(peer.clone(), DOMAIN);
+    for (suffix, retention, before_consumer) in [
+        ("work", RetentionPolicy::WorkQueue, 1),
+        ("interest", RetentionPolicy::Interest, 0),
+    ] {
+        let stream = format!("{prefix}_{suffix}");
+        let subject = format!("{prefix}.{suffix}");
+        let config = StreamConfig {
+            name: stream.clone(),
+            subjects: vec![subject.clone()],
+            retention,
+            ..Default::default()
+        };
+        jet.provision_stream(config.clone(), Provision::Create)
+            .await
+            .unwrap();
+        jet.provision_stream(config, Provision::Verify)
+            .await
+            .unwrap();
+        let early = Envelope::encode(&Order(1)).unwrap();
+        jet.send_subject(&subject, &early, PublishOptions::default())
+            .await
+            .unwrap();
+        let actual = inspect.get_stream(&stream).await.unwrap();
+        assert_eq!(actual.cached_info().state.messages, before_consumer);
+        let mut worker = jet
+            .receiver(
+                &stream,
+                consumer("observe", &subject),
+                Provision::Create,
+                source("north"),
+                LEASE_BUDGET,
+            )
+            .await
+            .unwrap();
+        let expected = if before_consumer == 0 {
+            assert!(worker.receive(1, IDLE).await.unwrap().is_empty());
+            let newer = Envelope::encode(&Order(2)).unwrap();
+            jet.send_subject(&subject, &newer, PublishOptions::default())
+                .await
+                .unwrap();
+            newer
+        } else {
+            early
+        };
+        let mut delivered = worker.receive(1, WAIT).await.unwrap().pop().unwrap();
+        assert_eq!(delivered.decode().unwrap().id(), expected.id());
+        delivered.complete().await.unwrap();
+        let after = inspect.get_stream(&stream).await.unwrap();
+        assert_eq!(after.cached_info().state.messages, 0);
+    }
+    drop(jet);
+    peer.drain().await.unwrap();
+    client.close().await.unwrap();
+    println!(
+        "work queue retained pre-consumer work; interest discarded pre-consumer work and kept a later interested input; ACK removed both held originals"
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires a disposable NATS broker with authenticated JetStream accounts"]
 async fn jetstream_raw_native_round_trips_with_explicit_identity_and_bound_headers() {
     let stream = format!("raw_{}", uuid::Uuid::new_v4().simple());
