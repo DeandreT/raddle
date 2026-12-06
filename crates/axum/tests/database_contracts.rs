@@ -1,16 +1,23 @@
 //! Authenticated HTTP contracts exercised against committed PostgreSQL state.
 #![allow(clippy::unwrap_used)]
 
+use std::convert::Infallible;
 use std::future::{self, Future};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use chrono::Utc;
+use futures_util::future::BoxFuture;
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Request, RuntimeBuilder};
+use raddle_axum::native::{
+    Endpoint, EndpointContext, EndpointContract, EndpointOutput, EndpointRegistration,
+    EndpointResponse, HttpMethod, MissingEntity, NativeApiBuilder, Parameter, ParameterSource,
+    Problem, RequestInput, ResponseKind,
+};
 use raddle_axum::{Api, ApiBuilder, ApiError, Authenticated, Permission, Principal};
 use raddle_postgres::{Delivery, DeliveryKind, Store};
 use schemars::JsonSchema;
@@ -75,6 +82,201 @@ async fn serve(api: &Api, tasks: &mut JoinSet<()>) -> std::net::SocketAddr {
     let router = api.router();
     tasks.spawn(async move { axum::serve(listener, router).await.unwrap() });
     address
+}
+
+struct LoadedDocument {
+    id: i32,
+    text: Option<String>,
+}
+
+struct ReadRequiredDocument<const N: u8>(Arc<AtomicUsize>);
+
+impl<const N: u8> Endpoint for ReadRequiredDocument<N> {
+    type Input = LoadedDocument;
+    type Resource = String;
+    type Error = Infallible;
+
+    async fn bind(&self, input: &mut RequestInput) -> Result<LoadedDocument, Problem> {
+        Ok(LoadedDocument {
+            id: input
+                .parameters
+                .path("id")?
+                .ok_or_else(|| Problem::invalid("id"))?,
+            text: None,
+        })
+    }
+
+    async fn handle(
+        &self,
+        _: &mut EndpointContext,
+        input: LoadedDocument,
+    ) -> Result<EndpointOutput<String>, Infallible> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let text = input.text.unwrap();
+        Ok(if text.is_empty() {
+            EndpointResponse::Missing
+        } else {
+            EndpointResponse::Json(text)
+        }
+        .into())
+    }
+}
+
+fn required_document<const N: u8>(
+    runtime: &mut RuntimeBuilder,
+    method: HttpMethod,
+    name: &str,
+    response: MissingEntity,
+    pool: PgPool,
+    calls: Arc<AtomicUsize>,
+    lookups: Arc<AtomicUsize>,
+) -> Result<EndpointRegistration<ReadRequiredDocument<N>>, Problem> {
+    let mut contract = EndpointContract::new(method, &format!("/{name}/{{id}}"), name);
+    contract.responses = vec![ResponseKind::Json, ResponseKind::Missing];
+    contract
+        .parameters
+        .push(Parameter::typed::<i32>("id", ParameterSource::Path, true));
+    EndpointRegistration::prepare(runtime, contract, ReadRequiredDocument(calls))?.require_entity(
+        response,
+        move |context, input| -> BoxFuture<'_, _> {
+            let pool = pool.clone();
+            let lookups = lookups.clone();
+            Box::pin(async move {
+                let tenant = context
+                    .principal()
+                    .ok_or_else(|| Problem::new(StatusCode::UNAUTHORIZED))?
+                    .tenant();
+                lookups.fetch_add(1, Ordering::SeqCst);
+                input.text = sqlx::query_scalar(
+                    "SELECT value FROM http_required_documents WHERE tenant=$1 AND id=$2",
+                )
+                .bind(tenant)
+                .bind(input.id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(|_| Problem::new(StatusCode::INTERNAL_SERVER_ERROR))?;
+                Ok(input.text.is_some())
+            })
+        },
+    )
+}
+
+#[sqlx::test]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn required_sql_lookup_stops_before_the_handler_with_its_own_status(pool: PgPool) {
+    sqlx::query("CREATE TABLE http_required_documents(tenant TEXT NOT NULL, id INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(tenant,id))")
+        .execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO http_required_documents VALUES ('tenant',1,'loaded document'),('tenant',2,''),('other',3,'tenant private')")
+        .execute(&pool).await.unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let mut runtime = RuntimeBuilder::default();
+    let empty = required_document::<0>(
+        &mut runtime,
+        HttpMethod::Get,
+        "empty",
+        MissingEntity::NoContent,
+        pool.clone(),
+        calls.clone(),
+        lookups.clone(),
+    )
+    .unwrap();
+    let problem = required_document::<1>(
+        &mut runtime,
+        HttpMethod::Post,
+        "required",
+        MissingEntity::BadRequestProblem,
+        pool.clone(),
+        calls.clone(),
+        lookups.clone(),
+    )
+    .unwrap();
+    assert!(
+        required_document::<2>(
+            &mut runtime,
+            HttpMethod::Post,
+            "invalid",
+            MissingEntity::NoContent,
+            pool.clone(),
+            calls.clone(),
+            lookups.clone(),
+        )
+        .is_err()
+    );
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder.endpoint(empty).unwrap().endpoint(problem).unwrap();
+    let api = builder.build();
+    let no_content = &api.specification()["paths"]["/empty/{id}"]["get"]["responses"]["204"];
+    assert!(no_content.is_object());
+    assert!(no_content["content"].is_null());
+    assert!(api.specification()["paths"]["/required/{id}"]["post"]["responses"]["400"]["content"]["application/problem+json"].is_object());
+    let mut tasks = JoinSet::new();
+    let addr = serve(&api, &mut tasks).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let denied = client
+        .get(format!("http://{addr}/empty/1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
+    assert_eq!(lookups.load(Ordering::SeqCst), 0);
+
+    for (id, expected) in [(2, 404), (3, 204)] {
+        let result = client
+            .get(format!("http://{addr}/empty/{id}"))
+            .bearer_auth("allowed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), expected);
+        assert!(result.bytes().await.unwrap().is_empty());
+    }
+    let loaded = client
+        .get(format!("http://{addr}/empty/1"))
+        .bearer_auth("allowed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loaded.status(), 200);
+    assert_eq!(loaded.json::<String>().await.unwrap(), "loaded document");
+    let missing = client
+        .post(format!("http://{addr}/required/99"))
+        .bearer_auth("allowed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 400);
+    assert_eq!(
+        missing.headers()["content-type"],
+        "application/problem+json"
+    );
+    assert_eq!(missing.json::<Value>().await.unwrap()["status"], 400);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(lookups.load(Ordering::SeqCst), 4);
+
+    sqlx::query("DROP TABLE http_required_documents")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let failed = client
+        .get(format!("http://{addr}/empty/1"))
+        .bearer_auth("allowed")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), 500);
+    assert!(
+        !failed
+            .text()
+            .await
+            .unwrap()
+            .contains("http_required_documents")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    tasks.shutdown().await;
 }
 
 #[sqlx::test]

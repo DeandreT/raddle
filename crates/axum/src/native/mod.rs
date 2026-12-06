@@ -34,7 +34,9 @@ pub use endpoint::{
 pub use input::{FormData, MultipartReader, RequestInput, UploadedFile};
 pub use problem::{Problem, Validation};
 pub use rate::{RateAlgorithm, RateLimiter, RatePolicy};
-pub use response::{EndpointResponse, MissingResponse, Negotiation, ResourceWriter, ResponseKind};
+pub use response::{
+    EndpointResponse, MissingEntity, MissingResponse, Negotiation, ResourceWriter, ResponseKind,
+};
 pub use router::NativeApiBuilder;
 pub use session::{CookieSession, CookieSessions, CsrfPolicy};
 pub use version::{ApiVersion, VersionReader, Versioning};
