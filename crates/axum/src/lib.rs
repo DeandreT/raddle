@@ -10,6 +10,8 @@ mod health;
 mod limits;
 pub mod native;
 mod runtime_health;
+#[cfg(feature = "signalr")]
+pub mod signalr;
 mod specification;
 mod streaming;
 
