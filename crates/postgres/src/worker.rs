@@ -7,6 +7,7 @@ use chrono::{TimeDelta, Utc};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::cluster::{Cluster, Lease};
 use crate::{
@@ -438,14 +439,34 @@ impl<T: Transport> OutboxWorker<T> {
         self.run_once_inner(None, limit, Some(shutdown)).await
     }
 
+    /// Publishes only the eligible remote jobs listed for a tenant and
+    /// destination. Other jobs, including their expiry state, are untouched.
+    /// Accepts up to 256 job IDs and preserves ordinary partition ordering.
+    pub async fn run_once_for_receipt(
+        &self,
+        tenant: &str,
+        destination: &str,
+        jobs: &[Uuid],
+    ) -> Result<usize, Error> {
+        let claims = self
+            .store
+            .claim_remote_receipt(
+                tenant,
+                destination,
+                jobs,
+                self.policy.timeout() + Duration::from_secs(5),
+                Utc::now(),
+            )
+            .await?;
+        self.publish_claims(claims, None).await
+    }
+
     async fn run_once_inner(
         &self,
         destination: Option<&str>,
         limit: u32,
         shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
-
         let lease = self.policy.timeout() + Duration::from_secs(5);
         let claims = match destination {
             Some(destination) => {
@@ -459,10 +480,20 @@ impl<T: Transport> OutboxWorker<T> {
                     .await?
             }
         };
+        self.publish_claims(claims, shutdown).await
+    }
+
+    async fn publish_claims(
+        &self,
+        claims: Vec<Claim>,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let count = claims.len();
         let results = futures_util::stream::iter(claims)
             .map(|claim| self.publish_claim(claim, shutdown.clone()))
-            .buffer_unordered(limit as usize)
+            .buffer_unordered(count.max(1))
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
