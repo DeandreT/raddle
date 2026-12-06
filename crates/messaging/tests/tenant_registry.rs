@@ -1,6 +1,9 @@
 //! Routed documents, sagas and events against physically separate PostgreSQL databases.
 #![allow(clippy::unwrap_used)]
 
+#[path = "tenant_registry/schedule_replay.rs"]
+mod schedule_replay;
+
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
