@@ -3581,16 +3581,22 @@ dependencies = [
 name = "raddle-pulsar"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "futures-util",
  "pulsar",
  "raddle",
+ "raddle-host",
  "raddle-messaging",
+ "raddle-policies",
+ "raddle-postgres",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
  "uuid",
 ]

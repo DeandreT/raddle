@@ -77,6 +77,22 @@ With `handler-tail`, `Tail::listen` drives the reader through a configured
 `MessageBus::bind_inline_ingress` binding. A dispatch error exits the listener;
 there is no broker-backed retry.
 
+Enable `hosted-tail` to use explicitly configured application policies on the
+same reader from a `Host::service`:
+
+- `TailPolicies` and `Tail::listen_with_policy` run typed handlers. Immediate
+  and cooldown retries stay in the current lane. `Schedule` uses a bounded
+  in-memory queue, and its pending work is lost on shutdown. Repeating a
+  handler requires explicit application replay safety.
+- `DurableTailPolicy::new` pairs a reader binding with a PostgreSQL
+  `DurableEndpoint`. Register its scoped policy handlers and attach the worker
+  to the host. `Tail::listen_with_durable_policy` commits the original into
+  that inbox; the worker owns scheduled retries and stored dead letters.
+  Inbox admission failure is reported separately and stops the reader.
+- Requeue-shaped rules warn at configuration and drop the affected delivery.
+  Neither hosted path writes a Pulsar retry or dead-letter topic or advances a
+  named cursor. A terminal failure without a durable store is not retained.
+
 Use `Connection::replay` to read the retained history of one persistent
 topic. It creates a non-durable reader per physical stream and captures each
 broker last message ID before yielding any messages. `Replay::read_next`

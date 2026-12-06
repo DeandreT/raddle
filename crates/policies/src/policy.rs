@@ -210,6 +210,34 @@ pub struct PolicySet {
     messages: BTreeMap<String, Vec<Rule>>,
 }
 impl PolicySet {
+    /// Projects configured handling policy onto a transport that has no
+    /// original to requeue. On this endpoint the first requeue-shaped slot
+    /// discards the message; later slots cannot be reached for that message.
+    /// Local scheduling remains available. Returns whether to warn at startup.
+    pub fn discard_requeues(&mut self) -> bool {
+        let mut changed = false;
+        for rule in self
+            .global
+            .iter_mut()
+            .chain(self.endpoints.values_mut().flatten())
+            .chain(self.messages.values_mut().flatten())
+        {
+            let plan = &mut rule.plan;
+            if let Some(index) = plan
+                .steps
+                .iter()
+                .position(|step| step.action == Action::Requeue)
+            {
+                plan.steps.truncate(index);
+            } else if !matches!(plan.tail, Tail::Repeat(step) if step.action == Action::Requeue) {
+                continue;
+            }
+            plan.tail = Tail::Terminal(Action::Discard);
+            changed = true;
+        }
+        changed
+    }
+
     /// Appends a global fall-through rule.
     pub fn global(&mut self, rule: Rule) {
         self.global.push(rule);
