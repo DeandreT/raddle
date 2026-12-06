@@ -37,4 +37,9 @@ Explicit discard removes the selected custody and its attached audit. For
 retention, expire old audit rows separately; archive pruning preserves any
 delivery that still has replay history.
 
+For classified terminal failures, `fail_with_diagnostic` stores a stable
+category/site fingerprint and optional operator-safe text. Searches and
+mutations can use the fingerprint and literal text filters. Unclassified
+historical rows still group by their stored native failure code.
+
 MIT licensed. Source versions are not evidence of a registry release.

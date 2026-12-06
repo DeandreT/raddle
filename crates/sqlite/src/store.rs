@@ -7,6 +7,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 use crate::clock::Clock;
+use crate::dead_letters::Diagnostic;
 use crate::execution::Execution;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
 
@@ -221,6 +222,36 @@ impl Store {
         disposition: FailureDisposition,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
+        self.fail_inner(claim, disposition, now, None).await
+    }
+
+    /// Settles a failed claim like [`Self::fail`], attaching explicitly
+    /// supplied redacted text and a native fingerprint to a terminal episode.
+    /// Transient retries do not retain the diagnostic.
+    pub async fn fail_with_diagnostic(
+        &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        diagnostic: &Diagnostic<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        if diagnostic
+            .message
+            .is_some_and(|message| message.len() > 1024 || message.contains('\0'))
+        {
+            return Err(Error::Invalid("invalid failure diagnostic"));
+        }
+        self.fail_inner(claim, disposition, now, Some(diagnostic))
+            .await
+    }
+
+    async fn fail_inner(
+        &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        now: DateTime<Utc>,
+        diagnostic: Option<&Diagnostic<'_>>,
+    ) -> Result<(), Error> {
         let clock = Clock::new(now);
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = clock.now()?;
@@ -232,8 +263,12 @@ impl Store {
         let due = now
             .checked_add(delay)
             .ok_or(Error::Invalid("retry overflow"))?;
-        let result=sqlx::query("UPDATE raddle_jobs SET status=?,available_at=?,lease_until=NULL,last_error=?,failed_at=? WHERE id=? AND generation=? AND status='active' AND lease_until>?")
-            .bind(if terminal{"dead"}else{"ready"}).bind(due).bind(if terminal{"rejected-or-exhausted"}else{"retry"}).bind(terminal.then_some(now)).bind(&claim.id).bind(claim.generation).bind(now).execute(&mut *transaction).await?;
+        let diagnostic = diagnostic.filter(|_| terminal);
+        let result=sqlx::query("UPDATE raddle_jobs SET status=?,available_at=?,lease_until=NULL,last_error=?,failed_at=?,diagnostic_category=?,diagnostic_site=?,diagnostic_message=?,failure_fingerprint=? WHERE id=? AND generation=? AND status='active' AND lease_until>?")
+            .bind(if terminal{"dead"}else{"ready"}).bind(due).bind(if terminal{"rejected-or-exhausted"}else{"retry"}).bind(terminal.then_some(now))
+            .bind(diagnostic.map(|value| value.category.as_str())).bind(diagnostic.map(|value| value.site.as_str()))
+            .bind(diagnostic.and_then(|value| value.message)).bind(diagnostic.map(|value| value.fingerprint().as_bytes().to_vec()))
+            .bind(&claim.id).bind(claim.generation).bind(now).execute(&mut *transaction).await?;
         if result.rows_affected() == 1 {
             transaction.commit().await?;
             Ok(())
