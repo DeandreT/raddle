@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use raddle::RuntimeBuilder;
+use raddle::routing::EndpointAlias;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
+use raddle_messaging::routing::{MessageDeclaration, MessageRole, MessageSelector, RoutingConfig};
 use raddle_messaging::tracking::{ActivityKind, TrackingOptions, WaitError};
 use raddle_messaging::{
     BusBuilder, BusError, LocalQueue, MessageBus, MessageContext, QueueError, QueueMode,
@@ -57,6 +59,110 @@ fn queue(mode: QueueMode) -> QueueSettings {
         capacity: 4,
         parallelism: 1,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_routed_projection_tracks_the_transformed_contract_and_causation() {
+    let (projection_queue, runner) = LocalQueue::new(queue(QueueMode::Buffered)).unwrap();
+    let mut host = Host::new(BUDGET).unwrap();
+    let shutdown = host.handle();
+    runner.attach(&mut host, "projection").unwrap();
+    let host_task = tokio::spawn(host.run());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("projection", projection_queue).unwrap();
+    builder
+        .handle("projection", {
+            let (entered, release) = (entered.clone(), release.clone());
+            move |child: Child, context: MessageContext| {
+                let (entered, release) = (entered.clone(), release.clone());
+                async move {
+                    assert_eq!(child.0, 8);
+                    if context.origin().tenant() == "wanted" {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let mut routes = RoutingConfig::default();
+    routes
+        .declare(MessageDeclaration::of::<Start>(MessageRole::Outgoing).unwrap())
+        .unwrap();
+    routes
+        .declare(MessageDeclaration::of::<Child>(MessageRole::Outgoing).unwrap())
+        .unwrap();
+    routes
+        .transform::<Start, Child>("project-child", 1, |start| Ok(Child(start.0 + 1)))
+        .unwrap();
+    routes
+        .rule(
+            "deliver-child",
+            "Deliver only the projected contract",
+            MessageSelector::exact::<Child>().unwrap(),
+            vec![EndpointAlias::try_new("projection").unwrap()],
+        )
+        .unwrap();
+    let bus = builder.build_routed(routes).unwrap();
+    let session = bus
+        .track_activity_with(
+            raddle_messaging::tracking::TrackingOptions::default().ignore(|endpoint, context| {
+                endpoint == "projection" && context.origin().tenant() == "other"
+            }),
+        )
+        .unwrap();
+    let correlation = uuid::Uuid::new_v4();
+    let causation = uuid::Uuid::new_v4();
+    let root = Envelope::encode(&Start(7))
+        .unwrap()
+        .correlated(correlation, causation)
+        .unwrap();
+    for tenant in ["other", "wanted"] {
+        bus.dispatch(
+            MessageContext::new(origin(tenant), root.clone(), Utc::now()),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(BUDGET, entered.notified())
+        .await
+        .unwrap();
+    let history = session.history();
+    let [received] = history.records.as_slice() else {
+        panic!("only the wanted tenant should be observable: {history:?}");
+    };
+    assert_eq!(received.kind, ActivityKind::Received);
+    assert_eq!(
+        (received.contract.as_str(), received.version),
+        (Child::NAME, Child::VERSION)
+    );
+    assert_ne!(received.message_id, root.id());
+    assert_eq!(received.correlation_id, Some(correlation));
+    assert_eq!(received.causation_id, Some(causation));
+    assert!(matches!(
+        session
+            .wait_for_message::<Child>(Duration::from_millis(10))
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    release.notify_one();
+    let completed = session.wait_for_message::<Child>(BUDGET).await.unwrap();
+    assert_eq!(completed.kind, ActivityKind::Succeeded);
+    assert_eq!(completed.message_id, received.message_id);
+    assert!(matches!(
+        session.wait_for_message::<Start>(Duration::ZERO).await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    shutdown.shutdown();
+    tokio::time::timeout(BUDGET, host_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
