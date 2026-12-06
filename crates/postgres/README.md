@@ -22,6 +22,15 @@ the repository checkout:
 cargo run -p raddle-postgres --example postgres_durable
 ```
 
+### Logical deduplication for local handlers
+
+Logical deduplication is opt-in for the store and for each registered handler.
+Use hash or PostgreSQL string comparison, with a shared store namespace or an
+explicit namespace per handler chain. The claim, handler's database writes and
+inbox completion share one transaction. See
+[configuration and retention](https://github.com/DeandreT/raddle/blob/main/docs/postgres.md#logical-deduplication)
+for the namespace and mode-switch rules.
+
 - [Transactions, workers, retention, and qualification](https://github.com/DeandreT/raddle/blob/main/docs/postgres.md)
 - [Saga and conversation contracts](https://github.com/DeandreT/raddle/blob/main/docs/orchestration.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)

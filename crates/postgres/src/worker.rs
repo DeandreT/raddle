@@ -3,11 +3,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use raddle::transport::{Transport, TransportError};
-use raddle::wire::{Codecs, WireMessage};
+use raddle::wire::{Codecs, Envelope, WireMessage};
 
-use crate::{DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
+use crate::{
+    DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode, LogicalDeduplicationScope,
+    RetryPolicy, Scope, Store, logical_deduplication,
+};
 
 /// Handler retry disposition. Domain error messages are not persisted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,18 +26,61 @@ pub enum HandlerFailure {
 pub type HandlerFuture<'scope> =
     Pin<Box<dyn Future<Output = Result<(), HandlerFailure>> + Send + 'scope>>;
 type Handler = Box<
-    dyn for<'scope> Fn(
-            &'scope raddle::wire::Envelope,
-            &'scope mut Scope<'static>,
-        ) -> HandlerFuture<'scope>
+    dyn for<'scope> Fn(&'scope Envelope, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
         + Send
         + Sync,
 >;
 
+struct Registration {
+    handler: Handler,
+    logical_claim: Option<LogicalClaim>,
+}
+
+struct LogicalClaim {
+    window: TimeDelta,
+    chain: String,
+}
+
+impl Registration {
+    async fn run(
+        &self,
+        envelope: &Envelope,
+        scope: &mut Scope<'static>,
+        mode: LogicalDeduplicationMode,
+    ) -> Result<Result<(), HandlerFailure>, Error> {
+        if let Some(claim) = &self.logical_claim {
+            let Some(id) = envelope
+                .headers()
+                .get("deduplication-id")
+                .filter(|id| !id.trim().is_empty() && !id.contains('\0'))
+            else {
+                return Ok(Err(HandlerFailure::Reject));
+            };
+            if mode == LogicalDeduplicationMode::CompareByString && id.chars().count() > 250 {
+                return Ok(Err(HandlerFailure::Reject));
+            }
+            match logical_deduplication::try_claim(scope, mode, &claim.chain, id, claim.window)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(())),
+                Err(Error::Database(sqlx::Error::Database(error)))
+                    if error.code().as_deref() == Some("57014") =>
+                {
+                    // The server's statement deadline can win the race with Tokio's.
+                    return Ok(Err(HandlerFailure::Retry));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((self.handler)(envelope, scope).await)
+    }
+}
+
 /// Registered transactional local handlers. No network effects belong in handlers.
 pub struct Worker {
     store: Store,
-    handlers: HashMap<(String, String), Handler>,
+    handlers: HashMap<(String, String), Registration>,
     policy: RetryPolicy,
 }
 
@@ -62,6 +108,96 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.register(subscription, codecs, None, handler)
+    }
+
+    /// Registers an ordinary typed handler requiring a `deduplication-id`
+    /// envelope header. Missing, blank, or NUL-containing IDs are rejected.
+    /// String mode also rejects IDs longer than 250 characters.
+    /// First provision the store's selected mode with
+    /// [`Store::enable_logical_deduplication`].
+    ///
+    /// This uses a single namespace across tenants and destinations in the
+    /// store schema. Hash mode keys on the SHA-256 of the exact UTF-8 ID;
+    /// string mode compares IDs using PostgreSQL's column collation.
+    /// A retained claim completes the inbox job without invoking the handler.
+    /// The claim, scoped writes and inbox completion share one transaction;
+    /// a rollback discards the claim. Expiry alone does not remove the claim.
+    pub fn handle_deduplicated<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        window: Duration,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.handle_deduplicated_in_scope(
+            subscription,
+            codecs,
+            window,
+            LogicalDeduplicationScope::Store,
+            handler,
+        )
+    }
+
+    /// Registers a deduplicated handler with an explicit claim namespace.
+    ///
+    /// Use [`LogicalDeduplicationScope::HandlerChain`] for independently
+    /// registered chains that must each process the same ID. A chain's stable
+    /// identity is its `(subscription, contract)`, not the worker or tenant.
+    /// Changing an existing registration's scope does not move its claims.
+    /// Provision the store as for [`Worker::handle_deduplicated`].
+    pub fn handle_deduplicated_in_scope<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        window: Duration,
+        scope: LogicalDeduplicationScope,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let window = TimeDelta::from_std(window)
+            .ok()
+            .filter(|window| *window > TimeDelta::zero())
+            .ok_or(Error::Invalid("invalid logical deduplication window"))?;
+        let chain = match scope {
+            LogicalDeduplicationScope::Store => String::new(),
+            LogicalDeduplicationScope::HandlerChain => format!("{subscription}/{}", M::NAME),
+        };
+        self.register(
+            subscription,
+            codecs,
+            Some(LogicalClaim { window, chain }),
+            handler,
+        )
+    }
+
+    fn register<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        logical_claim: Option<LogicalClaim>,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
         raddle::SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription"))?;
         let key = (subscription.to_owned(), M::NAME.to_owned());
@@ -70,10 +206,13 @@ impl Worker {
         }
         self.handlers.insert(
             key,
-            Box::new(move |envelope, scope| match codecs.decode::<M>(envelope) {
-                Ok(message) => handler(message, scope),
-                Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
-            }),
+            Registration {
+                handler: Box::new(move |envelope, scope| match codecs.decode::<M>(envelope) {
+                    Ok(message) => handler(message, scope),
+                    Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
+                }),
+                logical_claim,
+            },
         );
         Ok(())
     }
@@ -141,13 +280,20 @@ impl Worker {
                     .bind(self.policy.timeout().as_millis().to_string())
                     .execute(scope.connection())
                     .await?;
-                match tokio::time::timeout(self.policy.timeout(), handler(&envelope, &mut scope))
-                    .await
+                match tokio::time::timeout(
+                    self.policy.timeout(),
+                    handler.run(&envelope, &mut scope, self.store.logical_deduplication_mode),
+                )
+                .await
                 {
-                    Ok(Ok(())) => scope.commit(Utc::now()).await,
+                    Ok(Ok(Ok(()))) => scope.commit(Utc::now()).await,
+                    Ok(Err(error)) => {
+                        scope.rollback().await?;
+                        Err(error)
+                    }
                     outcome => {
                         scope.rollback().await?;
-                        let permanent = matches!(outcome, Ok(Err(HandlerFailure::Reject)));
+                        let permanent = matches!(outcome, Ok(Ok(Err(HandlerFailure::Reject))));
                         self.store
                             .fail(
                                 &claim,
