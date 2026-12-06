@@ -265,6 +265,121 @@ async fn typed_decisions_fold_multiple_pages_and_share_worker_commit() {
 }
 
 #[tokio::test]
+async fn required_aggregate_uses_the_worker_tenant_and_refuses_absence() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("required.sqlite"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let id = Uuid::new_v4();
+    let north = EventStream::for_aggregate::<OrderTotal>(TENANT, id).unwrap();
+    let south = EventStream::for_aggregate::<OrderTotal>(NEIGHBOR, id).unwrap();
+    let mut setup = store.begin().await.unwrap();
+    sqlx::query("CREATE TABLE required_effects (tenant text NOT NULL)")
+        .execute(setup.connection())
+        .await
+        .unwrap();
+    setup
+        .append_messages(&north, ExpectedRevision::NoStream, &[OrderChanged(10)])
+        .await
+        .unwrap();
+    setup.commit(Utc::now()).await.unwrap();
+    let message = WriteOrder {
+        id,
+        event_id: Uuid::new_v4(),
+        expected: 0,
+        amount: 3,
+        attempt: Attempt::Commit,
+    };
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(10)).unwrap();
+    worker
+        .handle(
+            "write-order",
+            Codecs::default(),
+            |message: WriteOrder, scope| {
+                Box::pin(async move {
+                    let tenant = scope.tenant().unwrap().to_owned();
+                    sqlx::query("INSERT INTO required_effects VALUES (?)")
+                        .bind(&tenant)
+                        .execute(scope.connection())
+                        .await
+                        .unwrap();
+                    let stream =
+                        EventStream::for_aggregate::<OrderTotal>(&tenant, message.id).unwrap();
+                    match scope
+                        .decide::<OrderTotal>(&stream, &event_codecs(), 32, |prior| {
+                            prior.ok_or(EventError::Rejected("required aggregate is absent"))?;
+                            Ok(vec![OrderChanged(message.amount)])
+                        })
+                        .await
+                    {
+                        Ok(2) => Ok(()),
+                        Err(EventError::Rejected("required aggregate is absent")) => {
+                            Err(FailureDisposition::Reject)
+                        }
+                        other => panic!("unexpected required aggregate outcome: {other:?}"),
+                    }
+                })
+            },
+        )
+        .unwrap();
+    let missing = enqueue(&store, NEIGHBOR, &message).await;
+    assert!(worker.run_once().await.unwrap());
+    assert_eq!(
+        store
+            .inspect(NEIGHBOR, missing)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "dead"
+    );
+    let mut scope = store.begin().await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM required_effects")
+        .fetch_one(scope.connection())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    assert!(
+        scope
+            .rehydrate::<OrderTotal>(&south, &event_codecs(), 32)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    scope
+        .append_messages(&south, ExpectedRevision::NoStream, &[OrderChanged(20)])
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+    for tenant in [TENANT, NEIGHBOR] {
+        let job = enqueue(&store, tenant, &message).await;
+        assert!(worker.run_once().await.unwrap());
+        assert_eq!(
+            store.inspect(tenant, job).await.unwrap().unwrap().status,
+            "completed"
+        );
+    }
+    let mut scope = store.begin().await.unwrap();
+    for (stream, total) in [(&north, 13), (&south, 23)] {
+        let aggregate = scope
+            .rehydrate::<OrderTotal>(stream, &event_codecs(), 32)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((aggregate.revision, aggregate.state.0), (2, total));
+    }
+    let tenants: Vec<String> =
+        sqlx::query_scalar("SELECT tenant FROM required_effects ORDER BY tenant")
+            .fetch_all(scope.connection())
+            .await
+            .unwrap();
+    assert_eq!(tenants, [TENANT, NEIGHBOR]);
+    scope.rollback().await.unwrap();
+    store.close().await;
+}
+
+#[tokio::test]
 async fn worker_commits_ordered_events_inbox_and_outbox_on_one_connection() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("orders.sqlite");
