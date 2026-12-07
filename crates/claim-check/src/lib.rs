@@ -4,6 +4,8 @@ mod filesystem;
 pub mod routing;
 mod token;
 
+#[cfg(feature = "hosted-expiry")]
+pub mod expiry;
 #[cfg(feature = "nats")]
 mod nats;
 #[cfg(feature = "postgres")]
