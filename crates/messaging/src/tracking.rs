@@ -64,8 +64,8 @@ pub enum ActivityKind {
     Succeeded,
     /// The local handler failed or a PostgreSQL terminal failure was persisted.
     Failed,
-    /// A PostgreSQL endpoint policy committed a retry back to its queue.
-    /// The delivery can be due immediately or at a future time.
+    /// An endpoint policy placed a retry back in its queue, due now or later.
+    /// PostgreSQL commits the transition; volatile queues keep it in memory.
     RetryScheduled,
     /// The handler pipeline returned an explicit cancellation.
     Cancelled,
