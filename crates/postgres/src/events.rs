@@ -13,6 +13,9 @@ use uuid::Uuid;
 
 use crate::{Error, Scope, Store};
 
+mod boundary;
+use boundary::BoundaryFence;
+pub use boundary::{BoundaryExistence, LoadedBoundary, TaggedEvent};
 mod rebuild;
 mod versioned_views;
 pub use versioned_views::{AssignedProjectionView, ProjectionVersion};
@@ -47,6 +50,15 @@ pub enum EventError {
         /// Current revision, or zero for a nonexistent stream.
         actual: u64,
     },
+    /// A matching event committed after the boundary was loaded.
+    #[error("event boundary changed since it was loaded")]
+    BoundaryConflict,
+    /// The caller required at least one matching event, but found none.
+    #[error("required event boundary does not exist")]
+    BoundaryMissing,
+    /// There are more matching events than the decision's event limit.
+    #[error("event boundary exceeds the configured decision limit")]
+    BoundaryLimitExceeded,
     /// A stream cannot change its aggregate contract or epoch.
     #[error("event stream aggregate contract or epoch differs")]
     AggregateMismatch,
@@ -262,7 +274,7 @@ impl Scope<'_> {
         let operation = EventOperation::new(self);
         let result = operation
             .scope
-            .append_events_inner(stream, expected, events)
+            .append_events_inner(stream, expected, untagged(events), None)
             .await;
         operation.finish(result)
     }
@@ -287,20 +299,22 @@ impl Scope<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             operation
                 .scope
-                .append_events_inner(stream, expected, &events)
+                .append_events_inner(stream, expected, untagged(&events), None)
                 .await
         }
         .await;
         operation.finish(result)
     }
 
-    async fn append_events_inner(
+    async fn append_events_inner<'event>(
         &mut self,
         stream: &EventStream,
         expected: ExpectedRevision,
-        events: &[Envelope],
+        events: impl ExactSizeIterator<Item = TaggedEvent<'event>> + Send,
+        boundary: Option<&BoundaryFence>,
     ) -> Result<AppendResult, EventError> {
-        if !(1..=256).contains(&events.len())
+        let count = events.len();
+        if !(1..=256).contains(&count)
             || matches!(expected, ExpectedRevision::Exact(0))
             || matches!(expected, ExpectedRevision::Exact(n) if n > i64::MAX as u64)
         {
@@ -308,15 +322,15 @@ impl Scope<'_> {
                 "invalid append batch or expected revision",
             ));
         }
-        let mut identities = HashSet::with_capacity(events.len());
-        let mut bytes = Vec::with_capacity(events.len());
+        let mut identities = HashSet::with_capacity(count);
+        let mut rows = Vec::with_capacity(count);
         for event in events {
-            event.require_legacy_dispatch()?;
-            event.validate(Default::default())?;
-            if !identities.insert(event.id()) {
+            event.envelope.require_legacy_dispatch()?;
+            event.envelope.validate(Default::default())?;
+            if !identities.insert(event.envelope.id()) {
                 return Err(EventError::DuplicateEvent);
             }
-            bytes.push(event.to_vec()?);
+            rows.push((event.envelope.id(), event.envelope.to_vec()?, event.tags));
         }
         sqlx::query("INSERT INTO raddle_event_tenants(tenant) VALUES($1) ON CONFLICT DO NOTHING")
             .bind(&stream.tenant)
@@ -325,7 +339,10 @@ impl Scope<'_> {
         // The tuple write both serializes commit order and fences stale RR/SSI
         // snapshots. Merely locking a row would not refresh a fixed snapshot.
         let last: i64 = sqlx::query_scalar("UPDATE raddle_event_tenants SET position=position+$2 WHERE tenant=$1 RETURNING position")
-            .bind(&stream.tenant).bind(events.len() as i64).fetch_one(self.connection()).await?;
+            .bind(&stream.tenant).bind(count as i64).fetch_one(self.connection()).await?;
+        if let Some(boundary) = boundary {
+            boundary.check(self.connection()).await?;
+        }
         let current = self.stream_revision(stream).await?;
         let actual = current.unwrap_or(0);
         let matches = match expected {
@@ -336,7 +353,7 @@ impl Scope<'_> {
             return Err(EventError::RevisionConflict { expected, actual });
         }
         let revision = actual
-            .checked_add(events.len() as u64)
+            .checked_add(count as u64)
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or(EventError::Invalid("stream revision exhausted"))?;
         if current.is_none() {
@@ -344,11 +361,11 @@ impl Scope<'_> {
                 .bind(&stream.tenant).bind(stream.id).bind(&stream.aggregate).bind(stream.epoch as i32)
                 .execute(self.connection()).await?;
         }
-        let first = last - events.len() as i64 + 1;
-        for (index, (event, bytes)) in events.iter().zip(bytes).enumerate() {
-            let inserted = sqlx::query("INSERT INTO raddle_events(tenant,stream_id,revision,tenant_position,event_id,envelope) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(tenant,event_id) DO NOTHING")
-                .bind(&stream.tenant).bind(stream.id).bind((actual + index as u64 + 1) as i64)
-                .bind(first + index as i64).bind(event.id()).bind(bytes).execute(self.connection()).await?;
+        let first = last - count as i64 + 1;
+        for (index, (id, bytes, tags)) in rows.into_iter().enumerate() {
+            let inserted = sqlx::query("INSERT INTO raddle_events(tenant,stream_id,revision,tenant_position,event_id,envelope,boundary_tags) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(tenant,event_id) DO NOTHING")
+                 .bind(&stream.tenant).bind(stream.id).bind((actual + index as u64 + 1) as i64)
+                .bind(first + index as i64).bind(id).bind(bytes).bind(tags).execute(self.connection()).await?;
             if inserted.rows_affected() != 1 {
                 return Err(EventError::DuplicateEvent);
             }
@@ -502,6 +519,13 @@ impl Scope<'_> {
         .await;
         operation.finish(result)
     }
+}
+
+fn untagged(events: &[Envelope]) -> impl ExactSizeIterator<Item = TaggedEvent<'_>> {
+    events.iter().map(|envelope| TaggedEvent {
+        envelope,
+        tags: &[],
+    })
 }
 
 impl<'connection> Scope<'connection> {

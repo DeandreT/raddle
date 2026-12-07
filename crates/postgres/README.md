@@ -50,6 +50,16 @@ Resolve from the authenticated tenant and application module before enrolling a
 transaction. New bindings become visible without restarting the caller. An
 existing binding cannot be pointed at another store through this API.
 
+### Cross-stream event decisions
+
+Use `Scope::append_tagged_events` to record explicit application tags. For a
+cross-stream decision, call `Scope::load_boundary` with the trusted tenant and
+any matching tags, fold the returned events in order, and append the decision
+through `LoadedBoundary::append`. If a matching event committed since the
+read, the append fails and the scope rolls back. Stage any outgoing messages
+in the same scope. A boundary must fit its configured event limit; an
+oversized result is rejected before the decision can proceed.
+
 - [Transactions, workers, retention, and qualification](https://github.com/DeandreT/raddle/blob/main/docs/postgres.md)
 - [Saga and conversation contracts](https://github.com/DeandreT/raddle/blob/main/docs/orchestration.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
