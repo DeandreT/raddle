@@ -66,6 +66,17 @@ async fn plain_serverless_confirms_broker_send_without_a_reply_listener_or_local
     use raddle_postgres::grouping::{Grouping, Mode};
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+    #[derive(Serialize, Deserialize)]
+    struct RemoteOnlyQuery;
+    impl WireMessage for RemoteOnlyQuery {
+        const NAME: &'static str = "test.rabbit-serverless-remote-only";
+        const VERSION: u32 = 1;
+    }
+    impl Request for RemoteOnlyQuery {
+        type Reply = Reply;
+        type Error = DomainError;
+    }
+
     let uri = std::env::var("RADDLE_RABBITMQ_TEST_URI").unwrap();
     let connection = Connection::connect(&uri).await.unwrap();
     let requests = format!("raddle-serverless-{}", uuid::Uuid::new_v4());
@@ -134,6 +145,7 @@ async fn plain_serverless_confirms_broker_send_without_a_reply_listener_or_local
         )
         .unwrap();
     builder.route::<Query>("rpc-peer").unwrap();
+    builder.route::<RemoteOnlyQuery>("rpc-peer").unwrap();
     builder.remote_invoker(
         Arc::new(
             ReplyHubInvoker::new(
@@ -158,8 +170,15 @@ async fn plain_serverless_confirms_broker_send_without_a_reply_listener_or_local
         42
     );
     assert!(matches!(
-        bus.invoke(Query(1), origin("serverless", "tenant")).await,
+        bus.invoke(RemoteOnlyQuery, origin("serverless", "tenant"))
+            .await,
         Err(InvokeError::Bus(BusError::RemoteDisabled))
+    ));
+    assert!(matches!(
+        bus.invoke(Query(1), origin("serverless", "tenant")).await,
+        Err(InvokeError::Bus(BusError::Invalid(
+            "grouped contracts require buffered Send/Publish execution"
+        )))
     ));
     let empty = inspection
         .queue_declare(requests.as_str().into(), passive, Default::default())
