@@ -21,8 +21,8 @@ use tracing::{Instrument, Span, field};
 use uuid::Uuid;
 
 use super::{
-    CsrfPolicy, EndpointContract, EndpointResponse, Problem, RequestInput, ResourceWriter,
-    Validation,
+    CsrfPolicy, EndpointContract, EndpointResponse, HttpForwarding, Problem, RequestInput,
+    ResourceWriter, Validation,
 };
 use crate::{Authenticator, Permission, Principal};
 
@@ -134,6 +134,11 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Override for the exact body DTO; Serde controls converters and aliases.
     fn body_schema(&self) -> serde_json::Value {
         serde_json::json!({})
+    }
+    /// Declared messaging provenance, frozen when the endpoint is prepared.
+    /// Dynamic messages are omitted unless explicitly declared here.
+    fn forwarding(&self) -> Vec<HttpForwarding> {
+        Vec::new()
     }
 }
 
@@ -269,6 +274,7 @@ pub struct EndpointRegistration<E: Endpoint> {
     pub(crate) endpoint: Arc<E>,
     pub(crate) contract: Arc<EndpointContract>,
     pub(crate) writers: Arc<Vec<ResourceWriter<E::Resource>>>,
+    pub(crate) forwarding: Arc<[HttpForwarding]>,
 }
 impl<E: Endpoint> EndpointRegistration<E> {
     /// Validates before registration. One endpoint type owns one runtime pipeline;
@@ -279,6 +285,10 @@ impl<E: Endpoint> EndpointRegistration<E> {
         endpoint: E,
     ) -> Result<Self, Problem> {
         contract.validate()?;
+        let forwarding = endpoint.forwarding();
+        for declaration in &forwarding {
+            declaration.validate(contract.replay.is_some())?;
+        }
         let writers = endpoint.writers();
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {
             return Err(Problem::invalid(
@@ -309,6 +319,7 @@ impl<E: Endpoint> EndpointRegistration<E> {
             endpoint: Arc::new(endpoint),
             contract: Arc::new(contract),
             writers: Arc::new(writers),
+            forwarding: forwarding.into(),
         })
     }
 }

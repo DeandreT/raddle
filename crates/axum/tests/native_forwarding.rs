@@ -9,8 +9,8 @@ use raddle::wire::WireMessage;
 use raddle::{Request, RuntimeBuilder};
 use raddle_axum::native::{
     BodyMode, Endpoint, EndpointContext, EndpointContract, EndpointOutput, EndpointRegistration,
-    EndpointResponse, HttpMethod, NativeApiBuilder, Problem, RequestInput, ResponseKind,
-    Validation,
+    EndpointResponse, HttpForwarding, HttpForwardingMode, HttpForwardingPhase, HttpMethod,
+    NativeApiBuilder, Problem, RequestInput, ResponseKind, Validation,
 };
 use raddle_axum::{ApiError, Permission, Principal};
 use raddle_messaging::{
@@ -18,6 +18,7 @@ use raddle_messaging::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 #[derive(Deserialize, Serialize)]
 struct Work(u32);
@@ -141,6 +142,20 @@ impl<const ROUTE: u8> Endpoint for Forward<ROUTE> {
     fn map_error(&self, error: Problem) -> Problem {
         error
     }
+
+    fn forwarding(&self) -> Vec<HttpForwarding> {
+        use HttpForwardingMode::{Invoke, Publish, Send};
+        use HttpForwardingPhase::{Effect, Handler};
+
+        match self.mode {
+            Mode::Invoke => vec![
+                HttpForwarding::of::<Work>(Invoke, Handler),
+                HttpForwarding::of::<Work>(Publish, Effect),
+            ],
+            Mode::Send => vec![HttpForwarding::of::<Work>(Send, Handler)],
+            Mode::Publish => vec![HttpForwarding::of::<Work>(Publish, Handler)],
+        }
+    }
 }
 
 fn prepare<const ROUTE: u8>(
@@ -221,11 +236,42 @@ async fn http_forwarding_applies_shared_policies_and_preserves_send_publish_dist
     api.endpoint(publish).unwrap();
     api.endpoint(send_unrouted).unwrap();
     api.endpoint(publish_unrouted).unwrap();
+
+    let descriptors: Vec<_> = api.endpoint_descriptors().collect();
+    let provenance = |mode, phase| json!({"contract": Work::NAME, "version": Work::VERSION, "mode": mode, "phase": phase});
+    let api = api.build();
+    for descriptor in &descriptors {
+        assert_eq!(
+            api.specification()["paths"][&descriptor.route]["post"]["operationId"],
+            descriptor.operation_id
+        );
+        assert_eq!(descriptor.route, descriptor.declared_route);
+        assert!(descriptor.requires_invoke_permission);
+        assert!(descriptor.replay.is_none());
+        let forwarding = match descriptor.name.as_str() {
+            "invoke" => {
+                assert_eq!(descriptor.resource.as_deref(), Some("Reply"));
+                json!([
+                    provenance("invoke", "handler"),
+                    provenance("publish", "effect")
+                ])
+            }
+            "send" | "send-unrouted" => json!([provenance("send", "handler")]),
+            "publish" | "publish-unrouted" => json!([provenance("publish", "handler")]),
+            other => panic!("unexpected mounted endpoint {other}"),
+        };
+        assert_eq!(
+            serde_json::to_value(&descriptor.forwarding).unwrap(),
+            forwarding
+        );
+    }
+    assert_eq!(descriptors.len(), 5);
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, shutdown) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        axum::serve(listener, api.build().router())
+        axum::serve(listener, api.router())
             .with_graceful_shutdown(async {
                 let _ = shutdown.await;
             })

@@ -54,6 +54,14 @@ The legacy `ApiBuilder` is separate and unchanged: its bearer-only authenticatio
 scalar binding, malformed-route 400, JSON strings, conditional GET and durable 202
 acceptance are not silently switched to native defaults.
 
+`NativeApiBuilder::endpoint_descriptors()` reads successfully mounted variants
+offline. It reports their OpenAPI operation ID, declared and mounted paths,
+resource and admission policies, and replay transaction mode.
+`Endpoint::forwarding()` can declare typed invoke, send, and publish operations
+and their phase. These declarations are validated and frozen at preparation.
+They describe application intent; an empty list means the endpoint declared
+no forwarding. Diagnostics do not inspect dynamic effects or assert delivery.
+
 ## Binding and routing
 
 - GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD and QUERY are explicit methods. HEAD
