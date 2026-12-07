@@ -214,7 +214,7 @@ impl Aliases {
     }
 }
 
-pub(super) fn bounded(text: &str, max: usize) -> bool {
+pub(crate) fn bounded(text: &str, max: usize) -> bool {
     !text.trim().is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
 

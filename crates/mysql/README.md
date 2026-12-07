@@ -53,3 +53,20 @@ identical existing copy confirms custody without duplicating it; a conflicting
 copy leaves both rows in place. `NativeQueue::received` reads the committed
 envelope by identity. Handoff does not establish handler execution. This
 sender does not publish remote rows or infer routing from envelope headers.
+
+## Native queue recipient
+
+`NativeQueue::admit_once` commits one queued delivery into the durable inbox.
+`durable::Worker::for_native_queue` polls the selected tenant and destination
+and dispatches to registered typed handlers. The worker cannot claim a
+delivery before it is admitted. Its business DML and successful settlement
+commit together. A terminal handler refusal rolls back the handler's writes
+and retains the original envelope in terminal custody. A cancelled poll
+leaves the admitted work retryable without another queue admission.
+
+`NativeQueue::delivery_state` distinguishes queued, inbox-ready, completed,
+and dead-lettered work. The handler sees the configured tenant and recipient,
+regardless of producer headers. The same `durable::Worker` can also poll the
+durable inbox of an external-table listener. Authorize each binding before
+operating on it; handler transactions do not make external network effects
+atomic.

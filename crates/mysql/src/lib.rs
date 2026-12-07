@@ -1,5 +1,6 @@
-//! SQLx MySQL-protocol external-table custody and transactional outbox.
+//! SQLx MySQL-protocol ingress, durable inbox execution, and transactional outbox.
 
+pub mod durable;
 pub mod external_tables;
 pub mod outbox;
 
