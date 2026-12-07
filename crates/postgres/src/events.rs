@@ -15,7 +15,7 @@ use crate::{Error, Scope, Store};
 
 mod rebuild;
 mod versioned_views;
-pub use versioned_views::ProjectionVersion;
+pub use versioned_views::{AssignedProjectionView, ProjectionVersion};
 mod relay;
 pub use relay::{EventRelay, EventRelayMappings};
 
@@ -30,6 +30,9 @@ pub enum EventError {
     /// The shared transaction or outbox operation failed.
     #[error("event transaction operation failed")]
     Transaction(#[from] Error),
+    /// The assigned view no longer holds its database fence.
+    #[error("event projection assignment is invalid or stale")]
+    Assignment(#[from] crate::cluster::ClusterError),
     /// Encoding, decoding, or an explicit upcaster failed.
     #[error("event wire conversion failed")]
     Wire(#[from] WireError),

@@ -145,6 +145,27 @@ impl PostgresAgentPlacement {
         Ok(())
     }
 
+    /// Adds a route to a new member incarnation without replacing the
+    /// evaluator or its current leadership lease.
+    pub fn register_route(&mut self, route: PostgresAgentStart) -> Result<(), HostError> {
+        let (agent, node) = route.placement_target();
+        if node.namespace() != self.member.namespace() || !self.cluster.has_application_agent(agent)
+        {
+            return Err(HostError::Invalid(
+                "route is not in this placement namespace",
+            ));
+        }
+        let routes = self.routes.entry(agent.to_owned()).or_default();
+        if routes
+            .iter()
+            .any(|existing| existing.placement_target().1.instance() == node.instance())
+        {
+            return Err(HostError::Invalid("duplicate placement route for member"));
+        }
+        routes.push(route);
+        Ok(())
+    }
+
     /// Prefer the companion's live owner when filling an ordinary vacancy.
     /// The preferred owner still needs an eligible route. Existing assignments
     /// are not moved.
@@ -308,14 +329,13 @@ impl PostgresAgentPlacement {
         if self.member.mode() == MemberMode::Warmup {
             return Ok(PostgresAgentPlacementPass::default());
         }
-        let members: BTreeMap<_, _> = self
+        let (members, warming): (BTreeMap<_, _>, BTreeMap<_, _>) = self
             .cluster
             .members(1024)
             .await?
             .into_iter()
-            .filter(|member| member.mode == MemberMode::Serving)
             .map(|member| (member.instance, member))
-            .collect();
+            .partition(|(_, member)| member.mode == MemberMode::Serving);
         let leader_role = self
             .cluster
             .leadership_role()
@@ -342,11 +362,18 @@ impl PostgresAgentPlacement {
 
         let mut admission = BTreeMap::new();
         if let Some(capacity) = &mut self.capacity {
-            let registered: BTreeSet<_> = members.keys().map(ToString::to_string).collect();
+            let registered: BTreeSet<_> = members
+                .keys()
+                .chain(warming.keys())
+                .map(ToString::to_string)
+                .collect();
             capacity.blocked.retain(|key| registered.contains(key));
             for route in self.routes.values().flatten() {
-                let (_, member) = route.placement_target();
-                if members.contains_key(&member.instance()) {
+                let (agent, member) = route.placement_target();
+                if members.contains_key(&member.instance())
+                    || (warming.contains_key(&member.instance())
+                        && self.cluster.is_projection_view(agent))
+                {
                     admission
                         .entry(member.instance())
                         .or_insert_with(|| capacity.observe(member));
@@ -390,6 +417,7 @@ impl PostgresAgentPlacement {
             let group_vacancy = !row.live && self.group_sizes.contains_key(&row.agent);
             let shed = shedding.filter(|_| {
                 row.owner
+                    .filter(|owner| members.contains_key(owner))
                     .and_then(|owner| admission.get(&owner).copied().flatten())
                     .is_some_and(|reading| reading.overloaded)
             });
@@ -421,12 +449,22 @@ impl PostgresAgentPlacement {
                     })
                     .and_then(|companion| companion.owner)
             };
+            let destinations = if !row.live
+                && self.cluster.is_projection_view(&row.agent)
+                && !members
+                    .values()
+                    .any(|member| member.roles.contains(&row.required_role))
+            {
+                &warming
+            } else {
+                &members
+            };
             let mut eligible: Vec<_> = routes
                 .iter()
                 .filter_map(|route| {
                     let (_, destination) = route.placement_target();
                     let instance = destination.instance();
-                    members
+                    destinations
                         .get(&instance)
                         .is_some_and(|member| member.roles.contains(&row.required_role))
                         .then_some((instance, route))
