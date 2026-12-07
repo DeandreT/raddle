@@ -23,6 +23,171 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn vacancy_prefers_live_companion_over_less_loaded_eligible_member(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(60), qualify_companion(pool))
+        .await
+        .unwrap();
+}
+
+async fn qualify_companion(pool: PgPool) {
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = ClusterOptions::new(
+        "companions",
+        &["leader", "worker"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new("projection", "worker").unwrap(),
+            AgentSpec::new("durability", "worker").unwrap(),
+            AgentSpec::new("separate", "worker").unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
+    .unwrap();
+    let first = FixtureNode::new(&pool, &options, "companion-owner", &["leader", "worker"]).await;
+    let second = FixtureNode::new(&pool, &options, "idle-worker", &["leader", "worker"]).await;
+    let companion = first
+        .cluster
+        .acquire(&first.node, "projection")
+        .await
+        .unwrap()
+        .unwrap();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let durability_gate = Arc::new(StartGate::default());
+    let separate_gate = Arc::new(StartGate::default());
+    let mut first_host = Host::new(WAIT).unwrap();
+    let mut second_host = Host::new(WAIT).unwrap();
+    first_host
+        .postgres_agent(first.cluster.clone(), companion, {
+            let (pool, cluster, started) =
+                (first.pool.clone(), first.cluster.clone(), started.clone());
+            move |mut context, lease| {
+                let (pool, cluster, started) = (pool.clone(), cluster.clone(), started.clone());
+                async move {
+                    let mut scope = Scope::enroll(pool.begin().await.unwrap());
+                    scope.enforce_agent(&cluster, &lease).await.unwrap();
+                    sqlx::query("INSERT INTO effects VALUES($1,$2,$3)")
+                        .bind(lease.agent())
+                        .bind(lease.epoch())
+                        .bind(lease.owner())
+                        .execute(scope.connection())
+                        .await
+                        .unwrap();
+                    scope.commit(Utc::now()).await.unwrap();
+                    context.set_ready(true);
+                    started.send(lease).unwrap();
+                    context.cancelled().await;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let routes = vec![
+        second.startable(
+            &mut second_host,
+            "durability",
+            Some(durability_gate.clone()),
+            &started,
+        ),
+        first.startable(
+            &mut first_host,
+            "durability",
+            Some(durability_gate.clone()),
+            &started,
+        ),
+        second.startable(
+            &mut second_host,
+            "separate",
+            Some(separate_gate.clone()),
+            &started,
+        ),
+    ];
+    let mut evaluator =
+        PostgresAgentPlacement::new(first.cluster.clone(), first.node.clone(), routes);
+    evaluator
+        .prefer_companion("durability", "projection")
+        .unwrap();
+    evaluator
+        .prefer_companion("separate", "projection")
+        .unwrap();
+    let first_host = first.spawn(first_host);
+    let second_host = second.spawn(second_host);
+
+    let projection = starts.recv().await.unwrap();
+    assert_eq!(
+        (projection.agent(), projection.owner()),
+        ("projection", first.node.instance())
+    );
+    assert_eq!(state(&first_host.0, "projection"), ServiceState::Ready);
+    let companion_before = assignment(&first.cluster, "projection").await;
+    assert!(companion_before.live);
+    assert!(!assignment(&first.cluster, "durability").await.live);
+    assert!(starts.try_recv().is_err());
+
+    let pass = evaluator.tick().await.unwrap();
+    assert!(pass.leader && pass.unconfirmed.is_empty());
+    assert_eq!(pass.queued, 2);
+    // Open the gates one at a time so the two fenced writes do not race.
+    durability_gate.entered.notified().await;
+    separate_gate.entered.notified().await;
+    durability_gate.finish.notify_one();
+    let durability = starts.recv().await.unwrap();
+    assert_eq!(
+        (durability.agent(), durability.owner(), durability.epoch()),
+        ("durability", projection.owner(), 1)
+    );
+    assert_eq!(state(&first_host.0, "durability"), ServiceState::Ready);
+    assert_eq!(state(&second_host.0, "durability"), ServiceState::Starting);
+    separate_gate.finish.notify_one();
+    let separate = starts.recv().await.unwrap();
+    assert_eq!(
+        (separate.agent(), separate.owner()),
+        ("separate", second.node.instance())
+    );
+    assert_eq!(state(&second_host.0, "separate"), ServiceState::Ready);
+    let chosen = assignment(&first.cluster, "durability").await;
+    assert_eq!(
+        (chosen.owner, chosen.epoch, chosen.live),
+        (Some(projection.owner()), 1, true)
+    );
+    assert_eq!(evaluator.tick().await.unwrap().queued, 0);
+    assert!(starts.try_recv().is_err());
+    assert_same_placement(
+        &companion_before,
+        &assignment(&first.cluster, "projection").await,
+    );
+    assert_same_placement(&chosen, &assignment(&first.cluster, "durability").await);
+    let effects: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT agent,owner FROM effects ORDER BY agent")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        effects,
+        [
+            ("durability".into(), projection.owner()),
+            ("projection".into(), projection.owner()),
+            ("separate".into(), second.node.instance()),
+        ]
+    );
+    stop(first_host).await;
+    stop(second_host).await;
+    assert!(first.cluster.members(1024).await.unwrap().is_empty());
+    println!(
+        "live companion preference beat ordinary load without bypassing the other agent's route allowlist"
+    );
+    println!(
+        "both Hosts joined; existing companion fence and all three committed effects were preserved"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn successor_evaluator_places_unfinished_named_work_after_incumbent_host_stops(pool: PgPool) {
     tokio::time::timeout(Duration::from_secs(60), qualify(pool))
         .await

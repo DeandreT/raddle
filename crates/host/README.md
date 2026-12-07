@@ -145,6 +145,11 @@ Warm-up members keep their advertised roles and heartbeat, but the evaluator
 does not use them for ordinary vacancies or leadership. PostgreSQL also
 refuses claims for a warm-up incarnation independently of the evaluator.
 
+Use `PostgresAgentPlacement::prefer_companion` to prefer the live owner of
+related work for a vacancy. That owner must still have an eligible START route;
+otherwise the evaluator uses the usual load order. Live assignments and holds
+stay in place. Configure the same preference on each candidate evaluator.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
