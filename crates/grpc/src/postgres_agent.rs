@@ -2,6 +2,8 @@
 
 mod broadcast;
 mod start;
+#[cfg(feature = "messaging")]
+pub use broadcast::{NodeBroadcast, NodeBroadcastError, PostgresNodeRoutes, broadcast_to_nodes};
 pub use broadcast::{
     PostgresBroadcastError, PostgresBroadcastRefused, PostgresBroadcastReport,
     PostgresNodeBroadcast, PostgresNodeInbox,

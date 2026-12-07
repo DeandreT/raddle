@@ -6,6 +6,7 @@ use chrono::Utc;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireError, WireMessage};
 use raddle::{ExecutionError, Request, Runtime};
+use raddle_host::RuntimeMode;
 use raddle_postgres::Store;
 use tokio::sync::oneshot;
 
@@ -844,6 +845,21 @@ impl MessageBus {
     fn from_builder(mut builder: BusBuilder) -> Self {
         let tracker = ActivityTracker::new(std::mem::take(&mut builder.tracking_ignores));
         Self(Arc::new(builder), Arc::new(tracker))
+    }
+
+    /// Verifies that this bus and host can be paired for node broadcast.
+    /// Balanced and Solo hosts use a managed bus; plain Serverless uses a
+    /// serverless bus. Mediator-only and other modes refuse broadcast.
+    pub fn check_node_broadcast_mode(&self, mode: RuntimeMode) -> Result<(), BusError> {
+        self.0.require_messaging()?;
+        if mode == RuntimeMode::MediatorOnly {
+            return Err(BusError::MessagingDisabled);
+        }
+        match (mode, self.0.mode) {
+            (RuntimeMode::Balanced | RuntimeMode::Solo, BusMode::Managed)
+            | (RuntimeMode::Serverless, BusMode::Serverless) => Ok(()),
+            _ => Err(BusError::Invalid("broadcast bus and host modes differ")),
+        }
     }
 
     /// Starts a test session for [`BusBuilder::handle`] and ordinary PostgreSQL

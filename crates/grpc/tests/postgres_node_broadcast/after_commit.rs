@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -10,16 +11,21 @@ use std::{
 
 use chrono::Utc;
 use raddle::{
-    RuntimeBuilder,
+    Event, EventDelivery, RuntimeBuilder, SubscriptionName,
+    transport::{Transport, TransportError},
     wire::{Envelope, WireError, WireMessage},
 };
 use raddle_grpc::{
     GrpcClient,
-    postgres_agent::{PostgresBroadcastError, PostgresNodeInbox},
+    postgres_agent::{
+        NodeBroadcast, NodeBroadcastError, PostgresNodeInbox, PostgresNodeRoutes,
+        broadcast_to_nodes,
+    },
 };
-use raddle_host::Host;
+use raddle_host::{Host, HostHandle, RuntimeMode};
 use raddle_messaging::{
-    BoxFuture, BusBuilder, LocalQueue, MessageContext, QueueMode, QueueSettings, TrustedOrigin,
+    BoxFuture, BusBuilder, BusError, LocalBroadcast, LocalQueue, MessageBus, MessageContext,
+    QueueMode, QueueSettings, TrustedOrigin,
     effects::HandlerOutput,
     scoped::{CommitReceipt, Failure, HandleFuture, LocalOnlyFlush, ScopedHandler},
 };
@@ -50,6 +56,20 @@ impl WireMessage for Invalidate {
     const NAME: &'static str = "fixture.cache-invalidate";
     const VERSION: u32 = 1;
 }
+impl Event for Invalidate {
+    type Error = Infallible;
+}
+
+struct OrdinaryRoute;
+impl Transport for OrdinaryRoute {
+    fn preflight_publish(&self, _: &str, _: Option<&str>) -> Result<(), TransportError> {
+        panic!("broadcast must bypass ordinary remote publication preflight")
+    }
+
+    async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
+        panic!("broadcast must bypass ordinary remote publication")
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 enum UpdateError {
@@ -58,7 +78,7 @@ enum UpdateError {
     #[error(transparent)]
     Wire(#[from] WireError),
     #[error(transparent)]
-    Broadcast(#[from] PostgresBroadcastError),
+    Broadcast(#[from] NodeBroadcastError),
     #[error("catalog update refused")]
     Rejected,
     #[error("node fanout was incomplete")]
@@ -66,12 +86,25 @@ enum UpdateError {
 }
 
 struct Catalog {
+    bus: MessageBus,
+    host: HostHandle,
     local: PostgresNodeInbox,
     peers: BTreeMap<Uuid, GrpcClient>,
     bearer: String,
     broadcasts: AtomicUsize,
     entered: Notify,
     release: Notify,
+}
+
+impl Catalog {
+    fn routes(&self) -> PostgresNodeRoutes<'_> {
+        PostgresNodeRoutes {
+            inbox: &self.local,
+            peers: &self.peers,
+            bearer: &self.bearer,
+            rpc_timeout: WAIT,
+        }
+    }
 }
 
 impl ScopedHandler<Update> for Catalog {
@@ -119,15 +152,21 @@ impl ScopedHandler<Update> for Catalog {
         &'a self,
         broadcast: &'a mut Self::Resources,
         _: &'a CommitReceipt,
-        _: &'a MessageContext,
+        context: &'a MessageContext,
     ) -> BoxFuture<'a, Result<(), Self::Error>> {
         Box::pin(async move {
             self.broadcasts.fetch_add(1, Ordering::SeqCst);
             let envelope = broadcast.take().ok_or(UpdateError::Incomplete)?;
-            let report = self
-                .local
-                .broadcast(&envelope, &self.peers, &self.bearer, WAIT)
-                .await?;
+            let broadcast = broadcast_to_nodes::<Invalidate>(
+                &self.bus,
+                &self.host,
+                MessageContext::new(context.origin().clone(), envelope, context.now()),
+                Some(self.routes()),
+            )
+            .await?;
+            let NodeBroadcast::Cluster(report) = broadcast else {
+                return Err(UpdateError::Incomplete);
+            };
             if report.queued.len() != 2
                 || !report.unconfirmed.is_empty()
                 || !report.unrouted.is_empty()
@@ -145,6 +184,140 @@ fn context(id: i32) -> MessageContext {
         Envelope::encode(&Update(id)).unwrap(),
         Utc::now(),
     )
+}
+
+async fn check_local_modes(catalog: &Catalog) {
+    let parent = context(1);
+    let prepared = parent
+        .outgoing(
+            Envelope::encode(&Invalidate(4))
+                .unwrap()
+                .with_header("tenant".into(), "untrusted".into())
+                .unwrap(),
+            &BTreeSet::new(),
+        )
+        .unwrap();
+    let prepared_context =
+        || MessageContext::new(parent.origin().clone(), prepared.clone(), parent.now());
+    let mismatched = BusBuilder::serverless(RuntimeBuilder::default().build()).build();
+    assert!(matches!(
+        broadcast_to_nodes::<Invalidate>(
+            &mismatched,
+            &catalog.host,
+            prepared_context(),
+            Some(catalog.routes()),
+        )
+        .await,
+        Err(NodeBroadcastError::Bus(BusError::Invalid(_)))
+    ));
+
+    for mode in [
+        RuntimeMode::Balanced,
+        RuntimeMode::Solo,
+        RuntimeMode::Serverless,
+        RuntimeMode::MediatorOnly,
+        RuntimeMode::ProjectionWarmup,
+        RuntimeMode::ServerlessWithOutbox,
+    ] {
+        let host = Host::with_mode(mode, WAIT).unwrap();
+        let (send, mut received) = mpsc::unbounded_channel();
+        let mut runtime = RuntimeBuilder::default();
+        runtime
+            .subscribe(
+                SubscriptionName::try_new("local").unwrap(),
+                move |delivery: EventDelivery<Invalidate>| {
+                    send.send(delivery.message().0).unwrap();
+                    async { Ok(()) }
+                },
+            )
+            .unwrap();
+        let mut builder = match mode {
+            RuntimeMode::Serverless => BusBuilder::serverless(runtime.build()),
+            // Deliberately pair a managed bus with refusing hosts: host mode
+            // must prevent delivery even if the bus accepts messaging.
+            _ => BusBuilder::new(runtime.build()),
+        };
+        builder.remote("external", OrdinaryRoute).unwrap();
+        builder.route::<Invalidate>("external").unwrap();
+        let result = broadcast_to_nodes::<Invalidate>(
+            &builder.build(),
+            &host.handle(),
+            prepared_context(),
+            (mode != RuntimeMode::Balanced).then(|| catalog.routes()),
+        )
+        .await;
+        match mode {
+            RuntimeMode::MediatorOnly => assert!(matches!(
+                result,
+                Err(NodeBroadcastError::Bus(BusError::MessagingDisabled))
+            )),
+            // There is no matching public bus for either of these modes.
+            RuntimeMode::ProjectionWarmup | RuntimeMode::ServerlessWithOutbox => {
+                assert!(matches!(
+                    result,
+                    Err(NodeBroadcastError::Bus(BusError::Invalid(_)))
+                ));
+            }
+            _ => {
+                let NodeBroadcast::Local(LocalBroadcast::Invoked(report)) = result.unwrap() else {
+                    panic!("expected typed local delivery in {mode:?}");
+                };
+                assert!(report.is_success());
+                assert_eq!(report.outcomes().len(), 1);
+                assert_eq!(received.try_recv().unwrap(), 4);
+            }
+        }
+        assert!(received.try_recv().is_err());
+    }
+
+    let mut solo = Host::with_mode(RuntimeMode::Solo, WAIT).unwrap();
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 4,
+        parallelism: 1,
+    })
+    .unwrap();
+    runner.attach(&mut solo, "local").unwrap();
+    let (send, mut received) = mpsc::unbounded_channel();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("local", queue).unwrap();
+    builder
+        .handle("local", move |Invalidate(value): Invalidate, context| {
+            let send = send.clone();
+            async move {
+                send.send((
+                    value,
+                    context.origin().clone(),
+                    context.envelope().to_vec().unwrap(),
+                ))
+                .unwrap();
+                Ok(())
+            }
+        })
+        .unwrap();
+    builder.route::<Invalidate>("local").unwrap();
+    builder.remote("external", OrdinaryRoute).unwrap();
+    builder.route::<Invalidate>("external").unwrap();
+    let solo_handle = solo.handle();
+    let solo_run = tokio::spawn(solo.run());
+    assert!(matches!(
+        broadcast_to_nodes::<Invalidate>(
+            &builder.build(),
+            &solo_handle,
+            prepared_context(),
+            Some(catalog.routes()),
+        )
+        .await
+        .unwrap(),
+        NodeBroadcast::Local(LocalBroadcast::Admitted)
+    ));
+    assert_eq!(
+        timeout(WAIT, received.recv()).await.unwrap().unwrap(),
+        (4, parent.origin().clone(), prepared.to_vec().unwrap())
+    );
+    solo_handle.shutdown();
+    timeout(WAIT, solo_run).await.unwrap().unwrap().unwrap();
+    assert!(received.try_recv().is_err());
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]
@@ -222,14 +395,6 @@ async fn only_a_committed_scoped_update_broadcasts_to_itself_and_the_live_peer(p
         vec![(bearer.clone(), caller.instance())],
     )
     .await;
-    let catalog = Arc::new(Catalog {
-        local: local_inbox,
-        peers: BTreeMap::from([(peer.instance(), route)]),
-        bearer,
-        broadcasts: AtomicUsize::new(0),
-        entered: Notify::new(),
-        release: Notify::new(),
-    });
     let (queue, runner) = LocalQueue::new(QueueSettings {
         mode: QueueMode::Buffered,
         capacity: 4,
@@ -242,6 +407,16 @@ async fn only_a_committed_scoped_update_broadcasts_to_itself_and_the_live_peer(p
     let bus = builder.build();
     let local_stop = local.handle();
     let remote_stop = remote.handle();
+    let catalog = Arc::new(Catalog {
+        bus: bus.clone(),
+        host: local_stop.clone(),
+        local: local_inbox,
+        peers: BTreeMap::from([(peer.instance(), route)]),
+        bearer,
+        broadcasts: AtomicUsize::new(0),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
     let local_run = tokio::spawn(local.run());
     let remote_run = tokio::spawn(remote.run());
     let store = Store::new(pool.clone());
@@ -294,6 +469,7 @@ async fn only_a_committed_scoped_update_broadcasts_to_itself_and_the_live_peer(p
         (1, true, right.3, Some(cause))
     );
     assert_eq!((right.1, right.2, right.4), (1, true, Some(cause)));
+    check_local_modes(&catalog).await;
     local_stop.shutdown();
     remote_stop.shutdown();
     timeout(WAIT, local_run).await.unwrap().unwrap().unwrap();

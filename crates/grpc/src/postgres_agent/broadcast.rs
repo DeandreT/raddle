@@ -15,6 +15,11 @@ use uuid::Uuid;
 
 use crate::{Authenticated, GrpcClient};
 
+#[cfg(feature = "messaging")]
+mod messaging;
+#[cfg(feature = "messaging")]
+pub use messaging::{NodeBroadcast, NodeBroadcastError, PostgresNodeRoutes, broadcast_to_nodes};
+
 /// Enqueues one envelope on an authenticated, configured node-control endpoint.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

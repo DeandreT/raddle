@@ -323,6 +323,33 @@ impl MessageBus {
         origin: TrustedOrigin,
     ) -> Result<LocalBroadcast<M::Error>, BusError> {
         self.0.require_messaging()?;
+        self.broadcast_local_using(message, |message| {
+            Ok(MessageContext::new(
+                origin,
+                Envelope::encode(message)?,
+                Utc::now(),
+            ))
+        })
+        .await
+    }
+
+    /// Broadcasts a prepared event on this node. Configured local routes
+    /// receive its existing envelope and trusted origin under their normal
+    /// admission policies. Without local routes, typed subscribers run inline.
+    pub async fn broadcast_local_context<M: Event + WireMessage>(
+        &self,
+        context: MessageContext,
+    ) -> Result<LocalBroadcast<M::Error>, BusError> {
+        self.0.require_messaging()?;
+        let message = context.envelope().decode::<M>()?;
+        self.broadcast_local_using(message, |_| Ok(context)).await
+    }
+
+    async fn broadcast_local_using<M: Event + WireMessage>(
+        &self,
+        message: M,
+        prepare: impl FnOnce(&M) -> Result<MessageContext, BusError>,
+    ) -> Result<LocalBroadcast<M::Error>, BusError> {
         let key = key::<M>()?;
         if self.0.mode != BusMode::Serverless {
             let local: Vec<_> = self
@@ -337,9 +364,14 @@ impl MessageBus {
                 .collect();
             if !local.is_empty() {
                 self.0.resolver.check_grouping(&key)?;
-                let context = MessageContext::new(origin, Envelope::encode(&message)?, Utc::now());
-                self.dispatch_routes(context, &local, true, RemoteDispatch::Refuse, None)
-                    .await?;
+                self.dispatch_routes(
+                    prepare(&message)?,
+                    &local,
+                    true,
+                    RemoteDispatch::Refuse,
+                    None,
+                )
+                .await?;
                 return Ok(LocalBroadcast::Admitted);
             }
         }
