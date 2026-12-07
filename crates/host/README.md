@@ -150,6 +150,11 @@ related work for a vacancy. That owner must still have an eligible START route;
 otherwise the evaluator uses the usual load order. Live assignments and holds
 stay in place. Configure the same preference on each candidate evaluator.
 
+Register projection names with `register_projection_store` and opt a durability
+vacancy in with `prefer_projection_store`. The evaluator counts live leases for
+that store, including a factory that has not reported ready. A preferred owner
+still needs an eligible START route. Use a stable application-wide store key.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
