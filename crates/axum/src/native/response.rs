@@ -120,14 +120,14 @@ impl<R: Serialize> EndpointResponse<R> {
         let mut replayable = true;
         let response = match self {
             Self::Json(resource) => {
-                let accept = headers
-                    .get(header::ACCEPT)
-                    .and_then(|header| header.to_str().ok())
-                    .unwrap_or("");
-                if let Some(writer) = writers
-                    .iter()
-                    .find(|writer| accept.contains(writer.media_type))
-                {
+                let accept = headers.get_all(header::ACCEPT);
+                if let Some(writer) = writers.iter().find(|writer| {
+                    accept.iter().any(|value| {
+                        value
+                            .to_str()
+                            .is_ok_and(|value| value.contains(writer.media_type))
+                    })
+                }) {
                     replayable = false;
                     (
                         [(header::CONTENT_TYPE, writer.media_type)],

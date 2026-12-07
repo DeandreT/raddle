@@ -7,14 +7,20 @@ pub mod endpoint_policies;
 mod error;
 pub mod events;
 pub mod external_tables;
+pub mod grouping;
 pub mod http_responses;
 mod job;
+pub mod listener_registry;
+mod logical_deduplication;
 pub mod operations;
+mod outgoing_maintenance;
+pub mod rate_limits;
 pub mod recurring;
 mod saga;
 pub mod saga_dispatch;
 mod scope;
 mod store;
+pub mod tenancy;
 mod worker;
 
 pub use conversation::{
@@ -23,12 +29,20 @@ pub use conversation::{
 pub use dead_letters::{DeadLetter, DeadLetterQuery, DeadLetterScan, UnavailableDeadLetter};
 pub use error::Error;
 pub use job::{Claim, Delivery, DeliveryKind, FailureDisposition, Job, JobStatus, RetryPolicy};
+pub use logical_deduplication::{LogicalDeduplicationMode, LogicalDeduplicationScope};
+pub use outgoing_maintenance::OutgoingMaintenance;
 pub use recurring::{
-    MissedTickPolicy, RecurringSchedule, RecurringScheduler, ScheduleFailure, ScheduleKey,
-    SchedulePage,
+    CronSchedule, MissedTickPolicy, RecurringSchedule, RecurringScheduler, ScheduleFailure,
+    ScheduleKey, SchedulePage, ScheduleState,
 };
 pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
 pub use scope::Scope;
 pub use store::Store;
-pub use worker::{HandlerFailure, HandlerFuture, OutboxWorker, Worker};
+pub use worker::{
+    CoordinatedExclusiveInbox, DurabilityExtension, DurabilityPass, DurabilityPassOptions,
+    DurabilityPassReport, DurabilityProgress, DurabilityStage, DurabilityStageOutcome,
+    DurabilityStepFuture, DurabilityStore, DurabilityStoresReport, ExclusiveInbox, HandlerFailure,
+    HandlerFuture, OutboxRecoveryReport, OutboxWorker, PassRetention, Worker,
+    run_durability_stores,
+};

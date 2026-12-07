@@ -1,11 +1,11 @@
-//! Bounded, tenant-scoped operational views with no message bodies or private errors.
+//! Payload-free operational views and explicit envelope-store maintenance.
 
 use std::time::Duration;
 
 use serde::Serialize;
 use sqlx::Row;
 
-use crate::{Error, Store};
+use crate::{Error, LogicalDeduplicationMode, Store};
 
 /// A single tenant's current durable queue counts, without high-cardinality labels.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -23,6 +23,85 @@ pub struct QueueStatistics {
 }
 
 impl Store {
+    /// Clears durable delivery data for the selected store, across all its tenants.
+    ///
+    /// Stop producers, workers, and maintenance tasks first. The expected database
+    /// name must match the pool's database, and all envelope tables must be in its
+    /// current schema. Database permissions remain the authorization boundary.
+    ///
+    /// This removes inbox, outbox, scheduled deliveries, tombstones, delivery
+    /// audits, batches, endpoint attempt/pause state, stored idempotency and
+    /// HTTP response claims, and logical handler claims for this store's
+    /// selected comparison mode if provisioned. The other mode is left alone.
+    /// `Store::new` selects hash; use [`Self::clear_envelope_storage_with_logical_mode`]
+    /// with `None` to retain dormant claims when logical deduplication is disabled.
+    /// The operation retains schema objects and sequence
+    /// positions. Application and external transport tables, saga and recurring
+    /// definitions, tenant capacity, and cluster coordination are outside its scope.
+    /// A foreign key from a table outside the selected set prevents clearing
+    /// rather than widening it.
+    pub async fn clear_envelope_storage(&self, expected_database: &str) -> Result<(), Error> {
+        self.clear_envelope_storage_with_logical_mode(
+            expected_database,
+            Some(self.logical_deduplication_mode),
+        )
+        .await
+    }
+
+    /// Clears the same selected envelope data with an explicit logical claim policy.
+    ///
+    /// `None` preserves both claim tables even if provisioned. `Some(mode)`
+    /// clears only that mode's table if present. This neither provisions tables
+    /// nor reads or changes handler registrations.
+    pub async fn clear_envelope_storage_with_logical_mode(
+        &self,
+        expected_database: &str,
+        logical_mode: Option<LogicalDeduplicationMode>,
+    ) -> Result<(), Error> {
+        let mut transaction = self.pool.begin().await?;
+        let schema: Option<String> = sqlx::query_scalar(
+            "SELECT pg_catalog.quote_ident(pg_catalog.current_schema())
+             WHERE pg_catalog.current_database()::text = $1",
+        )
+        .bind(expected_database)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .flatten();
+        let schema = schema.ok_or(Error::Invalid("envelope clear database or schema mismatch"))?;
+        sqlx::query("SET LOCAL lock_timeout = '2s'")
+            .execute(&mut *transaction)
+            .await?;
+        // PostgreSQL quotes the selected schema identifier. Keep the table set
+        // explicit so an external reference cannot widen the operation.
+        let mut tables = format!(
+            "TRUNCATE TABLE ONLY {schema}.raddle_jobs,
+                ONLY {schema}.raddle_replay_audit, ONLY {schema}.raddle_discard_audit,
+                ONLY {schema}.raddle_batches, ONLY {schema}.raddle_batch_members,
+                ONLY {schema}.raddle_policy_attempts, ONLY {schema}.raddle_endpoint_policy_pauses,
+                ONLY {schema}.raddle_idempotency, ONLY {schema}.raddle_http_responses"
+        );
+        if let Some(mode) = logical_mode {
+            let table = match mode {
+                LogicalDeduplicationMode::CompareByHash => "raddle_logical_deduplication_hashed",
+                LogicalDeduplicationMode::CompareByString => "raddle_logical_deduplication",
+            };
+            let claims = format!("{schema}.{table}");
+            let provisioned: bool =
+                sqlx::query_scalar("SELECT pg_catalog.to_regclass($1) IS NOT NULL")
+                    .bind(&claims)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            if provisioned {
+                tables.push_str(", ONLY ");
+                tables.push_str(&claims);
+            }
+        }
+        tables.push_str(" CONTINUE IDENTITY RESTRICT");
+        sqlx::query(&tables).execute(&mut *transaction).await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
     /// Verifies a database round trip within two seconds; does not claim broker health.
     ///
     /// A failure is deliberately reduced to an unavailable result. Credentials,

@@ -1,6 +1,10 @@
 //! Real HTTP/2 regressions for request trailers and remote status preservation.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../examples/support/telemetry.rs"]
+#[allow(dead_code)]
+mod telemetry;
+
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future;
@@ -149,13 +153,23 @@ impl http_body::Body for FramedRequest {
 }
 
 async fn raw_call(channel: Channel, initial: HeaderMap, trailers: HeaderMap) -> Code {
+    let message = InvokeRequest {
+        contract: Echo::NAME.into(),
+        version: Echo::VERSION,
+        json: b"null".to_vec(),
+    }
+    .encode_to_vec();
+    raw_protobuf_call(channel, INVOKE_PATH, message, initial, trailers).await
+}
+
+async fn raw_protobuf_call(
+    channel: Channel,
+    path: &'static str,
+    message: Vec<u8>,
+    initial: HeaderMap,
+    trailers: HeaderMap,
+) -> Code {
     tokio::time::timeout(Duration::from_secs(10), async move {
-        let message = InvokeRequest {
-            contract: Echo::NAME.into(),
-            version: Echo::VERSION,
-            json: b"null".to_vec(),
-        }
-        .encode_to_vec();
         let mut data = Vec::with_capacity(message.len() + 5);
         data.push(0);
         data.extend_from_slice(&(message.len() as u32).to_be_bytes());
@@ -165,7 +179,7 @@ async fn raw_call(channel: Channel, initial: HeaderMap, trailers: HeaderMap) -> 
         });
         let mut request = http::Request::builder()
             .method("POST")
-            .uri(INVOKE_PATH)
+            .uri(path)
             .version(http::Version::HTTP_2)
             .header("content-type", "application/grpc")
             .header("te", "trailers")
@@ -200,6 +214,67 @@ fn authorization() -> HeaderMap {
     let mut metadata = HeaderMap::new();
     metadata.insert("authorization", HeaderValue::from_static("Bearer verified"));
     metadata
+}
+
+#[tokio::test]
+async fn typed_upload_rejects_trailing_credentials_even_if_handler_ignores_input_error() {
+    use futures_util::StreamExt;
+
+    let items = Arc::new(AtomicUsize::new(0));
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle({
+            let items = Arc::clone(&items);
+            move |request: Authenticated<telemetry::Upload>| {
+                let items = Arc::clone(&items);
+                async move {
+                    let (principal, _, mut input) = request.into_parts();
+                    assert_eq!(principal.tenant(), "trusted-tenant");
+                    let mut received = 0;
+                    while let Some(Ok(_)) = input.next().await {
+                        received += 1;
+                        items.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(telemetry::UploadSummary { received })
+                }
+            }
+        })
+        .unwrap();
+    let grpc = GrpcBuilder::new(runtime.build(), |bearer: String| async move {
+        assert_eq!(bearer, "verified");
+        Ok(Principal::new("trusted-tenant", "sensor", &["telemetry.write"]).unwrap())
+    })
+    .build();
+    let server = RunningServer::start(telemetry::service(&grpc.typed()).unwrap()).await;
+    let bytes = telemetry::Reading::default().encode_to_vec();
+    let mut forbidden = HeaderMap::new();
+    forbidden.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer different"),
+    );
+    let code = raw_protobuf_call(
+        server.channel(),
+        "/examples.v1.Telemetry/Upload",
+        bytes.clone(),
+        authorization(),
+        forbidden,
+    )
+    .await;
+    assert_eq!(code, Code::Unauthenticated);
+    assert_eq!(items.load(Ordering::SeqCst), 1);
+    let mut benign = HeaderMap::new();
+    benign.insert("tenant-id", HeaderValue::from_static("untrusted-tenant"));
+    let code = raw_protobuf_call(
+        server.channel(),
+        "/examples.v1.Telemetry/Upload",
+        bytes,
+        authorization(),
+        benign,
+    )
+    .await;
+    assert_eq!(code, Code::Ok);
+    assert_eq!(items.load(Ordering::SeqCst), 2);
+    server.close().await;
 }
 
 #[tokio::test]

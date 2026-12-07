@@ -29,7 +29,7 @@ registration example with separate typed request/resource schemas and a 201 resp
    `specification()` is available offline, without starting a listener or opening
    database/broker connections.
 
-Authentication, rate admission, CSRF, `before_bind`, binding, resource authorization,
+Authentication, rate admission, CSRF, `before_bind`, binding, input transformation, resource authorization,
 validation, cache lookup/fill, handling, `after`, effects, replay transaction work
 and `finally` run within the **same core admission permit** as ordinary requests.
 There is no second executor. Do not recursively invoke a runtime while holding its
@@ -44,6 +44,11 @@ unless `anonymous` is explicitly selected. Raw tenant hints never grant identity
 `Endpoint::authorize` runs on every request, **before cache lookup and response
 replay**, so a cached response cannot bypass revoked resource access. Anonymous
 handlers still receive no fabricated principal.
+
+`Endpoint::transform_input` can replace an immutable bound value before
+resource authorization and validation. It receives the verified request
+context and read-only binding metadata. A problem ends the call before the
+handler; the original bytes still determine the replay fingerprint.
 
 The legacy `ApiBuilder` is separate and unchanged: its bearer-only authentication,
 scalar binding, malformed-route 400, JSON strings, conditional GET and durable 202
@@ -76,12 +81,18 @@ acceptance are not silently switched to native defaults.
 - `Parameters::path<T>` / `required_path<T>` use `FromStr`, including handwritten
   strong IDs. Exact argument-name casing matters. Malformed native route values
   default to 404; `RouteParseFailure::BadRequest` explicitly selects 400.
-- `query`, `query_optional`, `query_many`, `header` and `header_optional` take external
-  aliases and explicit defaults. Missing values preserve defaults. Lenient mode
-  preserves scalar defaults and drops malformed repeated collection elements;
-  strict mode returns named 400 ProblemDetails for the entire collection. Repeated
-  scalar query/header values are comma-joined. String headers remain strings.
-  `Parameter::typed<T>` publishes actual scalar/array/newtype schemas and defaults.
+- Query and header bindings take external aliases and explicit defaults.
+  Omitted values preserve their defaults. An empty value that the type cannot
+  parse keeps the scalar default or is skipped in a collection in either mode;
+  empty strings remain available to string bindings. Lenient mode also skips
+  nonempty malformed collection elements and preserves scalar defaults. Strict
+  mode rejects a nonempty malformed value with a named 400 before the handler,
+  even when other collection elements parse. `query_optional_many` keeps its
+  nullable collection initializer if nothing parses. Repeated values form a
+  query collection; commas are not a substitute for repeated keys. Scalar query
+  and header values are comma-joined. A built API logs one startup warning for
+  configured lenient parsed query parameters, with no per-request warning.
+  `Parameter::typed<T>` publishes scalar, collection and newtype schemas.
 - JSON uses Serde DTO policies. A transport-declared missing body is distinct from
   a can-have-body stream containing no JSON bytes. Content-Length: 0 is missing;
   unknown-length HTTP/1 chunked and HTTP/2 bodies are read incrementally up to the
@@ -121,8 +132,8 @@ be rolled back and have no exactly-once promise.
 
 Configured `ResourceWriter`s run in registration order. Matching deliberately uses
 the one list frozen during preparation for both metadata and request execution.
-Selection uses
-case-sensitive `Accept.contains(media_type)`, including a match with `q=0`; it is
+Selection uses a case-sensitive substring match across all `Accept` fields,
+including a match with `q=0`; it is
 not RFC quality/wildcard negotiation. Loose mode falls back to JSON; strict mode
 with configured writers returns empty 406 when none matches. Same-route request
 dispatch matches exact configured Content-Type ignoring parameters. Vendor types

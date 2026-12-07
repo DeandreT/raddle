@@ -1,6 +1,8 @@
 //! Configuration checks open no sockets and start no event-loop worker.
 #![allow(clippy::unwrap_used)]
-use raddle_mqtt::{Bounds, Clients, MqttOptions, Publisher, QoS, Route, Session, Source};
+use raddle_mqtt::{
+    Bounds, Clients, MqttOptions, NetworkTransport, Publisher, QoS, Route, Session, Source,
+};
 use std::time::Duration;
 
 fn session(id: &str, tenant: &str) -> Session {
@@ -65,4 +67,34 @@ fn nonloopback_plaintext_is_refused_without_opening_a_socket() {
         Bounds::default(),
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn websocket_scheme_must_match_the_configured_tls_transport() {
+    for (url, transport) in [
+        (
+            "ws://127.0.0.1:9001/mqtt",
+            NetworkTransport::wss_with_default_config(),
+        ),
+        ("wss://127.0.0.1:9001/mqtt", NetworkTransport::ws()),
+    ] {
+        let mut options = MqttOptions::new("id", url, 9001);
+        options.set_transport(transport);
+        assert!(
+            Session::new(
+                options,
+                Source {
+                    client: "fixture".into(),
+                    tenant: "a".into(),
+                    endpoint: "orders".into()
+                },
+                vec![Route {
+                    alias: "orders".into(),
+                    topic: "orders".into()
+                }],
+                Bounds::default(),
+            )
+            .is_err()
+        );
+    }
 }

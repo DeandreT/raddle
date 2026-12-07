@@ -15,6 +15,16 @@ Declared request and event families share one typed behavior across explicit
 concrete variants, with atomic registration and ordinary bounded execution.
 They use native enums/adapters, not reflection or inherited wire contracts.
 
+With the `execution-metrics` feature, call `RuntimeBuilder::with_execution_metrics`
+with your OpenTelemetry meter and a stable application name. Each completed
+local request invocation records one `raddle.handler.execution.duration` sample
+in milliseconds, including handler failures. A handler error also increments
+`raddle.handler.execution.failures` once. Both instruments carry `source` and
+`message.type` (the registered Rust request type); failures also carry
+`exception.type` (the Rust error type). Admission wait, transport status, and
+per-request identities do not enter these measurements. Raddle does not install
+an exporter.
+
 The local runtime is volatile. Durable execution belongs to the separate
 PostgreSQL and SQLite adapters; it is not implied by invoking a local handler.
 All crates are independently implemented and MIT licensed.

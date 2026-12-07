@@ -33,3 +33,16 @@ pub enum ClientError {
     #[error(transparent)]
     Rpc(#[from] tonic::Status),
 }
+
+pub(crate) fn runtime_status<E>(error: raddle::ExecutionError<E>) -> tonic::Status {
+    use raddle::ExecutionError;
+    use tonic::Status;
+
+    match error {
+        ExecutionError::Handler(_) => Status::failed_precondition("request rejected"),
+        ExecutionError::Closed | ExecutionError::Unregistered { .. } => {
+            Status::unavailable("runtime unavailable")
+        }
+        _ => Status::internal("internal execution failure"),
+    }
+}

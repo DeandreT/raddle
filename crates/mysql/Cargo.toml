@@ -1,0 +1,26 @@
+[package]
+name = "raddle-mysql"
+description = "SQLx MySQL-protocol external-table custody and native queue handoff for Raddle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+raddle.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "mysql", "chrono", "uuid", "migrate", "macros"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

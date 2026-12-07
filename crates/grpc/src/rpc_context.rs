@@ -1,5 +1,6 @@
 use tokio::sync::watch;
 use tokio::time::Instant;
+use uuid::Uuid;
 
 /// A local RPC deadline and cancellation signal, supplied to the typed handler.
 /// Cancellation does not undo completed effects and does not stop other RPCs.
@@ -7,20 +8,27 @@ use tokio::time::Instant;
 pub struct RpcContext {
     deadline: Instant,
     cancelled: watch::Sender<bool>,
+    correlation_id: Option<Uuid>,
 }
 
 impl RpcContext {
-    pub(crate) fn new(deadline: Instant) -> Self {
+    pub(crate) fn new(deadline: Instant, correlation_id: Option<Uuid>) -> Self {
         let (cancelled, _) = watch::channel(false);
         Self {
             deadline,
             cancelled,
+            correlation_id,
         }
     }
 
     /// The monotonic local deadline, capped by server policy and grpc-timeout.
     pub fn deadline(&self) -> Instant {
         self.deadline
+    }
+    /// An optional UUID from the initial correlation metadata. It is diagnostic
+    /// input and must not be used to authenticate the caller or select a tenant.
+    pub fn correlation_id(&self) -> Option<Uuid> {
+        self.correlation_id
     }
     /// Whether the RPC's future has been cancelled or its deadline has elapsed.
     pub fn is_cancelled(&self) -> bool {

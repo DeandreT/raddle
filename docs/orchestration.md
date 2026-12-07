@@ -1,6 +1,6 @@
 # Sagas and request/reply
 
-## Persisted sagas
+## PostgreSQL sagas
 
 Implement `SagaState` with a stable lowercase name and positive schema version.
 Use a SQLx `Scope` to load/create the state under a tenant and business
@@ -23,6 +23,13 @@ and an explicit transformation into the new state type. It locks and upgrades
 the record in a transaction; it does not replay application code or run business
 transitions. Migration code is trusted application code and must preserve its
 business invariants.
+
+## Redis sagas
+
+[`SagaStore`](../crates/redis/README.md#typed-saga-persistence) explicitly maps
+a saga type to application-defined Redis identities. It saves and deletes state
+using revision checks. These operations commit independently of message delivery
+and do not participate in the PostgreSQL transaction described above.
 
 ## Durable conversations
 
