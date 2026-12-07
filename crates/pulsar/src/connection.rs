@@ -14,7 +14,10 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use url::{Host, Url};
 
-use crate::{NativeSchema, NativeSchemaType, Receiver, Replay, ReplayRange, Tail, native};
+use crate::{
+    NativeSchema, NativeSchemaType, Receiver, Replay, ReplayRange, RetryLetters, RetryReceiver,
+    Tail, native,
+};
 
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -296,10 +299,6 @@ impl Connection {
                 "DLQ must be distinct and in the source namespace",
             ));
         }
-        let mode = match mode {
-            RetrySubscription::Shared => SubType::Shared,
-            RetrySubscription::KeyShared => SubType::KeyShared,
-        };
         let consumer = self
             .consumer(subscription, position)?
             .with_topic(topic.as_str())
@@ -307,7 +306,39 @@ impl Connection {
                 max_redeliver_count: policy.max_redeliveries,
                 dead_letter_topic: policy.topic.as_str().to_owned(),
             });
-        open_receiver(consumer, mode).await
+        open_receiver(consumer, mode.into()).await
+    }
+
+    /// Opens one durable Shared or Key_Shared subscription over the configured
+    /// source and retry-letter topic. The retry topic must accept writes only
+    /// from the application's trusted retry producers. Keep the same plan on
+    /// every member of the subscription.
+    pub async fn retry_letter_receiver(
+        &self,
+        plan: RetryLetters,
+        subscription: &str,
+        position: InitialPosition,
+        mode: RetrySubscription,
+    ) -> Result<RetryReceiver, Error> {
+        let consumer = self
+            .consumer(subscription, position)?
+            .with_topics([plan.source.as_str(), plan.retry.as_str()]);
+        let retry = self.publisher("retry", &plan.retry).await?;
+        let dead = match self.publisher("dead", &plan.dead).await {
+            Ok(publisher) => publisher,
+            Err(error) => {
+                let _ = retry.close().await;
+                return Err(error);
+            }
+        };
+        match open_receiver(consumer, mode.into()).await {
+            Ok(inner) => Ok(RetryReceiver::new(inner, retry, dead, plan)),
+            Err(error) => {
+                let _ = retry.close().await;
+                let _ = dead.close().await;
+                Err(error)
+            }
+        }
     }
 
     /// Opens one named, exclusive listener over an explicit list of persistent
@@ -386,6 +417,15 @@ impl Connection {
             .with_subscription(subscription.as_str())
             .with_batch_size(16)
             .with_options(options))
+    }
+}
+
+impl From<RetrySubscription> for SubType {
+    fn from(mode: RetrySubscription) -> Self {
+        match mode {
+            RetrySubscription::Shared => Self::Shared,
+            RetrySubscription::KeyShared => Self::KeyShared,
+        }
     }
 }
 
@@ -544,7 +584,7 @@ impl Publisher {
         .await
     }
 
-    async fn send_message(
+    pub(crate) async fn send_message(
         &self,
         destination: &str,
         message: Message,
