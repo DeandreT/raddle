@@ -86,7 +86,7 @@ impl Store {
     }
     /// Starts a runtime-owned application transaction.
     pub async fn begin(&self) -> Result<Scope<'static>, Error> {
-        Ok(Scope::enroll(self.pool.begin().await?))
+        Ok(Scope::enroll(self.pool.begin().await?).with_store(self))
     }
 
     /// Deletes a bounded page of expired idempotency records without live jobs.
@@ -449,7 +449,7 @@ impl Store {
         Ok(if claim.grouping_mode.is_some() {
             scope.with_grouped_pool(self.pool.clone(), true)
         } else {
-            scope
+            scope.with_store(self)
         })
     }
 

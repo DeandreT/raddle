@@ -10,7 +10,9 @@ use raddle_postgres::{Delivery, Scope};
 use crate::{BoxFuture, MessageContext};
 
 mod postgres_documents;
+mod postgres_events;
 pub use postgres_documents::PostgresDocuments;
+pub use postgres_events::{EventIntent, PostgresEvents};
 
 /// An outgoing intent resolved before commit. Every delivery must use durable custody.
 #[derive(Clone, Debug)]
@@ -81,6 +83,9 @@ pub enum EffectError {
     /// A SQL/staging operation failed; the root transaction is rolled back.
     #[error("transactional effect failed")]
     Storage(#[from] raddle_postgres::Error),
+    /// A returned event operation failed in the parent transaction.
+    #[error("transactional event effect failed")]
+    Event(#[from] raddle_postgres::events::EventError),
     /// An application-provided action failed. Use a fixed classification, not data.
     #[error("inline effect failed: {0}")]
     Failed(&'static str),
