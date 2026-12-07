@@ -30,6 +30,9 @@ mod replay;
 mod replay_topic;
 #[path = "broker/retry_tiers.rs"]
 mod retry_tiers;
+#[cfg(unix)]
+#[path = "broker/socket_custody.rs"]
+mod socket_custody;
 #[path = "broker/transactions.rs"]
 mod transactions;
 

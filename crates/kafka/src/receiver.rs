@@ -501,6 +501,8 @@ impl Receiver {
     /// Call only after application processing or durable inbox commit. Marks one
     /// observed record, then applies the configured store/commit policy, never a
     /// later offset past unfinished work. Repeating it does not rerun business work.
+    /// An elapsed request deadline reports uncertainty and retains the in-flight
+    /// commit; it does not establish that the broker refused or did not see it.
     pub async fn complete(&mut self, record: &Received) -> Result<Settlement, Error> {
         self.harvest_poll().await?;
         self.finish_commit().await?;
@@ -659,7 +661,11 @@ impl Receiver {
         let Some(pending) = &mut self.commit else {
             return Ok(());
         };
-        let outcome = (&mut pending.task).await;
+        // librdkafka can wait for a disconnected group coordinator beyond its
+        // socket timeout. Keep the same operation and await it again later.
+        let outcome = tokio::time::timeout(self.limits.deadline, &mut pending.task)
+            .await
+            .map_err(|_| Error::Uncertain)?;
         let Some(pending) = self.commit.take() else {
             return Err(Error::Native);
         };
