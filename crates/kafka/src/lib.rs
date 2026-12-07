@@ -8,10 +8,14 @@ mod config;
 mod consumer_config;
 mod context;
 mod error;
+mod failure;
 mod offsets;
 mod publisher;
 mod receiver;
 mod record;
+#[cfg(feature = "replay")]
+mod replay;
+mod retry;
 mod topology;
 
 pub use config::{ClientSettings, Limits, Topic};
@@ -19,7 +23,14 @@ pub use consumer_config::{
     CommitStrategy, ConfigurationWarning, ConsumerSettings, Membership, ResolvedConsumerConfig,
 };
 pub use error::Error;
+pub use failure::{Failure, FailureHandoff};
 pub use publisher::{Publication, Publisher};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
+#[cfg(feature = "replay")]
+pub use replay::{
+    ReplayError, ReplayReport, ReplayRequest, TopicReplayReport, TopicReplayRequest, replay,
+    replay_topic,
+};
+pub use retry::{RetryListener, RetryPlacement, RetryPlan};
 pub use topology::{Admin, TopicSpec, TopologyOutcome, TopologyResult};

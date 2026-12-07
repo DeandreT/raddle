@@ -9,7 +9,7 @@ use std::time::Duration;
 use http::{HeaderMap, Method, Request, Response, Version};
 use http_body::{Frame, SizeHint};
 use raddle::Runtime;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tonic::Status;
 use tonic::body::Body;
@@ -20,7 +20,7 @@ use crate::protocol::dispatch_server::{Dispatch, DispatchServer};
 use crate::protocol::{InvokeReply, InvokeRequest};
 use crate::registry::Registration;
 use crate::rpc_context::CancelOnDrop;
-use crate::{AuthenticationError, Authenticator, RpcContext};
+use crate::{AuthenticationError, Authenticator, ErrorPolicy, Principal, RpcContext, TypedGrpc};
 
 /// The one canonical, case-sensitive protobuf gRPC unary route.
 pub const INVOKE_PATH: &str = "/raddle.v1.Dispatch/Invoke";
@@ -51,29 +51,14 @@ impl Dispatch for Dispatcher {
             .get::<RpcContext>()
             .cloned()
             .ok_or_else(|| Status::internal("missing call context"))?;
-        let authorization = request
-            .metadata()
-            .get("authorization")
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| Status::unauthenticated("bearer credential required"))?;
-        let token = authorization
-            .strip_prefix("Bearer ")
-            .filter(|token| {
-                !token.is_empty()
-                    && token.len() <= 4096
-                    && token.bytes().all(|byte| byte.is_ascii_graphic())
-            })
-            .ok_or_else(|| Status::unauthenticated("invalid bearer credential"))?;
-        let principal =
-            self.auth
-                .authenticate(token.to_owned())
-                .await
-                .map_err(|error| match error {
-                    AuthenticationError::Rejected => Status::unauthenticated("credential rejected"),
-                    AuthenticationError::Unavailable => {
-                        Status::unavailable("credential verifier unavailable")
-                    }
-                })?;
+        let principal = authenticate(
+            self.auth.as_ref(),
+            request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+        )
+        .await?;
         let message = request.into_inner();
         if message.json.len() > MAX_JSON_BYTES {
             return Err(Status::resource_exhausted("request size limit exceeded"));
@@ -101,19 +86,43 @@ impl Dispatch for Dispatcher {
 #[derive(Clone)]
 pub struct GrpcService {
     inner: DispatchServer<Dispatcher>,
+    typed: TypedGrpc,
+}
+
+#[derive(Clone)]
+pub(crate) struct Ingress {
     max_duration: Duration,
     admission: Arc<Semaphore>,
 }
 
 impl GrpcService {
-    pub(crate) fn new(dispatcher: Dispatcher, max_duration: Duration, capacity: usize) -> Self {
+    pub(crate) fn new(
+        dispatcher: Dispatcher,
+        max_duration: Duration,
+        capacity: usize,
+        errors: ErrorPolicy,
+    ) -> Self {
+        let typed = TypedGrpc::new(
+            dispatcher.runtime.clone(),
+            Arc::clone(&dispatcher.auth),
+            Ingress {
+                max_duration,
+                admission: Arc::new(Semaphore::new(capacity)),
+            },
+            errors,
+        );
         Self {
             inner: DispatchServer::new(dispatcher)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
-            max_duration,
-            admission: Arc::new(Semaphore::new(capacity)),
+            typed,
         }
+    }
+
+    /// Builds protobuf-first services using this server's runtime, verifier,
+    /// whole-call deadline and shared admission capacity.
+    pub fn typed(&self) -> TypedGrpc {
+        self.typed.clone()
     }
 }
 
@@ -121,7 +130,8 @@ impl NamedService for GrpcService {
     const NAME: &'static str = "raddle.v1.Dispatch";
 }
 
-type ResponseFuture = Pin<Box<dyn Future<Output = Result<Response<Body>, Infallible>> + Send>>;
+pub(crate) type ResponseFuture =
+    Pin<Box<dyn Future<Output = Result<Response<Body>, Infallible>> + Send>>;
 
 impl<B> Service<Request<B>> for GrpcService
 where
@@ -136,49 +146,26 @@ where
         <DispatchServer<Dispatcher> as Service<Request<B>>>::poll_ready(&mut self.inner, context)
     }
 
-    fn call(&mut self, mut request: Request<B>) -> Self::Future {
-        if request.method() != Method::POST
-            || request.version() != Version::HTTP_2
-            || request.uri().path() != INVOKE_PATH
-            || request.uri().query().is_some()
-        {
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        if !canonical(&request) || request.uri().path() != INVOKE_PATH {
             return immediate(Status::unimplemented("unknown RPC route"));
         }
-        let metadata = match headers_valid(request.headers()) {
-            Ok(metadata) => metadata,
+        let (request, call) = match self.typed.ingress.begin(request, false) {
+            Ok(admitted) => admitted,
             Err(status) => return immediate(status),
         };
-        let duration = match timeout(request.headers()) {
-            Ok(Some(duration)) => duration.min(self.max_duration),
-            Ok(None) => self.max_duration,
-            Err(status) => return immediate(status),
-        };
-        if duration.is_zero() {
-            return immediate(Status::deadline_exceeded("RPC deadline exceeded"));
-        }
-        let permit = match Arc::clone(&self.admission).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return immediate(Status::resource_exhausted("RPC capacity exhausted")),
-        };
-        let deadline = Instant::now() + duration;
-        let context = RpcContext::new(deadline);
-        let mut cancellation = CancelOnDrop::new(context.clone());
-        request.extensions_mut().insert(context);
-        // Tonic merges trailers into initial metadata before calling Dispatcher.
-        // Inspect raw frames first: merging can overwrite matching header names,
-        // hiding ambiguous credentials and the original metadata resource cost.
-        let request = request.map(|body| ValidatedBody {
-            body: Box::pin(body),
-            metadata,
-            failed: false,
-        });
         let future = self.inner.call(request);
         Box::pin(async move {
-            let _permit = permit;
+            let Call {
+                context,
+                mut cancellation,
+                _permit,
+            } = call;
+            let deadline = context.deadline();
             match tokio::time::timeout_at(deadline, future).await {
                 Ok(Ok(response)) => {
                     if Instant::now() >= deadline {
-                        return Ok(Status::deadline_exceeded("RPC deadline exceeded").into_http());
+                        return Ok(deadline_status().into_http());
                     }
                     cancellation.disarm();
                     // Tonic's length-prefix decoder uses OUT_OF_RANGE before it
@@ -198,14 +185,97 @@ where
                     }
                 }
                 Ok(Err(never)) => match never {},
-                Err(_) => Ok(Status::deadline_exceeded("RPC deadline exceeded").into_http()),
+                Err(_) => Ok(deadline_status().into_http()),
             }
         })
     }
 }
 
-fn immediate(status: Status) -> ResponseFuture {
+pub(crate) fn immediate(status: Status) -> ResponseFuture {
     Box::pin(std::future::ready(Ok(status.into_http())))
+}
+
+pub(crate) fn canonical<B>(request: &Request<B>) -> bool {
+    request.method() == Method::POST
+        && request.version() == Version::HTTP_2
+        && request.uri().query().is_none()
+}
+
+pub(crate) fn deadline_status() -> Status {
+    Status::deadline_exceeded("RPC deadline exceeded")
+}
+
+pub(crate) async fn authenticate(
+    auth: &dyn Authenticator,
+    authorization: Option<&str>,
+) -> Result<Principal, Status> {
+    let token = authorization
+        .ok_or_else(|| Status::unauthenticated("bearer credential required"))?
+        .strip_prefix("Bearer ")
+        .filter(|token| {
+            !token.is_empty()
+                && token.len() <= 4096
+                && token.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .ok_or_else(|| Status::unauthenticated("invalid bearer credential"))?;
+    auth.authenticate(token.to_owned())
+        .await
+        .map_err(|error| match error {
+            AuthenticationError::Rejected => Status::unauthenticated("credential rejected"),
+            AuthenticationError::Unavailable => {
+                Status::unavailable("credential verifier unavailable")
+            }
+        })
+}
+
+pub(crate) struct Call {
+    pub(crate) context: RpcContext,
+    pub(crate) cancellation: CancelOnDrop,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Ingress {
+    pub(crate) fn begin<B>(
+        &self,
+        mut request: Request<B>,
+        sanitize_body_errors: bool,
+    ) -> Result<(Request<ValidatedBody<B>>, Call), Status> {
+        let arrived = Instant::now();
+        let metadata = headers_valid(request.headers())?;
+        let duration = timeout(request.headers())?
+            .unwrap_or(self.max_duration)
+            .min(self.max_duration);
+        if duration.is_zero() {
+            return Err(deadline_status());
+        }
+        let permit = Arc::clone(&self.admission)
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("RPC capacity exhausted"))?;
+        let correlation_id = request
+            .headers()
+            .get("correlation-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .filter(|id| !id.is_nil());
+        let context = RpcContext::new(arrived + duration, correlation_id);
+        let cancellation = CancelOnDrop::new(context.clone());
+        request.extensions_mut().insert(context.clone());
+        // Inspect raw trailers before Tonic can merge overwriting metadata.
+        let request = request.map(|body| ValidatedBody {
+            body: Box::pin(body),
+            metadata,
+            failed: false,
+            sanitize_body_errors,
+        });
+        Ok((
+            request,
+            Call {
+                context,
+                cancellation,
+                _permit: permit,
+            },
+        ))
+    }
 }
 
 fn headers_valid(headers: &HeaderMap) -> Result<MetadataBudget, Status> {
@@ -263,10 +333,11 @@ impl MetadataBudget {
     }
 }
 
-struct ValidatedBody<B> {
+pub(crate) struct ValidatedBody<B> {
     body: Pin<Box<B>>,
     metadata: MetadataBudget,
     failed: bool,
+    sanitize_body_errors: bool,
 }
 
 impl<B> http_body::Body for ValidatedBody<B>
@@ -297,7 +368,14 @@ where
             }
             Poll::Ready(Some(Err(error))) => {
                 this.failed = true;
-                Poll::Ready(Some(Err(Status::from_error(error.into()))))
+                let status = if this.sanitize_body_errors {
+                    // Tonic converts a cancelled request body into EOF. An
+                    // interrupted upload must not look like a clean half-close.
+                    Status::unavailable("RPC input interrupted")
+                } else {
+                    Status::from_error(error.into())
+                };
+                Poll::Ready(Some(Err(status)))
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,

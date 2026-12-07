@@ -6,13 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use raddle::wire::WireMessage;
-use raddle::{ExecutionError, Request, Runtime, SubscriptionName};
+use raddle::{Request, Runtime, SubscriptionName};
 use serde::Serialize;
 use tonic::Status;
 
 use crate::json::{self, EncodeError};
 use crate::server::{Dispatcher, GrpcService};
-use crate::{Authenticated, Authenticator, ConfigurationError, Principal, RpcContext};
+use crate::{Authenticated, Authenticator, ConfigurationError, ErrorPolicy, Principal, RpcContext};
 
 type DispatchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Status>> + Send>>;
 
@@ -49,13 +49,7 @@ where
             let reply = runtime
                 .invoke(Authenticated::new(principal, context, message))
                 .await
-                .map_err(|error| match error {
-                    ExecutionError::Handler(_) => Status::failed_precondition("request rejected"),
-                    ExecutionError::Closed | ExecutionError::Unregistered { .. } => {
-                        Status::unavailable("runtime unavailable")
-                    }
-                    _ => Status::internal("internal execution failure"),
-                })?;
+                .map_err(crate::error::runtime_status)?;
             json::encode(&reply).map_err(|error| match error {
                 EncodeError::TooLarge => Status::resource_exhausted("response size limit exceeded"),
                 EncodeError::Serialization => Status::internal("response serialization failed"),
@@ -77,6 +71,7 @@ pub struct GrpcBuilder {
     registrations: BTreeMap<(&'static str, u32), Registration>,
     max_duration: Duration,
     capacity: usize,
+    errors: ErrorPolicy,
 }
 
 impl GrpcBuilder {
@@ -89,7 +84,15 @@ impl GrpcBuilder {
             registrations: BTreeMap::new(),
             max_duration: Duration::from_secs(30),
             capacity: 128,
+            errors: ErrorPolicy::default(),
         }
+    }
+
+    /// Applies explicit error mapping to protobuf-first methods. Generic
+    /// Dispatch retains its existing fixed status contract.
+    pub fn with_error_policy(mut self, errors: ErrorPolicy) -> Self {
+        self.errors = errors;
+        self
     }
 
     /// Caps the entire RPC to 1 ms–120 seconds. Shorter grpc-timeout values win.
@@ -152,6 +155,7 @@ impl GrpcBuilder {
             },
             self.max_duration,
             self.capacity,
+            self.errors,
         )
     }
 }

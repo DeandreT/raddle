@@ -9,6 +9,17 @@ Workers and migrations are explicit. Confirmed remote publication remains
 at-least-once: a crash after broker acceptance can cause republishing, so consumers
 must be idempotent. PostgreSQL 14 or later is the supported database baseline.
 
+`DurabilityPass` is an explicit trigger for a store without ordinary pollers
+running against the same jobs. Register inbox handlers and run a bounded pass
+to recover outgoing and incoming work, including jobs that have become due.
+Optional tenant retention and application extension stages share the same
+transaction-scoped pass lock. A skipped lock, deadline, or stage error leaves
+the result open to a later pass; none confirms that the store was drained.
+
+For an application with multiple stores, `run_durability_stores` applies one
+shared deadline to explicitly named registrations. A busy store does not
+prevent later stores from running. Reports identify stores left unattempted.
+
 The [durable example](https://github.com/DeandreT/raddle/blob/main/crates/postgres/examples/postgres_durable.rs)
 stages a purchase, commits its business row and completed saga together, and
 processes a durable receipt. Repeating it retains the original effects. It
@@ -22,8 +33,30 @@ the repository checkout:
 cargo run -p raddle-postgres --example postgres_durable
 ```
 
+### Logical deduplication for local handlers
+
+Logical deduplication is opt-in for the store and for each registered handler.
+Use hash or PostgreSQL string comparison, with a shared store namespace or an
+explicit namespace per handler chain. The claim, handler's database writes and
+inbox completion share one transaction. See
+[configuration and retention](https://github.com/DeandreT/raddle/blob/main/docs/postgres.md#logical-deduplication)
+for the namespace and mode-switch rules.
+
+### Store selection by tenant and module
+
+Use `tenancy::Registry` when independently configured stores serve different
+tenants or application modules. Its master database holds logical assignments.
+Resolve from the authenticated tenant and application module before enrolling a
+transaction. New bindings become visible without restarting the caller. An
+existing binding cannot be pointed at another store through this API.
+
 - [Transactions, workers, retention, and qualification](https://github.com/DeandreT/raddle/blob/main/docs/postgres.md)
 - [Saga and conversation contracts](https://github.com/DeandreT/raddle/blob/main/docs/orchestration.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
 
 MIT licensed. Source versions are not evidence of a registry release.
+`Store::enable_logical_claim_recovery` adds an optional envelope owner to the
+selected logical claim table. Existing store-wide claims still block repeats.
+Use `reserve_logical_claim` with the original trusted envelope ID to renew a
+reservation after recovery. Handler-chain claims continue to use their
+existing transaction and namespace.

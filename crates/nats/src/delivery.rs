@@ -5,6 +5,9 @@ use raddle::wire::{Envelope, WireError};
 
 use crate::{Error, JetStream, Receipt, Source};
 
+#[cfg(test)]
+mod tests;
+
 /// Stable native identity; stream sequence survives redelivery independently of envelope parsing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Position {
@@ -22,6 +25,7 @@ pub struct Position {
 /// Drop does not acknowledge; broker redelivers after AckWait.
 pub struct HeldMessage {
     message: Message,
+    payload_too_large: bool,
     jetstream: JetStream,
     source: Source,
     position: Position,
@@ -32,7 +36,7 @@ pub struct HeldMessage {
 }
 impl HeldMessage {
     pub(crate) fn new(
-        message: Message,
+        mut message: Message,
         jetstream: JetStream,
         source: Source,
         ack_wait: Duration,
@@ -48,11 +52,18 @@ impl HeldMessage {
             sequence: info.stream_sequence,
             attempt: info.delivered,
         };
+        let payload_too_large = message.payload.len() > jetstream.core.bounds.envelope.max_bytes;
+        if payload_too_large {
+            // Release the SDK's body reference but keep the reply subject and metadata
+            // needed to settle or retry this exact delivery.
+            message.message.payload = Default::default();
+        }
         // This request uses a fresh SDK inbox and collects for at most half AckWait.
         // A delivery cannot predate its request; SDK dequeue time alone is not a safe
         // lease anchor. Long empty waits use later requests, not this same timestamp.
         Ok(Self {
             message,
+            payload_too_large,
             jetstream,
             source,
             position,
@@ -70,13 +81,16 @@ impl HeldMessage {
             crate::config::headers(headers, self.jetstream.core.bounds.envelope.max_headers)
                 .map_err(|_| WireError::Invalid("native headers"))?;
         }
+        if self.payload_too_large {
+            return Err(WireError::Invalid("envelope exceeds byte limit"));
+        }
         Envelope::from_slice(&self.message.payload, self.jetstream.core.bounds.envelope)
     }
     /// Bounded raw native body for an application-owned custom mapper.
     pub fn body(&self) -> Result<&[u8], WireError> {
         self.owned()
             .map_err(|_| WireError::Invalid("delivery lease expired or settled"))?;
-        if self.message.payload.len() > self.jetstream.core.bounds.envelope.max_bytes {
+        if self.payload_too_large {
             return Err(WireError::Invalid("body limit"));
         }
         Ok(&self.message.payload)
@@ -161,7 +175,7 @@ impl HeldMessage {
         if subject.as_str() == self.message.subject.as_str() {
             return Err(Error::Invalid("DLQ must differ from source"));
         }
-        if self.message.payload.len() > self.jetstream.core.bounds.envelope.max_bytes {
+        if self.payload_too_large {
             return Err(Error::Invalid("DLQ payload too large"));
         }
         let message = PublishMessage::build()

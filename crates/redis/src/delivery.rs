@@ -17,12 +17,17 @@ return redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
 const DEAD_LETTER: &str = r#"
 local p = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)
 if #p == 0 or p[1][2] ~= ARGV[3] or p[1][4] ~= tonumber(ARGV[4]) then return false end
-local id = redis.call('XADD', KEYS[2], '*', 'body', ARGV[6], 'source-stream', KEYS[1], 'source-id', ARGV[2], 'attempt', ARGV[4], 'reason', ARGV[7])
+local settle = {'XACK', KEYS[1], ARGV[1], ARGV[2]}
 if ARGV[5] == 'delete' then
-  redis.call('XACKDEL', KEYS[1], ARGV[1], 'ACKED', 'IDS', 1, ARGV[2])
-else
-  redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+  settle = {'XACKDEL', KEYS[1], ARGV[1], 'ACKED', 'IDS', 1, ARGV[2]}
 end
+-- Redis scripts do not roll back earlier writes. Check settlement permission
+-- before copying the body so a corrected retry cannot create a second copy.
+if redis.acl_check_cmd and not redis.acl_check_cmd(unpack(settle)) then
+  return redis.error_reply('source settlement permission required')
+end
+local id = redis.call('XADD', KEYS[2], '*', 'body', ARGV[6], 'source-stream', KEYS[1], 'source-id', ARGV[2], 'attempt', ARGV[4], 'reason', ARGV[7])
+redis.call(unpack(settle))
 return id
 "#;
 
@@ -181,6 +186,8 @@ impl HeldMessage {
     }
     /// Confirms the raw DLQ copy before acknowledging, inside one atomic Redis script.
     /// Keys must share a hash slot on Redis Cluster. A failed copy never acknowledges.
+    /// Redis 7+ checks settlement permission before copying. Retain mode on older
+    /// servers requires a role authorized for both the copy and the ACK.
     pub async fn dead_letter(&mut self, alias: &str, reason: &str) -> Result<String, Error> {
         self.check()?;
         let target = self

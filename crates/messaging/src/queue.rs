@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -5,8 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use futures_util::FutureExt;
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use raddle::sequencing::SlotSet;
+use raddle::wire::Envelope;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
-use tokio::sync::{Mutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::BoxFuture;
 
@@ -78,7 +81,26 @@ pub struct QueueSnapshot {
     pub cancelled: u64,
 }
 
-type Job = BoxFuture<'static, Result<(), QueueError>>;
+type Operation = BoxFuture<'static, Result<(), QueueError>>;
+struct Job {
+    operation: Operation,
+    slot: Option<usize>,
+    waiting: OwnedSemaphorePermit,
+}
+struct BufferedPermit {
+    channel: mpsc::OwnedPermit<Job>,
+    waiting: OwnedSemaphorePermit,
+    slot: Option<usize>,
+}
+impl BufferedPermit {
+    fn send(self, operation: Operation) {
+        self.channel.send(Job {
+            operation,
+            slot: self.slot,
+            waiting: self.waiting,
+        });
+    }
+}
 
 /// Cloneable sending/control handle; no task is created by constructing a queue.
 #[derive(Clone)]
@@ -87,6 +109,8 @@ pub struct LocalQueue {
     state: Arc<State>,
     settings: QueueSettings,
     inline_admission: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
+    slots: Option<Arc<SlotSet>>,
 }
 
 /// Single ownership of the receiving block prevents simultaneous/double starts.
@@ -94,15 +118,36 @@ pub struct QueueRunner {
     receiver: mpsc::Receiver<Job>,
     state: Arc<State>,
     parallelism: usize,
+    waiting: Arc<Semaphore>,
+    slots: Option<Arc<SlotSet>>,
 }
 
 impl LocalQueue {
     /// Creates the sending handle and its sole receiving owner.
     pub fn new(settings: QueueSettings) -> Result<(Self, QueueRunner), QueueError> {
+        Self::create(settings, None)
+    }
+
+    /// Creates a buffered queue sharing finite execution ownership. Inline is refused.
+    pub fn partitioned(
+        settings: QueueSettings,
+        slots: Arc<SlotSet>,
+    ) -> Result<(Self, QueueRunner), QueueError> {
+        if settings.mode != QueueMode::Buffered {
+            return Err(QueueError::Invalid);
+        }
+        Self::create(settings, Some(slots))
+    }
+
+    fn create(
+        settings: QueueSettings,
+        slots: Option<Arc<SlotSet>>,
+    ) -> Result<(Self, QueueRunner), QueueError> {
         if !(1..=65536).contains(&settings.capacity) || !(1..=256).contains(&settings.parallelism) {
             return Err(QueueError::Invalid);
         }
         let (sender, receiver) = mpsc::channel(settings.capacity);
+        let waiting = Arc::new(Semaphore::new(settings.capacity));
         let state = Arc::new(State {
             accepting: AtomicBool::new(true),
             active: AtomicUsize::new(0),
@@ -117,11 +162,15 @@ impl LocalQueue {
                 state: Arc::clone(&state),
                 settings,
                 inline_admission: Arc::new(Semaphore::new(settings.parallelism)),
+                waiting: Arc::clone(&waiting),
+                slots: slots.clone(),
             },
             QueueRunner {
                 receiver,
                 state,
                 parallelism: settings.parallelism,
+                waiting,
+                slots,
             },
         ))
     }
@@ -131,19 +180,40 @@ impl LocalQueue {
         self.settings.mode
     }
 
+    /// The waiting-buffer limit of this local queue, separate from the
+    /// number of active jobs and any transport's prefetch or batch bound.
+    /// Inline execution has no waiting buffer.
+    pub fn buffer_limit(&self) -> Option<usize> {
+        (self.settings.mode == QueueMode::Buffered).then_some(self.settings.capacity)
+    }
+
+    /// Subscribes to the current pause state of a buffered queue and future
+    /// changes. This samples the control state, not an acknowledgement that an
+    /// already active job has stopped.
+    pub fn watch_pause(&self) -> Result<watch::Receiver<bool>, QueueError> {
+        if self.settings.mode == QueueMode::Inline {
+            return Err(QueueError::Invalid);
+        }
+        Ok(self.state.paused.subscribe())
+    }
+
     /// Stops taking buffered work into execution, without dropping accepted work.
     /// Inline execution has no receiving block, so pause is rejected explicitly.
     pub fn pause(&self) -> Result<(), QueueError> {
         if self.settings.mode == QueueMode::Inline {
             return Err(QueueError::Invalid);
         }
-        self.state.paused.send_replace(true);
+        self.state
+            .paused
+            .send_if_modified(|paused| !std::mem::replace(paused, true));
         Ok(())
     }
 
     /// Idempotently resumes a paused buffered receiver.
     pub fn resume(&self) {
-        self.state.paused.send_replace(false);
+        self.state
+            .paused
+            .send_if_modified(|paused| std::mem::replace(paused, false));
     }
 
     /// Samples queue counters, not a transactional cross-counter snapshot.
@@ -152,7 +222,7 @@ impl LocalQueue {
             accepting: self.state.accepting.load(Ordering::Acquire)
                 && (self.settings.mode == QueueMode::Inline || !self.sender.is_closed()),
             paused: *self.state.paused.borrow(),
-            buffered: self.sender.max_capacity() - self.sender.capacity(),
+            buffered: self.settings.capacity - self.waiting.available_permits(),
             active: self.state.active.load(Ordering::Acquire),
             completed: self.state.completed.load(Ordering::Relaxed),
             failed: self.state.failed.load(Ordering::Relaxed),
@@ -167,36 +237,135 @@ impl LocalQueue {
     where
         F: Future<Output = Result<(), QueueError>> + Send + 'static,
     {
+        if self.slots.is_some() {
+            return Err(QueueError::Invalid);
+        }
+        self.submit_class(None, job).await
+    }
+
+    /// Admits a canonical envelope to this buffered slot owner. Exemption is an
+    /// explicit application decision; it affects execution only, never custody.
+    pub async fn submit_envelope<F>(
+        &self,
+        envelope: &Envelope,
+        tenant: &str,
+        exempt: bool,
+        job: F,
+    ) -> Result<(), QueueError>
+    where
+        F: Future<Output = Result<(), QueueError>> + Send + 'static,
+    {
+        if tenant.is_empty() || tenant.len() > 128 {
+            return Err(QueueError::Invalid);
+        }
+        envelope
+            .require_plaintext()
+            .map_err(|_| QueueError::Invalid)?;
+        let slots = self.slots.as_ref().ok_or(QueueError::Invalid)?;
+        let dispatch = envelope
+            .dispatch()
+            .filter(|d| d.is_resolved())
+            .ok_or(QueueError::Invalid)?;
+        let slot = (!exempt).then(|| slots.slot(tenant, dispatch.group(), envelope.id()));
+        self.submit_class(slot, job).await
+    }
+
+    pub(crate) fn is_partitioned(&self) -> bool {
+        self.slots.is_some()
+    }
+    pub(crate) fn slot_set(&self) -> Option<&Arc<SlotSet>> {
+        self.slots.as_ref()
+    }
+
+    async fn submit_class<F>(&self, slot: Option<usize>, job: F) -> Result<(), QueueError>
+    where
+        F: Future<Output = Result<(), QueueError>> + Send + 'static,
+    {
         if !self.state.accepting.load(Ordering::Acquire) {
             return Err(QueueError::Closed);
         }
         if self.settings.mode == QueueMode::Inline {
-            let _permit = self
-                .inline_admission
-                .acquire()
-                .await
-                .map_err(|_| QueueError::Closed)?;
-            if !self.state.accepting.load(Ordering::Acquire) {
-                return Err(QueueError::Closed);
-            }
-            // Its caller owns cancellation, but admission is independently bounded.
-            return measured(Arc::clone(&self.state), Box::pin(job)).await;
+            return self.submit_inline(job).await;
         }
-        let permit = self.reserve_buffered().await?;
+        let mut permit = self.reserve_buffered().await?;
+        permit.slot = slot;
         permit.send(Box::pin(job));
         Ok(())
     }
 
-    async fn reserve_buffered(&self) -> Result<mpsc::Permit<'_, Job>, QueueError> {
-        let permit = self
-            .sender
-            .reserve()
+    /// Obtains a result under the same inline admission limit as `submit`.
+    pub(crate) async fn submit_inline<F, R>(&self, job: F) -> Result<R, QueueError>
+    where
+        F: Future<Output = Result<R, QueueError>> + Send,
+    {
+        debug_assert_eq!(self.mode(), QueueMode::Inline);
+        let _permit = self
+            .inline_admission
+            .acquire()
             .await
             .map_err(|_| QueueError::Closed)?;
         if !self.state.accepting.load(Ordering::Acquire) {
             return Err(QueueError::Closed);
         }
-        Ok(permit)
+        measured(Arc::clone(&self.state), job).await
+    }
+
+    pub(crate) fn shares_buffer(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
+    }
+
+    pub(crate) fn try_submit_continuation(
+        &self,
+        job: impl Future<Output = Result<(), QueueError>> + Send + 'static,
+    ) -> Result<(), QueueError> {
+        // A parent still occupies a worker. Don't wait for room in its own
+        // queue, and reserve the same waiting budget as an ordinary submit.
+        debug_assert!(self.mode() == QueueMode::Buffered && !self.is_partitioned());
+        if !self.state.accepting.load(Ordering::Acquire) || self.sender.is_closed() {
+            return Err(QueueError::Closed);
+        }
+        let waiting = Arc::clone(&self.waiting)
+            .try_acquire_owned()
+            .map_err(|_| QueueError::Handler)?;
+        let channel = self
+            .sender
+            .clone()
+            .try_reserve_owned()
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Closed(_) => QueueError::Closed,
+                mpsc::error::TrySendError::Full(_) => QueueError::Handler,
+            })?;
+        if !self.state.accepting.load(Ordering::Acquire) {
+            return Err(QueueError::Closed);
+        }
+        BufferedPermit {
+            channel,
+            waiting,
+            slot: None,
+        }
+        .send(Box::pin(job));
+        Ok(())
+    }
+
+    async fn reserve_buffered(&self) -> Result<BufferedPermit, QueueError> {
+        let waiting = Arc::clone(&self.waiting)
+            .acquire_owned()
+            .await
+            .map_err(|_| QueueError::Closed)?;
+        let permit = self
+            .sender
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| QueueError::Closed)?;
+        if !self.state.accepting.load(Ordering::Acquire) {
+            return Err(QueueError::Closed);
+        }
+        Ok(BufferedPermit {
+            channel: permit,
+            waiting,
+            slot: None,
+        })
     }
 }
 
@@ -224,16 +393,22 @@ impl QueueRunner {
         let _running = Running(Arc::clone(&self.state));
         let mut paused = self.state.paused.subscribe();
         let mut active = FuturesUnordered::new();
+        let mut pending = VecDeque::<Job>::new();
+        let mut changes = self.slots.as_ref().map(|slots| slots.subscribe());
         context.set_ready(true);
         loop {
+            if !*paused.borrow() {
+                self.launch(&mut pending, &mut active);
+            }
             tokio::select! {
                 biased;
                 () = context.cancelled() => break,
                 _ = paused.changed() => {},
                 Some(_) = active.next(), if !active.is_empty() => {},
-                job = self.receiver.recv(), if !*paused.borrow() && active.len() < self.parallelism => {
+                _ = slot_changed(&mut changes) => {},
+                job = self.receiver.recv(), if !*paused.borrow() => {
                     match job {
-                        Some(job) => active.push(measured(Arc::clone(&self.state), job)),
+                        Some(job) => pending.push_back(job),
                         None => break,
                     }
                 }
@@ -241,23 +416,63 @@ impl QueueRunner {
         }
         context.set_ready(false);
         self.state.accepting.store(false, Ordering::Release);
+        self.waiting.close();
         self.receiver.close();
         // A sender can have passed admission while still holding a reserved
         // channel permit. Only recv(None), not an empty buffer, proves that all
         // those senders have either handed over their jobs or released custody.
         let mut receiving = true;
-        while receiving || !active.is_empty() {
+        while receiving || !pending.is_empty() || !active.is_empty() {
+            self.launch(&mut pending, &mut active);
             tokio::select! {
                 Some(_) = active.next(), if !active.is_empty() => {},
-                job = self.receiver.recv(), if receiving && active.len() < self.parallelism => {
+                _ = slot_changed(&mut changes) => {},
+                job = self.receiver.recv(), if receiving => {
                     match job {
-                        Some(job) => active.push(measured(Arc::clone(&self.state), job)),
+                        Some(job) => pending.push_back(job),
                         None => receiving = false,
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn launch(&self, pending: &mut VecDeque<Job>, active: &mut FuturesUnordered<Operation>) {
+        while active.len() < self.parallelism {
+            let selected = pending
+                .iter()
+                .enumerate()
+                .find_map(|(position, job)| match job.slot {
+                    Some(slot) => self
+                        .slots
+                        .as_ref()?
+                        .try_reserve(slot)
+                        .map(|lease| (position, Some(lease))),
+                    None => Some((position, None)),
+                });
+            let Some((position, lease)) = selected else {
+                break;
+            };
+            let Some(job) = pending.remove(position) else {
+                break;
+            };
+            drop(job.waiting);
+            let state = Arc::clone(&self.state);
+            active.push(Box::pin(async move {
+                let _lease = lease;
+                measured(state, job.operation).await
+            }));
+        }
+    }
+}
+
+async fn slot_changed(changes: &mut Option<watch::Receiver<u64>>) {
+    match changes {
+        Some(changes) => {
+            let _ = changes.changed().await;
+        }
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -275,7 +490,10 @@ impl Drop for Running {
     }
 }
 
-async fn measured(state: Arc<State>, job: Job) -> Result<(), QueueError> {
+async fn measured<R>(
+    state: Arc<State>,
+    job: impl Future<Output = Result<R, QueueError>>,
+) -> Result<R, QueueError> {
     state.active.fetch_add(1, Ordering::AcqRel);
     let _guard = Active(Arc::clone(&state));
     let result = AssertUnwindSafe(job)
@@ -283,7 +501,7 @@ async fn measured(state: Arc<State>, job: Job) -> Result<(), QueueError> {
         .await
         .unwrap_or(Err(QueueError::Handler));
     match &result {
-        Ok(()) => {
+        Ok(_) => {
             state.completed.fetch_add(1, Ordering::Relaxed);
         }
         Err(QueueError::Cancelled) => {
@@ -307,22 +525,46 @@ mod tests {
     use tokio::sync::{Notify, Semaphore};
 
     use super::{LocalQueue, QueueMode, QueueSettings};
+    use raddle::grouping::{Dispatch, GroupId};
+    use raddle::sequencing::SlotSet;
+    use raddle::wire::Envelope;
+
+    fn configured(
+        partitioned: bool,
+        capacity: usize,
+        parallelism: usize,
+    ) -> (LocalQueue, super::QueueRunner) {
+        let settings = QueueSettings {
+            mode: QueueMode::Buffered,
+            capacity,
+            parallelism,
+        };
+        if partitioned {
+            LocalQueue::partitioned(settings, SlotSet::new("reserved", 1).unwrap()).unwrap()
+        } else {
+            LocalQueue::new(settings).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn partitioned_shutdown_drains_reserved_sender_and_polls_cleanup() {
+        reserved_drain(true).await;
+        reserved_cleanup(true).await;
+    }
 
     #[tokio::test]
     async fn shutdown_drains_a_job_sent_through_a_previously_admitted_permit_after_close() {
-        let (queue, runner) = LocalQueue::new(QueueSettings {
-            mode: QueueMode::Buffered,
-            capacity: 2,
-            parallelism: 1,
-        })
-        .unwrap();
+        reserved_drain(false).await;
+    }
+    async fn reserved_drain(partitioned: bool) {
+        let (queue, runner) = configured(partitioned, 2, 1);
         // Stop the real submit path between its accepting check and permit.send.
         let permit = queue.reserve_buffered().await.unwrap();
         assert!(queue.state.accepting.load(Ordering::Acquire));
         let entered = Arc::new(Notify::new());
         let started = Arc::clone(&entered);
         queue
-            .submit(async move {
+            .submit_class(partitioned.then_some(0), async move {
                 started.notify_one();
                 Ok(())
             })
@@ -351,12 +593,10 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_polls_active_cleanup_while_waiting_for_a_reserved_permit_to_be_released() {
-        let (queue, runner) = LocalQueue::new(QueueSettings {
-            mode: QueueMode::Buffered,
-            capacity: 2,
-            parallelism: 2,
-        })
-        .unwrap();
+        reserved_cleanup(false).await;
+    }
+    async fn reserved_cleanup(partitioned: bool) {
+        let (queue, runner) = configured(partitioned, 2, 2);
         let permit = queue.reserve_buffered().await.unwrap();
         assert!(queue.state.accepting.load(Ordering::Acquire));
         let entered = Arc::new(Notify::new());
@@ -366,7 +606,7 @@ mod tests {
         let finished = Arc::clone(&cleaned);
         let gate = Arc::clone(&cleanup_gate);
         queue
-            .submit(async move {
+            .submit_class(partitioned.then_some(0), async move {
                 started.notify_one();
                 gate.acquire().await.unwrap().forget();
                 finished.notify_one();
@@ -389,5 +629,173 @@ mod tests {
         drop(permit);
         host_task.await.unwrap().unwrap();
         assert_eq!(queue.snapshot().completed, 1);
+    }
+
+    #[tokio::test]
+    async fn grouped_pending_channel_and_reserved_share_one_waiting_budget_and_cancel_safely() {
+        let (queue, runner) = configured(true, 2, 2);
+        let envelope = Envelope::from_parts_with_dispatch(
+            raddle::wire::EnvelopeMetadata {
+                id: uuid::Uuid::new_v4(),
+                contract: "group.work".into(),
+                version: 1,
+                created_at: chrono::Utc::now(),
+                correlation_id: None,
+                causation_id: None,
+                headers: Default::default(),
+            },
+            serde_json::Value::Null,
+            Some(Dispatch::resolved(Some(GroupId::new("g")), None)),
+            Default::default(),
+        )
+        .unwrap();
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(Semaphore::new(0));
+        let started = entered.clone();
+        let held = gate.clone();
+        queue
+            .submit_envelope(&envelope, "tenant", false, async move {
+                started.notify_one();
+                held.acquire().await.unwrap().forget();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        runner.attach(&mut host, "bounded").unwrap();
+        let shutdown = host.handle();
+        let task = tokio::spawn(host.run());
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let mut reserved = queue.reserve_buffered().await.unwrap();
+        reserved.slot = Some(0);
+        queue
+            .submit_envelope(&envelope, "tenant", false, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(queue.snapshot().buffered, 2);
+        let executed = Arc::new(AtomicBool::new(false));
+        let ran = executed.clone();
+        {
+            let waiting = queue.submit_envelope(&envelope, "tenant", false, async move {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        }
+        assert_eq!(queue.snapshot().buffered, 2);
+        queue.pause().unwrap();
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), queue.sender.closed())
+            .await
+            .unwrap();
+        reserved.send(Box::pin(async { Ok(()) }));
+        gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!executed.load(Ordering::SeqCst));
+        assert_eq!(queue.snapshot().completed, 3);
+        assert_eq!(queue.snapshot().buffered, 0);
+    }
+
+    #[tokio::test]
+    async fn grouped_cancel_and_panic_release_slots_for_healthy_neighbors() {
+        let (queue, runner) = configured(true, 4, 2);
+        queue
+            .submit_class(Some(0), async { Err(super::QueueError::Cancelled) })
+            .await
+            .unwrap();
+        queue
+            .submit_class(Some(0), async {
+                panic!("owned test panic");
+                #[allow(unreachable_code)]
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let entered = Arc::new(Notify::new());
+        let ran = entered.clone();
+        queue
+            .submit_class(Some(0), async move {
+                ran.notify_one();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        runner.attach(&mut host, "releases").unwrap();
+        let shutdown = host.handle();
+        let task = tokio::spawn(host.run());
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.snapshot().cancelled, 1);
+        assert_eq!(queue.snapshot().failed, 1);
+        assert_eq!(queue.snapshot().completed, 1);
+        assert_eq!(queue.snapshot().active, 0);
+    }
+
+    #[tokio::test]
+    async fn grouped_pause_resume_retains_work_after_its_sending_handle_disappears() {
+        let (queue, runner) = configured(true, 4, 2);
+        let entered = Arc::new(Notify::new());
+        let ready = entered.clone();
+        queue
+            .submit_class(Some(0), async move {
+                ready.notify_one();
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        runner.attach(&mut host, "pause").unwrap();
+        let shutdown = host.handle();
+        let task = tokio::spawn(host.run());
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        queue.pause().unwrap();
+        let executed = Arc::new(AtomicBool::new(false));
+        let ran = executed.clone();
+        let finished = Arc::new(Notify::new());
+        let done = finished.clone();
+        {
+            let sender = queue.clone();
+            sender
+                .submit_class(Some(0), async move {
+                    ran.store(true, Ordering::SeqCst);
+                    done.notify_one();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        tokio::task::yield_now().await;
+        assert!(queue.snapshot().paused);
+        assert_eq!(queue.snapshot().buffered, 1);
+        assert!(!executed.load(Ordering::SeqCst));
+        queue.resume();
+        tokio::time::timeout(Duration::from_secs(5), finished.notified())
+            .await
+            .unwrap();
+        shutdown.shutdown();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(executed.load(Ordering::SeqCst));
+        assert_eq!(queue.snapshot().completed, 2);
     }
 }

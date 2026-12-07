@@ -9,6 +9,11 @@ mod error;
 mod health;
 mod limits;
 pub mod native;
+#[cfg(feature = "pubsub-push")]
+pub mod pubsub;
+mod runtime_health;
+#[cfg(feature = "signalr")]
+pub mod signalr;
 mod specification;
 mod streaming;
 
@@ -17,4 +22,5 @@ pub use authentication::{Authenticated, Authenticator, Permission, Principal};
 pub use binding::{HeaderParameter, HttpRequest};
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use limits::RequestLimits;
+pub use runtime_health::{ListenerHealth, ListenerState};
 pub use streaming::{EventStream, StreamOptions};

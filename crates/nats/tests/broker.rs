@@ -10,6 +10,9 @@ use raddle_nats::{
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+#[path = "broker/routed_subject.rs"]
+mod routed_subject;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Order(u32);
 impl WireMessage for Order {

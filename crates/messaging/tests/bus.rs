@@ -371,8 +371,12 @@ async fn buffered_publish_admits_before_execution_pauses_backpressures_and_drain
         parallelism: 1,
     })
     .unwrap();
+    assert_eq!(queue.buffer_limit(), Some(1));
+    assert_eq!(queue.snapshot().buffered, 0);
     queue.pause().unwrap();
     queue.pause().unwrap();
+    let mut pause = queue.watch_pause().unwrap();
+    assert!(*pause.wait_for(|paused| *paused).await.unwrap());
     let mut host = Host::new(Duration::from_secs(5)).unwrap();
     runner.attach(&mut host, "orders").unwrap();
     let shutdown = host.handle();
@@ -404,6 +408,7 @@ async fn buffered_publish_admits_before_execution_pauses_backpressures_and_drain
     );
     queue.resume();
     queue.resume();
+    assert!(!*pause.wait_for(|paused| !*paused).await.unwrap());
     second.await.unwrap();
     shutdown.shutdown();
     host_task.await.unwrap().unwrap();
@@ -414,6 +419,44 @@ async fn buffered_publish_admits_before_execution_pauses_backpressures_and_drain
         bus.send(&Double(3), origin()).await,
         Err(BusError::Queue(QueueError::Closed))
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_watch_observes_changes_and_keeps_inline_capacity_distinct() {
+    let (inline, _) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 8,
+        parallelism: 1,
+    })
+    .unwrap();
+    assert_eq!(inline.buffer_limit(), None);
+    assert!(matches!(inline.watch_pause(), Err(QueueError::Invalid)));
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 8,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut watcher = queue.watch_pause().unwrap();
+    let existing = queue.watch_pause().unwrap();
+    queue.resume();
+    assert!(!existing.has_changed().unwrap());
+    let budget = Duration::from_millis(10);
+    assert!(
+        tokio::time::timeout(budget, watcher.wait_for(|paused| *paused))
+            .await
+            .is_err()
+    );
+    let (change, ()) = tokio::join!(watcher.wait_for(|paused| *paused), async {
+        tokio::task::yield_now().await;
+        queue.pause().unwrap();
+    },);
+    assert!(*change.unwrap());
+    queue.pause().unwrap();
+    assert!(!watcher.has_changed().unwrap());
+    drop(queue);
+    drop(runner);
+    assert!(watcher.wait_for(|paused| !*paused).await.is_err());
 }
 
 #[tokio::test]

@@ -12,6 +12,7 @@ publish = false
 [features]
 default = []
 emulator = ["azservicebus/unsecured"]
+atom-topology = ["dep:jiff", "dep:reqwest", "dep:roxmltree"]
 
 [dependencies]
 raddle.workspace = true
@@ -21,6 +22,9 @@ url.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
+jiff = { version = "0.2", default-features = false, features = ["alloc"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+roxmltree = { version = "0.21", optional = true }
 
 [dev-dependencies]
 serde.workspace = true

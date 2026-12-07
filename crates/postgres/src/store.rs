@@ -1,21 +1,53 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, JobStatus, RetryPolicy, Scope};
+use crate::{
+    Claim, DeliveryKind, Error, FailureDisposition, Job, JobStatus, LogicalDeduplicationMode,
+    RetryPolicy, Scope,
+};
 
-/// PostgreSQL-backed inbox/outbox. Clones share only SQLx's connection pool.
+const CLAIM_SCOPE: &str = "j.kind=$1 AND j.grouping_domain IS NULL
+    AND ($3::text[] IS NULL OR j.destination=ANY($3))
+    AND ($5::text IS NULL OR j.tenant=$5) AND ($6::uuid[] IS NULL OR j.id=ANY($6))";
+const READY_OR_STALE: &str = "(j.status='ready' OR (j.status='active' AND j.lease_until <= $2))";
+const TERMINAL: &str = "(j.expires_at <= $4 OR j.attempts >= j.max_attempts)";
+const ELIGIBLE: &str = "j.available_at <= $2 AND j.attempts < j.max_attempts
+    AND (j.expires_at IS NULL OR j.expires_at > $4)
+    AND NOT EXISTS (
+        SELECT 1 FROM raddle_jobs previous
+        WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant
+          AND previous.kind=j.kind AND previous.destination=j.destination
+          AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence
+          AND previous.status NOT IN ('completed','dead','discarded'))";
+
+enum ClaimMode<'a> {
+    Ordinary,
+    Receipt { tenant: &'a str, jobs: &'a [Uuid] },
+    Recovery { cutoff: DateTime<Utc> },
+}
+
+/// PostgreSQL-backed inbox/outbox. Clones share SQLx's pool and copy store settings.
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: PgPool,
+    pub(crate) logical_deduplication_mode: LogicalDeduplicationMode,
 }
 
 impl Store {
     /// Uses an application-provided pool. Does not migrate automatically.
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            logical_deduplication_mode: LogicalDeduplicationMode::CompareByHash,
+        }
+    }
+    /// Whether two stores share the exact same SQLx pool. Distinct pools can
+    /// point at the same database, but their effective schema may differ.
+    pub fn shares_pool(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.pool.connect_options(), &other.pool.connect_options())
     }
     /// Applies checksummed versioned migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
@@ -56,6 +88,7 @@ impl Store {
     ///
     /// This ends duplicate protection for those identities. The caller chooses
     /// the retention cutoff explicitly; live or dead work is never deleted.
+    /// Retains recurring tombstones while a poller can still repair that firing.
     pub async fn prune_completed(
         &self,
         tenant: &str,
@@ -65,7 +98,7 @@ impl Store {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Invalid("invalid retention batch"));
         }
-        let result = sqlx::query("WITH old AS (SELECT id FROM raddle_jobs j WHERE tenant=$1 AND status='completed' AND completed_at < $2 AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_discard_audit a WHERE a.job_id=j.id) ORDER BY completed_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_jobs j USING old WHERE j.id=old.id")
+        let result = sqlx::query("WITH old AS (SELECT id FROM raddle_jobs j WHERE tenant=$1 AND status='completed' AND completed_at < $2 AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_discard_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_recurring r WHERE r.tenant=j.tenant AND cardinality(r.pending_jobs)>0 AND r.pending_jobs @> ARRAY[j.id]) ORDER BY completed_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_jobs j USING old WHERE j.id=old.id")
             .bind(tenant).bind(before).bind(i64::from(limit)).execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
@@ -73,6 +106,8 @@ impl Store {
     /// Claims bounded due work, fencing every takeover with a new generation.
     ///
     /// For a partition key, only its earliest unfinished visible job is eligible.
+    /// Remote jobs are prioritized by when they became eligible, so a requeued
+    /// failure does not jump ahead of older due work in another partition.
     /// Database sequence order is not an ordering guarantee between uncommitted producers.
     /// Leases must be between one millisecond and two hours; timestamp overflow is rejected.
     pub async fn claim(
@@ -82,7 +117,9 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(kind, None, limit, lease, now).await
+        self.claim_inner(kind, None, limit, lease, now, ClaimMode::Ordinary)
+            .await
+            .map(|(claims, _)| claims)
     }
 
     /// Claims only one named endpoint. Other queues' leases and retry state are
@@ -97,8 +134,16 @@ impl Store {
     ) -> Result<Vec<Claim>, Error> {
         raddle::SubscriptionName::try_new(destination)
             .map_err(|_| Error::Invalid("invalid destination alias"))?;
-        self.claim_inner(kind, Some(&[destination]), limit, lease, now)
-            .await
+        self.claim_inner(
+            kind,
+            Some(&[destination]),
+            limit,
+            lease,
+            now,
+            ClaimMode::Ordinary,
+        )
+        .await
+        .map(|(claims, _)| claims)
     }
 
     pub(crate) async fn claim_registered(
@@ -108,8 +153,86 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(DeliveryKind::Local, Some(destinations), limit, lease, now)
-            .await
+        self.claim_inner(
+            DeliveryKind::Local,
+            Some(destinations),
+            limit,
+            lease,
+            now,
+            ClaimMode::Ordinary,
+        )
+        .await
+        .map(|(claims, _)| claims)
+    }
+
+    pub(crate) async fn claim_remote_receipt(
+        &self,
+        tenant: &str,
+        destination: &str,
+        jobs: &[Uuid],
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Claim>, Error> {
+        raddle::SubscriptionName::try_new(destination)
+            .map_err(|_| Error::Invalid("invalid destination alias"))?;
+        if tenant.is_empty() || tenant.len() > 128 || jobs.len() > 256 {
+            return Err(Error::Invalid("invalid receipt claim scope"));
+        }
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.claim_inner(
+            DeliveryKind::Remote,
+            Some(&[destination]),
+            jobs.len() as u32,
+            lease,
+            now,
+            ClaimMode::Receipt { tenant, jobs },
+        )
+        .await
+        .map(|(claims, _)| claims)
+    }
+
+    pub(crate) async fn claim_outbox_recovery(
+        &self,
+        limit: u32,
+        lease: Duration,
+        now: DateTime<Utc>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<(Vec<Claim>, u64), Error> {
+        self.claim_inner(
+            DeliveryKind::Remote,
+            None,
+            limit,
+            lease,
+            now,
+            ClaimMode::Recovery { cutoff },
+        )
+        .await
+    }
+
+    pub(crate) async fn recovery_remaining(
+        connection: &mut sqlx::PgConnection,
+        kind: DeliveryKind,
+        destinations: Option<&[&str]>,
+        cutoff: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        // Read eligibility without locks. A skipped row can still have work;
+        // examining it here grants no claim or authority to send.
+        Ok(sqlx::query_scalar(&format!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM raddle_jobs j
+                 WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND ({TERMINAL} OR ({ELIGIBLE})))",
+        ))
+        .bind(kind.as_str())
+        .bind(cutoff)
+        .bind(destinations)
+        .bind(now)
+        .bind(Option::<&str>::None)
+        .bind(Option::<&[Uuid]>::None)
+        .fetch_one(connection)
+        .await?)
     }
 
     async fn claim_inner(
@@ -119,7 +242,14 @@ impl Store {
         limit: u32,
         lease: Duration,
         now: DateTime<Utc>,
-    ) -> Result<Vec<Claim>, Error> {
+        mode: ClaimMode<'_>,
+    ) -> Result<(Vec<Claim>, u64), Error> {
+        if matches!(
+            kind,
+            DeliveryKind::ExclusiveInbox | DeliveryKind::LeaderPinnedInbox
+        ) {
+            return Err(Error::Invalid("exclusive inbox requires a listener"));
+        }
         if !(1..=256).contains(&limit)
             || !(Duration::from_millis(1)..=Duration::from_secs(7200)).contains(&lease)
         {
@@ -130,30 +260,66 @@ impl Store {
                 chrono::Duration::from_std(lease).map_err(|_| Error::Invalid("invalid lease"))?,
             )
             .ok_or(Error::Invalid("lease timestamp overflow"))?;
+        let (cutoff, terminal_limit, tenant, jobs) = match mode {
+            ClaimMode::Ordinary => (now, None, None, None),
+            ClaimMode::Receipt { tenant, jobs } => (now, None, Some(tenant), Some(jobs)),
+            ClaimMode::Recovery { cutoff } => (cutoff, Some(i64::from(limit)), None, None),
+        };
         let mut transaction = self.pool.begin().await?;
-        sqlx::query("WITH expired AS (SELECT id FROM raddle_jobs WHERE kind=$1 AND ($3::text[] IS NULL OR destination=ANY($3)) AND (expires_at <= $2 OR attempts >= max_attempts) AND (status='ready' OR (status='active' AND lease_until <= $2)) FOR UPDATE SKIP LOCKED) UPDATE raddle_jobs j SET status='dead',last_error=CASE WHEN j.expires_at <= $2 THEN 'expired' ELSE 'attempts-exhausted' END,owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id")
-            .bind(kind.as_str()).bind(now).bind(destinations).execute(&mut *transaction).await?;
+        if terminal_limit.is_some() {
+            sqlx::query("SET LOCAL statement_timeout='2s'")
+                .execute(&mut *transaction)
+                .await?;
+        }
+        let expired = sqlx::query(&format!(
+            "WITH expired AS (
+                SELECT j.id FROM raddle_jobs j
+                WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND {TERMINAL}
+                LIMIT $7 FOR UPDATE OF j SKIP LOCKED
+             )
+             UPDATE raddle_jobs j SET status='dead',
+                last_error=CASE WHEN j.expires_at <= $4 THEN 'expired' ELSE 'attempts-exhausted' END,
+                owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id",
+        ))
+        .bind(kind.as_str())
+        .bind(cutoff)
+        .bind(destinations)
+        .bind(now)
+        .bind(tenant)
+        .bind(jobs)
+        // Existing claim entry points keep their expiry sweep. A pass bounds
+        // terminalization separately from its batch of sends.
+        .bind(terminal_limit)
+        .execute(&mut *transaction)
+        .await?
+        .rows_affected();
+        let order = if kind == DeliveryKind::Remote && jobs.is_none() {
+            // A failed send becomes eligible at its retry time; an abandoned
+            // active claim becomes eligible when its last lease actually ends.
+            "GREATEST(j.available_at,j.lease_until),j.sequence"
+        } else {
+            "j.sequence"
+        };
         let rows = sqlx::query(
-            "WITH candidates AS (SELECT j.id FROM raddle_jobs j WHERE j.kind=$1 AND ($6::text[] IS NULL OR j.destination=ANY($6)) AND j.available_at <= $2 AND j.attempts < j.max_attempts AND (j.expires_at IS NULL OR j.expires_at > $2) AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2)) AND NOT EXISTS (SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')) ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,generation=generation+1,attempts=attempts+1 FROM candidates c WHERE j.id=c.id RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts"
-        ).bind(kind.as_str()).bind(now).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(until).bind(destinations).fetch_all(&mut *transaction).await?;
+            &format!("WITH candidates AS (
+                SELECT j.id FROM raddle_jobs j
+                WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND {ELIGIBLE}
+                ORDER BY {order} LIMIT $7 FOR UPDATE OF j SKIP LOCKED
+            )
+            UPDATE raddle_jobs j
+            SET status='active', owner=$8, lease_until=$9, generation=generation+1, attempts=attempts+1
+            FROM candidates c WHERE j.id=c.id
+            RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts"),
+        )
+        .bind(kind.as_str()).bind(cutoff).bind(destinations).bind(now)
+        .bind(tenant).bind(jobs).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(until)
+        .fetch_all(&mut *transaction).await?;
         let claims = rows
-            .into_iter()
-            .map(|row| {
-                Ok(Claim {
-                    id: row.try_get("id")?,
-                    owner: row.try_get("owner")?,
-                    generation: row.try_get("generation")?,
-                    envelope: row.try_get("envelope")?,
-                    tenant: row.try_get("tenant")?,
-                    source: row.try_get("source")?,
-                    destination: row.try_get("destination")?,
-                    attempts: row.try_get("attempts")?,
-                    max_attempts: row.try_get("max_attempts")?,
-                })
-            })
+            .iter()
+            .map(|row| Claim::from_row(row, None, None))
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
         transaction.commit().await?;
-        Ok(claims)
+        Ok((claims, expired))
     }
 
     /// Locks and verifies a claim before the application touches business data.
@@ -163,19 +329,94 @@ impl Store {
         claim: &Claim,
         now: DateTime<Utc>,
     ) -> Result<Scope<'static>, Error> {
-        let mut transaction = self.pool.begin().await?;
-        let held: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4 FOR UPDATE")
-            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).fetch_optional(&mut *transaction).await?;
-        if held.is_none() {
+        self.execution_in(self.pool.begin().await?, claim, now)
+            .await
+    }
+
+    pub(crate) async fn execution_in(
+        &self,
+        mut transaction: Transaction<'static, Postgres>,
+        claim: &Claim,
+        now: DateTime<Utc>,
+    ) -> Result<Scope<'static>, Error> {
+        if claim.grouping_mode == Some(crate::grouping::Mode::Policy) {
+            return Err(Error::Invalid(
+                "grouped policy job requires policy execution",
+            ));
+        }
+        if let Some(slot) = &claim.slot {
+            slot.fence_transaction(&mut transaction).await?;
+        }
+        let held = if claim.grouping_mode.is_some() {
+            let row = sqlx::query(
+                "SELECT lease_until,expires_at FROM raddle_jobs \
+                 WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' \
+                 FOR NO KEY UPDATE",
+            )
+            .bind(claim.id)
+            .bind(claim.owner)
+            .bind(claim.generation)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let Some(row) = row else {
+                return Err(Error::StaleClaim);
+            };
+            let Some(until) = row.try_get::<Option<DateTime<Utc>>, _>("lease_until")? else {
+                return Err(Error::StaleClaim);
+            };
+            let expiry: Option<DateTime<Utc>> = row.try_get("expires_at")?;
+            // Take the database clock sample after obtaining the row lock: a
+            // previous executor or operator wait can consume the lease.
+            let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *transaction)
+                .await?;
+            until > now && expiry.is_none_or(|expiry| expiry > now)
+        } else {
+            sqlx::query_scalar::<_, bool>("SELECT true FROM raddle_jobs WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4 FOR UPDATE")
+                .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).fetch_optional(&mut *transaction).await?.is_some()
+        };
+        if !held {
             return Err(Error::StaleClaim);
         }
-        Ok(Scope::enroll(transaction).with_claim(claim.clone()))
+        let scope = Scope::enroll(transaction).with_claim(claim.clone());
+        Ok(if claim.grouping_mode.is_some() {
+            scope.with_grouped_pool(self.pool.clone(), true)
+        } else {
+            scope
+        })
     }
 
     /// Conditionally marks a confirmed outgoing delivery complete.
     pub async fn complete(&self, claim: &Claim, now: DateTime<Utc>) -> Result<(), Error> {
+        if claim.grouping_mode.is_some() {
+            return Err(Error::Invalid("grouped job requires scoped completion"));
+        }
         let changed = sqlx::query("UPDATE raddle_jobs SET status='completed',completed_at=$4,owner=NULL,lease_until=NULL,last_error=NULL WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).execute(&self.pool).await?;
+        if changed.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(Error::StaleClaim)
+        }
+    }
+
+    /// Returns an interrupted outbox claim without recording a send outcome.
+    /// Only the current, unexpired owner can undo its own claim increment.
+    pub(crate) async fn release_interrupted_send(&self, claim: &Claim) -> Result<(), Error> {
+        let changed = sqlx::query(
+            "WITH owned AS MATERIALIZED (
+                SELECT id,lease_until FROM raddle_jobs
+                WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND kind='remote'
+                FOR UPDATE
+             )
+             UPDATE raddle_jobs j SET status='ready',attempts=j.attempts-1,owner=NULL,lease_until=NULL
+             FROM owned WHERE j.id=owned.id AND owned.lease_until > clock_timestamp()",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .execute(&self.pool)
+        .await?;
         if changed.rows_affected() == 1 {
             Ok(())
         } else {
@@ -193,6 +434,29 @@ impl Store {
         code: &'static str,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
+        let now = if claim.grouping_mode.is_some() {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.pool)
+                .await?
+        } else {
+            now
+        };
+        Self::fail_on(&self.pool, claim, disposition, policy, code, now).await
+    }
+
+    pub(crate) async fn fail_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        policy: RetryPolicy,
+        code: &'static str,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        if claim.grouping_mode == Some(crate::grouping::Mode::Policy) {
+            return Err(Error::Invalid(
+                "grouped policy job requires policy settlement",
+            ));
+        }
         let terminal =
             disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
         let due = if terminal {
@@ -204,9 +468,17 @@ impl Store {
             )
             .ok_or(Error::Invalid("retry timestamp overflow"))?
         };
-        let changed = sqlx::query("UPDATE raddle_jobs SET status=$4,available_at=$5,owner=NULL,lease_until=NULL,last_error=$6 WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $7")
-            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).execute(&self.pool).await?;
-        if changed.rows_affected() == 1 {
+        let changed: i64 = sqlx::query_scalar(
+            "WITH failed AS (
+                UPDATE raddle_jobs SET status=$4,available_at=$5,owner=NULL,lease_until=NULL,last_error=$6
+                WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $7 RETURNING id
+             ), rolled_back AS (
+                UPDATE raddle_policy_attempts SET uncertain=false
+                FROM failed WHERE $8 AND job_id=failed.id
+             ) SELECT count(*) FROM failed",
+        )
+            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).bind(claim.grouping_mode.is_some()).fetch_one(executor).await?;
+        if changed == 1 {
             Ok(())
         } else {
             Err(Error::StaleClaim)

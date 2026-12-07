@@ -12,3 +12,48 @@ writes when a later command fails, so partial-state and corrected retries matter
 
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for durability, scheduling format, ownership, lease and interoperability limits.
+
+## Mapped documents
+
+Use `DocumentStore<D, Id>::from_connection` to map one Serde document type to
+Redis string keys. Supply an application-owned `MultiplexedConnection` already
+on the desired Redis database, an identity extractor for `D`, and a key function
+that takes the ID and an optional trusted tenant. `None` is unscoped. Choose a
+key layout that separates your document types and tenant scopes, and use the
+same database and layout on every client that shares the mapping. Keep document
+and saga keys distinct.
+
+`load` returns `None` for a missing key. `store` serializes the document as JSON
+and replaces the value at its key. `delete` extracts the document's ID;
+`delete_by_id` uses the supplied ID. Deleting a missing key succeeds. `with_expiry`
+sets a TTL that resets on each store; loading a document leaves its TTL alone.
+The default is no TTL.
+
+Each successful write is visible to other clients on the same Redis server
+and database without a `save` step. Documents are last-write-wins; saga saves
+check the loaded revision and instance. A Redis reply of uncertain outcome can
+follow an applied write. Document operations do not enlist Redis Streams
+settlement or the application's inbox/outbox.
+
+## Typed saga persistence
+
+Use `SagaStore::<State, Id>::from_connection` to explicitly select Redis for
+one serializable state type. Provide an application-owned multiplexer and a
+stable key function for the optional trusted tenant and business identity. The
+key layout must distinguish the mapped types and tenant scopes you want isolated.
+Use the same layout and selected Redis database on all clients sharing state.
+
+`create` starts a saga at revision 1 and refuses an existing identity. `load`
+returns the typed state and revision in a single snapshot, or `None` when absent.
+Edit the loaded state with `state_mut` and commit it with `save`. A save updates
+only the matching revision. `complete` deletes only the matching snapshot and
+succeeds if the saga is already absent. Neither operation can recreate a
+deleted saga. If the application explicitly creates that identity again, an
+old handle cannot modify the replacement. Reload before retrying a transition
+after a revision conflict or a Redis reply of uncertain outcome. Timing out or
+dropping the future does not cancel a write Redis has already received.
+
+The application configures Redis persistence and eviction and owns the JSON
+state schema. The saga API has no expiry, query, or transaction support.
+Saving or completing a saga does not acknowledge a Redis Streams delivery or
+commit an inbox, outbox or external effect.

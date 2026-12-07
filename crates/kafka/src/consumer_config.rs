@@ -203,28 +203,7 @@ impl ConsumerSettings {
                 native.set("enable.auto.commit", "false");
             }
         }
-        // Wolverine defaults to read_uncommitted, whereas bundled librdkafka
-        // 2.12.1 defaults to read_committed. Preserve the explicit opt-in.
-        if native.get("isolation.level").is_none() {
-            native.set("isolation.level", "read_uncommitted");
-        }
-        native
-            .set(
-                "fetch.max.bytes",
-                (settings.limits.max_record_bytes + 4096)
-                    .max(1024)
-                    .to_string(),
-            )
-            .set(
-                "fetch.message.max.bytes",
-                settings.limits.max_record_bytes.max(1024).to_string(),
-            )
-            .set(
-                "queued.max.messages.kbytes",
-                ((settings.limits.max_record_bytes * settings.limits.max_pending) / 1024)
-                    .max(1)
-                    .to_string(),
-            );
+        configure_fetch(&mut native, settings);
         Ok(ResolvedConsumerConfig { native, warnings })
     }
 
@@ -234,8 +213,30 @@ impl ConsumerSettings {
     }
 }
 
-fn identifier(value: &str) -> bool {
+pub(crate) fn identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= 249 && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn configure_fetch(native: &mut ClientConfig, settings: &ClientSettings) {
+    // Match the live listener's default and preserve explicit isolation settings.
+    if native.get("isolation.level").is_none() {
+        native.set("isolation.level", "read_uncommitted");
+    }
+    native
+        .set(
+            "fetch.max.bytes",
+            (settings.limits.max_record_bytes + 4096).to_string(),
+        )
+        .set(
+            "fetch.message.max.bytes",
+            settings.limits.max_record_bytes.max(1024).to_string(),
+        )
+        .set(
+            "queued.max.messages.kbytes",
+            ((settings.limits.max_record_bytes * settings.limits.max_pending) / 1024)
+                .max(1)
+                .to_string(),
+        );
 }
 
 #[cfg(test)]

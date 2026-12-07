@@ -3,11 +3,30 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use raddle::transport::{Transport, TransportError};
-use raddle::wire::{Codecs, WireMessage};
+use raddle::wire::{Codecs, Envelope, WireMessage};
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
-use crate::{DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
+use crate::cluster::{Cluster, Lease};
+use crate::{
+    Claim, DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode,
+    LogicalDeduplicationScope, RetryPolicy, Scope, Store, logical_deduplication,
+};
+
+mod durability_pass;
+mod exclusive_inbox;
+mod outbox_recovery;
+pub use durability_pass::{
+    DurabilityExtension, DurabilityPass, DurabilityPassOptions, DurabilityPassReport,
+    DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture,
+    DurabilityStore, DurabilityStoresReport, PassRetention, run_durability_stores,
+};
+pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
+pub use outbox_recovery::OutboxRecoveryReport;
+
+type Assignment<'a> = Option<(&'a Cluster, &'a Lease)>;
 
 /// Handler retry disposition. Domain error messages are not persisted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,18 +42,68 @@ pub enum HandlerFailure {
 pub type HandlerFuture<'scope> =
     Pin<Box<dyn Future<Output = Result<(), HandlerFailure>> + Send + 'scope>>;
 type Handler = Box<
-    dyn for<'scope> Fn(
-            &'scope raddle::wire::Envelope,
-            &'scope mut Scope<'static>,
-        ) -> HandlerFuture<'scope>
+    dyn for<'scope> Fn(&'scope Envelope, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
         + Send
         + Sync,
 >;
 
+struct Registration {
+    handler: Handler,
+    logical_claim: Option<LogicalClaim>,
+}
+
+struct LogicalClaim {
+    window: TimeDelta,
+    chain: String,
+}
+
+impl Registration {
+    async fn run(
+        &self,
+        envelope: &Envelope,
+        scope: &mut Scope<'static>,
+        mode: LogicalDeduplicationMode,
+    ) -> Result<Result<(), HandlerFailure>, Error> {
+        if let Some(claim) = &self.logical_claim {
+            let Some(id) = envelope
+                .headers()
+                .get("deduplication-id")
+                .filter(|id| !id.trim().is_empty() && !id.contains('\0'))
+            else {
+                return Ok(Err(HandlerFailure::Reject));
+            };
+            if mode == LogicalDeduplicationMode::CompareByString && id.chars().count() > 250 {
+                return Ok(Err(HandlerFailure::Reject));
+            }
+            match logical_deduplication::try_claim(
+                scope,
+                mode,
+                &claim.chain,
+                id,
+                claim.window,
+                envelope.id(),
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(())),
+                Err(Error::Database(sqlx::Error::Database(error)))
+                    if error.code().as_deref() == Some("57014") =>
+                {
+                    // The server's statement deadline can win the race with Tokio's.
+                    return Ok(Err(HandlerFailure::Retry));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((self.handler)(envelope, scope).await)
+    }
+}
+
 /// Registered transactional local handlers. No network effects belong in handlers.
 pub struct Worker {
     store: Store,
-    handlers: HashMap<(String, String), Handler>,
+    handlers: HashMap<(String, String), Registration>,
     policy: RetryPolicy,
 }
 
@@ -62,6 +131,98 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.register(subscription, codecs, None, handler)
+    }
+
+    /// Registers an ordinary typed handler requiring a `deduplication-id`
+    /// envelope header. Missing, blank, or NUL-containing IDs are rejected.
+    /// String mode also rejects IDs longer than 250 characters.
+    /// First provision the store's selected mode with
+    /// [`Store::enable_logical_deduplication`].
+    ///
+    /// This uses a single namespace across tenants and destinations in the
+    /// store schema. Hash mode keys on the SHA-256 of the exact UTF-8 ID;
+    /// string mode compares IDs using PostgreSQL's column collation.
+    /// A retained claim completes the inbox job without invoking the handler.
+    /// The claim, scoped writes and inbox completion share one transaction.
+    /// A migrated table lets this worker finish an independent reservation made
+    /// by the exact envelope. A rollback restores that reservation rather than
+    /// consuming it. Expiry alone does not remove a claim.
+    pub fn handle_deduplicated<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        window: Duration,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.handle_deduplicated_in_scope(
+            subscription,
+            codecs,
+            window,
+            LogicalDeduplicationScope::Store,
+            handler,
+        )
+    }
+
+    /// Registers a deduplicated handler with an explicit claim namespace.
+    ///
+    /// Use [`LogicalDeduplicationScope::HandlerChain`] for independently
+    /// registered chains that must each process the same ID. A chain's stable
+    /// identity is its `(subscription, contract)`, not the worker or tenant.
+    /// Changing an existing registration's scope does not move its claims.
+    /// Provision the store as for [`Worker::handle_deduplicated`].
+    pub fn handle_deduplicated_in_scope<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        window: Duration,
+        scope: LogicalDeduplicationScope,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let window = TimeDelta::from_std(window)
+            .ok()
+            .filter(|window| *window > TimeDelta::zero())
+            .ok_or(Error::Invalid("invalid logical deduplication window"))?;
+        let chain = match scope {
+            LogicalDeduplicationScope::Store => String::new(),
+            LogicalDeduplicationScope::HandlerChain => format!("{subscription}/{}", M::NAME),
+        };
+        self.register(
+            subscription,
+            codecs,
+            Some(LogicalClaim { window, chain }),
+            handler,
+        )
+    }
+
+    fn register<M, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        logical_claim: Option<LogicalClaim>,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        F: for<'scope> Fn(M, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
         raddle::SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription"))?;
         let key = (subscription.to_owned(), M::NAME.to_owned());
@@ -70,10 +231,22 @@ impl Worker {
         }
         self.handlers.insert(
             key,
-            Box::new(move |envelope, scope| match codecs.decode::<M>(envelope) {
-                Ok(message) => handler(message, scope),
-                Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
-            }),
+            Registration {
+                handler: Box::new(move |envelope, scope| {
+                    let message = if scope.is_grouped_execution() {
+                        // Grouped envelopes were canonicalized before admission.
+                        // New codec rules must not reinterpret a retained delivery.
+                        envelope.decode::<M>()
+                    } else {
+                        codecs.decode::<M>(envelope)
+                    };
+                    match message {
+                        Ok(message) => handler(message, scope),
+                        Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
+                    }
+                }),
+                logical_claim,
+            },
         );
         Ok(())
     }
@@ -85,89 +258,184 @@ impl Worker {
     /// claims belong to recovery, not this poller; other errors propagate after
     /// the current batch joins and leave remaining leases recoverable.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
+        self.run_registered(&self.destinations(), limit, Utc::now())
+            .await
+    }
 
-        let destinations = self
-            .handlers
+    fn destinations(&self) -> Vec<&str> {
+        self.handlers
             .keys()
             .map(|(destination, _)| destination.as_str())
             .collect::<BTreeSet<_>>()
             .into_iter()
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    async fn run_registered(
+        &self,
+        destinations: &[&str],
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<usize, Error> {
         let claims = self
             .store
             .claim_registered(
-                &destinations,
+                destinations,
                 limit,
                 self.policy.timeout() + Duration::from_secs(5),
-                Utc::now(),
+                now,
             )
             .await?;
+        self.execute_claims(claims, limit).await
+    }
+
+    /// Poll one enrolled direct subscription through the same transaction and
+    /// retry path as ordinary claims. The slot is acquired before the attempt.
+    pub async fn run_grouped_once(
+        &self,
+        destination: &str,
+        grouping: &crate::grouping::Grouping,
+        limit: u32,
+    ) -> Result<usize, Error> {
+        if grouping.mode() != crate::grouping::Mode::Direct
+            || !self.handlers.keys().any(|(name, _)| name == destination)
+        {
+            return Err(Error::Invalid(
+                "grouped worker requires an enrolled direct handler",
+            ));
+        }
+        let claims = self
+            .store
+            .claim_grouped_for(
+                destination,
+                grouping,
+                limit,
+                self.policy.timeout() + Duration::from_secs(5),
+            )
+            .await?;
+        self.execute_claims(claims, limit).await
+    }
+
+    async fn execute_claims(&self, claims: Vec<crate::Claim>, limit: u32) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let count = claims.len();
         let results = futures_util::stream::iter(claims)
-            .map(|claim| async move {
-                let envelope = match claim.envelope() {
-                    Ok(envelope) => envelope,
-                    Err(_) => {
-                        return self
-                            .store
-                            .fail(
-                                &claim,
-                                FailureDisposition::Reject,
-                                self.policy,
-                                "invalid-envelope",
-                                Utc::now(),
-                            )
-                            .await;
-                    }
-                };
-                let Some(handler) = self.handlers.get(&(
-                    claim.destination().to_owned(),
-                    envelope.contract().to_owned(),
-                )) else {
-                    return self
-                        .store
-                        .fail(
-                            &claim,
-                            FailureDisposition::Reject,
-                            self.policy,
-                            "unregistered-contract",
-                            Utc::now(),
-                        )
-                        .await;
-                };
-                let mut scope = self.store.execution(&claim, Utc::now()).await?;
-                sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-                    .bind(self.policy.timeout().as_millis().to_string())
-                    .execute(scope.connection())
-                    .await?;
-                match tokio::time::timeout(self.policy.timeout(), handler(&envelope, &mut scope))
-                    .await
-                {
-                    Ok(Ok(())) => scope.commit(Utc::now()).await,
-                    outcome => {
-                        scope.rollback().await?;
-                        let permanent = matches!(outcome, Ok(Err(HandlerFailure::Reject)));
-                        self.store
-                            .fail(
-                                &claim,
-                                if permanent {
-                                    FailureDisposition::Reject
-                                } else {
-                                    FailureDisposition::Retry
-                                },
-                                self.policy,
-                                if permanent { "rejected" } else { "retry" },
-                                Utc::now(),
-                            )
-                            .await
-                    }
-                }
-            })
+            .map(|claim| self.process(claim, None, None))
             .buffer_unordered(limit as usize)
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
+    }
+
+    async fn process(
+        &self,
+        claim: Claim,
+        transaction: Option<Transaction<'static, Postgres>>,
+        assignment: Assignment<'_>,
+    ) -> Result<(), Error> {
+        let envelope = match claim.envelope() {
+            Ok(envelope) => envelope,
+            Err(_) => {
+                return self
+                    .reject(&claim, transaction, "invalid-envelope", assignment)
+                    .await;
+            }
+        };
+        let Some(handler) = self.handlers.get(&(
+            claim.destination().to_owned(),
+            envelope.contract().to_owned(),
+        )) else {
+            return self
+                .reject(&claim, transaction, "unregistered-contract", assignment)
+                .await;
+        };
+        let mut scope = match transaction {
+            Some(mut transaction) => {
+                let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                    .fetch_one(&mut *transaction)
+                    .await?;
+                self.store.execution_in(transaction, &claim, now).await?
+            }
+            None => self.store.execution(&claim, Utc::now()).await?,
+        };
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(self.policy.timeout().as_millis().to_string())
+            .execute(scope.connection())
+            .await?;
+        match tokio::time::timeout(
+            self.policy.timeout(),
+            handler.run(&envelope, &mut scope, self.store.logical_deduplication_mode),
+        )
+        .await
+        {
+            Ok(Ok(Ok(()))) => match scope.commit(Utc::now()).await {
+                // Rollback is confirmed; recheck any exclusive assignment
+                // before settling this claim outside the handler transaction.
+                Err(Error::RollbackOnly) => {
+                    self.fail_claim(
+                        &claim,
+                        FailureDisposition::Retry,
+                        "rollback-only",
+                        assignment,
+                    )
+                    .await
+                }
+                result => result,
+            },
+            Ok(Err(error)) => {
+                scope.rollback().await?;
+                Err(error)
+            }
+            outcome => {
+                scope.rollback().await?;
+                let permanent = matches!(outcome, Ok(Ok(Err(HandlerFailure::Reject))));
+                let (disposition, code) = if permanent {
+                    (FailureDisposition::Reject, "rejected")
+                } else {
+                    (FailureDisposition::Retry, "retry")
+                };
+                self.fail_claim(&claim, disposition, code, assignment).await
+            }
+        }
+    }
+
+    async fn reject(
+        &self,
+        claim: &Claim,
+        transaction: Option<Transaction<'static, Postgres>>,
+        code: &'static str,
+        assignment: Assignment<'_>,
+    ) -> Result<(), Error> {
+        if let Some(transaction) = transaction {
+            transaction.rollback().await?;
+        }
+        self.fail_claim(claim, FailureDisposition::Reject, code, assignment)
+            .await
+    }
+
+    async fn fail_claim(
+        &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        code: &'static str,
+        assignment: Assignment<'_>,
+    ) -> Result<(), Error> {
+        if let Some((cluster, lease)) = assignment {
+            // Rolling back the handler also released its fence. If departure
+            // or takeover won in between, leave the claim for normal recovery.
+            let mut tx = self.store.pool.begin().await?;
+            cluster.fence(&mut tx, lease, false).await?;
+            let now = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?;
+            Store::fail_on(&mut *tx, claim, disposition, self.policy, code, now).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        self.store
+            .fail(claim, disposition, self.policy, code, Utc::now())
+            .await
     }
 
     /// Polls until shutdown is requested; in-flight batches are joined before return.
@@ -220,18 +488,58 @@ impl<T: Transport> OutboxWorker<T> {
     /// Returns observed claims, not confirmed completions. Lost claims are left
     /// to their current owner; other errors propagate after the batch joins.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
-        self.run_once_inner(None, limit).await
+        self.run_once_inner(None, limit, None).await
     }
 
     /// Flushes one configured destination without claiming unrelated endpoints.
     /// Counts observed claims and handles ownership loss as in `run_once`.
     pub async fn run_once_for(&self, destination: &str, limit: u32) -> Result<usize, Error> {
-        self.run_once_inner(Some(destination), limit).await
+        self.run_once_inner(Some(destination), limit, None).await
     }
 
-    async fn run_once_inner(&self, destination: Option<&str>, limit: u32) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
+    /// Publishes a hosted batch until cooperative shutdown. Unconfirmed sends
+    /// return to pending custody with their original retry state if the lease
+    /// is still owned. A peer may already have accepted such a send; replay
+    /// retains identity and can deliver a duplicate.
+    pub async fn run_once_until_shutdown(
+        &self,
+        limit: u32,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<usize, Error> {
+        if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            return Ok(0);
+        }
+        self.run_once_inner(None, limit, Some(shutdown)).await
+    }
 
+    /// Publishes only the eligible remote jobs listed for a tenant and
+    /// destination. Other jobs, including their expiry state, are untouched.
+    /// Accepts up to 256 job IDs and preserves ordinary partition ordering.
+    pub async fn run_once_for_receipt(
+        &self,
+        tenant: &str,
+        destination: &str,
+        jobs: &[Uuid],
+    ) -> Result<usize, Error> {
+        let claims = self
+            .store
+            .claim_remote_receipt(
+                tenant,
+                destination,
+                jobs,
+                self.policy.timeout() + Duration::from_secs(5),
+                Utc::now(),
+            )
+            .await?;
+        self.publish_claims(claims, None, false).await
+    }
+
+    async fn run_once_inner(
+        &self,
+        destination: Option<&str>,
+        limit: u32,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<usize, Error> {
         let lease = self.policy.timeout() + Duration::from_secs(5);
         let claims = match destination {
             Some(destination) => {
@@ -245,52 +553,83 @@ impl<T: Transport> OutboxWorker<T> {
                     .await?
             }
         };
+        self.publish_claims(claims, shutdown, false).await
+    }
+
+    async fn publish_claims(
+        &self,
+        claims: Vec<Claim>,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        database_clock: bool,
+    ) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let count = claims.len();
+        if count == 0 {
+            return Ok(0);
+        }
         let results = futures_util::stream::iter(claims)
-            .map(|claim| async move {
-                let envelope = match claim.envelope() {
-                    Ok(envelope) => envelope,
-                    Err(_) => {
-                        return self
-                            .store
-                            .fail(
-                                &claim,
-                                FailureDisposition::Reject,
-                                self.policy,
-                                "invalid-envelope",
-                                Utc::now(),
-                            )
-                            .await;
-                    }
-                };
-                match tokio::time::timeout(
-                    self.policy.timeout(),
-                    self.transport.publish(claim.destination(), &envelope),
-                )
-                .await
-                {
-                    Ok(Ok(())) => self.store.complete(&claim, Utc::now()).await,
-                    outcome => {
-                        self.store
-                            .fail(
-                                &claim,
-                                if matches!(outcome, Ok(Err(TransportError::Rejected))) {
-                                    FailureDisposition::Reject
-                                } else {
-                                    FailureDisposition::Retry
-                                },
-                                self.policy,
-                                "publish-failed",
-                                Utc::now(),
-                            )
-                            .await
-                    }
-                }
-            })
-            .buffer_unordered(limit as usize)
+            .map(|claim| self.publish_claim(claim, shutdown.clone(), database_clock))
+            .buffer_unordered(count)
             .collect::<Vec<_>>()
             .await;
         finish_batch(count, results)
+    }
+
+    async fn publish_claim(
+        &self,
+        claim: Claim,
+        mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        database_clock: bool,
+    ) -> Result<(), Error> {
+        let publish = async {
+            let Ok(envelope) = claim.envelope() else {
+                return Err((FailureDisposition::Reject, "invalid-envelope"));
+            };
+            match tokio::time::timeout(
+                self.policy.timeout(),
+                self.transport.publish(claim.destination(), &envelope),
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(TransportError::Rejected)) => {
+                    Err((FailureDisposition::Reject, "publish-failed"))
+                }
+                _ => Err((FailureDisposition::Retry, "publish-failed")),
+            }
+        };
+        let outcome = if let Some(shutdown) = &mut shutdown {
+            let outcome = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopping| *stopping) => None,
+                outcome = publish => Some(outcome),
+            };
+            // A failure returned while stop raced the transport poll does not
+            // turn an interrupted send into a failed retry.
+            outcome.filter(|outcome| {
+                outcome.is_ok() || (!*shutdown.borrow() && shutdown.has_changed().is_ok())
+            })
+        } else {
+            Some(publish.await)
+        };
+        let Some(outcome) = outcome else {
+            return self.store.release_interrupted_send(&claim).await;
+        };
+        let now = if database_clock {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.store.pool)
+                .await?
+        } else {
+            Utc::now()
+        };
+        let (disposition, code) = match outcome {
+            Ok(()) => return self.store.complete(&claim, now).await,
+            Err(failure) => failure,
+        };
+        self.store
+            .fail(&claim, disposition, self.policy, code, now)
+            .await
     }
 }
 

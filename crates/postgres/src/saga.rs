@@ -7,6 +7,8 @@ use sqlx::Row;
 
 use crate::{Delivery, DeliveryKind, Error, Scope};
 
+pub(crate) const SAGA_ID_HEADER: &str = "saga-id";
+
 /// Versioned persisted state. Migrations are explicit application operations.
 pub trait SagaState: Serialize + DeserializeOwned + Send + Sync {
     /// Stable saga identity, independent of Rust type paths.
@@ -85,11 +87,20 @@ impl Scope<'_> {
         correlation: &str,
         initial: impl FnOnce() -> S,
     ) -> Result<Saga<S>, Error> {
-        let result = self.load_saga(tenant, correlation, initial).await;
+        let result = self.load_saga(tenant, correlation, initial, false).await;
         if result.is_err() {
             self.mark_rollback_only();
         }
         result
+    }
+
+    pub(crate) async fn create_saga<S: SagaState>(
+        &mut self,
+        tenant: &str,
+        correlation: &str,
+        initial: impl FnOnce() -> S,
+    ) -> Result<Saga<S>, Error> {
+        self.load_saga(tenant, correlation, initial, true).await
     }
 
     async fn load_saga<S: SagaState>(
@@ -97,6 +108,7 @@ impl Scope<'_> {
         tenant: &str,
         correlation: &str,
         initial: impl FnOnce() -> S,
+        create_only: bool,
     ) -> Result<Saga<S>, Error> {
         if tenant.is_empty()
             || tenant.len() > 128
@@ -109,12 +121,15 @@ impl Scope<'_> {
         }
         raddle::SubscriptionName::try_new(S::NAME)
             .map_err(|_| Error::Invalid("invalid saga name"))?;
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3)")
+        let exists: bool = !create_only && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3)")
             .bind(tenant).bind(S::NAME).bind(correlation).fetch_one(self.connection()).await?;
         if !exists {
             let state = serde_json::to_value(initial()).map_err(raddle::wire::WireError::from)?;
-            sqlx::query("INSERT INTO raddle_sagas(tenant,kind,correlation,schema_version,state) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+            let inserted = sqlx::query("INSERT INTO raddle_sagas(tenant,kind,correlation,schema_version,state) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
                 .bind(tenant).bind(S::NAME).bind(correlation).bind(S::VERSION as i32).bind(state).execute(self.connection()).await?;
+            if create_only && inserted.rows_affected() == 0 {
+                return Err(Error::IdentityConflict);
+            }
         }
         let row = sqlx::query("SELECT schema_version,revision,state,completed,timeout_generation,timeout_due FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3 FOR UPDATE")
             .bind(tenant).bind(S::NAME).bind(correlation).fetch_one(self.connection()).await?;
