@@ -1,0 +1,57 @@
+# raddle-pubsub
+
+Pull typed JSON from an existing Google Pub/Sub subscription and acknowledge it
+after PostgreSQL has accepted a local durable job. Enable the crate in the
+consumer application and provision the existing `raddle_postgres::Store` schema.
+
+```rust,ignore
+let channel = Endpoint::from_static("https://pubsub.googleapis.com")
+    .tls_config(ClientTlsConfig::new().with_webpki_roots())?
+    .connect()
+    .await?;
+let mut subscriber = Subscriber::<OrderPlaced>::new(
+    channel,
+    "projects/order-project/subscriptions/fulfillment",
+    "orders-tenant",
+    "fulfillment",
+    store,
+)?;
+let reports = subscriber.receive_once(Some(&authorization)).await?;
+```
+
+Call `receive_once` from the application's consumer loop. The operator supplies
+the authenticated TLS channel and current `Bearer …` metadata value, and selects
+the tenant authorized to consume the configured subscription. Use a separate
+binding per tenant. `None` is for a trusted local endpoint without bearer
+authentication. The crate never looks up credentials or provisions a topic or
+subscription. The application owns credential refresh, poll backoff and a normal
+`raddle_postgres::Worker` registered for the destination.
+
+- Each unary `Pull` requests up to eight messages. An empty response is valid
+  and does not establish that the subscription is empty.
+- Each delivery has its own SQL transaction and settlement. `Acknowledge` is
+  sent only after the receipt and job commit, or matching committed custody is
+  recognized. This is durable handoff, not business-handler completion.
+- Invalid data, conflicting content and unconfirmed custody request retry with
+  `ModifyAckDeadline(0)`. A failed settlement leaves settlement unconfirmed;
+  the broker may redeliver. A failed acknowledgment never undoes local custody.
+- The receipt is scoped to the exact subscription, trusted tenant and Pub/Sub
+  message ID. The provider's acknowledgment handle and delivery-attempt count
+  can change on redelivery. Publisher data and attributes cannot select the
+  tenant, contract, local destination or message ID. Keep the existing PostgreSQL
+  idempotency receipts through the broker's redelivery/replay window. Keep the
+  destination binding stable for that window; matching duplicates retain their
+  original custody and are not moved to a new destination.
+
+The native profile covers the durable intake boundary of Wolverine V6.62.0's
+[`ListenToPubsubSubscription`][listening] with `UseDurableInbox()`. Wolverine uses
+the Google SDK's StreamingPull subscriber; Raddle uses the [unary Subscriber
+RPCs][api]. This profile is separate from HTTP push and uses its own receipt
+namespace. It does not implement StreamingPull lease extension, broker ordering,
+Wolverine envelopes or batches, managed authentication, publishing or provisioning.
+For this bounded poll the pull timeout is 15 seconds, each custody timeout is
+5 seconds, and each settlement timeout is 3 seconds. Size the subscription's
+ack deadline for custody and settlement; this adapter never extends it.
+
+[listening]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/gcp-pubsub/listening.md
+[api]: https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
