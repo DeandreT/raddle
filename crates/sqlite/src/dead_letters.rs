@@ -7,7 +7,9 @@ use uuid::Uuid;
 
 use crate::{Error, Store};
 
+mod diagnostics;
 mod operations;
+pub use diagnostics::{Diagnostic, Fingerprint, GroupBy, GroupCount, TextMatch};
 pub use operations::ReplayEntry;
 
 const ENVELOPE: &str =
@@ -35,6 +37,10 @@ pub struct Filter<'a> {
     pub deliveries: Option<&'a [Uuid]>,
     /// Match the replayable flag at the given time, without consulting quota.
     pub replayable_at: Option<(bool, DateTime<Utc>)>,
+    /// Match the stored native failure fingerprint.
+    pub fingerprint: Option<Fingerprint>,
+    /// Match explicit operator-safe diagnostic text, when present.
+    pub message: Option<TextMatch<'a>>,
 }
 
 /// The timestamp compared by a dead-letter filter.
@@ -73,6 +79,12 @@ pub struct Record {
     pub contract: Option<String>,
     /// Stored failure classification.
     pub failure_code: Option<String>,
+    /// Stable application-defined diagnostic category, when available.
+    pub diagnostic_category: Option<String>,
+    /// Stable application-defined failure site, when available.
+    pub diagnostic_site: Option<String>,
+    /// Native fingerprint, absent on historical or unclassified failures.
+    pub fingerprint: Option<Fingerprint>,
     /// Native failure time, or original sent time for a legacy delivery.
     pub failed_at: Option<DateTime<Utc>>,
     /// Eligible for ordinary replay at the time of the search, subject to admission capacity.
@@ -114,7 +126,10 @@ impl Store {
         let mut count = QueryBuilder::new("SELECT count(*) FROM raddle_jobs");
         restrict(&mut count, tenant, filter, collection);
         let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
-        let mut rows = QueryBuilder::new("SELECT id,message_id,destination,last_error,sequence,");
+        let mut rows = QueryBuilder::new(
+            "SELECT id,message_id,destination,last_error,sequence,
+            diagnostic_category,diagnostic_site,failure_fingerprint,",
+        );
         rows.push(format!(
             "json_extract({ENVELOPE}, '$.contract') AS contract,COALESCE(failed_at,{SENT_AT}) AS failure_time,"
         ));
@@ -143,6 +158,17 @@ impl Store {
                     destination: row.try_get("destination")?,
                     contract: row.try_get("contract")?,
                     failure_code: row.try_get("last_error")?,
+                    diagnostic_category: row.try_get("diagnostic_category")?,
+                    diagnostic_site: row.try_get("diagnostic_site")?,
+                    fingerprint: row
+                        .try_get::<Option<Vec<u8>>, _>("failure_fingerprint")?
+                        .map(|bytes| {
+                            bytes
+                                .try_into()
+                                .map(Fingerprint)
+                                .map_err(|_| Error::Invalid("invalid failure fingerprint"))
+                        })
+                        .transpose()?,
                     failed_at: row
                         .try_get::<Option<i64>, _>("failure_time")?
                         .and_then(DateTime::from_timestamp_millis),
@@ -244,6 +270,7 @@ fn validate(tenant: &str, filter: &Filter<'_>, limit: u32) -> Result<(), Error> 
         || filter
             .failure_code
             .is_some_and(|code| code.is_empty() || code.len() > 128)
+        || matches!(filter.message, Some(TextMatch::Exact(text) | TextMatch::Contains(text)) if text.is_empty() || text.len() > 1024)
         || matches!((filter.from, filter.until), (Some(from),Some(until)) if from >= until)
     {
         return Err(Error::Invalid("invalid dead letter selection"));
@@ -320,6 +347,23 @@ fn restrict<'a>(
             .push_bind(now.timestamp_millis())
             .push("))=")
             .push_bind(replayable);
+    }
+    if let Some(fingerprint) = filter.fingerprint {
+        query
+            .push(" AND failure_fingerprint=")
+            .push_bind(fingerprint.0.to_vec());
+    }
+    match filter.message {
+        Some(TextMatch::Exact(text)) => {
+            query.push(" AND diagnostic_message=").push_bind(text);
+        }
+        Some(TextMatch::Contains(text)) => {
+            query
+                .push(" AND instr(diagnostic_message,")
+                .push_bind(text)
+                .push(")>0");
+        }
+        None => {}
     }
 }
 
