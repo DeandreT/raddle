@@ -1,10 +1,12 @@
-//! Bounded trusted-tenant dead-letter reads and atomic audited operator discard.
+//! Trusted-tenant dead-letter admission, reads and audited operator actions.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -80,6 +82,122 @@ fn readable_envelope(bytes: &[u8], message_id: Uuid) -> Option<Envelope> {
 }
 
 impl Store {
+    /// Commits an externally recovered original as ordinary local dead work.
+    ///
+    /// Use trusted `source`, `tenant` and `destination` bindings, with a distinct
+    /// source for the broker failure stream. Only canonical plaintext for an
+    /// ungrouped replay destination is accepted. An identical repeat returns
+    /// the existing job, even after replay or discard. Conflicting custody is
+    /// rejected. Success requires commit before the caller settles the receipt.
+    pub async fn recover_dead_letter(
+        &self,
+        source: &str,
+        tenant: &str,
+        destination: &str,
+        envelope: &Envelope,
+        diagnostics: &BTreeMap<String, String>,
+    ) -> Result<Uuid, Error> {
+        if !bounded(source, 128)
+            || !bounded(tenant, 128)
+            || diagnostics.len() > 16
+            || diagnostics.keys().any(|key| !bounded(key, 64))
+        {
+            return Err(Error::Invalid(
+                "invalid recovered dead letter scope or diagnostics",
+            ));
+        }
+        let diagnostics = serde_json::to_vec(diagnostics).map_err(raddle::wire::WireError::from)?;
+        // Native fields may expand under UTF-8 replacement or JSON escaping.
+        if diagnostics.len() > 400 * 1024 {
+            return Err(Error::Invalid(
+                "recovered dead letter diagnostics too large",
+            ));
+        }
+        let delivery = crate::Delivery::new(crate::DeliveryKind::Local, destination, Utc::now());
+        delivery.validate()?;
+        envelope.require_legacy_dispatch()?;
+        envelope.require_plaintext()?;
+        envelope.validate(Default::default())?;
+        let bytes = envelope.to_vec()?;
+        let fingerprint = Sha256::new()
+            .chain_update(b"raddle.external-dead-letter.v1\0")
+            .chain_update(&bytes)
+            .finalize()
+            .to_vec();
+        let mut transaction = self.pool.begin().await?;
+        crate::grouping::require_legacy_endpoint(&mut transaction, destination).await?;
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO raddle_jobs (id,source,tenant,destination,kind,message_id,envelope,fingerprint,\
+             status,available_at,max_attempts,last_error,recovery_diagnostics) \
+             VALUES ($1,$2,$3,$4,'local',$5,$6,$7,'dead',$8,$9,'native-dead-letter',$10) \
+             ON CONFLICT (source,tenant,destination,kind,message_id) DO NOTHING RETURNING id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(source)
+        .bind(tenant)
+        .bind(destination)
+        .bind(envelope.id())
+        .bind(&bytes)
+        .bind(&fingerprint)
+        .bind(delivery.available_at)
+        .bind(delivery.max_attempts as i32)
+        .bind(&diagnostics)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let id = if let Some(id) = inserted {
+            id
+        } else {
+            // The unique index arbitrates concurrent first writes. A new
+            // statement sees the winner without rewriting operator history.
+            let existing = sqlx::query(
+                "SELECT id,envelope,recovery_diagnostics FROM raddle_jobs \
+                 WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind='local' AND message_id=$4",
+            )
+            .bind(source)
+            .bind(tenant)
+            .bind(destination)
+            .bind(envelope.id())
+            .fetch_one(&mut *transaction)
+            .await?;
+            if existing.try_get::<Option<&[u8]>, _>("recovery_diagnostics")?
+                != Some(diagnostics.as_slice())
+                || existing.try_get::<&[u8], _>("envelope")? != bytes
+            {
+                return Err(Error::IdentityConflict);
+            }
+            existing.try_get("id")?
+        };
+        transaction.commit().await?;
+        Ok(id)
+    }
+
+    /// Reads original native failure diagnostics for an authorized tenant and
+    /// recovered job. The original details remain available after replay.
+    pub async fn recovered_dead_letter_diagnostics(
+        &self,
+        tenant: &str,
+        id: Uuid,
+    ) -> Result<Option<BTreeMap<String, String>>, Error> {
+        if !bounded(tenant, 128) {
+            return Err(Error::Invalid("invalid recovered dead letter tenant"));
+        }
+        let value: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+            "SELECT recovery_diagnostics FROM raddle_jobs WHERE tenant=$1 AND id=$2",
+        )
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .flatten()
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(raddle::wire::WireError::from)
+                    .map_err(Error::from)
+            })
+            .transpose()
+    }
+
     /// Replays through normal custody/audit rules with two-second server statement
     /// and lock deadlines local to its transaction. Unlike `replay`, this opt-in
     /// path bounds blocked statements even when its caller drops the future. A
