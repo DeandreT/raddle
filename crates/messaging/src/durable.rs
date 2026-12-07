@@ -537,7 +537,7 @@ impl DurableEndpoint {
         }
         let name = self.name.clone();
         let endpoint = Arc::new(self);
-        host.service(&name, RestartPolicy::NEVER, move |mut context| {
+        host.messaging_service(&name, RestartPolicy::NEVER, move |mut context| {
             let endpoint = Arc::clone(&endpoint);
             async move {
                 if let Some(grouping) = &endpoint.grouping {
