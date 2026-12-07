@@ -36,6 +36,7 @@ pub struct NativeApiBuilder {
     routes: BTreeMap<String, Vec<Entry>>,
     names: HashSet<String>,
     paths: Map<String, Value>,
+    version_paths: BTreeMap<Option<String>, Map<String, Value>>,
     schemas: Map<String, Value>,
     cookie_auth: bool,
 }
@@ -53,6 +54,7 @@ impl NativeApiBuilder {
             routes: BTreeMap::new(),
             names: HashSet::new(),
             paths: Map::new(),
+            version_paths: BTreeMap::new(),
             schemas,
             cookie_auth: false,
         }
@@ -231,20 +233,23 @@ impl NativeApiBuilder {
             {
                 operation["x-api-version"] = json!(version);
             }
-            let key = if contract.method == HttpMethod::Query {
-                "x-http-query-operation".into()
-            } else {
-                contract.method.as_str().to_ascii_lowercase()
-            };
-            let path_item = self
-                .paths
-                .entry(path.replace("{*", "{"))
-                .or_insert_with(|| json!({}));
-            if path_item.get(&key).is_some() {
-                merge_operation(&mut path_item[&key], operation);
-            } else {
-                path_item[&key] = operation;
+            insert_operation(&mut self.paths, &path, contract.method, operation.clone());
+            if let Some(version) = &version {
+                operation["x-api-versions"] = json!([version]);
+                if let Some(parameters) = operation["parameters"].as_array_mut() {
+                    for parameter in parameters {
+                        if parameter.get("x-api-version-selector") == Some(&Value::Bool(true)) {
+                            parameter["schema"]["enum"] = json!([version]);
+                        }
+                    }
+                }
             }
+            insert_operation(
+                self.version_paths.entry(version.clone()).or_default(),
+                &path,
+                contract.method,
+                operation,
+            );
             self.routes.entry(path).or_default().push(Entry {
                 contract: Arc::clone(&contract),
                 version,
@@ -254,6 +259,23 @@ impl NativeApiBuilder {
         self.names.insert(contract.name.clone());
         self.schemas = schemas;
         Ok(self)
+    }
+
+    /// Builds an offline document for one declared application API version.
+    /// Pass `None` for the separate neutral and unversioned group. Unknown or
+    /// empty groups return `None`. Only selected operations and their reachable
+    /// schemas are included; this does not change the aggregate HTTP document.
+    #[must_use]
+    pub fn specification_for_version(&self, version: Option<&str>) -> Option<Value> {
+        let paths = self.version_paths.get(&version.map(str::to_owned))?;
+        let paths = Value::Object(paths.clone());
+        let schemas = crate::specification::referenced_components(&paths, &self.schemas);
+        Some(native_specification(
+            paths,
+            Value::Object(schemas),
+            self.cookie_auth,
+            version.unwrap_or("unversioned"),
+        ))
     }
 
     /// Produces routes and an offline OpenAPI 3.1 document without binding sockets
@@ -284,12 +306,12 @@ impl NativeApiBuilder {
             );
         }
         self.paths.insert("/openapi.json".into(),json!({"get":{"operationId":"openapi","responses":{"200":{"description":"Offline generated contract","content":{"application/json":{"schema":{"type":"object"}}}}}},"head":{"operationId":"openapi-head","responses":{"200":{"description":"Contract headers without a body"}}}}));
-        let security_schemes = if self.cookie_auth {
-            json!({"sessionCookie":{"type":"apiKey","in":"cookie","name":"raddle-session"}})
-        } else {
-            json!({"applicationAuth":{"type":"http","scheme":"bearer"}})
-        };
-        let specification = json!({"openapi":"3.1.0","info":{"title":"raddle native HTTP contracts","version":"1.0.0"},"paths":self.paths,"components":{"schemas":self.schemas,"securitySchemes":security_schemes}});
+        let specification = native_specification(
+            Value::Object(self.paths),
+            Value::Object(self.schemas),
+            self.cookie_auth,
+            "1.0.0",
+        );
         let spec = specification.clone();
         router = router
             .route(
@@ -304,6 +326,41 @@ impl NativeApiBuilder {
             router,
             specification,
         }
+    }
+}
+
+fn native_specification(paths: Value, schemas: Value, cookie_auth: bool, version: &str) -> Value {
+    let security_schemes = if cookie_auth {
+        json!({"sessionCookie":{"type":"apiKey","in":"cookie","name":"raddle-session"}})
+    } else {
+        json!({"applicationAuth":{"type":"http","scheme":"bearer"}})
+    };
+    json!({
+        "openapi":"3.1.0",
+        "info":{"title":"raddle native HTTP contracts","version":version},
+        "paths":paths,
+        "components":{"schemas":schemas,"securitySchemes":security_schemes}
+    })
+}
+
+fn insert_operation(
+    paths: &mut Map<String, Value>,
+    path: &str,
+    method: HttpMethod,
+    operation: Value,
+) {
+    let key = if method == HttpMethod::Query {
+        "x-http-query-operation".into()
+    } else {
+        method.as_str().to_ascii_lowercase()
+    };
+    let path_item = paths
+        .entry(path.replace("{*", "{"))
+        .or_insert_with(|| json!({}));
+    if path_item.get(&key).is_some() {
+        merge_operation(&mut path_item[&key], operation);
+    } else {
+        path_item[&key] = operation;
     }
 }
 
@@ -512,14 +569,16 @@ fn operation<E: Endpoint>(
             json!({"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}),
         );
     }
-    if let Some(config) = &contract.versioning {
+    if let Some(config) = &contract.versioning
+        && !config.neutral
+    {
         for reader in &config.readers {
             let (name, location) = match reader {
                 VersionReader::Query(name) => (name, "query"),
                 VersionReader::Header(name) => (name, "header"),
                 _ => continue,
             };
-            parameters.push(json!({"name":name,"in":location,"required":false,"schema":{"type":"string","enum":config.values()}}));
+            parameters.push(json!({"name":name,"in":location,"required":false,"x-api-version-selector":true,"schema":{"type":"string","enum":config.values()}}));
         }
         for (_, response) in responses.iter_mut() {
             if !response["headers"].is_object() {
