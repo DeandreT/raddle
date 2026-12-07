@@ -214,6 +214,107 @@ async fn occurrence_attribution_survives_repair_and_reaches_transactional_handle
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn timer_and_prescheduled_cron_admit_the_same_occurrence_once(pool: PgPool) {
+    let after = DateTime::from_timestamp(Utc::now().timestamp() - 60, 0).unwrap();
+    let cron = CronSchedule::new("*/5 * * * * *", None).unwrap();
+    let due = cron.next_after(after).unwrap().unwrap();
+    let schedule_key = key("attribution", "shared");
+    let store = Store::new(pool.clone());
+    let definition = RecurringSchedule::cron(
+        schedule_key.clone(),
+        after,
+        cron,
+        &Tick(7),
+        &[Delivery::new(DeliveryKind::Local, "ticks", due)],
+    )
+    .unwrap()
+    .prescheduled()
+    .unwrap()
+    .with_occurrence_attribution()
+    .unwrap();
+    register(&store, &definition).await;
+    let separate_pool = PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let timer_store = Store::new(separate_pool.clone());
+    let mut prepare = timer_store.begin().await.unwrap();
+    let timer = prepare
+        .recurring_timer_envelope(&schedule_key, due)
+        .await
+        .unwrap();
+    prepare.commit(due).await.unwrap();
+    assert!(envelopes(&pool).await.is_empty());
+    assert_eq!(timer.decode::<Tick>().unwrap().0, 7);
+    let occurrence = RecurringOccurrence::from_envelope(&timer).unwrap();
+    assert_eq!(
+        (occurrence.schedule, occurrence.occurred_at),
+        ("shared", due)
+    );
+
+    let scheduler = RecurringScheduler::new(store.clone());
+    assert_eq!(scheduler.run_once(1, 1).await.unwrap().occurrences, 1);
+    let scheduled = envelopes(&pool).await.pop().unwrap();
+    assert_eq!(timer.to_vec().unwrap(), scheduled.to_vec().unwrap());
+    let pending = store.recurring_state(&schedule_key).await.unwrap().unwrap();
+    let mut receive = timer_store.begin().await.unwrap();
+    let jobs = receive
+        .stage_received(
+            schedule_key.source(),
+            schedule_key.tenant(),
+            &timer,
+            &[Delivery::new(DeliveryKind::Local, "ticks", Utc::now())],
+        )
+        .await
+        .unwrap();
+    receive.commit(due).await.unwrap();
+    assert_eq!(jobs, pending.pending_jobs);
+
+    sqlx::query("CREATE TABLE timer_effects (id uuid PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut worker = Worker::new(store.clone(), RetryPolicy::default());
+    worker
+        .handle::<Tick, _>("ticks", Codecs::default(), |_, scope| {
+            Box::pin(async move {
+                let id = scope.envelope().unwrap().unwrap().id();
+                sqlx::query("INSERT INTO timer_effects VALUES($1)")
+                    .bind(id)
+                    .execute(scope.connection())
+                    .await
+                    .unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 1);
+    assert_eq!(worker.run_once(8).await.unwrap(), 0);
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM timer_effects")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ids, [timer.id()]);
+
+    let mut pause = store.begin().await.unwrap();
+    assert!(pause.pause_recurring(&schedule_key).await.unwrap());
+    pause.commit(due).await.unwrap();
+    let mut prepare = timer_store.begin().await.unwrap();
+    assert!(matches!(
+        prepare.recurring_timer_envelope(&schedule_key, due).await,
+        Err(Error::SchedulePaused)
+    ));
+    assert!(matches!(
+        prepare
+            .recurring_timer_envelope(&key("another-tenant", "shared"), due)
+            .await,
+        Err(Error::UnknownSchedule)
+    ));
+    prepare.rollback().await.unwrap();
+    separate_pool.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn zoned_cron_keeps_its_cursor_and_identity_across_restart_pause_and_dst(pool: PgPool) {
     let time = |value: &str| value.parse::<DateTime<Utc>>().unwrap();
     let start = time("2026-03-08T06:00:00Z");

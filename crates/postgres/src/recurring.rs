@@ -273,6 +273,46 @@ fn definition_payload<M: WireMessage>(
 }
 
 impl Scope<'_> {
+    /// Prepares the canonical envelope for a computed UTC cron firing.
+    ///
+    /// The firing must come from the registered cron schedule. This uses the
+    /// same incarnation, timestamp, payload and attribution as prescheduling.
+    /// It does not change the cadence cursor or create a delivery. For a leased
+    /// timer, enforce the agent lease and stage effects in this same scope.
+    pub async fn recurring_timer_envelope(
+        &mut self,
+        key: &ScheduleKey,
+        due: DateTime<Utc>,
+    ) -> Result<Envelope, Error> {
+        if due.timestamp_subsec_nanos() != 0 {
+            return Err(Error::Invalid("cron timer firing must be a whole second"));
+        }
+        let row = sqlx::query(
+            "SELECT incarnation,envelope,cron_expression IS NOT NULL AS is_cron,paused_at,cancelled \
+             FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR SHARE",
+        )
+        .bind(&key.tenant)
+        .bind(&key.source)
+        .bind(&key.name)
+        .fetch_optional(self.connection())
+        .await?
+        .ok_or(Error::UnknownSchedule)?;
+        if row.try_get::<bool, _>("cancelled")? {
+            return Err(Error::ScheduleCancelled);
+        }
+        if row
+            .try_get::<Option<DateTime<Utc>>, _>("paused_at")?
+            .is_some()
+        {
+            return Err(Error::SchedulePaused);
+        }
+        if !row.try_get::<bool, _>("is_cron")? {
+            return Err(Error::Invalid("cron timer requires a cron definition"));
+        }
+        let mut template = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?;
+        template.materialize(due, occurrence_id(row.try_get("incarnation")?, due))
+    }
+
     /// Registers without resetting progress. Equivalent registration is idempotent;
     /// changed configuration conflicts. A cancelled schedule remains cancelled.
     pub async fn register_recurring(&mut self, schedule: &RecurringSchedule) -> Result<(), Error> {
@@ -517,6 +557,22 @@ struct OccurrenceEnvelope {
     payload: serde_json::Value,
 }
 
+impl OccurrenceEnvelope {
+    fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        Envelope::from_slice(bytes, Default::default())?;
+        Ok(serde_json::from_slice(bytes).map_err(raddle::wire::WireError::from)?)
+    }
+
+    fn materialize(&mut self, due: DateTime<Utc>, id: Uuid) -> Result<Envelope, Error> {
+        self.id = id;
+        self.created_at = due;
+        Ok(Envelope::from_slice(
+            &serde_json::to_vec(self).map_err(raddle::wire::WireError::from)?,
+            Default::default(),
+        )?)
+    }
+}
+
 async fn dispatch(
     scope: &mut Scope<'_>,
     row: &sqlx::postgres::PgRow,
@@ -558,10 +614,7 @@ async fn dispatch(
     if routes.is_empty() || routes.len() > 256 {
         return Err(Error::Invalid("invalid recurring fan-out"));
     }
-    let bytes: Vec<u8> = row.try_get("envelope")?;
-    Envelope::from_slice(&bytes, Default::default())?;
-    let mut template: OccurrenceEnvelope =
-        serde_json::from_slice(&bytes).map_err(raddle::wire::WireError::from)?;
+    let mut template = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?;
     // Stable cadence wins exact ties. Do not clear the unchosen manual ID.
     if let Some(requested) =
         manual_at.filter(|requested| cadence_at.is_none_or(|cadence| *requested < cadence))
@@ -687,12 +740,7 @@ async fn dispatch_occurrence(
     due: DateTime<Utc>,
     id: Uuid,
 ) -> Result<Vec<Uuid>, Error> {
-    template.id = id;
-    template.created_at = due;
-    let envelope = Envelope::from_slice(
-        &serde_json::to_vec(&template).map_err(raddle::wire::WireError::from)?,
-        Default::default(),
-    )?;
+    let envelope = template.materialize(due, id)?;
     let deliveries = routes
         .iter()
         .map(|route| {
