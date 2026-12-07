@@ -33,6 +33,241 @@ impl WireMessage for AffinityEvent {
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn stronger_store_affinity_waits_for_join_before_replacing_active_factory(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(60), qualify_joined_relocation(pool))
+        .await
+        .unwrap();
+}
+
+async fn qualify_joined_relocation(pool: PgPool) {
+    const STORE: &str = "orders";
+    const MAINTENANCE: &str = "orders-maintenance";
+    const PROJECTION: &str = "orders-projection";
+    let options = ClusterOptions::new(
+        "joined-relocation",
+        &["leader", "worker"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new(MAINTENANCE, "worker").unwrap(),
+            AgentSpec::new(PROJECTION, "worker").unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
+    .unwrap();
+    let source = FixtureNode::new(&pool, &options, "source", &["leader", "worker"]).await;
+    let destination = FixtureNode::new(&pool, &options, "destination", &["worker"]).await;
+    let stream = EventStream::new(STORE, Uuid::new_v4(), "relocation-counter", 1).unwrap();
+    let store = Store::new(pool.clone());
+    let mut setup = store.begin().await.unwrap();
+    for key in ["first", "second"] {
+        setup
+            .stage_idempotent(
+                "relocation",
+                STORE,
+                key,
+                &Envelope::encode(&AffinityEvent).unwrap(),
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    setup
+        .append_messages(&stream, ExpectedRevision::NoStream, &[AffinityEvent])
+        .await
+        .unwrap();
+    setup.commit(Utc::now()).await.unwrap();
+    let cutoff: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT clock_timestamp() + interval '1 second'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let projecting = Arc::new(Notify::new());
+    let lease = destination
+        .cluster
+        .acquire(&destination.node, PROJECTION)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut source_host = Host::new(WAIT).unwrap();
+    let mut destination_host = Host::new(WAIT).unwrap();
+    // The evaluator lives on the source member. Joining its durability
+    // factory must not also shut down and unregister the entire member.
+    source_host
+        .cluster_service(
+            "member-lifetime",
+            raddle_host::RestartPolicy::NEVER,
+            |mut context| async move {
+                context.cancelled().await;
+                Ok(())
+            },
+        )
+        .unwrap();
+    destination_host
+        .postgres_agent(destination.cluster.clone(), lease.clone(), {
+            let (pool, cluster, projecting) = (
+                destination.pool.clone(),
+                destination.cluster.clone(),
+                projecting.clone(),
+            );
+            move |mut context, lease| {
+                let (pool, cluster, stream, projecting) = (
+                    pool.clone(),
+                    cluster.clone(),
+                    stream.clone(),
+                    projecting.clone(),
+                );
+                async move {
+                    let mut scope = Scope::enroll(pool.begin().await.unwrap());
+                    scope.enforce_agent(&cluster, &lease).await.unwrap();
+                    let progress = scope
+                        .project_events(PROJECTION, &stream, 1, |_, _| Box::pin(async { Ok(()) }))
+                        .await
+                        .unwrap();
+                    assert_eq!(progress.applied, 1);
+                    scope.commit(Utc::now()).await.unwrap();
+                    context.set_ready(true);
+                    projecting.notify_one();
+                    context.cancelled().await;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let gate = Arc::new(StartGate::default());
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let routes = [
+        (&source, &mut source_host, Some(gate.clone())),
+        (&destination, &mut destination_host, None),
+    ]
+    .map(|(node, host, exit)| {
+        let (pool, cluster, started) = (node.pool.clone(), node.cluster.clone(), started.clone());
+        host.postgres_startable_agent(
+            node.cluster.clone(),
+            node.node.clone(),
+            MAINTENANCE,
+            move |mut context, lease| {
+                let (pool, cluster, started, exit) =
+                    (pool.clone(), cluster.clone(), started.clone(), exit.clone());
+                async move {
+                    let mut scope = Scope::enroll(pool.begin().await.unwrap());
+                    scope.enforce_agent(&cluster, &lease).await.unwrap();
+                    let pruned = scope.prune_idempotency(STORE, cutoff, 1).await.unwrap();
+                    scope.commit(Utc::now()).await.unwrap();
+                    context.set_ready(true);
+                    started.send((lease, pruned)).unwrap();
+                    context.cancelled().await;
+                    if let Some(exit) = exit {
+                        exit.entered.notify_one();
+                        exit.finish.notified().await;
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .unwrap()
+    });
+    let mut evaluator =
+        PostgresAgentPlacement::new(source.cluster.clone(), source.node.clone(), routes.into());
+    evaluator
+        .prefer_projection_store(MAINTENANCE, STORE)
+        .unwrap();
+    evaluator
+        .relocate_for_projection_store(MAINTENANCE, Duration::from_secs(1))
+        .unwrap();
+    let source_host = source.spawn(source_host);
+    let destination_host = destination.spawn(destination_host);
+    projecting.notified().await;
+    let first_pass = evaluator.tick().await.unwrap();
+    assert_eq!((first_pass.queued, first_pass.relocated), (1, 0));
+    let (first, pruned) = starts.recv().await.unwrap();
+    assert_eq!(
+        (first.owner(), first.epoch(), pruned),
+        (source.node.instance(), 1, 1)
+    );
+    let tied = evaluator.tick().await.unwrap();
+    assert_eq!((tied.queued, tied.relocated), (0, 0));
+    assert!(tied.relocation_unconfirmed.is_empty());
+    evaluator
+        .register_projection_store(PROJECTION, STORE)
+        .unwrap();
+    let blocked = evaluator.tick().await.unwrap();
+    gate.entered.notified().await;
+    assert_eq!((blocked.queued, blocked.relocated), (0, 0));
+    assert!(matches!(
+        blocked.relocation_unconfirmed.as_slice(),
+        [(_, raddle_host::PostgresAgentStopError::Unconfirmed)]
+    ));
+    let assignment = source
+        .cluster
+        .assignments(256)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.agent == MAINTENANCE)
+        .unwrap();
+    assert_eq!(
+        (assignment.live, assignment.owner, assignment.epoch),
+        (true, Some(first.owner()), first.epoch())
+    );
+    assert_eq!(
+        state(&destination_host.0, MAINTENANCE),
+        ServiceState::Starting
+    );
+    assert!(starts.try_recv().is_err());
+    let retained: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM raddle_idempotency WHERE tenant=$1")
+            .bind(STORE)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retained, 1);
+
+    gate.finish.notify_one();
+    let moved = evaluator.tick().await.unwrap();
+    assert_eq!((moved.queued, moved.relocated), (1, 1));
+    assert!(moved.relocation_unconfirmed.is_empty());
+    let (successor, pruned) = starts.recv().await.unwrap();
+    assert_eq!(
+        (successor.owner(), successor.epoch(), pruned),
+        (destination.node.instance(), 2, 1)
+    );
+    assert_eq!(state(&source_host.0, MAINTENANCE), ServiceState::Stopped);
+    let retained: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM raddle_idempotency WHERE tenant=$1")
+            .bind(STORE)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retained, 0);
+    assert!(matches!(
+        source.cluster.renew(&first).await,
+        Err(ClusterError::StaleLease)
+    ));
+    let assignment = destination
+        .cluster
+        .assignments(256)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.agent == PROJECTION)
+        .unwrap();
+    assert_eq!(
+        (assignment.owner, assignment.epoch),
+        (Some(lease.owner()), lease.epoch())
+    );
+    assert_eq!(evaluator.tick().await.unwrap().relocated, 0);
+    assert!(starts.try_recv().is_err());
+    stop(source_host).await;
+    stop(destination_host).await;
+    assert!(destination.cluster.members(1024).await.unwrap().is_empty());
+    println!(
+        "equal affinity retained epoch 1; unconfirmed source still held its fence; joined source preceded epoch 2 and the second fenced retention"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn store_affinity_counts_matching_live_projections_before_load(pool: PgPool) {
     tokio::time::timeout(Duration::from_secs(60), qualify_store_affinity(pool))
         .await

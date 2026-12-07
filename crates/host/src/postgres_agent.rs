@@ -10,28 +10,28 @@ use uuid::Uuid;
 use crate::host::ServiceControl;
 use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
 
-/// A pause could not be persisted or the local stop could not be confirmed.
+/// A lease check failed or the local agent stop could not be confirmed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PostgresAgentStopError {
     /// The database could not confirm the hold for this assignment.
     #[error(transparent)]
     Lease(#[from] ClusterError),
-    /// The hold persisted, but the service reported failure or panicked.
-    #[error("agent lease paused; local task failed: {0:?}")]
+    /// The local service reported failure or panicked.
+    #[error("local agent task failed: {0:?}")]
     TaskFailed(ServiceFailure),
-    /// The hold persisted, but no successful join was observed.
-    #[error("agent lease paused; local task stop unconfirmed")]
+    /// No successful local join was observed.
+    #[error("local agent stop unconfirmed")]
     Unconfirmed,
 }
 
 /// Control of one registered agent lease on this local host.
 #[derive(Clone)]
 pub struct PostgresAgentHandle {
-    cluster: Cluster,
-    lease: Lease,
-    stop: watch::Sender<bool>,
-    joined: watch::Receiver<Option<Result<(), ServiceFailure>>>,
+    pub(super) cluster: Cluster,
+    pub(super) lease: Lease,
+    pub(super) stop: watch::Sender<bool>,
+    pub(super) joined: watch::Receiver<Option<Result<(), ServiceFailure>>>,
 }
 
 impl PostgresAgentHandle {
@@ -77,7 +77,7 @@ impl PostgresAgentHandle {
         Ok(())
     }
 
-    async fn stop_and_join(
+    pub(super) async fn stop_and_join(
         &self,
         confirmation_timeout: Duration,
     ) -> Result<(), PostgresAgentStopError> {

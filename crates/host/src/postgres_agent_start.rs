@@ -1,9 +1,13 @@
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, Node};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
-use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
+use crate::host::ServiceControl;
+use crate::{
+    Host, HostError, PostgresAgentHandle, PostgresAgentStopError, RestartPolicy, ServiceContext,
+    ServiceFailure,
+};
 
 /// An application-configured route to one named factory on one registered host.
 /// Clones target the same factory and share its single-command mailbox.
@@ -13,6 +17,7 @@ pub struct PostgresAgentStart {
     destination: Node,
     agent: String,
     start: Arc<Mutex<Option<oneshot::Sender<Lease>>>>,
+    active: watch::Receiver<Option<PostgresAgentHandle>>,
 }
 
 impl PostgresAgentStart {
@@ -69,10 +74,35 @@ impl PostgresAgentStart {
         .await
     }
 
-    async fn request_with(
+    pub(super) fn active(&self) -> Option<PostgresAgentHandle> {
+        self.active.borrow().clone()
+    }
+
+    pub(super) async fn receive_relocation(
         &self,
-        claim: impl Future<Output = Result<Option<Lease>, ClusterError>>,
-    ) -> Result<bool, ClusterError> {
+        leadership: &Lease,
+        source: &PostgresAgentHandle,
+        confirm: Duration,
+    ) -> Result<bool, PostgresAgentStopError> {
+        self.request_with(async {
+            source
+                .cluster
+                .validate_relocation(leadership, &source.lease, &self.destination)
+                .await?;
+            source.stop_and_join(confirm).await?;
+            Ok(Some(
+                self.cluster
+                    .transfer_joined_agent(leadership, &source.lease, &self.destination)
+                    .await?,
+            ))
+        })
+        .await
+    }
+
+    async fn request_with<E: From<ClusterError>>(
+        &self,
+        claim: impl Future<Output = Result<Option<Lease>, E>>,
+    ) -> Result<bool, E> {
         // Reserve first so a full or closed route cannot claim a lease.
         let Ok(mut start) = self.start.try_lock() else {
             return Ok(false);
@@ -113,50 +143,78 @@ impl Host {
         if agent == LEADER_AGENT {
             return Err(HostError::Invalid("leadership is not an application agent"));
         }
+        if !self.mode().starts_cluster_services() {
+            return Err(HostError::ModeDisallows {
+                mode: self.mode(),
+                service_kind: "cluster",
+            });
+        }
         let (start, request) = oneshot::channel::<Lease>();
         let request = Arc::new(Mutex::new(Some(request)));
         let factory = Arc::new(factory);
         let run_cluster = cluster.clone();
-        self.cluster_service(agent, RestartPolicy::NEVER, move |mut context| {
-            let (cluster, request, factory) =
-                (run_cluster.clone(), request.clone(), factory.clone());
-            async move {
-                let Some(mut request) = request.lock().await.take() else {
-                    return Ok(());
-                };
-                let lease = tokio::select! {
-                    biased;
-                    _ = context.cancelled() => {
-                        request.close();
-                        if let Ok(lease) = request.try_recv() {
-                            let _ = cluster.release(&lease).await;
-                        }
+        let (stop, _) = watch::channel(false);
+        let (outcome, joined) = watch::channel(None);
+        let (issued, active) = watch::channel(None);
+        let control = Some(ServiceControl {
+            stop: stop.clone(),
+            joined: outcome,
+        });
+        self.add_service(
+            agent,
+            RestartPolicy::NEVER,
+            move |mut context| {
+                let (cluster, request, factory) =
+                    (run_cluster.clone(), request.clone(), factory.clone());
+                let (stop, joined, issued) = (stop.clone(), joined.clone(), issued.clone());
+                async move {
+                    let Some(mut request) = request.lock().await.take() else {
                         return Ok(());
+                    };
+                    let lease = tokio::select! {
+                        biased;
+                        _ = context.cancelled() => {
+                            request.close();
+                            if let Ok(lease) = request.try_recv() {
+                                let _ = cluster.release(&lease).await;
+                            }
+                            return Ok(());
+                        }
+                        lease = &mut request => lease,
+                    };
+                    let Ok(lease) = lease else {
+                        return Ok(());
+                    };
+                    match cluster.renew(&lease).await {
+                        Ok(()) if !*context.shutdown().borrow() => {
+                            issued.send_replace(Some(PostgresAgentHandle {
+                                cluster: cluster.clone(),
+                                lease: lease.clone(),
+                                stop,
+                                joined,
+                            }));
+                            factory(context, lease).await
+                        }
+                        Ok(()) => {
+                            let _ = cluster.release(&lease).await;
+                            Ok(())
+                        }
+                        Err(ClusterError::StaleLease) => Ok(()),
+                        Err(ClusterError::Database(_) | ClusterError::Timeout) => {
+                            Err(ServiceFailure::Transient)
+                        }
+                        Err(_) => Err(ServiceFailure::Permanent),
                     }
-                    lease = &mut request => lease,
-                };
-                let Ok(lease) = lease else {
-                    return Ok(());
-                };
-                match cluster.renew(&lease).await {
-                    Ok(()) if !*context.shutdown().borrow() => factory(context, lease).await,
-                    Ok(()) => {
-                        let _ = cluster.release(&lease).await;
-                        Ok(())
-                    }
-                    Err(ClusterError::StaleLease) => Ok(()),
-                    Err(ClusterError::Database(_) | ClusterError::Timeout) => {
-                        Err(ServiceFailure::Transient)
-                    }
-                    Err(_) => Err(ServiceFailure::Permanent),
                 }
-            }
-        })?;
+            },
+            control,
+        )?;
         Ok(PostgresAgentStart {
             cluster,
             destination,
             agent: agent.into(),
             start: Arc::new(Mutex::new(Some(start))),
+            active,
         })
     }
 }

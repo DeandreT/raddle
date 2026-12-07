@@ -1,8 +1,8 @@
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::{cmp::Reverse, collections::BTreeMap, time::Duration};
 
 use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
 
-use crate::{HostError, PostgresAgentStart};
+use crate::{HostError, PostgresAgentHandle, PostgresAgentStart, PostgresAgentStopError};
 
 /// One placement pass. Queued starts are not readiness reports.
 #[derive(Debug, Default)]
@@ -11,14 +11,19 @@ pub struct PostgresAgentPlacementPass {
     pub leader: bool,
     /// Number of registered factories that accepted a start.
     pub queued: usize,
+    /// Queued starts whose previous owner joined before transfer.
+    pub relocated: usize,
     /// Start errors by agent. Reobserve their assignments on the next pass.
     pub unconfirmed: Vec<(String, ClusterError)>,
+    /// Moves that did not establish a confirmed joined transfer and enqueue.
+    pub relocation_unconfirmed: Vec<(String, PostgresAgentStopError)>,
 }
 
-/// Fills vacancies among explicitly registered ordinary PostgreSQL factories.
+/// Places ordinary PostgreSQL factories through explicitly registered routes.
 ///
 /// The application calls [`Self::tick`] on its own schedule. Live assignments,
-/// including those whose factories have not reported ready, are left in place.
+/// including unready factories, stay in place unless explicitly opted into
+/// a joined relocation to strictly stronger store affinity.
 pub struct PostgresAgentPlacement {
     cluster: Cluster,
     member: Node,
@@ -27,6 +32,8 @@ pub struct PostgresAgentPlacement {
     companions: BTreeMap<String, String>,
     projection_stores: BTreeMap<String, String>,
     durability_stores: BTreeMap<String, String>,
+    relocation: BTreeMap<String, Duration>,
+    relocation_sources: Vec<PostgresAgentHandle>,
 }
 
 impl PostgresAgentPlacement {
@@ -45,6 +52,8 @@ impl PostgresAgentPlacement {
             companions: BTreeMap::new(),
             projection_stores: BTreeMap::new(),
             durability_stores: BTreeMap::new(),
+            relocation: BTreeMap::new(),
+            relocation_sources: Vec::new(),
         }
     }
 
@@ -87,6 +96,46 @@ impl PostgresAgentPlacement {
         Self::register_store(&self.cluster, &mut self.durability_stores, agent, store)
     }
 
+    /// Allows this durability agent to move to strictly stronger live store
+    /// affinity, waiting at most the supplied duration for its source to join.
+    pub fn relocate_for_projection_store(
+        &mut self,
+        agent: &str,
+        confirmation_timeout: Duration,
+    ) -> Result<(), HostError> {
+        if !self.durability_stores.contains_key(agent)
+            || !(Duration::from_millis(1)..=Duration::from_secs(3600))
+                .contains(&confirmation_timeout)
+        {
+            return Err(HostError::Invalid(
+                "relocation requires a store preference and a bounded join",
+            ));
+        }
+        self.relocation.insert(agent.into(), confirmation_timeout);
+        Ok(())
+    }
+
+    /// Supplies the issued local registration of an already running agent.
+    /// Startable factories registered with this evaluator supply it automatically.
+    pub fn register_relocation_source(
+        &mut self,
+        source: PostgresAgentHandle,
+    ) -> Result<(), HostError> {
+        if source.lease.namespace() != self.member.namespace()
+            || !self.relocation.contains_key(source.lease.agent())
+            || self.relocation_sources.len() >= 256
+            || self.relocation_sources.iter().any(|existing| {
+                existing.lease.agent() == source.lease.agent()
+                    && existing.lease.owner() == source.lease.owner()
+                    && existing.lease.epoch() == source.lease.epoch()
+            })
+        {
+            return Err(HostError::Invalid("invalid or duplicate relocation source"));
+        }
+        self.relocation_sources.push(source);
+        Ok(())
+    }
+
     fn register_store(
         cluster: &Cluster,
         bindings: &mut BTreeMap<String, String>,
@@ -107,7 +156,7 @@ impl PostgresAgentPlacement {
         Ok(())
     }
 
-    /// Heartbeats this member and fills vacancies only while elected.
+    /// Heartbeats this member and places agents only while elected.
     /// Warming members and members without the leadership role do not contend.
     /// The destination rechecks the leadership lease and its own eligibility
     /// in the existing START transaction before a factory is queued.
@@ -170,13 +219,13 @@ impl PostgresAgentPlacement {
             leader: true,
             ..Default::default()
         };
-        for row in assignments
-            .iter()
-            .filter(|row| !row.live && row.agent != LEADER_AGENT)
-        {
+        for row in assignments.iter().filter(|row| row.agent != LEADER_AGENT) {
             let Some(routes) = self.routes.get(&row.agent) else {
                 continue;
             };
+            if row.live && !self.relocation.contains_key(&row.agent) {
+                continue;
+            }
             if self.cluster.is_agent_paused(&row.agent).await? {
                 continue;
             }
@@ -213,6 +262,72 @@ impl PostgresAgentPlacement {
                         .then_some((instance, route))
                 })
                 .collect();
+            if row.live {
+                let (Some(owner), Some(confirm), Some(counts)) = (
+                    row.owner,
+                    self.relocation.get(&row.agent),
+                    self.durability_stores
+                        .get(&row.agent)
+                        .and_then(|store| projection_counts.get(store.as_str())),
+                ) else {
+                    continue;
+                };
+                let source_count = counts.get(&owner).copied().unwrap_or_default();
+                eligible.retain(|(instance, _)| {
+                    counts.get(instance).copied().unwrap_or_default() > source_count
+                });
+                if eligible.is_empty() {
+                    continue;
+                }
+                eligible.sort_by_key(|(instance, _)| {
+                    (
+                        Reverse(counts[instance]),
+                        members[instance].registered_at,
+                        *instance,
+                    )
+                });
+                let matches_source = |handle: &PostgresAgentHandle| {
+                    handle.lease.agent() == row.agent
+                        && handle.lease.owner() == owner
+                        && handle.lease.epoch() == row.epoch
+                };
+                let source = self
+                    .relocation_sources
+                    .iter()
+                    .find(|handle| matches_source(handle))
+                    .cloned()
+                    .or_else(|| {
+                        routes
+                            .iter()
+                            .filter_map(PostgresAgentStart::active)
+                            .find(matches_source)
+                    });
+                let Some(source) = source else {
+                    continue;
+                };
+                for (instance, route) in eligible {
+                    match route
+                        .receive_relocation(leadership, &source, *confirm)
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Some(load) = load.get_mut(&owner) {
+                                *load -= 1;
+                            }
+                            *load.entry(instance).or_default() += 1;
+                            pass.queued += 1;
+                            pass.relocated += 1;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            pass.relocation_unconfirmed.push((row.agent.clone(), error));
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
             eligible.sort_by_key(|(instance, _)| {
                 (
                     Some(*instance) != preferred_owner,
