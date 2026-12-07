@@ -69,6 +69,14 @@ contextual dispatch, and outgoing intents return `BusError::MessagingDisabled`.
 The builder refuses local, durable and remote endpoints and managed execution
 queues. Missing local handlers cannot fall back to a remote adapter.
 
+## Plain serverless messaging
+
+`BusBuilder::serverless(runtime)` keeps typed local invocation. External sends
+are inline, and configured local publication targets do not receive work.
+Managed execution queues and durable intents are refused. Remote invocation
+requires an adapter that declares `RemoteInvoker::replies_inline`; a separate
+reply listener cannot complete a request in this mode.
+
 ## Named local queues and host ownership
 
 `LocalQueue::new` returns a cloneable sending handle and one `QueueRunner`.
