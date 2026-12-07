@@ -1,6 +1,7 @@
 //! Backend contracts preserve acknowledged-delivery semantics without hiding protocols.
 
 use std::future::Future;
+use std::time::SystemTime;
 
 use crate::wire::Envelope;
 
@@ -24,6 +25,23 @@ pub enum TransportError {
 
 /// A confirmed publisher. Success means broker acceptance, not consumer completion.
 pub trait Transport: Send + Sync {
+    /// Whether the adapter can project an absolute deadline to native
+    /// per-message expiration.
+    fn supports_expiration(&self) -> bool {
+        false
+    }
+
+    /// Confirms publication with native expiry, or skips an already expired
+    /// send. Adapters without native expiry refuse this operation.
+    fn publish_expiring(
+        &self,
+        _destination: &str,
+        _envelope: &Envelope,
+        _expires_at: SystemTime,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        std::future::ready(Err(TransportError::Rejected))
+    }
+
     /// Checks whether this exact envelope's native dispatch metadata can be
     /// preserved and projected at the configured destination. This is a
     /// side-effect-free admission check, not a broker send or custody promise.
