@@ -12,6 +12,11 @@ use uuid::Uuid;
 
 use crate::{Error, Store};
 
+pub(crate) enum ReplayMode {
+    Original(Option<Duration>),
+    Edited(Value),
+}
+
 /// A bounded cursor scan; it never enumerates other tenants or scans all payloads.
 pub struct DeadLetterQuery {
     /// Number of matching envelopes to return, from one through ten.
@@ -72,13 +77,30 @@ fn readable_envelope(bytes: &[u8], message_id: Uuid) -> Option<Envelope> {
     // alone is insufficient to identify its protected body. Recognize
     // the codec's reserved framing namespace without decrypting or exposing it.
     let value: Value = serde_json::from_slice(bytes).ok()?;
-    if value["payload"]["format"]
-        .as_str()
-        .is_some_and(|format| format.starts_with("raddle-aes"))
-    {
+    if protected_payload(&value["payload"]) {
         return None;
     }
     Some(envelope)
+}
+
+fn protected_payload(payload: &Value) -> bool {
+    payload["format"]
+        .as_str()
+        .is_some_and(|format| format.starts_with("raddle-aes"))
+}
+
+pub(crate) fn edited_replay_bytes(
+    bytes: &[u8],
+    message_id: Uuid,
+    payload: Value,
+) -> Result<Vec<u8>, Error> {
+    let original = readable_envelope(bytes, message_id).ok_or(Error::Invalid(
+        "dead-letter envelope is unavailable for editing",
+    ))?;
+    if protected_payload(&payload) {
+        return Err(Error::Invalid("protected dead-letter replacement"));
+    }
+    Ok(Envelope::from_parts(original.metadata(), payload, Default::default())?.to_vec()?)
 }
 
 impl Store {
@@ -150,7 +172,7 @@ impl Store {
             // The unique index arbitrates concurrent first writes. A new
             // statement sees the winner without rewriting operator history.
             let existing = sqlx::query(
-                "SELECT id,envelope,recovery_diagnostics FROM raddle_jobs \
+                "SELECT id,COALESCE(admitted_envelope,envelope) AS envelope,recovery_diagnostics FROM raddle_jobs \
                  WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind='local' AND message_id=$4",
             )
             .bind(source)
@@ -210,7 +232,39 @@ impl Store {
         reason: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
-        self.replay_inner(tenant, id, actor, reason, now, Some(Duration::from_secs(2)))
+        self.replay_inner(
+            tenant,
+            id,
+            actor,
+            reason,
+            now,
+            ReplayMode::Original(Some(Duration::from_secs(2))),
+        )
+        .await
+    }
+
+    /// Atomically replaces the JSON body of one readable, ungrouped local dead
+    /// letter, requeues it, and records the operator audit. The caller must
+    /// authorize edits for this tenant and supply a body for the existing
+    /// contract and version. The handler still validates the body on dispatch.
+    ///
+    /// Preserves the original admission bytes, fingerprint, and wire metadata.
+    /// Returns `false` when no eligible job was locked. An error does not
+    /// establish the commit outcome. Statements and lock waits have the bounds
+    /// of [`Self::replay_dead_letter_bounded`].
+    pub async fn edit_and_replay_dead_letter(
+        &self,
+        tenant: &str,
+        id: Uuid,
+        payload: Value,
+        actor: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        if !bounded(tenant, 128) || id.is_nil() || !bounded(actor, 128) || !bounded(reason, 1024) {
+            return Err(Error::Invalid("invalid edited replay audit"));
+        }
+        self.replay_inner(tenant, id, actor, reason, now, ReplayMode::Edited(payload))
             .await
     }
 
