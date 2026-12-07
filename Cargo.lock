@@ -4669,6 +4669,7 @@ dependencies = [
  "futures-util",
  "pulsar",
  "raddle",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
