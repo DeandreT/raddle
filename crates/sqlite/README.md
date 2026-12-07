@@ -70,3 +70,7 @@ identifies the delivery as promoted from a booking.
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
 
 MIT licensed. Source versions are not evidence of a registry release.
+Dead-letter metadata searches support tenant-scoped paging, exact filters and
+counts by native failure code. Archive and restore operate on bounded batches
+without moving or rewriting the original envelope. Restore leaves the delivery
+dead; it can then be replayed through the ordinary audited API.
