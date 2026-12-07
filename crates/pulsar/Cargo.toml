@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 handler-replay = ["dep:raddle-messaging", "tokio/macros"]
+handler-tail = ["dep:raddle-messaging", "tokio/macros"]
 
 [dependencies]
 raddle.workspace = true

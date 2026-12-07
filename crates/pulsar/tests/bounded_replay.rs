@@ -16,6 +16,10 @@ use uuid::Uuid;
 #[path = "bounded_replay/handlers.rs"]
 mod handlers;
 
+#[cfg(feature = "handler-tail")]
+#[path = "hot_tail/live.rs"]
+mod hot_tail;
+
 const WAIT: Duration = Duration::from_secs(10);
 const LIVE: &str = "durable-live";
 
