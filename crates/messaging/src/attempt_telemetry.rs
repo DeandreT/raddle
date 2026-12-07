@@ -11,7 +11,7 @@ pub(crate) fn span(endpoint: &str, context: &MessageContext) -> Span {
         .get("traceparent")
         .and_then(|value| trace_parent(value));
     let local_trace = Uuid::new_v4().simple().to_string();
-    let trace_id = parent.map_or(local_trace.as_str(), |(trace, _)| trace);
+    let trace_id = parent.map_or(local_trace.as_str(), |(trace, _, _)| trace);
     let span_id = Uuid::new_v4().as_u64_pair().0;
     let span = tracing::info_span!(
         "raddle.durable.handle",
@@ -29,7 +29,7 @@ pub(crate) fn span(endpoint: &str, context: &MessageContext) -> Span {
         handler_type = tracing::field::Empty,
         envelope_age_ms = tracing::field::Empty,
     );
-    if let Some((_, parent)) = parent {
+    if let Some((_, parent, _)) = parent {
         span.record("parent_span_id", parent);
     }
     if let Some(age) = nonnegative_millis(context.now() - envelope.created_at()) {
@@ -43,7 +43,7 @@ fn nonnegative_millis(duration: TimeDelta) -> Option<i64> {
 }
 
 // The envelope can carry arbitrary headers; record only validated W3C v00 IDs.
-fn trace_parent(value: &str) -> Option<(&str, &str)> {
+pub(crate) fn trace_parent(value: &str) -> Option<(&str, &str, &str)> {
     let mut fields = value.split('-');
     let (Some("00"), Some(trace), Some(parent), Some(flags), None) = (
         fields.next(),
@@ -65,7 +65,7 @@ fn trace_parent(value: &str) -> Option<(&str, &str)> {
         && lower_hex(flags, 2)
         && trace.bytes().any(|digit| digit != b'0')
         && parent.bytes().any(|digit| digit != b'0'))
-    .then_some((trace, parent))
+    .then_some((trace, parent, flags))
 }
 
 pub(crate) fn phase(context: &MessageContext, phase: &'static str, succeeded: bool) {

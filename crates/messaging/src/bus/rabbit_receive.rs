@@ -2,13 +2,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use raddle::transport::ReceiveSettlement;
-use raddle::wire::EnvelopeLimits;
+use opentelemetry::trace::{
+    FutureExt, SpanContext, SpanId, SpanKind, Status, TraceContextExt, TraceFlags, TraceId,
+    TraceState, Tracer,
+};
+use opentelemetry::{Context, KeyValue, global};
+use raddle::transport::{ReceiveEndpointMode, ReceiveSettlement};
+use raddle::wire::{Envelope, EnvelopeLimits};
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
 use raddle_rabbitmq::{Connection, Error, HeldMessage, Receiver, Requeue};
 use tracing::Instrument;
 
 use super::{BusError, MessageBus, ReceiveAdmission, ReceivingEndpoint};
+use crate::attempt_telemetry::trace_parent;
 use crate::receive_telemetry::ReceiveTrace;
 use crate::{IngressDecoder, ReceiveIdempotency, TrustedOrigin};
 
@@ -73,6 +79,9 @@ where
     /// Reports creation-to-receipt lag, the raw native body byte count at
     /// decode, and receipt-to-start dwell for ordinary local handlers. Dwell
     /// is process-local and is not inferred for later durable attempts.
+    ///
+    /// Inline execution also starts a consumer span in the configured
+    /// OpenTelemetry provider, parented by a valid incoming `traceparent`.
     pub fn trace_receive(mut self, enabled: bool) -> Self {
         self.trace_receive = enabled;
         self
@@ -164,16 +173,26 @@ where
             trace.record_lag(envelope.created_at());
         }
         let id = envelope.id();
-        let admission = self
-            .target
-            .dispatch_delivery_with(envelope, |context| {
-                if let Some(trace) = trace {
-                    context.with_local_data(trace)
-                } else {
-                    context
-                }
-            })
-            .await;
+        let consumer = (trace.is_some() && self.target.mode() == ReceiveEndpointMode::Inline)
+            .then(|| consumer_context(self.target.endpoint(), &envelope));
+        let dispatch = self.target.dispatch_delivery_with(envelope, |context| {
+            if let Some(trace) = trace {
+                context.with_local_data(trace)
+            } else {
+                context
+            }
+        });
+        let admission = if let Some(consumer) = consumer {
+            let result = dispatch.with_context(consumer.clone()).await;
+            consumer.span().set_status(if result.is_ok() {
+                Status::Ok
+            } else {
+                Status::error("inline dispatch failed")
+            });
+            result
+        } else {
+            dispatch.await
+        };
         match admission {
             Ok(ReceiveAdmission::Duplicate | ReceiveAdmission::DurableAdmitted) => {
                 delivery.complete().await
@@ -195,6 +214,36 @@ where
             }
         }
     }
+}
+
+fn consumer_context(endpoint: &str, envelope: &Envelope) -> Context {
+    let parent = Context::new();
+    let parent = match envelope.headers().get("traceparent").and_then(|header| {
+        let (trace, span, flags) = trace_parent(header)?;
+        Some(SpanContext::new(
+            TraceId::from_hex(trace).ok()?,
+            SpanId::from_hex(span).ok()?,
+            TraceFlags::new(u8::from_str_radix(flags, 16).ok()?),
+            true,
+            TraceState::default(),
+        ))
+    }) {
+        Some(remote) => parent.with_remote_span_context(remote),
+        None => parent,
+    };
+    let tracer = global::tracer("raddle.messaging");
+    let span = tracer.build_with_context(
+        tracer
+            .span_builder("raddle.rabbitmq.consume")
+            .with_kind(SpanKind::Consumer)
+            .with_attributes([
+                KeyValue::new("messaging.system", "rabbitmq"),
+                KeyValue::new("messaging.destination.name", endpoint.to_owned()),
+                KeyValue::new("messaging.message.id", envelope.id().to_string()),
+            ]),
+        &parent,
+    );
+    parent.with_span(span)
 }
 
 fn classify(error: Error) -> ServiceFailure {
