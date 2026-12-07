@@ -8,11 +8,12 @@ use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use url::Url;
 
-const USAGE: &str = "usage: raddle-admin check | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay | storage rebuild DATABASE SCHEMA [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild";
+const USAGE: &str = "usage: raddle-admin check | setup --confirm-setup | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay | storage rebuild DATABASE SCHEMA [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Check,
+    Setup,
     Stats(String),
     Inspect(String, uuid::Uuid),
     Replay {
@@ -35,6 +36,9 @@ fn bounded(value: &str, max: usize) -> bool {
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     match args {
         [command] if command == "check" => Ok(Command::Check),
+        [command, confirm] if command == "setup" && confirm == "--confirm-setup" => {
+            Ok(Command::Setup)
+        }
         [command, tenant] if command == "stats" && bounded(tenant, 128) => {
             Ok(Command::Stats(tenant.clone()))
         }
@@ -176,7 +180,7 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
     let mut options = PgConnectOptions::from_str(&url)
         .map_err(|_| "invalid database configuration")?
         .disable_statement_logging();
-    if !matches!(command, Command::Replay { .. }) {
+    if !matches!(command, Command::Setup | Command::Replay { .. }) {
         options = options.options([("default_transaction_read_only", "on")]);
     }
     let pool = PgPoolOptions::new()
@@ -206,6 +210,11 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
                 serde_json::json!({"database":"available","applied_migrations":applied,"read_only":read_only}),
             )
         }
+        Command::Setup => store
+            .migrate()
+            .await
+            .map(|()| serde_json::json!({"database":"available","schema":"ready"}))
+            .map_err(|_| "schema setup failed"),
         Command::Stats(tenant) => serde_json::to_value(
             store
                 .statistics(&tenant)
@@ -263,11 +272,15 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let timeout_message = match command {
-        Command::Rebuild { .. } => "rebuild timed out; migration or clear may have committed",
-        _ => "operation timed out; a replay outcome may be uncertain",
+    let (budget, timeout_message) = match command {
+        Command::Setup => (300, "operation timed out; schema setup may be incomplete"),
+        Command::Rebuild { .. } => (
+            20,
+            "rebuild timed out; migration or clear may have committed",
+        ),
+        _ => (20, "operation timed out; a replay outcome may be uncertain"),
     };
-    match tokio::time::timeout(Duration::from_secs(20), execute(command)).await {
+    match tokio::time::timeout(Duration::from_secs(budget), execute(command)).await {
         Ok(Ok(value)) => {
             println!("{value}");
             std::process::ExitCode::SUCCESS
