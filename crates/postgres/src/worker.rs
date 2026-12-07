@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::cluster::{Cluster, Lease};
 use crate::{
-    Claim, DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode,
+    Claim, Delivery, DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode,
     LogicalDeduplicationScope, RetryPolicy, Scope, Store, logical_deduplication,
 };
 
@@ -464,7 +464,8 @@ impl<T: Transport> OutboxWorker<T> {
         self.transport
     }
 
-    /// Publishes a bounded batch outside database transactions.
+    /// Drains a bounded outbox batch. Same-store queue transfers commit inside
+    /// PostgreSQL; external publications run outside database transactions.
     /// Returns observed claims, not confirmed completions. Lost claims are left
     /// to their current owner; other errors propagate after the batch joins.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
@@ -521,18 +522,10 @@ impl<T: Transport> OutboxWorker<T> {
         shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<usize, Error> {
         let lease = self.policy.timeout() + Duration::from_secs(5);
-        let claims = match destination {
-            Some(destination) => {
-                self.store
-                    .claim_for(DeliveryKind::Remote, destination, limit, lease, Utc::now())
-                    .await?
-            }
-            None => {
-                self.store
-                    .claim(DeliveryKind::Remote, limit, lease, Utc::now())
-                    .await?
-            }
-        };
+        let claims = self
+            .store
+            .claim_outbox(destination, limit, lease, Utc::now())
+            .await?;
         self.publish_claims(claims, shutdown).await
     }
 
@@ -557,17 +550,38 @@ impl<T: Transport> OutboxWorker<T> {
         claim: Claim,
         mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(), Error> {
+        enum Completion {
+            Published,
+            Transferred,
+            StaleClaim,
+        }
+
         let publish = async {
             let Ok(envelope) = claim.envelope() else {
                 return Err((FailureDisposition::Reject, "invalid-envelope"));
             };
+            if claim.same_store_queue {
+                return match tokio::time::timeout(
+                    self.policy.timeout(),
+                    self.transfer_to_same_store(&claim, &envelope),
+                )
+                .await
+                {
+                    Ok(Ok(())) => Ok(Completion::Transferred),
+                    Ok(Err(Error::StaleClaim)) => Ok(Completion::StaleClaim),
+                    Ok(Err(Error::IdentityConflict)) => {
+                        Err((FailureDisposition::Reject, "queue-identity-conflict"))
+                    }
+                    _ => Err((FailureDisposition::Retry, "queue-transfer-failed")),
+                };
+            }
             match tokio::time::timeout(
                 self.policy.timeout(),
                 self.transport.publish(claim.destination(), &envelope),
             )
             .await
             {
-                Ok(Ok(())) => Ok(()),
+                Ok(Ok(())) => Ok(Completion::Published),
                 Ok(Err(TransportError::Rejected)) => {
                     Err((FailureDisposition::Reject, "publish-failed"))
                 }
@@ -580,8 +594,8 @@ impl<T: Transport> OutboxWorker<T> {
                 _ = shutdown.wait_for(|stopping| *stopping) => None,
                 outcome = publish => Some(outcome),
             };
-            // A failure returned while stop raced the transport poll does not
-            // turn an interrupted send into a failed retry.
+            // A failure returned while stop raced the operation does not turn
+            // interrupted work into a failed retry.
             outcome.filter(|outcome| {
                 outcome.is_ok() || (!*shutdown.borrow() && shutdown.has_changed().is_ok())
             })
@@ -590,12 +604,44 @@ impl<T: Transport> OutboxWorker<T> {
         };
         let (disposition, code) = match outcome {
             None => return self.store.release_interrupted_send(&claim).await,
-            Some(Ok(())) => return self.store.complete(&claim, Utc::now()).await,
+            Some(Ok(Completion::Published)) => {
+                return self.store.complete(&claim, Utc::now()).await;
+            }
+            Some(Ok(Completion::Transferred)) => return Ok(()),
+            Some(Ok(Completion::StaleClaim)) => return Err(Error::StaleClaim),
             Some(Err(failure)) => failure,
         };
         self.store
             .fail(&claim, disposition, self.policy, code, Utc::now())
             .await
+    }
+
+    async fn transfer_to_same_store(
+        &self,
+        claim: &Claim,
+        envelope: &Envelope,
+    ) -> Result<(), Error> {
+        let now = Utc::now();
+        let mut scope = self.store.execution(claim, now).await?;
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(self.policy.timeout().as_millis().to_string())
+            .execute(scope.connection())
+            .await?;
+        let (expires_at, partition_key) =
+            sqlx::query_as("SELECT expires_at,partition_key FROM raddle_jobs WHERE id=$1")
+                .bind(claim.id())
+                .fetch_one(scope.connection())
+                .await?;
+        let mut delivery = Delivery::new(DeliveryKind::Local, claim.destination(), now);
+        delivery.expires_at = expires_at;
+        delivery.partition_key = partition_key;
+        delivery.max_attempts = claim.max_attempts as u32;
+        // Scope accounts for the outgoing slot and commits its completion
+        // with the inbox admission. A committed transfer cannot be rescheduled.
+        scope
+            .stage_received(claim.source(), claim.tenant(), envelope, &[delivery])
+            .await?;
+        scope.commit(Utc::now()).await
     }
 }
 
