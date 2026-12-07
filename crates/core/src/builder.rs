@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "execution-metrics")]
+use crate::execution_metrics::ExecutionMetrics;
 use crate::handler::{ErasedRequest, Subscriber, TypedEvent, TypedRequest};
 use crate::pipeline::Pipeline;
 use crate::{
@@ -22,6 +24,8 @@ pub struct RuntimeBuilder {
     events: HashMap<TypeId, Vec<Subscriber>>,
     subscriptions: HashSet<SubscriptionName>,
     concurrency: usize,
+    #[cfg(feature = "execution-metrics")]
+    execution_metrics: Option<ExecutionMetrics>,
 }
 
 impl RuntimeBuilder {
@@ -40,7 +44,25 @@ impl RuntimeBuilder {
             events: HashMap::new(),
             subscriptions: HashSet::new(),
             concurrency,
+            #[cfg(feature = "execution-metrics")]
+            execution_metrics: None,
         })
+    }
+
+    /// Records completed local request invocations to an application-owned meter.
+    ///
+    /// Supply a stable application name as `source`. Each admitted invocation
+    /// that returns a result records a duration; a handler error also counts
+    /// once with its Rust error type. Dropped futures and admission failures
+    /// produce no measurements.
+    #[cfg(feature = "execution-metrics")]
+    pub fn with_execution_metrics(
+        mut self,
+        meter: &opentelemetry::metrics::Meter,
+        source: impl Into<String>,
+    ) -> Self {
+        self.execution_metrics = Some(ExecutionMetrics::new(meter, source.into()));
+        self
     }
 
     /// Registers an ordinary async function or reusable closure for a request.
@@ -245,7 +267,13 @@ impl RuntimeBuilder {
 
     /// Freezes the registry. Runtime clones share admission and registrations.
     pub fn build(self) -> Runtime {
-        Runtime::new(self.requests, self.events, self.concurrency)
+        Runtime::new(
+            self.requests,
+            self.events,
+            self.concurrency,
+            #[cfg(feature = "execution-metrics")]
+            self.execution_metrics,
+        )
     }
 }
 
@@ -256,6 +284,8 @@ impl Default for RuntimeBuilder {
             events: HashMap::new(),
             subscriptions: HashSet::new(),
             concurrency: 64,
+            #[cfg(feature = "execution-metrics")]
+            execution_metrics: None,
         }
     }
 }

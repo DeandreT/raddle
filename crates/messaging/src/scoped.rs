@@ -238,7 +238,8 @@ where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    run_inner::<M, H>(handler, scope, context, deadline, flush, false).await
+    let strict = scope.is_grouped_execution();
+    run_inner::<M, H>(handler, scope, context, deadline, flush, strict).await
 }
 
 // Policy retries must never hide a rollback failure as an ordinary domain error.
@@ -268,6 +269,9 @@ where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
+    if !scope.is_grouped_execution() {
+        context.envelope().require_legacy_dispatch()?;
+    }
     let message = context.envelope().decode::<M>()?;
     let mut scope = scope;
     let mut resources = match bounded(deadline, &context, async {
@@ -325,6 +329,11 @@ where
                         receipt,
                         post_commit,
                     })
+                }
+                // Scope::commit returns RollbackOnly only after its rollback
+                // succeeds; a rollback I/O failure returns Database instead.
+                Err(raddle_postgres::Error::RollbackOnly) => {
+                    Err(Failure::Database(raddle_postgres::Error::RollbackOnly))
                 }
                 Err(error) => Err(
                     if strict_rollback
@@ -401,7 +410,7 @@ fn known_commit_rejection(error: &raddle_postgres::Error) -> bool {
 // reports infrastructure failure. This classification does NOT attest rollback
 // or authorize recovery: existing tainted custody stays untouched. In particular,
 // do not include data/constraint errors, 40003, transport errors or FATAL here.
-fn shared_completion_failure(error: &raddle_postgres::Error) -> bool {
+pub(crate) fn shared_completion_failure(error: &raddle_postgres::Error) -> bool {
     let raddle_postgres::Error::Database(sqlx::Error::Database(error)) = error else {
         return false;
     };
@@ -449,12 +458,14 @@ where
         .await
         .map_err(Failure::Handler)?;
     let mut outgoing = Vec::new();
+    let mut prepared_outgoing = Vec::new();
     for effect in output.effects.into_items() {
         match effect {
             Effect::Inline(action) | Effect::External(action) => {
                 action(resources, scope, context).await?
             }
             Effect::Outgoing(intent) => outgoing.push(intent),
+            Effect::Prepared(intent) => prepared_outgoing.push(intent),
             Effect::Nothing => {}
         }
     }
@@ -468,6 +479,9 @@ where
         tenant: context.origin().tenant().to_owned(),
         ..Default::default()
     };
+    for outgoing in prepared_outgoing {
+        receipt.jobs.push(outgoing.stage(scope, context).await?);
+    }
     for outgoing in outgoing {
         let envelope = outgoing
             .envelope
@@ -491,7 +505,7 @@ where
 }
 
 /// Confirmed outbox flush using the existing worker and real fenced job settlement.
-/// One bounded send pass is attempted per destination. Pending/failing jobs remain
+/// Only commit receipt jobs are attempted, in bounded groups per destination. Pending/failing jobs remain
 /// recoverable; no parent retry is manufactured and AfterCommit is not called early.
 pub struct ConfirmedFlush<T> {
     store: Store,
@@ -512,16 +526,19 @@ impl<T: raddle::transport::Transport + 'static> Flush for ConfirmedFlush<T> {
         receipt: &'a CommitReceipt,
     ) -> BoxFuture<'a, Result<(), PostCommitError>> {
         Box::pin(async move {
-            let destinations: std::collections::BTreeSet<_> = receipt
-                .remote
-                .iter()
-                .map(|(_, destination)| destination)
-                .collect();
-            for destination in destinations {
-                self.worker
-                    .run_once_for(destination, 256)
-                    .await
-                    .map_err(|_| PostCommitError::Flush)?;
+            let mut destinations =
+                std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+            for (id, destination) in &receipt.remote {
+                destinations.entry(destination).or_default().insert(*id);
+            }
+            for (destination, jobs) in destinations {
+                let jobs = jobs.into_iter().collect::<Vec<_>>();
+                for page in jobs.chunks(256) {
+                    self.worker
+                        .run_once_for_receipt(&receipt.tenant, destination, page)
+                        .await
+                        .map_err(|_| PostCommitError::Flush)?;
+                }
             }
             for (id, _) in &receipt.remote {
                 if !self

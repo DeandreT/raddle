@@ -8,7 +8,6 @@ mod codec_rpc_support;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +23,7 @@ use raddle_serialization::EndpointCodecs;
 use raddle_tcp::{Consumer, Delivery, Limits, Peer, Publisher, Receiver};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -47,13 +46,13 @@ impl Consumer for Requests {
 
 struct Replies {
     invoker: Arc<ReplyHubInvoker<Publisher>>,
-    refused: Arc<AtomicUsize>,
+    refused: watch::Sender<usize>,
 }
 impl Consumer for Replies {
     async fn accept(&self, _: Peer, envelope: Envelope) -> Delivery {
         match self.invoker.accept_reply(&origin("server"), envelope) {
             Ok(false) => {
-                self.refused.fetch_add(1, Ordering::SeqCst);
+                self.refused.send_modify(|count| *count += 1);
                 Delivery::Accepted
             }
             Ok(true) => Delivery::Accepted,
@@ -94,18 +93,23 @@ async fn selected_rpc_child() {
     assert!(address.ip().is_loopback());
     let media = std::env::var("RADDLE_CODEC_RPC_MEDIA").unwrap();
     let codecs = codecs(&media);
+    let release_late = Arc::new(Notify::new());
+    let late = release_late.clone();
     let mut runtime = RuntimeBuilder::default();
     runtime
-        .handle(|request: Double| async move {
-            if request.number == 999 {
-                return Err(Refused);
+        .handle(move |request: Double| {
+            let late = late.clone();
+            async move {
+                if request.number == 999 {
+                    return Err(Refused);
+                }
+                if request.number == 888 {
+                    late.notified().await;
+                }
+                Ok(Answer {
+                    number: request.number * 2,
+                })
             }
-            if request.number == 888 {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-            Ok(Answer {
-                number: request.number * 2,
-            })
         })
         .unwrap();
     // Reply alias deliberately retains JSON OUTER protocol; its application
@@ -127,10 +131,15 @@ async fn selected_rpc_child() {
     std::io::stdout().flush().unwrap();
     let stop = CancellationToken::new();
     let task = tokio::spawn(receiver.run(Arc::new(Requests(responder)), stop.clone()));
-    tokio::task::spawn_blocking(|| {
-        let mut command = String::new();
-        std::io::stdin().read_line(&mut command).unwrap();
-        assert_eq!(command.trim(), "stop");
+    tokio::task::spawn_blocking(move || {
+        for command in std::io::stdin().lock().lines() {
+            match command.unwrap().as_str() {
+                "release" => release_late.notify_one(),
+                "stop" => return,
+                other => panic!("Unexpected fixture command: {other}"),
+            }
+        }
+        panic!("The fixture closed stdin without stopping the responder");
     })
     .await
     .unwrap();
@@ -279,11 +288,11 @@ async fn selected_application_bodies_cross_processes_with_wire_captures_and_heal
             .with_selected_rpc(selected(Arc::clone(&codecs)))
             .unwrap(),
         );
-        let refused = Arc::new(AtomicUsize::new(0));
+        let (refused, mut observed_refusals) = watch::channel(0usize);
         let listening = tokio::spawn(replies.run(
             Arc::new(Replies {
                 invoker: invoker.clone(),
-                refused: refused.clone(),
+                refused,
             }),
             stop.clone(),
         ));
@@ -322,7 +331,7 @@ async fn selected_application_bodies_cross_processes_with_wire_captures_and_heal
             );
         }
         assert_eq!(invoker.pending().unwrap(), 0);
-        assert_eq!(refused.load(Ordering::SeqCst), 12);
+        assert_eq!(*observed_refusals.borrow(), 12);
         // Local-first does not hit the socket, even with explicit selected remote configuration.
         let before = request_capture.lock().unwrap().len();
         let mut runtime = RuntimeBuilder::default();
@@ -346,16 +355,49 @@ async fn selected_application_bodies_cross_processes_with_wire_captures_and_heal
         assert!(matches!(
             remote
                 .invoke_with(
-                    Double { number: 888 },
+                    Double { number: 21 },
                     origin("caller"),
                     InvokeOptions {
-                        remote_timeout: Duration::from_millis(100),
+                        allow_remote: false,
                         ..Default::default()
                     }
                 )
                 .await,
+            Err(InvokeError::Bus(BusError::RemoteDisabled))
+        ));
+        assert_eq!(request_capture.lock().unwrap().len(), before);
+        let options = if media == "application/json" {
+            InvokeOptions::default()
+        } else {
+            InvokeOptions {
+                remote_timeout: Duration::from_millis(100),
+                ..Default::default()
+            }
+        };
+        assert!(matches!(
+            remote
+                .invoke_with(Double { number: 888 }, origin("caller"), options)
+                .await,
             Err(InvokeError::TimedOut)
         ));
+        assert_eq!(invoker.pending().unwrap(), 0);
+        child
+            .0
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"release\n")
+            .unwrap();
+        // The malformed neighbor and the valid late reply both cross the
+        // response socket but neither can consume a caller registration.
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            observed_refusals.wait_for(|&count| count >= 14),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(*observed_refusals.borrow(), 14);
         assert_eq!(invoker.pending().unwrap(), 0);
         assert_eq!(
             remote

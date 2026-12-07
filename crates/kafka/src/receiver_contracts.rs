@@ -35,6 +35,7 @@ fn receiver() -> Receiver {
         strategy: CommitStrategy::PerMessage,
         last_flush: Instant::now(),
         warnings: Vec::new(),
+        failure_publisher: None,
     }
 }
 

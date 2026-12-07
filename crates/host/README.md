@@ -12,3 +12,111 @@ shutdown. Service code must yield and must not detach its own work.
 
 See [application hosting](https://github.com/DeandreT/raddle/blob/main/docs/hosting.md) and the
 [PostgreSQL example](examples/postgres_host.rs). MIT licensed.
+
+## Application modules
+
+`ApplicationBuilder` configures a `RuntimeBuilder` and `Host` together. An
+optional static `ApplicationModule` manifest runs before the main configuration;
+explicit synchronous extensions then run in registration order, followed by
+asynchronous extensions. The first enabled registration for a module name
+wins. `ExtensionDiscovery::ManualOnly` skips the static manifest.
+
+`build` awaits every configuration step before freezing handlers. Services
+remain unstarted until the application polls `Host::run`.
+
+## Hosted PostgreSQL exclusive inbox
+
+Configure `AgentSpec::exclusive_inbox(destination, role)` in a shared `Cluster`
+namespace, and register an eligible `Node` for each host. Use the same database,
+schema and namespace for all hosts of the endpoint. Register ordinary typed
+handlers on a PostgreSQL `Worker`, bind it with `into_exclusive_inbox(tenant,
+destination).coordinated(cluster, node)`, and register
+`postgres_exclusive_inbox` with `Host::service`. Stage this work as
+`DeliveryKind::ExclusiveInbox`. The host polls and renews from PostgreSQL's
+clock. It reports standby as not ready and holds the endpoint assignment
+between polls. The tenant limits inbox custody; ownership uses the transport
+and endpoint within the cluster namespace. Use one configured tenant/binding
+per service and do not mix coordinated and Solo inbox polling for the endpoint.
+
+Only the live assignment can dispatch that inbox. Its lease epoch is checked
+before claiming, inside the handler transaction, and again before recording
+failure after a rollback. A failure overtaken by departure or reassignment
+leaves the claim for normal expiry and recovery. Graceful service
+shutdown drains the current poll and releases the assignment; the caller
+owns process membership and can separately call `Cluster::leave`. A host that
+loses its membership cannot resume under the old incarnation. Expired job
+claims can be returned to Ready by bounded later polls, independently of
+endpoint assignment.
+
+This is PostgreSQL-backed listener-side execution of durable inbox rows.
+It does not start a broker consumer or fence network effects. Wolverine
+V6.62.0 uses a [transport/endpoint agent identity][exclusive-agent] and a
+[listener-local recovery loop][exclusive-poll]. This integration uses a
+PostgreSQL singleton lease rather than Wolverine's leader-driven placement.
+
+### Hosted PostgreSQL leader-pinned inbox
+
+Configure `AgentSpec::leader(role)` and register the nodes. For a binding that
+must run on the elected leader, use `into_exclusive_inbox(tenant, destination)`
+followed by `coordinated_at_leader(cluster, node, leadership).await` and register
+the same `postgres_exclusive_inbox` service. Stage its deliveries as
+`DeliveryKind::LeaderPinnedInbox`. All hosts of the binding must use the same
+database, schema and cluster namespace. The store records the namespace for
+that tenant and destination.
+
+The application acquires and renews leadership and heartbeats membership.
+Give each service a Tokio watch receiver of `Option<Lease>`: publish that
+node's actual `_leader` lease to enable it, and publish `None` to put it on
+standby. The service checks the lease in PostgreSQL before recovery and again
+inside the handler transaction and failure disposition. It does not elect,
+observe or remove members, renew the lease, or release it on shutdown. To
+transfer leadership, drain or stop the old service as needed and use the
+normal cluster APIs to release and acquire leadership. Election and inbox
+completion are separate: a newly elected node stays on standby until its
+service receives the lease and successfully polls.
+
+Wolverine V6.62.0's [`ListenOnlyAtLeader()`][leader-option] uses a separate
+[agent family][leader-agent] assigned to the elected leader. Raddle's
+leader-pinned service uses PostgreSQL custody only.
+
+[exclusive-agent]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/ExclusiveListenerFamily.cs#L14-L41
+[exclusive-poll]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/exclusive-node-processing.md#inbox-recovery-ownership
+[leader-option]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Configuration/ListenerConfiguration.cs#L206-L218
+[leader-agent]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/LeaderPinnedAgentFamily.cs#L85-L124
+
+## Pausing a locally hosted PostgreSQL agent
+
+After acquiring a named PostgreSQL agent lease, register its service with
+`Host::postgres_agent`. The service receives the lease for
+`Scope::enforce_agent`; it should observe `ServiceContext::cancelled` and finish
+its own cleanup before returning. The application manages membership,
+renewals, and subsequent acquisitions.
+
+`Host::postgres_agent` returns the local `PostgresAgentHandle` for that one
+registration. The caller must hold that handle (or a clone) and supply current
+leadership to `pause`. It persists the hold for that assignment epoch before
+signaling cooperative stop. Success means the host joined a successful task
+exit. A lease error gives no stop confirmation; confirmation timeout or task
+failure leaves the hold persisted. The handle cannot forward a request to
+another process or acknowledge work detached from the service task.
+
+Resume only after the prior task has stopped. `Cluster::resume_agent` permits
+an eligible node to acquire the named agent at a higher epoch. Running it
+requires a fresh service registration for that lease; the old handle neither
+restarts the previous task nor controls the new one.
+
+## PostgreSQL outgoing recovery
+
+`postgres_outbox` is the continuous polling helper. When an application needs
+bounded, reportable recovery instead, register one `Host::service` per store
+and have each service call its own `OutboxWorker::run_recovery_pass` on the
+application's schedule. Give each worker a pool for its store and a sender
+that reports acceptance for the requested destination. Acknowledgement settles
+the claim in the store that made it.
+
+The pass only recovers ordinary remote deliveries. A skipped store has not
+been scanned; a row locked inside a scanned store may still count as remaining.
+A full batch does not by itself mean a later pass has work. An admitted batch
+settles before the pass returns, even if the batch-start deadline has elapsed.
+Do not run the continuous worker and reportable recovery together against the
+same store.

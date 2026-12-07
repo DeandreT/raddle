@@ -504,12 +504,16 @@ impl Transport for JetStream {
         self.send(destination, envelope, PublishOptions::default())
             .await
             .map(|_| ())
-            .map_err(|e| match e {
-                Error::Invalid(_) | Error::Unsupported | Error::Drift | Error::Refused => {
-                    TransportError::Rejected
-                }
-                _ => TransportError::Transient,
-            })
+            .map_err(publication_error)
+    }
+}
+
+pub(crate) fn publication_error(error: Error) -> TransportError {
+    match error {
+        Error::Invalid(_) | Error::Unsupported | Error::Drift | Error::Refused => {
+            TransportError::Rejected
+        }
+        _ => TransportError::Transient,
     }
 }
 

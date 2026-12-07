@@ -18,8 +18,18 @@ use uuid::Uuid;
 
 #[path = "broker/custody.rs"]
 mod custody;
+#[path = "broker/failure_handoff.rs"]
+mod failure_handoff;
 #[path = "broker/membership.rs"]
 mod membership;
+#[cfg(feature = "replay")]
+#[path = "broker/replay.rs"]
+mod replay;
+#[cfg(feature = "replay")]
+#[path = "broker/replay_topic.rs"]
+mod replay_topic;
+#[path = "broker/retry_tiers.rs"]
+mod retry_tiers;
 #[path = "broker/transactions.rs"]
 mod transactions;
 
@@ -256,12 +266,12 @@ async fn missing_external_topic_and_invalid_records_do_not_block_valid_neighbors
         .publish_record("input", Record::value(None, b"first", &[]))
         .await
         .unwrap();
-    assert!(matches!(
+    assert_eq!(
         publisher
             .publish_record("missing", Record::value(None, b"no-topic", &[]))
             .await,
         Err(Error::MissingTopic)
-    ));
+    );
     let oversized = vec![0; Limits::default().max_record_bytes + 1];
     assert_eq!(
         publisher

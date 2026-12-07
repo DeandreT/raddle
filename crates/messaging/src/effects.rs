@@ -8,6 +8,9 @@ use raddle_postgres::{Delivery, Scope};
 
 use crate::{BoxFuture, MessageContext};
 
+mod postgres_documents;
+pub use postgres_documents::PostgresDocuments;
+
 /// An outgoing intent resolved before commit. Every delivery must use durable custody.
 #[derive(Clone, Debug)]
 pub struct Outgoing {
@@ -15,6 +18,48 @@ pub struct Outgoing {
     pub envelope: Envelope,
     /// Independent local inbox/outbox deliveries.
     pub deliveries: Vec<Delivery>,
+}
+
+/// A prepared local child to return from a grouped PostgreSQL transaction.
+/// Its routing, logical group and exemption are resolved before staging.
+pub struct PreparedOutgoing {
+    pub(crate) store: raddle_postgres::Store,
+    pub(crate) grouping: raddle_postgres::grouping::Grouping,
+    pub(crate) delivery: Delivery,
+    pub(crate) original: Arc<Envelope>,
+    pub(crate) final_envelope: Envelope,
+    pub(crate) path: Vec<(String, u32)>,
+    pub(crate) route_plan: [u8; 32],
+    pub(crate) exempt: bool,
+}
+
+impl PreparedOutgoing {
+    pub(crate) async fn stage(
+        &self,
+        scope: &mut Scope<'static>,
+        context: &MessageContext,
+    ) -> Result<uuid::Uuid, raddle_postgres::Error> {
+        if !scope.shares_grouped_store(&self.store) {
+            return Err(raddle_postgres::Error::Invalid(
+                "returned grouped child must share the parent store",
+            ));
+        }
+        let prepared = self.grouping.prepare(
+            context.origin().tenant(),
+            &self.final_envelope,
+            &self.delivery,
+            self.exempt,
+        )?;
+        scope
+            .stage_grouped_branch(
+                context.origin().source(),
+                &self.original,
+                &self.path,
+                Some(&self.route_plan),
+                prepared,
+            )
+            .await
+    }
 }
 
 /// Failure of an inline action, without converting it into an independent child retry.
@@ -49,6 +94,8 @@ type Inline<S> = Box<
 pub enum Effect<S> {
     /// Persist in the root transaction; execute/retry as an independent child later.
     Outgoing(Outgoing),
+    /// Stage the resolved child in the parent's actual grouped transaction.
+    Prepared(Box<PreparedOutgoing>),
     /// Execute before commit using exactly the root's SQL session and resources.
     Inline(Inline<S>),
     /// Execute inline, but acknowledge that file/network actions cannot be rolled back.
@@ -58,6 +105,11 @@ pub enum Effect<S> {
 }
 
 impl<S: Send + 'static> Effect<S> {
+    /// Converts a grouped child into an effect using the same finite budget.
+    pub fn prepared(outgoing: PreparedOutgoing) -> Self {
+        Self::Prepared(Box::new(outgoing))
+    }
+
     /// Builds an inline transactional action. SQL must use the provided scope.
     pub fn inline<F>(action: F) -> Self
     where

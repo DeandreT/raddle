@@ -1,20 +1,24 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lapin::options::{
     BasicCancelOptions, BasicConsumeOptions, BasicPublishOptions, BasicQosOptions,
-    ConfirmSelectOptions,
+    ConfirmSelectOptions, ExchangeDeleteOptions, QueueDeclareOptions, QueueDeleteOptions,
 };
-use lapin::types::FieldTable;
+use lapin::types::{AMQPValue, FieldTable, LongString};
 use lapin::{BasicProperties, Channel, Confirmation, ConnectionProperties, Consumer};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 
-use crate::{Error, HeldMessage, Topology};
+use crate::topology::{prefixed_name, validate_name};
+use crate::{
+    DeadLetterFailure, DeadLetterReport, Error, HeldMessage, ManagedResource, Topology, native,
+};
 
 /// A configured remote route; queue routing may use the empty default exchange.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
     /// Stable application alias.
     pub alias: String,
@@ -24,17 +28,59 @@ pub struct Route {
     pub routing_key: String,
 }
 
+/// Explicit RabbitMQ infrastructure queue role.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SystemQueue<'a> {
+    /// A new node-local response queue with an automatically assigned name.
+    Reply,
+    /// A control queue for an application-provided node ID.
+    Control(&'a str),
+}
+
+/// An open system queue and its explicit-ack consumer.
+pub struct SystemReceiver {
+    /// Queue name before projection. Use it with publishers on the same prefixed view.
+    pub logical_name: String,
+    /// Exact broker queue name. Use this for an independently configured AMQP route.
+    pub queue_name: String,
+    /// Consumer on that queue; explicitly close it after draining.
+    pub receiver: Receiver,
+}
+
 /// Shared broker connection; production URIs must use verified TLS.
 #[derive(Clone)]
 pub struct Connection {
     inner: Arc<lapin::Connection>,
+    prefix: Option<String>,
 }
 impl Connection {
+    /// Returns a view of this connection that prepends `prefix-` to logical
+    /// queue and exchange names. Ordinary binding/routing keys are unchanged;
+    /// a routing key on the default exchange is a queue name.
+    ///
+    /// Set distinct compatible prefixes for applications sharing a virtual
+    /// host. A prefix is a naming convention, not a broker permission.
+    pub fn with_identifier_prefix(&self, prefix: &str) -> Result<Self, Error> {
+        validate_name(prefix)?;
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            prefix: Some(prefix.into()),
+        })
+    }
+
+    fn resource_name<'a>(&self, name: &'a str) -> Result<Cow<'a, str>, Error> {
+        match &self.prefix {
+            Some(prefix) => Ok(Cow::Owned(prefixed_name(prefix, name)?)),
+            None => Ok(Cow::Borrowed(name)),
+        }
+    }
+
     /// Explicitly declares a fully validated application-owned topology.
     /// Compatible redeclaration is idempotent; incompatible existing broker
     /// properties fail. Broker failures may leave a partial plan: declarations
     /// are not transactional and are never rolled back or deleted implicitly.
     pub async fn declare_topology(&self, topology: &Topology) -> Result<(), Error> {
+        let topology = topology.in_prefix(self.prefix.as_deref())?;
         let channel = self
             .inner
             .create_channel()
@@ -48,6 +94,56 @@ impl Connection {
         declared.and(closed)
     }
 
+    /// Explicitly removes one owned resource from this topology. The broker
+    /// refuses a queue with messages or consumers, or an exchange still in
+    /// use. External resources and names absent from the plan are refused
+    /// before making a broker request.
+    pub async fn remove_idle(
+        &self,
+        topology: &Topology,
+        resource: ManagedResource<'_>,
+    ) -> Result<(), Error> {
+        if !topology.manages(resource) {
+            return Err(Error::Invalid("resource is not managed by this topology"));
+        }
+        // Reject projected name collisions even if setup was never called.
+        topology.in_prefix(self.prefix.as_deref())?;
+        let name = self.resource_name(match resource {
+            ManagedResource::Queue(name) | ManagedResource::Exchange(name) => name,
+        })?;
+        let channel = self
+            .inner
+            .create_channel()
+            .await
+            .map_err(|_| Error::Broker)?;
+        let removed = match resource {
+            ManagedResource::Queue(_) => channel
+                .queue_delete(
+                    name.as_ref().into(),
+                    QueueDeleteOptions {
+                        if_empty: true,
+                        if_unused: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ()),
+            ManagedResource::Exchange(_) => {
+                channel
+                    .exchange_delete(
+                        name.as_ref().into(),
+                        ExchangeDeleteOptions {
+                            if_unused: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
+        };
+        let closed = channel.close(200, "topology removal finished".into()).await;
+        removed.and(closed).map_err(|_| Error::Broker)
+    }
+
     /// Connects with automatic recovery. Plaintext is restricted to numeric loopback.
     pub async fn connect(uri: &str) -> Result<Self, Error> {
         let parsed = url::Url::parse(uri).map_err(|_| Error::Invalid("invalid URI"))?;
@@ -58,6 +154,7 @@ impl Connection {
                 .map_err(|_| Error::Broker)?;
         Ok(Self {
             inner: Arc::new(inner),
+            prefix: None,
         })
     }
     /// Enables publisher confirms on a dedicated channel and freezes named routes.
@@ -66,7 +163,7 @@ impl Connection {
         routes: impl IntoIterator<Item = Route>,
     ) -> Result<Publisher, Error> {
         let mut configured = HashMap::new();
-        for route in routes.into_iter().take(257) {
+        for mut route in routes.into_iter().take(257) {
             raddle::SubscriptionName::try_new(route.alias.clone())
                 .map_err(|_| Error::Invalid("invalid route alias"))?;
             if route.exchange.len() > 255
@@ -74,6 +171,13 @@ impl Connection {
                 || configured.len() >= 256
             {
                 return Err(Error::Invalid("route exceeds limits"));
+            }
+            if let Some(prefix) = &self.prefix {
+                if route.exchange.is_empty() {
+                    route.routing_key = prefixed_name(prefix, &route.routing_key)?;
+                } else {
+                    route.exchange = prefixed_name(prefix, &route.exchange)?;
+                }
             }
             if configured.insert(route.alias.clone(), route).is_some() {
                 return Err(Error::Invalid("duplicate route alias"));
@@ -99,6 +203,47 @@ impl Connection {
     }
     /// Creates an explicit-ack consumer with a finite broker prefetch window.
     pub async fn receiver(&self, queue: &str, prefetch: u16) -> Result<Receiver, Error> {
+        let queue = self.resource_name(queue)?;
+        self.open_receiver(&queue, prefetch, None).await
+    }
+
+    /// Explicitly creates and consumes a durable classic system queue.
+    ///
+    /// These queues are not part of regular topology declaration. RabbitMQ
+    /// auto-deletes them after the last consumer leaves, or expires an unused
+    /// queue after 30 minutes for replies or 3 minutes for node control.
+    pub async fn system_receiver(
+        &self,
+        role: SystemQueue<'_>,
+        prefetch: u16,
+    ) -> Result<SystemReceiver, Error> {
+        let (logical_name, expiry_ms) = match role {
+            SystemQueue::Reply => (
+                format!("raddle.response.{}", uuid::Uuid::new_v4()),
+                1_800_000,
+            ),
+            SystemQueue::Control(node) => {
+                validate_name(node)?;
+                (format!("raddle.control.{node}"), 180_000)
+            }
+        };
+        let queue_name = self.resource_name(&logical_name)?.into_owned();
+        let receiver = self
+            .open_receiver(&queue_name, prefetch, Some(expiry_ms))
+            .await?;
+        Ok(SystemReceiver {
+            logical_name,
+            queue_name,
+            receiver,
+        })
+    }
+
+    async fn open_receiver(
+        &self,
+        queue: &str,
+        prefetch: u16,
+        expiry_ms: Option<u32>,
+    ) -> Result<Receiver, Error> {
         if queue.is_empty() || queue.len() > 255 || !(1..=256).contains(&prefetch) {
             return Err(Error::Invalid("invalid consumer bounds"));
         }
@@ -107,6 +252,26 @@ impl Connection {
             .create_channel()
             .await
             .map_err(|_| Error::Broker)?;
+        if let Some(expiry_ms) = expiry_ms {
+            let mut arguments = FieldTable::default();
+            arguments.insert(
+                "x-queue-type".into(),
+                AMQPValue::LongString("classic".into()),
+            );
+            arguments.insert("x-expires".into(), AMQPValue::LongUInt(expiry_ms));
+            channel
+                .queue_declare(
+                    queue.into(),
+                    QueueDeclareOptions {
+                        durable: true,
+                        auto_delete: true,
+                        ..Default::default()
+                    },
+                    arguments,
+                )
+                .await
+                .map_err(|_| Error::Broker)?;
+        }
         channel
             .basic_qos(prefetch, BasicQosOptions::default())
             .await
@@ -125,6 +290,7 @@ impl Connection {
             channel,
             consumer,
             tag,
+            queue: Arc::from(queue),
             _connection: Arc::clone(&self.inner),
         })
     }
@@ -145,12 +311,33 @@ pub struct Publisher {
 }
 impl Transport for Publisher {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
+        self.publish_native(
+            destination,
+            &bytes,
+            &BasicProperties::default()
+                .with_delivery_mode(2)
+                .with_content_type("application/json".into())
+                .with_message_id(envelope.id().to_string().into()),
+        )
+        .await
+    }
+}
+impl Publisher {
+    /// Publishes an explicitly mapped body with bounded native properties.
+    /// Only the configured alias chooses the destination. Success requires a
+    /// mandatory publish that the broker ACKs without returning.
+    pub async fn publish_native(
+        &self,
+        destination: &str,
+        body: &[u8],
+        properties: &BasicProperties,
+    ) -> Result<(), TransportError> {
         let route = self
             .routes
             .get(destination)
             .ok_or(TransportError::Rejected)?;
-        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
-        if bytes.len() > 1_048_576 {
+        if !native::within_limits(body, properties) {
             return Err(TransportError::Rejected);
         }
         let confirm = self
@@ -162,11 +349,8 @@ impl Transport for Publisher {
                     mandatory: true,
                     ..Default::default()
                 },
-                &bytes,
-                BasicProperties::default()
-                    .with_delivery_mode(2)
-                    .with_content_type("application/json".into())
-                    .with_message_id(envelope.id().to_string().into()),
+                body,
+                properties.clone(),
             )
             .await
             .map_err(|_| TransportError::Transient)?
@@ -179,8 +363,50 @@ impl Transport for Publisher {
             Confirmation::NotRequested => Err(TransportError::Rejected),
         }
     }
-}
-impl Publisher {
+    /// Copies a failure to a configured alias on the same connection before
+    /// acknowledging the original. Unroutable/uncertain copies keep the source
+    /// unsettled. After confirmation, a repeat only attempts source settlement.
+    ///
+    /// A restart after confirmation but before source ACK can repeat a copy;
+    /// retain the stable identity for durable deduplication on any recovery bridge.
+    pub async fn dead_letter(
+        &self,
+        destination: &str,
+        original: &mut HeldMessage,
+        failure: DeadLetterFailure<'_>,
+    ) -> Result<DeadLetterReport, TransportError> {
+        let route = self
+            .routes
+            .get(destination)
+            .ok_or(TransportError::Rejected)?;
+        if !Arc::ptr_eq(&self._connection, &original.connection)
+            || route.exchange.is_empty() && route.routing_key == original.source_queue.as_ref()
+            || route.exchange == original.delivery.exchange.as_str()
+                && route.routing_key == original.delivery.routing_key.as_str()
+        {
+            return Err(TransportError::Rejected);
+        }
+        if let Some(confirmed) = &original.failure_route {
+            if confirmed != route {
+                return Err(TransportError::Rejected);
+            }
+        } else {
+            if original.settled || !original.delivery.acker.usable() {
+                return Err(TransportError::Rejected);
+            }
+            let (body, incoming) = original.native().map_err(|_| TransportError::Rejected)?;
+            let properties = failure_properties(incoming, &original.source_queue, failure)?;
+            self.publish_native(destination, body, &properties).await?;
+            original.failure_route = Some(route.clone());
+        }
+        let source_settlement = if original.settled {
+            Ok(())
+        } else {
+            original.complete().await
+        };
+        Ok(DeadLetterReport { source_settlement })
+    }
+
     /// Closes the channel. Join concurrent publications before calling this.
     pub async fn close(self) -> Result<(), Error> {
         self.channel
@@ -190,11 +416,65 @@ impl Publisher {
     }
 }
 
+fn failure_properties(
+    original: &BasicProperties,
+    queue: &str,
+    failure: DeadLetterFailure<'_>,
+) -> Result<BasicProperties, TransportError> {
+    if failure.exception_type.is_empty()
+        || failure.exception_type.len() > 1024
+        || failure.message.len() > 8192
+        || failure.attempts == 0
+    {
+        return Err(TransportError::Rejected);
+    }
+    let mut headers = original.headers().clone().unwrap_or_default();
+    let mut diagnostics = FieldTable::default();
+    for (name, text) in [
+        ("exception-type", failure.exception_type),
+        ("exception-message", failure.message),
+        ("source-queue", queue),
+    ] {
+        diagnostics.insert(name.into(), AMQPValue::LongString(LongString::from(text)));
+    }
+    let stack_end = failure
+        .stack
+        .char_indices()
+        .nth(8192)
+        .map_or(failure.stack.len(), |(i, _)| i);
+    diagnostics.insert(
+        "exception-stack".into(),
+        AMQPValue::LongString(LongString::from(&failure.stack[..stack_end])),
+    );
+    diagnostics.insert(
+        "failed-at".into(),
+        AMQPValue::LongLongInt(failure.failed_at_ms),
+    );
+    diagnostics.insert("attempts".into(), AMQPValue::LongUInt(failure.attempts));
+    headers.insert("raddle-failure".into(), AMQPValue::FieldTable(diagnostics));
+    // Do not reapply a producer's expiration, user credential assertion or
+    // reply address to the recovered copy.
+    let mut properties = BasicProperties::default()
+        .with_delivery_mode(2)
+        .with_headers(headers);
+    if let Some(content_type) = original.content_type() {
+        properties = properties.with_content_type(content_type.clone());
+    }
+    if let Some(id) = original.message_id() {
+        properties = properties.with_message_id(id.clone());
+    }
+    if let Some(id) = original.correlation_id() {
+        properties = properties.with_correlation_id(id.clone());
+    }
+    Ok(properties)
+}
+
 /// One finite-prefetch consumer stream.
 pub struct Receiver {
     channel: Channel,
     consumer: Consumer,
     tag: String,
+    queue: Arc<str>,
     _connection: Arc<lapin::Connection>,
 }
 impl Receiver {
@@ -209,6 +489,9 @@ impl Receiver {
             Ok(Some(Ok(delivery))) => Ok(Some(HeldMessage {
                 delivery,
                 settled: false,
+                connection: Arc::clone(&self._connection),
+                source_queue: Arc::clone(&self.queue),
+                failure_route: None,
             })),
             Ok(Some(Err(_))) => Err(Error::Broker),
             Ok(None) => Err(Error::Closed),

@@ -3,6 +3,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use raddle::wire::Envelope;
+use serde::Serialize;
 
 use super::config::Source;
 use super::projection::Projection;
@@ -10,7 +11,7 @@ use super::{Key, LocalRouting, RoutingConfig, RoutingError, SourceOptions};
 use crate::TrustedOrigin;
 
 /// One effective native delivery, including its typed projection path.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ExplainedRoute {
     /// Configured symbolic destination, never an inbound URI.
     pub endpoint: String,
@@ -25,7 +26,7 @@ pub struct ExplainedRoute {
 }
 
 /// Frozen source evaluation; skipped steps are explicit rather than inferred.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RoutingStep {
     /// Stable source or built-in stage ID.
     pub source: String,
@@ -42,7 +43,7 @@ pub struct RoutingStep {
 }
 
 /// The same frozen plan consumed by actual publication execution.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RoutingExplanation {
     /// Original concrete contract name.
     pub contract: String,
@@ -125,6 +126,7 @@ struct Plan {
 /// Publication and operation-specific legacy invocation views share this snapshot.
 #[derive(Clone, Default)]
 pub(crate) struct Resolver {
+    grouping: super::grouping::GroupingPlans,
     plans: BTreeMap<Key, Plan>,
     pub targets: BTreeMap<Key, BTreeSet<String>>,
 }
@@ -171,13 +173,23 @@ impl Resolver {
         config: &RoutingConfig,
         legacy: &BTreeMap<Key, Vec<String>>,
         endpoints: &BTreeSet<String>,
+        handled: &BTreeSet<Key>,
     ) -> Result<Self, RoutingError> {
+        if config.grouping.configured()
+            && legacy.keys().any(|key| !config.messages.contains_key(key))
+        {
+            return Err(RoutingError::Invalid(
+                "grouping requires concrete message declarations",
+            ));
+        }
         let mut compiler = Compiler {
             config,
             legacy,
             raw: BTreeMap::new(),
             resolver: Self::legacy(legacy),
         };
+        compiler.resolver.grouping =
+            super::grouping::GroupingPlans::compile(&config.grouping, &config.messages, handled)?;
         let all: BTreeSet<_> = config
             .messages
             .keys()
@@ -237,15 +249,31 @@ impl Resolver {
     pub fn routes(&self, key: &Key) -> &[Route] {
         self.plans.get(key).map_or(&[], |plan| &plan.routes)
     }
+    pub fn prepare_group(
+        &self,
+        envelope: &Envelope,
+        origin: &TrustedOrigin,
+        enabled: bool,
+    ) -> Result<Envelope, RoutingError> {
+        self.grouping.prepare(envelope, origin, enabled)
+    }
+    pub fn exempt(&self, envelope: &Envelope) -> bool {
+        self.grouping.exempt(envelope)
+    }
+    pub fn check_grouping(&self, key: &Key) -> Result<(), RoutingError> {
+        self.grouping.check(key)
+    }
+    pub fn grouping_active(&self, key: &Key) -> bool {
+        self.grouping.active(key)
+    }
     pub fn invocation(&self, key: &Key) -> &[String] {
         self.plans
             .get(key)
             .map_or(&[], |plan| &plan.explanation.invocation)
     }
     pub fn explain(&self, key: &Key) -> RoutingExplanation {
-        self.plans
-            .get(key)
-            .map(|plan| plan.explanation.clone())
+        self.explain_registered(key)
+            .cloned()
             .unwrap_or_else(|| RoutingExplanation {
                 contract: key.0.clone(),
                 version: key.1,
@@ -254,6 +282,14 @@ impl Resolver {
                 invocation: Vec::new(),
                 sources: BTreeMap::new(),
             })
+    }
+
+    pub fn explain_registered(&self, key: &Key) -> Option<&RoutingExplanation> {
+        self.plans.get(key).map(|plan| &plan.explanation)
+    }
+
+    pub fn explanations(&self) -> impl Iterator<Item = &RoutingExplanation> {
+        self.plans.values().map(|plan| &plan.explanation)
     }
 }
 

@@ -6,8 +6,42 @@ acknowledgment or rejection.
 
 Commit durable custody before acknowledging an incoming message. An interrupted
 send confirmation is uncertain, so retries retain the original envelope identity.
-Durability also depends on the application's existing exchanges, bindings, and
-queue configuration; this adapter does not provision that topology.
+Durability also depends on the application's exchanges, bindings, and queue
+configuration. Use `declare_topology` to set up a validated owned plan explicitly.
+
+Use `Connection::with_identifier_prefix("dev-john")` to apply the same naming
+rule to topology declarations, publishing, consumption, and idle removal.
+For example, the logical queue `orders` becomes `dev-john-orders`. Binding
+keys and route aliases stay unchanged. The default exchange routes by queue
+name, so its routing key is prefixed; when using it for dead-letter routing,
+supply an explicit target queue. External topology references remain literal
+and unmanaged. Use the unprefixed connection to address external endpoints
+directly. Choose nonoverlapping prefixes per virtual host; prefixes are naming
+conventions and do not replace broker permissions.
+
+Call `system_receiver(SystemQueue::Reply, prefetch)` to open a unique reply
+queue, or `system_receiver(SystemQueue::Control(node), prefetch)` for an
+explicit node's control queue. These opt-in classic queues are durable and
+auto-delete after the last consumer leaves. An unused reply queue expires
+after 30 minutes, and a control queue after 3 minutes. Use `logical_name`
+with the same prefixed connection or `queue_name` to configure an independent
+AMQP route. Ordinary topology does not create system queues.
+
+`HeldMessage::decode_with` maps bounded foreign bytes and AMQP properties without
+settling the delivery. `Publisher::publish_native` sends mapped bytes and
+properties to a configured route with the same confirmation rules as canonical
+envelopes. Authorize tenant and destination from application bindings.
+
+Use `Publisher::dead_letter` for a confirmed diagnostic copy to a dedicated
+queue on the same connection. Keep the DLQ route from binding back to the
+source. The copy carries source identity, body, content type, correlation,
+custom headers, and a `raddle-failure` diagnostic table. It does not reuse the
+producer's reply address, expiration or user assertion. A refused copy leaves
+the original unsettled. The returned report separates successful copy
+confirmation from source acknowledgment; repeating the same handoff on the
+held delivery attempts only acknowledgment. A process loss between those
+operations can produce a duplicate on reopening. This mode bypasses broker DLX;
+use `reject(Requeue::No)` to apply a configured broker DLX policy instead.
 
 Production connections require TLS. Plaintext is limited to numeric loopback
 fixtures. RabbitMQ does not provide the Service Bus session/lock-renewal contract.

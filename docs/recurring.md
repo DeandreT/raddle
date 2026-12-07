@@ -13,14 +13,63 @@ time; expiry, partition, destination, and attempt settings remain as configured.
 Register through `Scope::register_recurring` and commit it with application writes.
 Equivalent registration preserves progress and cancellation; different settings
 under the same identity conflict. `update_recurring` explicitly replaces an
-existing definition, resets its first occurrence, and reactivates it. Each
+existing definition, resets its first occurrence, and clears cancellation.
+A paused definition still requires an explicit resume. Each
 replacement has a new incarnation, so it cannot collide with earlier emitted
-occurrences. `cancel_recurring` prevents future dispatch but does not retract
-jobs already committed. Cancellation and replacement serialize against dispatch
+occurrences. `cancel_recurring` prevents future dispatch. Cancellation and
+replacement withdraw never-started tracked jobs and clear outstanding manual
+requests; work already released from schedule tracking stays in custody.
+Cancellation and replacement serialize against dispatch
 using the schedule row lock. No helper uses manual transaction control.
 Dropping a pending registration, replacement, or cancellation future marks its
 borrowed scope rollback-only: cancelling an await cannot leave partially accepted
 SQL available for a later application commit.
+
+### Persisted controls and pre-scheduled custody
+
+`Scope::pause_recurring` stops another poller from staging new work for the
+schedule. A second pause keeps the first pause time. `resume_recurring` resumes
+at the first cadence instant strictly after PostgreSQL's current time;
+`resume_recurring_at` accepts the same explicit time authority as `run_at`.
+Elapsed pause time is not backfilled, even for a catch-up definition. Unknown
+keys return `Error::UnknownSchedule`; a trigger on a paused or cancelled key
+returns a typed refusal.
+
+`Scope::trigger_recurring` records one extra firing. Calls that reach the same
+schedule before its poller consumes the request coalesce; the manual identity
+uses a different namespace from scheduled occurrences. A pending manual
+request survives restart and pause, and is eligible after resume. Consuming
+the request changes neither the cadence cursor nor the tracked pending jobs.
+Commit the scope to make a control operation visible across processes.
+Each poll picks the oldest eligible work; a cadence event wins an exact tie
+with a manual request. Catch-up stops before crossing a queued manual event,
+and initial pre-scheduling and repair keep their own ready time so new requests
+cannot continually jump ahead of them.
+
+On `SkipMissed` definitions, `RecurringSchedule::prescheduled` keeps one future
+occurrence as ordinary ready-at jobs. Use `Store::recurring_state` to read its
+job IDs and current pause/trigger state. A successor poller adopts those jobs;
+`cancel_pending_recurring_occurrence` withdraws only never-started jobs and
+requests repair with the same logical occurrence ID. New physical job IDs
+identify the repaired deliveries. Pausing atomically withdraws those same
+pending jobs and stops repair while paused. Active, retried or completed
+deliveries are unaffected. Ordinary interval definitions continue to stage
+when due and do not have a pre-scheduled job to withdraw.
+
+### Zoned cron
+
+Construct `CronSchedule::new(expression, timezone)` with five fields or six
+fields beginning with seconds. The zone is an IANA name such as
+`America/Chicago`; `None` means UTC. `RecurringSchedule::cron` starts strictly
+after the supplied UTC timestamp and persists the expression, zone and cursor.
+Equivalent registration from a later startup timestamp preserves that cursor.
+Cron definitions use skip-missed cadence and can opt into pre-scheduled custody.
+
+When both day-of-month and day-of-week restrict an expression, both must match.
+A matching local time in a spring-forward gap moves to the first valid instant.
+During a fall-back repeat, fixed times fire on the first pass; wildcards, ranges
+or steps in the seconds/minutes/hours fields can fire on both passes. The
+scheduled identity derives from the resulting UTC instant.
 
 `RecurringScheduler::run_once(schedule_limit, occurrence_limit)` obtains time from
 PostgreSQL's real `clock_timestamp()`. `run_at` instead accepts an explicit
