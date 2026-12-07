@@ -9,23 +9,26 @@ use crate::{
     valid_tenant,
 };
 
+mod setup;
+
 impl Store {
     /// Enables ordinary scheduled inbox custody in an initialized schema.
-    /// Run once outside business transactions, before accepting bookings.
+    /// Run outside business transactions, with one installer and no concurrent
+    /// schema changes, before accepting bookings.
     ///
-    /// Oracle commits each DDL independently. If setup reports an error,
-    /// inspect the schema before proceeding; this method does not resume DDL.
+    /// Oracle commits each DDL independently. For an ordinary custody schema,
+    /// a later call resumes a verified prefix after the failed attempt has
+    /// ended. A complete layout is left unchanged and incompatible layouts are
+    /// refused. For a node-owned schema, inspect any partial setup before
+    /// proceeding; automatic recovery applies only to ordinary custody.
     pub async fn initialize_scheduled_incoming(&self) -> Result<(), Error> {
         self.run(|connection| {
             let node_ownership = has_custody_constraint(connection, "RADDLE_CUSTODY_OWNED_CK")?;
-            connection.execute(include_str!("../migrations/0004_scheduled_due_at.sql"), &[])?;
-            if node_ownership {
-                connection.execute(include_str!("../migrations/0012_inbox_due_guard.sql"), &[])?;
-            } else {
-                // Install the full replacement check before dropping the old one.
-                connection.execute(include_str!("../migrations/0005_scheduled_state.sql"), &[])?;
-                connection.execute(include_str!("../migrations/0006_allow_scheduled.sql"), &[])?;
+            if !node_ownership {
+                return setup::initialize(connection);
             }
+            connection.execute(include_str!("../migrations/0004_scheduled_due_at.sql"), &[])?;
+            connection.execute(include_str!("../migrations/0012_inbox_due_guard.sql"), &[])?;
             Ok(())
         })
         .await

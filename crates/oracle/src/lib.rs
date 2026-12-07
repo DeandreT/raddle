@@ -22,6 +22,8 @@ mod inbox_nodes;
 pub mod native_queue;
 pub mod outbox;
 mod scheduled;
+mod scheduled_query;
+pub use scheduled_query::{ScheduledBooking, ScheduledFilter, ScheduledPage};
 mod scope;
 pub use dead_letters::{DeadLetter, DeadLetterRecord};
 pub use inbox_nodes::InboxNode;
