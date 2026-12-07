@@ -2217,6 +2217,7 @@ dependencies = [
  "futures-util",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -2299,12 +2300,14 @@ dependencies = [
  "chrono",
  "futures-util",
  "raddle",
+ "raddle-policies",
  "serde",
  "serde_json",
  "sha2",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "uuid",
 ]
 
