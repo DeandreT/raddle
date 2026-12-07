@@ -36,7 +36,7 @@ impl HostHandle {
     }
 }
 
-/// Validated bounded PostgreSQL polling settings.
+/// Validated bounded settings for a managed polling service.
 #[derive(Clone, Copy, Debug)]
 pub struct PollSettings {
     limit: u32,
@@ -52,6 +52,16 @@ impl PollSettings {
             return Err(HostError::Invalid("invalid PostgreSQL polling bounds"));
         }
         Ok(Self { limit, interval })
+    }
+
+    /// Maximum number of records discovered in one poll.
+    pub fn limit(self) -> u32 {
+        self.limit
+    }
+
+    /// Time to wait before polling again.
+    pub fn interval(self) -> Duration {
+        self.interval
     }
 }
 
