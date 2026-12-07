@@ -7,16 +7,18 @@ use lapin::options::{
     BasicCancelOptions, BasicConsumeOptions, BasicPublishOptions, BasicQosOptions,
     ConfirmSelectOptions, ExchangeDeleteOptions, QueueDeclareOptions, QueueDeleteOptions,
 };
-use lapin::types::{AMQPValue, FieldTable};
+use lapin::types::{AMQPValue, FieldTable, LongString};
 use lapin::{BasicProperties, Channel, Confirmation, ConnectionProperties, Consumer};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 
 use crate::topology::{prefixed_name, validate_name};
-use crate::{Error, HeldMessage, ManagedResource, Topology};
+use crate::{
+    DeadLetterFailure, DeadLetterReport, Error, HeldMessage, ManagedResource, Topology, native,
+};
 
 /// A configured remote route; queue routing may use the empty default exchange.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
     /// Stable application alias.
     pub alias: String,
@@ -288,6 +290,7 @@ impl Connection {
             channel,
             consumer,
             tag,
+            queue: Arc::from(queue),
             _connection: Arc::clone(&self.inner),
         })
     }
@@ -308,12 +311,33 @@ pub struct Publisher {
 }
 impl Transport for Publisher {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
+        self.publish_native(
+            destination,
+            &bytes,
+            &BasicProperties::default()
+                .with_delivery_mode(2)
+                .with_content_type("application/json".into())
+                .with_message_id(envelope.id().to_string().into()),
+        )
+        .await
+    }
+}
+impl Publisher {
+    /// Publishes an explicitly mapped body with bounded native properties.
+    /// Only the configured alias chooses the destination. Success requires a
+    /// mandatory publish that the broker ACKs without returning.
+    pub async fn publish_native(
+        &self,
+        destination: &str,
+        body: &[u8],
+        properties: &BasicProperties,
+    ) -> Result<(), TransportError> {
         let route = self
             .routes
             .get(destination)
             .ok_or(TransportError::Rejected)?;
-        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
-        if bytes.len() > 1_048_576 {
+        if !native::within_limits(body, properties) {
             return Err(TransportError::Rejected);
         }
         let confirm = self
@@ -325,11 +349,8 @@ impl Transport for Publisher {
                     mandatory: true,
                     ..Default::default()
                 },
-                &bytes,
-                BasicProperties::default()
-                    .with_delivery_mode(2)
-                    .with_content_type("application/json".into())
-                    .with_message_id(envelope.id().to_string().into()),
+                body,
+                properties.clone(),
             )
             .await
             .map_err(|_| TransportError::Transient)?
@@ -342,8 +363,50 @@ impl Transport for Publisher {
             Confirmation::NotRequested => Err(TransportError::Rejected),
         }
     }
-}
-impl Publisher {
+    /// Copies a failure to a configured alias on the same connection before
+    /// acknowledging the original. Unroutable/uncertain copies keep the source
+    /// unsettled. After confirmation, a repeat only attempts source settlement.
+    ///
+    /// A restart after confirmation but before source ACK can repeat a copy;
+    /// retain the stable identity for durable deduplication on any recovery bridge.
+    pub async fn dead_letter(
+        &self,
+        destination: &str,
+        original: &mut HeldMessage,
+        failure: DeadLetterFailure<'_>,
+    ) -> Result<DeadLetterReport, TransportError> {
+        let route = self
+            .routes
+            .get(destination)
+            .ok_or(TransportError::Rejected)?;
+        if !Arc::ptr_eq(&self._connection, &original.connection)
+            || route.exchange.is_empty() && route.routing_key == original.source_queue.as_ref()
+            || route.exchange == original.delivery.exchange.as_str()
+                && route.routing_key == original.delivery.routing_key.as_str()
+        {
+            return Err(TransportError::Rejected);
+        }
+        if let Some(confirmed) = &original.failure_route {
+            if confirmed != route {
+                return Err(TransportError::Rejected);
+            }
+        } else {
+            if original.settled || !original.delivery.acker.usable() {
+                return Err(TransportError::Rejected);
+            }
+            let (body, incoming) = original.native().map_err(|_| TransportError::Rejected)?;
+            let properties = failure_properties(incoming, &original.source_queue, failure)?;
+            self.publish_native(destination, body, &properties).await?;
+            original.failure_route = Some(route.clone());
+        }
+        let source_settlement = if original.settled {
+            Ok(())
+        } else {
+            original.complete().await
+        };
+        Ok(DeadLetterReport { source_settlement })
+    }
+
     /// Closes the channel. Join concurrent publications before calling this.
     pub async fn close(self) -> Result<(), Error> {
         self.channel
@@ -353,11 +416,65 @@ impl Publisher {
     }
 }
 
+fn failure_properties(
+    original: &BasicProperties,
+    queue: &str,
+    failure: DeadLetterFailure<'_>,
+) -> Result<BasicProperties, TransportError> {
+    if failure.exception_type.is_empty()
+        || failure.exception_type.len() > 1024
+        || failure.message.len() > 8192
+        || failure.attempts == 0
+    {
+        return Err(TransportError::Rejected);
+    }
+    let mut headers = original.headers().clone().unwrap_or_default();
+    let mut diagnostics = FieldTable::default();
+    for (name, text) in [
+        ("exception-type", failure.exception_type),
+        ("exception-message", failure.message),
+        ("source-queue", queue),
+    ] {
+        diagnostics.insert(name.into(), AMQPValue::LongString(LongString::from(text)));
+    }
+    let stack_end = failure
+        .stack
+        .char_indices()
+        .nth(8192)
+        .map_or(failure.stack.len(), |(i, _)| i);
+    diagnostics.insert(
+        "exception-stack".into(),
+        AMQPValue::LongString(LongString::from(&failure.stack[..stack_end])),
+    );
+    diagnostics.insert(
+        "failed-at".into(),
+        AMQPValue::LongLongInt(failure.failed_at_ms),
+    );
+    diagnostics.insert("attempts".into(), AMQPValue::LongUInt(failure.attempts));
+    headers.insert("raddle-failure".into(), AMQPValue::FieldTable(diagnostics));
+    // Do not reapply a producer's expiration, user credential assertion or
+    // reply address to the recovered copy.
+    let mut properties = BasicProperties::default()
+        .with_delivery_mode(2)
+        .with_headers(headers);
+    if let Some(content_type) = original.content_type() {
+        properties = properties.with_content_type(content_type.clone());
+    }
+    if let Some(id) = original.message_id() {
+        properties = properties.with_message_id(id.clone());
+    }
+    if let Some(id) = original.correlation_id() {
+        properties = properties.with_correlation_id(id.clone());
+    }
+    Ok(properties)
+}
+
 /// One finite-prefetch consumer stream.
 pub struct Receiver {
     channel: Channel,
     consumer: Consumer,
     tag: String,
+    queue: Arc<str>,
     _connection: Arc<lapin::Connection>,
 }
 impl Receiver {
@@ -372,6 +489,9 @@ impl Receiver {
             Ok(Some(Ok(delivery))) => Ok(Some(HeldMessage {
                 delivery,
                 settled: false,
+                connection: Arc::clone(&self._connection),
+                source_queue: Arc::clone(&self.queue),
+                failure_route: None,
             })),
             Ok(Some(Err(_))) => Err(Error::Broker),
             Ok(None) => Err(Error::Closed),
