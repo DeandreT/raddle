@@ -2,7 +2,9 @@
 #![allow(clippy::unwrap_used)]
 use raddle_mqtt::{
     Bounds, Clients, MqttOptions, NetworkTransport, Publisher, QoS, Route, Session, Source,
+    TlsConfiguration,
 };
+use std::sync::Arc;
 use std::time::Duration;
 
 fn session(id: &str, tenant: &str) -> Session {
@@ -71,10 +73,19 @@ fn nonloopback_plaintext_is_refused_without_opening_a_socket() {
 
 #[test]
 fn websocket_scheme_must_match_the_configured_tls_transport() {
+    // The workspace can enable multiple Rustls providers. This fixture opens
+    // no connection, so it needs neither a process default nor system roots.
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
     for (url, transport) in [
         (
             "ws://127.0.0.1:9001/mqtt",
-            NetworkTransport::wss_with_default_config(),
+            NetworkTransport::wss_with_config(TlsConfiguration::Rustls(Arc::new(tls))),
         ),
         ("wss://127.0.0.1:9001/mqtt", NetworkTransport::ws()),
     ] {
