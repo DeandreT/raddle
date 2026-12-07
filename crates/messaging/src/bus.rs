@@ -20,7 +20,7 @@ pub mod diagnostics;
 mod hosted_publish;
 mod response;
 mod routed;
-pub use routed::{InlineIngress, ReceivingEndpoint};
+pub use routed::{InlineIngress, LocalBroadcast, ReceivingEndpoint};
 mod streaming;
 pub use response::{MissingResponse, ReturnedMessages};
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
