@@ -247,7 +247,7 @@ impl PolicyQueueBuilder {
                         .begin()
                         .await
                         .map_err(AttemptFailure::Infrastructure)?;
-                    scoped::run_strict::<M, H>(handler, scope, context, deadline, flush)
+                    scoped::run_strict::<M, H>(handler, scope, context, deadline, flush, |_| ())
                         .await
                         .map(|_| ())
                         .map_err(AttemptFailure::scoped)

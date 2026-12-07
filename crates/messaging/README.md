@@ -34,12 +34,12 @@ explicit cancellation do not satisfy the wait. `session.history()` returns
 payload-free records, including after a timeout.
 
 The session observes decoded messages at `BusBuilder::handle` registrations and
-ordinary PostgreSQL `DurableEndpoint` handlers bound with `message_bus`.
-PostgreSQL records carry a delivery ID. Success requires a committed handler
-scope, and failure requires a persisted explicit rejection. Scheduled
-admission, retry classification, and broker confirmation are not typed
-outcomes. Policy-managed durable handlers and remote execution are outside
-this observation scope.
+PostgreSQL `DurableEndpoint` handlers bound with `message_bus`. PostgreSQL
+records carry a delivery ID. Success requires a committed handler scope, and
+failure requires a persisted terminal disposition. A policy retry is visible
+after it is persisted (`RetryScheduled`), but does not satisfy a typed wait.
+Scheduled admission, unpersisted retry decisions, broker confirmation, and
+remote execution do not produce typed outcomes.
 
 Use `also_track` to enroll another bus and `wait_for_message_at` to select it
 for a typed wait. Tenant, correlation and causation do not filter the wait
