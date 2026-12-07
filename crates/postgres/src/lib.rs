@@ -13,6 +13,7 @@ mod job;
 pub mod listener_registry;
 mod logical_deduplication;
 pub mod operations;
+mod outgoing_maintenance;
 pub mod rate_limits;
 pub mod recurring;
 mod saga;
@@ -29,6 +30,7 @@ pub use dead_letters::{DeadLetter, DeadLetterQuery, DeadLetterScan, UnavailableD
 pub use error::Error;
 pub use job::{Claim, Delivery, DeliveryKind, FailureDisposition, Job, JobStatus, RetryPolicy};
 pub use logical_deduplication::{LogicalDeduplicationMode, LogicalDeduplicationScope};
+pub use outgoing_maintenance::OutgoingMaintenance;
 pub use recurring::{
     MissedTickPolicy, RecurringSchedule, RecurringScheduler, ScheduleFailure, ScheduleKey,
     SchedulePage,
