@@ -134,6 +134,13 @@ or renew leases. A committed assignment can outlive a lost start delivery;
 its lease is still subject to expiry. Register a fresh factory for another
 run after the original registration exits.
 
+`PostgresAgentPlacement` evaluates vacancies for a set of these in-process
+routes. Schedule `tick` from the application; only the elected member queues
+starts. It skips held and live assignments, including factories that are
+still starting, and prefers eligible members with fewer live assignments.
+After the incumbent Host shuts down and its member leaves, the next elected
+pass can fill its vacancies through the same fenced START path.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
