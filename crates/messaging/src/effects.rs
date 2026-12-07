@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use futures_util::stream::{Stream, StreamExt};
 use raddle::wire::Envelope;
 use raddle_postgres::{Delivery, Scope};
@@ -18,6 +19,17 @@ pub struct Outgoing {
     pub envelope: Envelope,
     /// Independent local inbox/outbox deliveries.
     pub deliveries: Vec<Delivery>,
+}
+
+impl Outgoing {
+    /// Sets the due time of every destination before the effects are staged.
+    #[must_use]
+    pub fn with_available_at(mut self, available_at: DateTime<Utc>) -> Self {
+        for delivery in &mut self.deliveries {
+            delivery.available_at = available_at;
+        }
+        self
+    }
 }
 
 /// A prepared local child to return from a grouped PostgreSQL transaction.
@@ -208,6 +220,15 @@ impl<S> Effects<S> {
         self.0.push(effect);
         Ok(())
     }
+    /// Inspects ordinary outgoing intents in return order without executing them.
+    /// Prepared grouped children and inline or post-commit actions are excluded.
+    pub fn outgoing(&self) -> impl Iterator<Item = &Outgoing> {
+        self.0.iter().filter_map(|effect| match effect {
+            Effect::Outgoing(intent) => Some(intent),
+            _ => None,
+        })
+    }
+
     /// Collects an explicit async stream under cancellation and the same budget.
     /// Nothing is persisted until the complete stream succeeds, so cancellation
     /// rolls back the root rather than losing a partially acknowledged return.
