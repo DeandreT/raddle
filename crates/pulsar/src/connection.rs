@@ -1,8 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pulsar::consumer::{ConsumerBuilder, ConsumerOptions};
-use pulsar::{Producer, Pulsar, SubType, TokioExecutor, producer::Message};
+use pulsar::{
+    Producer, Pulsar, SubType, TokioExecutor,
+    producer::{Message, ProducerOptions},
+};
 use raddle::SubscriptionName;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
@@ -11,7 +14,7 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use url::{Host, Url};
 
-use crate::{Receiver, Replay, ReplayRange, Tail};
+use crate::{NativeSchema, NativeSchemaType, Receiver, Replay, ReplayRange, Tail, native};
 
 pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -131,16 +134,59 @@ impl Connection {
 
     /// Opens a confirmed publisher bound to one destination alias and topic.
     pub async fn publisher(&self, alias: &str, topic: &Topic) -> Result<Publisher, Error> {
+        self.open_publisher(alias, topic, None).await
+    }
+
+    /// Opens a native JSON or Avro publisher with a configured name prefix.
+    /// Pulsar registers or verifies schema compatibility on connect.
+    /// Each new publisher has its own physical name because the SDK starts a
+    /// new sequence; reopening must not make new sends look like old repeats.
+    pub async fn publisher_with_schema(
+        &self,
+        alias: &str,
+        topic: &Topic,
+        name_prefix: &str,
+        schema: NativeSchema,
+    ) -> Result<Publisher, Error> {
+        if !valid_name_part(name_prefix)
+            || name_prefix.len() > 95
+            || !(1..=native::MAX_SCHEMA_BYTES).contains(&schema.schema_data.len())
+            || !matches!(
+                NativeSchemaType::try_from(schema.r#type),
+                Ok(NativeSchemaType::Json | NativeSchemaType::Avro)
+            )
+        {
+            return Err(Error::Invalid("invalid native producer name or schema"));
+        }
+        let name = format!("{name_prefix}.{}", uuid::Uuid::new_v4().simple());
+        self.open_publisher(alias, topic, Some((name, schema)))
+            .await
+    }
+
+    async fn open_publisher(
+        &self,
+        alias: &str,
+        topic: &Topic,
+        native: Option<(String, NativeSchema)>,
+    ) -> Result<Publisher, Error> {
         let alias =
             SubscriptionName::try_new(alias).map_err(|_| Error::Invalid("invalid route alias"))?;
-        let producer = self.0.producer().with_topic(topic.as_str()).build();
-        let producer = timeout(OPERATION_TIMEOUT, producer)
+        let native_schema = native.is_some();
+        let mut producer = self.0.producer().with_topic(topic.as_str());
+        if let Some((name, schema)) = native {
+            producer = producer.with_name(name).with_options(ProducerOptions {
+                schema: Some(schema),
+                ..Default::default()
+            });
+        }
+        let producer = timeout(OPERATION_TIMEOUT, producer.build())
             .await
             .map_err(|_| Error::Broker)?
             .map_err(|_| Error::Broker)?;
         Ok(Publisher {
             alias,
             producer: Mutex::new(producer),
+            native_schema,
         })
     }
 
@@ -380,6 +426,7 @@ fn allowed_endpoint(endpoint: &Url) -> bool {
 pub struct Publisher {
     alias: SubscriptionName,
     producer: Mutex<Producer<TokioExecutor>>,
+    native_schema: bool,
 }
 
 impl Transport for Publisher {
@@ -389,6 +436,40 @@ impl Transport for Publisher {
 }
 
 impl Publisher {
+    /// Publishes caller-encoded native data using the configured topic and
+    /// producer schema. Body encoding must match that schema. Waits for the
+    /// same broker confirmation used by the canonical envelope path.
+    pub async fn publish_native(
+        &self,
+        destination: &str,
+        body: &[u8],
+        key: Option<&str>,
+        properties: &BTreeMap<String, String>,
+    ) -> Result<(), TransportError> {
+        if !native::bounded(
+            body,
+            key,
+            properties
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        ) {
+            return Err(TransportError::Rejected);
+        }
+        self.send_message(
+            destination,
+            Message {
+                payload: body.to_vec(),
+                partition_key: key.map(str::to_owned),
+                properties: properties
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     /// Publishes with an explicit native UTF-8 partition key for Key_Shared
     /// delivery. The key comes from the application, never from an envelope
     /// header, and does not provide tenant or destination authority.
@@ -444,19 +525,33 @@ impl Publisher {
         deliver_at_time: Option<i64>,
         key: Option<&str>,
     ) -> Result<(), TransportError> {
-        if destination != self.alias.as_str() {
+        if self.native_schema {
             return Err(TransportError::Rejected);
         }
         let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
         if bytes.len() > raddle::wire::EnvelopeLimits::default().max_bytes {
             return Err(TransportError::Rejected);
         }
-        let message = Message {
-            payload: bytes,
-            deliver_at_time,
-            partition_key: key.map(str::to_owned),
-            ..Default::default()
-        };
+        self.send_message(
+            destination,
+            Message {
+                payload: bytes,
+                deliver_at_time,
+                partition_key: key.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn send_message(
+        &self,
+        destination: &str,
+        message: Message,
+    ) -> Result<(), TransportError> {
+        if destination != self.alias.as_str() {
+            return Err(TransportError::Rejected);
+        }
         let send = async {
             let pending = self
                 .producer
