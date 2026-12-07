@@ -25,6 +25,13 @@ can run in any mode.
 It runs the explicitly supplied PostgreSQL stores within one shared time
 budget without starting a listener or background worker.
 
+Use `Host::external_service` for a managed listener or transport whose factory
+opens external resources. It follows the same mode and supervision rules as
+managed messaging. Before `Host::run`, `suppress_external_startup` excludes
+these factories from startup and readiness while ordinary local services still
+run. A handle created during wiring can observe that choice through
+`external_startup_suppressed`; it does not close application-owned connections.
+
 ## Application modules
 
 `ApplicationBuilder` configures a `RuntimeBuilder` and `Host` together. An

@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use raddle_host::{
-    Host, HostError, PanicPolicy, PollSettings, RestartPolicy, ServiceFailure, ServiceState,
+    Host, HostError, PanicPolicy, PollSettings, RestartPolicy, RuntimeMode, ServiceFailure,
+    ServiceState,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -149,6 +150,126 @@ async fn early_handles_observe_later_registrations_without_false_readiness() {
     assert!(!handle.snapshot().ready);
     handle.shutdown();
     run.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn registered_external_service_restarts_and_joins() {
+    let bound = Duration::from_secs(5);
+    let mut host = Host::with_mode(RuntimeMode::Solo, bound).unwrap();
+    let handle = host.handle();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let cleaning = Arc::new(Notify::new());
+    let release_cleanup = Arc::new(Notify::new());
+    host.external_service("listener", retries(1, PanicPolicy::FailFast), {
+        let (opened, cleaning, release_cleanup) =
+            (opened.clone(), cleaning.clone(), release_cleanup.clone());
+        move |context| {
+            let attempt = opened.fetch_add(1, Ordering::SeqCst);
+            let (cleaning, release_cleanup) = (cleaning.clone(), release_cleanup.clone());
+            async move {
+                if attempt == 0 {
+                    return Err(ServiceFailure::Transient);
+                }
+                let mut shutdown = context.shutdown();
+                context.set_ready(true);
+                shutdown.wait_for(|requested| *requested).await.unwrap();
+                cleaning.notify_one();
+                release_cleanup.notified().await;
+                Ok(())
+            }
+        }
+    })
+    .unwrap();
+    assert!(!handle.external_startup_suppressed());
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        handle.snapshot().services[0].state,
+        ServiceState::Registered
+    );
+    let run = tokio::spawn(host.run());
+    until(|| handle.snapshot().ready).await;
+    assert_eq!(handle.snapshot().services[0].attempt, 2);
+    handle.shutdown();
+    tokio::time::timeout(bound, cleaning.notified())
+        .await
+        .unwrap();
+    assert!(!run.is_finished());
+    release_cleanup.notify_one();
+    tokio::time::timeout(bound, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.load(Ordering::SeqCst), 2);
+    assert_eq!(handle.snapshot().services[0].state, ServiceState::Stopped);
+}
+
+#[tokio::test]
+async fn external_startup_suppression_is_live_and_keeps_local_work() {
+    let bound = Duration::from_secs(5);
+    let mut host = Host::new(bound).unwrap();
+    let handle = host.handle();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let external_factory = {
+        let opened = opened.clone();
+        move |_| {
+            opened.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        }
+    };
+    host.external_service("early", RestartPolicy::NEVER, external_factory.clone())
+        .unwrap();
+    assert!(!handle.external_startup_suppressed());
+    assert_eq!(handle.snapshot().services.len(), 1);
+    host.suppress_external_startup();
+    host.external_service("late", RestartPolicy::NEVER, external_factory)
+        .unwrap();
+    assert!(handle.external_startup_suppressed());
+    assert!(host.handle().external_startup_suppressed());
+    assert!(handle.snapshot().services.is_empty());
+    host.messaging_service("local", RestartPolicy::NEVER, |mut context| async move {
+        context.set_ready(true);
+        context.cancelled().await;
+        Ok(())
+    })
+    .unwrap();
+
+    let run = tokio::spawn(host.run());
+    until(|| handle.snapshot().ready).await;
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.services.len(), 1);
+    assert_eq!(snapshot.services[0].name, "local");
+    handle.shutdown();
+    tokio::time::timeout(bound, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    assert!(handle.external_startup_suppressed());
+    assert_eq!(handle.mode(), RuntimeMode::Balanced);
+}
+
+#[test]
+fn external_service_preserves_managed_messaging_mode_refusals() {
+    for mode in [
+        RuntimeMode::MediatorOnly,
+        RuntimeMode::Serverless,
+        RuntimeMode::ServerlessWithOutbox,
+        RuntimeMode::ProjectionWarmup,
+    ] {
+        let mut host = Host::with_mode(mode, Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            host.external_service("ordinary", RestartPolicy::NEVER, |_| async { Ok(()) }),
+            Err(HostError::ModeDisallows { mode: refused, .. }) if refused == mode
+        ));
+        host.suppress_external_startup();
+        assert!(matches!(
+            host.external_service("suppressed", RestartPolicy::NEVER, |_| async { Ok(()) }),
+            Err(HostError::ModeDisallows { mode: refused, .. }) if refused == mode
+        ));
+        assert!(host.handle().snapshot().services.is_empty());
+    }
 }
 
 #[tokio::test]
