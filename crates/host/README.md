@@ -117,6 +117,23 @@ an eligible node to acquire the named agent at a higher epoch. Running it
 requires a fresh service registration for that lease; the old handle neither
 restarts the previous task nor controls the new one.
 
+### Starting an explicitly registered agent
+
+`Host::postgres_startable_agent` registers one idle factory for a named
+ordinary agent and a registered local node. The application chooses a route
+and calls `PostgresAgentStart::request` with its current leadership lease.
+PostgreSQL checks leadership, destination eligibility, holds, and current
+ownership in the acquisition transaction. Replaying a command from a former
+leader cannot issue a lease. A successful request queues the one-shot factory;
+readiness is reported by the task after it starts. The host revalidates the
+agent lease before invoking the factory.
+
+The route is a local capability for application wiring. It does not discover
+factories, transport commands to remote processes, rebalance existing work,
+or renew leases. A committed assignment can outlive a lost start delivery;
+its lease is still subject to expiry. Register a fresh factory for another
+run after the original registration exits.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
