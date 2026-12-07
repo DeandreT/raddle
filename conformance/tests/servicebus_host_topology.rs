@@ -16,6 +16,9 @@ use raddle_servicebus::{Connection, Source};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[path = "support/host_external_topic.rs"]
+mod external_topic;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const CONNECTION: &str = "Endpoint=sb://raddle.servicebus.windows.net/;SharedAccessKeyName=data;SharedAccessKey=raddle-topology-fixture-data-key";
