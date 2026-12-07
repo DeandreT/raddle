@@ -2306,6 +2306,7 @@ dependencies = [
  "azservicebus",
  "chrono",
  "domain",
+ "fe2o3-amqp-types",
  "protocol-amqp",
  "raddle",
  "raddle-host",
@@ -2313,6 +2314,7 @@ dependencies = [
  "raddle-postgres",
  "raddle-servicebus",
  "serde",
+ "serde_amqp",
  "server",
  "sqlx",
  "storage",
@@ -2393,6 +2395,7 @@ version = "0.1.0"
 dependencies = [
  "azservicebus",
  "azure_core",
+ "futures-util",
  "jiff 0.2.32",
  "raddle",
  "reqwest",

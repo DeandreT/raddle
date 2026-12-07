@@ -18,10 +18,11 @@ atom-topology = ["dep:jiff", "dep:reqwest", "dep:roxmltree"]
 raddle.workspace = true
 azservicebus.workspace = true
 azure_core.workspace = true
+futures-util.workspace = true
 url.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["macros", "time"] }
 jiff = { version = "0.2", default-features = false, features = ["alloc"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 roxmltree = { version = "0.21", optional = true }

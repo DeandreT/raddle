@@ -10,7 +10,9 @@ use crate::amqp::amqp_receiver::AmqpReceiver;
 use crate::primitives::service_bus_peeked_message::ServiceBusPeekedMessage;
 use crate::util::IntoAzureCoreError;
 use crate::{
-    core::TransportReceiver, primitives::service_bus_received_message::ServiceBusReceivedMessage,
+    core::{BasicRetryPolicy, TransportReceiver},
+    primitives::service_bus_received_message::ServiceBusReceivedMessage,
+    ServiceBusRetryOptions,
 };
 
 use crate::{primitives::sub_queue::SubQueue, ServiceBusReceiveMode};
@@ -18,7 +20,7 @@ use crate::{primitives::sub_queue::SubQueue, ServiceBusReceiveMode};
 use super::DeadLetterOptions;
 
 #[cfg(docsrs)]
-use crate::{ServiceBusClient, ServiceBusRetryOptions};
+use crate::ServiceBusClient;
 
 /// The set of options that can be specified when creating a [`ServiceBusReceiver`]
 /// to configure its behavior.
@@ -53,6 +55,11 @@ pub struct ServiceBusReceiver {
 }
 
 impl ServiceBusReceiver {
+    /// Configures subsequent operations on this receiver without changing its connection.
+    pub fn set_retry_options(&mut self, options: ServiceBusRetryOptions) {
+        self.inner.retry_policy = Box::new(BasicRetryPolicy::from(options));
+    }
+
     /// The entity path that the receiver is connected to, specific to the Service Bus
     /// namespace that contains it.
     pub fn entity_path(&self) -> &str {
@@ -263,11 +270,14 @@ impl ServiceBusReceiver {
         message: &mut ServiceBusReceivedMessage,
     ) -> Result<(), azure_core::Error> {
         let lock_tokens = vec![message.lock_token().clone()];
-        let mut expirations = self.inner.renew_message_lock(lock_tokens).await?;
-        if let Some(expiration) = expirations.drain(..).next() {
-            message.set_locked_until(expiration);
-        }
-        // TODO: what if the iterator is empty?
+        let expirations = self.inner.renew_message_lock(lock_tokens).await?;
+        let [expiration] = expirations.as_slice() else {
+            return Err(azure_core::Error::message(
+                azure_core::error::ErrorKind::DataConversion,
+                "invalid message lock renewal response",
+            ));
+        };
+        message.set_locked_until(expiration.clone());
         Ok(())
     }
 }

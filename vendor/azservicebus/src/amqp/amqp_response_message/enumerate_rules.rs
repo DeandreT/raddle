@@ -6,28 +6,16 @@ use crate::{
     amqp::management_constants,
 };
 
-// type Rules = Vec<OrderedMap<String, Described<Value>>>;
 type Rules = Vec<OrderedMap<String, RuleDescription>>;
 type EnumerateRulesResponseBody = OrderedMap<String, Rules>;
 
 pub(crate) struct EnumerateRulesResponse {
-    pub body: EnumerateRulesResponseBody,
+    rules: Vec<RuleProperties>,
 }
 
 impl EnumerateRulesResponse {
-    pub fn into_get_rules_response(mut self) -> Vec<RuleProperties> {
-        let rules = self
-            .body
-            .swap_remove(management_constants::properties::RULES)
-            .unwrap_or_else(|| Vec::with_capacity(0));
-
-        rules
-            .into_iter()
-            .filter_map(|mut entry| {
-                entry.swap_remove(management_constants::properties::RULE_DESCRIPTION)
-            })
-            .map(RuleProperties::from)
-            .collect()
+    pub fn into_get_rules_response(self) -> Vec<RuleProperties> {
+        self.rules
     }
 }
 
@@ -38,11 +26,35 @@ impl Response for EnumerateRulesResponse {
 
     type Error = super::ManagementError;
 
+    fn from_message(
+        mut message: fe2o3_amqp_types::messaging::Message<Self::Body>,
+    ) -> Result<Self, Self::Error> {
+        match Self::verify_status_code(&mut message) {
+            Ok(_) => Self::decode_message(message),
+            Err(Self::Error::Status(status)) if status.code.0.get() == 204 => {
+                Ok(Self { rules: Vec::new() })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn decode_message(
         message: fe2o3_amqp_types::messaging::Message<Self::Body>,
     ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            body: message.body.ok_or(Self::Error::DecodeError(None))?,
-        })
+        let rules = message
+            .body
+            .ok_or(Self::Error::DecodeError(None))?
+            .swap_remove(management_constants::properties::RULES)
+            .ok_or(Self::Error::DecodeError(None))?;
+        let rules = rules
+            .into_iter()
+            .map(|mut entry| {
+                entry
+                    .swap_remove(management_constants::properties::RULE_DESCRIPTION)
+                    .map(RuleProperties::from)
+                    .ok_or(Self::Error::DecodeError(None))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self { rules })
     }
 }
