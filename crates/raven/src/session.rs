@@ -90,7 +90,16 @@ impl Store {
         })
     }
 
-    fn resource(&self, segment: &str) -> Result<Url, Error> {
+    #[cfg(feature = "host")]
+    pub(crate) fn control_session(&self) -> Session {
+        Session {
+            store: self.clone(),
+            tenant: String::new(),
+            commands: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn resource(&self, segment: &str) -> Result<Url, Error> {
         let mut url = self.url.clone();
         url.path_segments_mut()
             .map_err(|_| Error::Invalid)?
@@ -98,7 +107,7 @@ impl Store {
         Ok(url)
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: Method,
         url: Url,
@@ -385,6 +394,16 @@ impl Session {
         self.stage(key.clone(), Command::Delete { id: key, vector })
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn delete_revision<T>(
+        &mut self,
+        record: &Revision<T>,
+        kind: &str,
+    ) -> Result<(), Error> {
+        self.validate_revision(record, kind)?;
+        self.delete(record.key.clone(), Some(record.vector.clone()))
+    }
+
     fn binding(&self) -> (Url, String, String) {
         (
             self.store.url.clone(),
@@ -419,7 +438,7 @@ struct Results {
     documents: Vec<Option<Value>>,
 }
 
-fn classify(status: StatusCode) -> Error {
+pub(crate) fn classify(status: StatusCode) -> Error {
     match status {
         StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => Error::Conflict,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT => Error::Uncertain,
@@ -428,7 +447,7 @@ fn classify(status: StatusCode) -> Error {
     }
 }
 
-async fn decode<T: DeserializeOwned>(mut response: Response) -> Result<T, Error> {
+pub(crate) async fn decode<T: DeserializeOwned>(mut response: Response) -> Result<T, Error> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Uncertain)? {
         if chunk.len() > MAX_BODY - body.len() {
