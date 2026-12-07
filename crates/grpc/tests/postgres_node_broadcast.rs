@@ -33,6 +33,10 @@ const PERMISSION: &str = "node.broadcast";
 #[path = "postgres_node_broadcast/after_commit.rs"]
 mod after_commit;
 
+#[cfg(feature = "messaging")]
+#[path = "postgres_node_broadcast/peer_admission.rs"]
+mod peer_admission;
+
 #[derive(Serialize, Deserialize)]
 struct Ping;
 impl WireMessage for Ping {
