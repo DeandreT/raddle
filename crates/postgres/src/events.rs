@@ -15,7 +15,7 @@ use crate::{Error, Scope, Store};
 
 mod boundary;
 use boundary::BoundaryFence;
-pub use boundary::{BoundaryExistence, LoadedBoundary, TaggedEvent};
+pub use boundary::{BoundaryDecision, BoundaryExistence, LoadedBoundary, TaggedEvent, TaggedWrite};
 mod rebuild;
 mod versioned_views;
 pub use versioned_views::{AssignedProjectionView, ProjectionVersion};
