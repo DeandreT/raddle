@@ -4433,6 +4433,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "raddle-pubsub"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures-util",
+ "prost 0.14.4",
+ "prost-build 0.14.4",
+ "prost-types 0.14.4",
+ "protoc-bin-vendored",
+ "raddle",
+ "raddle-postgres",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "raddle-pulsar"
 version = "0.1.0"
 dependencies = [
@@ -6212,6 +6238,7 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
