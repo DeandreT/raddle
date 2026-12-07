@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use raddle_postgres::cluster::{AgentSpec, Cluster, ClusterError, ClusterOptions, LEADER_AGENT};
+use raddle_postgres::cluster::{
+    AgentSpec, Cluster, ClusterError, ClusterOptions, LEADER_AGENT, NodeEventKind,
+};
 use raddle_postgres::{Error, Scope, Store};
 use sqlx::{
     ConnectOptions, PgPool,
@@ -134,6 +136,323 @@ fn names_roles_and_budgets_are_validated_before_database_work() {
             )
             .is_err()
     );
+    assert!(
+        options("test")
+            .with_stale_node_policy(Duration::from_secs(600))
+            .is_err()
+    );
+    assert!(
+        options("test")
+            .with_stale_node_policy(Duration::from_secs(60))
+            .unwrap()
+            .with_timing(
+                Duration::from_secs(60),
+                Duration::from_secs(30),
+                Duration::from_secs(10)
+            )
+            .is_err()
+    );
+}
+
+// Move only the target peer into the desired phase of the 600-second TTL.
+// The coordinator still samples PostgreSQL's clock and does all policy work.
+async fn set_heartbeat_age(pool: &PgPool, instance: uuid::Uuid, age_seconds: i64) {
+    sqlx::query(
+        "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now)
+         UPDATE raddle_cluster_members
+         SET heartbeat_at = instant.now - $2::bigint * interval '1 second',
+             expires_at = instant.now + (600 - $2::bigint) * interval '1 second'
+         FROM instant WHERE instance = $1",
+    )
+    .bind(instance)
+    .bind(age_seconds)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn membership_row_exists(pool: &PgPool, instance: uuid::Uuid) -> bool {
+    // The public members() view already hides expired peers; verify custody
+    // of the actual membership row independently of that live view.
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM raddle_cluster_members WHERE instance = $1)")
+        .bind(instance)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn wait_past_database_deadline(pool: &PgPool, deadline: DateTime<Utc>) {
+    // Use the persisted deadline and the same server clock as the coordinator.
+    // No current time, expiry or ownership fields are written by this helper.
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        sqlx::query(
+            "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM
+                ($1::timestamptz - clock_timestamp() + interval '1 millisecond')))::double precision)",
+        )
+        .bind(deadline)
+        .execute(pool),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn stale_node_ticks_require_consecutive_observations_from_one_live_observer(pool: PgPool) {
+    let policy = options("test").with_max_members(3).unwrap();
+    let opted_in = policy
+        .clone()
+        .with_stale_node_policy(Duration::from_secs(60))
+        .unwrap();
+    let cluster = Cluster::connect(pool.clone(), opted_in.clone())
+        .await
+        .unwrap();
+    let other = Cluster::connect(peer_pool(&pool).await, opted_in)
+        .await
+        .unwrap();
+    assert!(matches!(
+        Cluster::connect(pool.clone(), policy).await,
+        Err(ClusterError::ConfigurationConflict)
+    ));
+    let first = cluster.register("first", &["observer"]).await.unwrap();
+    let second = other.register("second", &["observer"]).await.unwrap();
+    let peer = cluster.register("peer", &["worker"]).await.unwrap();
+    let mut first = cluster.stale_node_observer(&first).unwrap();
+    let mut second = other.stale_node_observer(&second).unwrap();
+    let mut dead = cluster.stale_node_observer(&peer).unwrap();
+
+    set_heartbeat_age(&pool, peer.instance(), 90).await;
+    assert!(first.tick().await.unwrap().is_empty());
+    assert!(first.tick().await.unwrap().is_empty()); // Stale, still within its hard TTL.
+    cluster.heartbeat(&peer).await.unwrap();
+    assert!(first.tick().await.unwrap().is_empty()); // Observe the live heartbeat.
+    assert!(membership_row_exists(&pool, peer.instance()).await);
+
+    set_heartbeat_age(&pool, peer.instance(), 660).await;
+    assert!(
+        cluster
+            .members(3)
+            .await
+            .unwrap()
+            .iter()
+            .all(|member| member.instance != peer.instance())
+    );
+    assert!(matches!(dead.tick().await, Err(ClusterError::DeadMember)));
+    assert!(first.tick().await.unwrap().is_empty());
+    assert!(second.tick().await.unwrap().is_empty()); // Another observer's first tick.
+    assert!(matches!(
+        cluster.expire_dead(3).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    let replacement = cluster.register("replacement", &["worker"]).await.unwrap();
+    assert!(membership_row_exists(&pool, peer.instance()).await);
+    assert_eq!(first.tick().await.unwrap(), vec![peer.instance()]);
+    assert!(!membership_row_exists(&pool, peer.instance()).await);
+    assert!(membership_row_exists(&pool, replacement.instance()).await);
+    assert!(first.tick().await.unwrap().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn stale_node_ticks_protect_recorded_leader_until_fenced_takeover(pool: PgPool) {
+    let policy = options("test")
+        .with_max_members(2)
+        .unwrap()
+        .with_stale_node_policy(Duration::from_secs(60))
+        .unwrap();
+    let cluster = Cluster::connect(pool.clone(), policy.clone())
+        .await
+        .unwrap();
+    let other = Cluster::connect(peer_pool(&pool).await, policy)
+        .await
+        .unwrap();
+    let leader = cluster.register("leader", &["worker"]).await.unwrap();
+    let follower = other.register("follower", &["observer"]).await.unwrap();
+    let previous = cluster.acquire_leadership(&leader).await.unwrap().unwrap();
+    let mut health = other.stale_node_observer(&follower).unwrap();
+
+    set_heartbeat_age(&pool, leader.instance(), 660).await;
+    assert!(health.tick().await.unwrap().is_empty());
+    assert!(health.tick().await.unwrap().is_empty());
+    assert!(membership_row_exists(&pool, leader.instance()).await);
+    let persisted = cluster.assignments(3).await.unwrap().remove(0);
+    assert_eq!(persisted.agent, LEADER_AGENT);
+    assert_eq!(persisted.owner, Some(leader.instance()));
+    assert_eq!(persisted.epoch, previous.epoch());
+    assert!(!persisted.live);
+    let lease_time_remaining: bool =
+        sqlx::query_scalar("SELECT $1::timestamptz > clock_timestamp()")
+            .bind(persisted.lease_until.unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(lease_time_remaining);
+    assert!(matches!(
+        other.acquire_leadership(&follower).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    assert!(matches!(
+        cluster.renew(&previous).await,
+        Err(ClusterError::StaleLease)
+    ));
+
+    let successor = cluster.register("successor", &["worker"]).await.unwrap();
+    assert!(membership_row_exists(&pool, leader.instance()).await);
+    let current = cluster
+        .acquire_leadership(&successor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.epoch(), previous.epoch() + 1);
+    assert!(membership_row_exists(&pool, leader.instance()).await);
+    assert_eq!(health.tick().await.unwrap(), vec![leader.instance()]);
+    assert!(!membership_row_exists(&pool, leader.instance()).await);
+    assert!(membership_row_exists(&pool, successor.instance()).await);
+    let persisted = cluster.assignments(3).await.unwrap().remove(0);
+    assert_eq!(persisted.owner, Some(successor.instance()));
+    assert_eq!(persisted.epoch, current.epoch());
+    assert!(persisted.live);
+    let events = cluster.recent_node_events(4).await.unwrap();
+    let observed: Vec<_> = events
+        .iter()
+        .map(|event| (event.instance, event.kind))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (successor.instance(), NodeEventKind::Registered),
+            (follower.instance(), NodeEventKind::Registered),
+            (leader.instance(), NodeEventKind::Registered),
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn stale_node_ticks_keep_lapsed_recorded_leader_until_public_takeover(pool: PgPool) {
+    let policy = options("test")
+        .with_timing(
+            Duration::from_secs(25),
+            Duration::from_secs(8),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .with_stale_node_policy(Duration::from_millis(100))
+        .unwrap();
+    let cluster = Cluster::connect(pool.clone(), policy).await.unwrap();
+    let leader = cluster.register("leader", &["worker"]).await.unwrap();
+    let follower = cluster.register("observer", &["observer"]).await.unwrap();
+    let contender = cluster.register("contender", &["worker"]).await.unwrap();
+    let mut health = cluster.stale_node_observer(&follower).unwrap();
+    let membership = cluster
+        .members(3)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|member| member.instance == leader.instance())
+        .unwrap();
+    let previous = cluster.acquire_leadership(&leader).await.unwrap().unwrap();
+
+    wait_past_database_deadline(
+        &pool,
+        membership.heartbeat_at + chrono::Duration::milliseconds(100),
+    )
+    .await;
+    assert!(health.tick().await.unwrap().is_empty());
+    assert!(health.tick().await.unwrap().is_empty());
+    let held = cluster.assignments(1).await.unwrap().remove(0);
+    assert_eq!(held.owner, Some(leader.instance()));
+    assert!(held.live);
+    assert!(
+        cluster
+            .acquire_leadership(&contender)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut held_scope = Scope::enroll(pool.begin().await.unwrap());
+    held_scope.enforce_agent(&cluster, &previous).await.unwrap();
+    held_scope.rollback().await.unwrap();
+
+    wait_past_database_deadline(&pool, held.lease_until.unwrap()).await;
+    let lapsed = cluster.assignments(1).await.unwrap().remove(0);
+    assert_eq!(lapsed.owner, held.owner);
+    assert_eq!(lapsed.epoch, held.epoch);
+    assert!(!lapsed.live);
+    assert!(cluster.members(3).await.unwrap().iter().any(|candidate| {
+        candidate.instance == leader.instance() && candidate.expires_at == membership.expires_at
+    }));
+    assert!(matches!(
+        cluster.renew(&previous).await,
+        Err(ClusterError::StaleLease)
+    ));
+
+    cluster.heartbeat(&follower).await.unwrap();
+    cluster.heartbeat(&contender).await.unwrap();
+    wait_past_database_deadline(&pool, membership.expires_at).await;
+    assert!(health.tick().await.unwrap().is_empty());
+    assert!(health.tick().await.unwrap().is_empty());
+    assert!(membership_row_exists(&pool, leader.instance()).await);
+
+    let next = cluster
+        .acquire_leadership(&contender)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.epoch(), previous.epoch() + 1);
+    assert_eq!(health.tick().await.unwrap(), vec![leader.instance()]);
+    assert!(!membership_row_exists(&pool, leader.instance()).await);
+    let current = cluster.assignments(1).await.unwrap().remove(0);
+    assert_eq!(current.owner, Some(contender.instance()));
+    assert_eq!(current.epoch, next.epoch());
+    assert!(current.live);
+    let mut old_scope = Scope::enroll(pool.begin().await.unwrap());
+    assert!(matches!(
+        old_scope.enforce_agent(&cluster, &previous).await,
+        Err(ClusterError::StaleLease)
+    ));
+    old_scope.rollback().await.unwrap();
+    let mut current_scope = Scope::enroll(pool.begin().await.unwrap());
+    current_scope.enforce_agent(&cluster, &next).await.unwrap();
+    current_scope.rollback().await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn stale_node_ticks_remove_released_former_leader_without_election(pool: PgPool) {
+    let policy = options("test")
+        .with_timing(
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+        .with_stale_node_policy(Duration::from_millis(100))
+        .unwrap();
+    let cluster = Cluster::connect(pool.clone(), policy).await.unwrap();
+    let leader = cluster.register("leader", &["worker"]).await.unwrap();
+    let membership = cluster.members(1).await.unwrap().remove(0);
+    let lease = cluster.acquire_leadership(&leader).await.unwrap().unwrap();
+    cluster.release(&lease).await.unwrap();
+    let released = cluster.assignments(1).await.unwrap().remove(0);
+    assert_eq!(released.owner, None);
+    assert_eq!(released.lease_until, None);
+    assert_eq!(released.epoch, lease.epoch());
+    assert!(membership_row_exists(&pool, leader.instance()).await);
+
+    wait_past_database_deadline(&pool, membership.expires_at).await;
+    let observer = cluster.register("observer", &["observer"]).await.unwrap();
+    let mut health = cluster.stale_node_observer(&observer).unwrap();
+    assert!(health.tick().await.unwrap().is_empty());
+    assert!(membership_row_exists(&pool, leader.instance()).await);
+    assert_eq!(health.tick().await.unwrap(), vec![leader.instance()]);
+    assert!(!membership_row_exists(&pool, leader.instance()).await);
+    let current = cluster.assignments(1).await.unwrap().remove(0);
+    assert_eq!(current.owner, None);
+    assert_eq!(current.lease_until, None);
+    assert_eq!(current.epoch, lease.epoch());
 }
 
 #[sqlx::test(migrations = "./migrations")]

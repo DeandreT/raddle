@@ -18,6 +18,9 @@ use uuid::Uuid;
 use crate::Scope;
 use crate::events::ProjectionVersion;
 
+mod stale_nodes;
+pub use stale_nodes::StaleNodeObserver;
+
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
 
@@ -155,6 +158,7 @@ pub struct ClusterOptions {
     member_ttl: Duration,
     lease_ttl: Duration,
     operation_timeout: Duration,
+    stale_after: Option<Duration>,
 }
 
 impl ClusterOptions {
@@ -196,10 +200,12 @@ impl ClusterOptions {
             member_ttl: Duration::from_secs(60),
             lease_ttl: Duration::from_secs(15),
             operation_timeout: Duration::from_secs(5),
+            stale_after: None,
         })
     }
 
-    /// Sets the live-node budget (1–1024). Expired rows are reclaimed on registration.
+    /// Sets the live-node budget (1–1024). With the stale-node policy, expired
+    /// rows instead remain until a health check removes them.
     pub fn with_max_members(mut self, maximum: u32) -> Result<Self, ClusterError> {
         if !(1..=1024).contains(&maximum) {
             return Err(ClusterError::Invalid("member budget"));
@@ -220,9 +226,31 @@ impl ClusterOptions {
         milliseconds(membership, 7_200_000)?;
         milliseconds(lease, 7_200_000)?;
         milliseconds(timeout, 30_000)?;
+        if self.stale_after.is_some_and(|stale| stale >= membership) {
+            return Err(ClusterError::Invalid(
+                "stale timeout must precede membership expiry",
+            ));
+        }
         self.member_ttl = membership;
         self.lease_ttl = lease;
         self.operation_timeout = timeout;
+        Ok(self)
+    }
+
+    /// Opts this namespace into observing stale heartbeats before removing
+    /// expired members. `stale_after` must be a positive whole number of
+    /// milliseconds, shorter than the membership TTL.
+    ///
+    /// Registration stops pruning expired rows and [`Cluster::expire_dead`]
+    /// becomes unavailable. Run [`StaleNodeObserver::tick`] explicitly.
+    pub fn with_stale_node_policy(mut self, stale_after: Duration) -> Result<Self, ClusterError> {
+        milliseconds(stale_after, 7_200_000)?;
+        if stale_after >= self.member_ttl {
+            return Err(ClusterError::Invalid(
+                "stale timeout must precede membership expiry",
+            ));
+        }
+        self.stale_after = Some(stale_after);
         Ok(self)
     }
 
@@ -233,6 +261,9 @@ impl ClusterOptions {
         });
         if !self.projection_views.is_empty() {
             configuration["projection_views"] = serde_json::json!(self.projection_views);
+        }
+        if let Some(stale_after) = self.stale_after {
+            configuration["stale_after_ms"] = serde_json::json!(stale_after.as_millis());
         }
         configuration
     }
@@ -456,10 +487,13 @@ impl Cluster {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
             self.lock(&mut tx, false).await?;
-            sqlx::query("DELETE FROM raddle_cluster_members WHERE namespace=$1 AND expires_at<=clock_timestamp()")
-                .bind(&self.options.namespace).execute(&mut *tx).await?;
-            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_cluster_members WHERE namespace=$1")
-                .bind(&self.options.namespace).fetch_one(&mut *tx).await?;
+            let prune = self.options.stale_after.is_none();
+            if prune {
+                sqlx::query("DELETE FROM raddle_cluster_members WHERE namespace=$1 AND expires_at<=clock_timestamp()")
+                    .bind(&self.options.namespace).execute(&mut *tx).await?;
+            }
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_cluster_members WHERE namespace=$1 AND ($2 OR expires_at>clock_timestamp())")
+                .bind(&self.options.namespace).bind(prune).fetch_one(&mut *tx).await?;
             if count >= i64::from(self.options.max_members) { return Err(ClusterError::Capacity); }
             let node = Node { namespace: self.options.namespace.clone(), instance: Uuid::new_v4(), mode };
             sqlx::query(&registration)
@@ -915,8 +949,12 @@ impl Cluster {
 
     /// Removes at most 1024 expired members. Agents become eligible immediately
     /// when their member expires, unless paused, even without this maintenance call.
+    /// Namespaces with the stale-node policy must use [`StaleNodeObserver::tick`].
     pub async fn expire_dead(&self, limit: u32) -> Result<u64, ClusterError> {
         page(limit, 1024)?;
+        if self.options.stale_after.is_some() {
+            return Err(ClusterError::Invalid("use the stale-node observer"));
+        }
         self.bounded(async {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
