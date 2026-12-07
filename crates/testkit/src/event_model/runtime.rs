@@ -1,10 +1,10 @@
-//! Compare declared request slices with the actual native runtime registry.
+//! Compare declared slices with the actual native runtime registry.
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use raddle::routing::{RoutingError, WireMessageType};
 use raddle::wire::WireMessage;
-use raddle::{Request, Runtime, SubscriptionName};
+use raddle::{Event, Request, Runtime, SubscriptionName};
 use serde::Serialize;
 
 /// Contract identity projected from a validated `WireMessage`.
@@ -25,10 +25,11 @@ impl Contract {
     }
 }
 
-/// Request semantics supplied by the application. A `Request` implementation
-/// alone cannot distinguish a command from a read-only query.
+/// Typed roles in a model slice. Request semantics are supplied by the
+/// application: `Request` alone cannot distinguish a command from a query.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Role {
     /// Command registered on the request runtime.
     Command {
@@ -42,19 +43,26 @@ pub enum Role {
         /// Contract of the registered request's typed reply.
         read_model: Contract,
     },
+    /// A named local subscriber consumes a known event.
+    EventSubscriber {
+        /// Exact event input contract.
+        input: Contract,
+        /// Stable name of the registered subscriber.
+        subscription: String,
+    },
 }
 
-/// A declared slice's request role before inspecting the runtime.
+/// A slice's declared role before inspecting the runtime.
 pub struct Declared<'a> {
     /// Exact model identity, also used by specification bindings.
     pub slice: &'a str,
     /// Stable application module label.
     pub module: &'a str,
-    /// Application's declared command or query.
+    /// Application's declared role.
     pub role: Role,
 }
 
-/// One request verified against the actual runtime registry. The slice and
+/// One role verified against the actual runtime registry. The slice and
 /// module are explicit application labels, not inferred from Rust type paths.
 pub struct Registered<'a> {
     slice: &'a str,
@@ -106,6 +114,27 @@ impl<'a> Registered<'a> {
             role,
         }))
     }
+
+    /// Checks the exact event type and named local subscription. Reports the
+    /// consumed event only; downstream emissions and aggregate effects are unknown.
+    pub fn subscriber<E: Event + WireMessage>(
+        runtime: &Runtime,
+        slice: &'a str,
+        module: &'a str,
+        subscription: &SubscriptionName,
+    ) -> Result<Option<Self>, RoutingError> {
+        if !runtime.has_subscriber::<E>(subscription) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            slice,
+            module,
+            role: Role::EventSubscriber {
+                input: Contract::of::<E>()?,
+                subscription: subscription.as_str().to_owned(),
+            },
+        }))
+    }
 }
 
 /// Both views are retained, so a diagnostic never replaces a declaration with
@@ -127,11 +156,11 @@ pub struct SliceReport<'a> {
 pub struct Snapshot<'a> {
     /// Stable application module label.
     pub module: &'a str,
-    /// Known request role; emitted events and aggregate effects are not inferred.
+    /// Known role; emitted events and aggregate effects are not inferred.
     pub role: &'a Role,
 }
 
-/// A request-slice comparison result.
+/// A runtime slice comparison result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -226,6 +255,11 @@ fn index<'a>(
             if SubscriptionName::try_new(label).is_err() {
                 return Err(Error::InvalidIdentity(label));
             }
+        }
+        if let Role::EventSubscriber { subscription, .. } = role
+            && SubscriptionName::try_new(subscription.as_str()).is_err()
+        {
+            return Err(Error::InvalidIdentity(subscription));
         }
         match indexed.entry(slice) {
             Entry::Vacant(entry) => {
