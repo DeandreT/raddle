@@ -9,6 +9,8 @@ mod connection;
 mod delivery;
 mod error;
 mod native;
+#[cfg(feature = "postgres-recovery")]
+mod postgres_recovery;
 mod recovery;
 mod topology;
 
@@ -16,6 +18,10 @@ pub use connection::{Connection, Publisher, Receiver, Route, SystemQueue, System
 pub use delivery::{DeadLetterFailure, DeadLetterReport, HeldMessage, Requeue};
 pub use error::Error;
 pub use lapin::BasicProperties as NativeProperties;
+#[cfg(feature = "postgres-recovery")]
+pub use postgres_recovery::{
+    PostgresDeadLetterRecovery, PostgresRecoveryBinding, PostgresRecoveryError,
+};
 pub use recovery::{DeadLetterRecovery, RecoveryOutcome};
 pub use topology::{
     Binding, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, ManagedResource, Queue,

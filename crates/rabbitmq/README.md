@@ -50,6 +50,21 @@ can redeliver it. Keep the sink idempotent within the configured tenant and
 stable source identity. The archive, its retention, and authorization to replay
 are owned by the caller.
 
+## PostgreSQL dead-letter recovery
+
+With the opt-in `postgres-recovery` feature, `Connection::postgres_dead_letter_recovery`
+binds an existing RabbitMQ dead-letter queue to a migrated PostgreSQL `Store`, a
+trusted tenant and a configured ordinary local replay destination. Drive it with
+`recover_one`: it commits the original as dead work before submitting the DLQ
+receipt ACK. The same binding and original can be retried if the commit or ACK is
+uncertain. The normal store APIs search, replay or discard the record; native
+failure diagnostics are available through `Store::recovered_dead_letter_diagnostics`.
+
+This path expects a canonical Raddle envelope and uses an explicitly provisioned
+queue. Use a distinct configured ingress source and keep the tenant and replay
+destination stable when reopening. Source-listener copy/ACK and recovery-consumer
+store/ACK are separate operations; a restart may leave physical native copies.
+
 Production connections require TLS. Plaintext is limited to numeric loopback
 fixtures. RabbitMQ does not provide the Service Bus session/lock-renewal contract.
 

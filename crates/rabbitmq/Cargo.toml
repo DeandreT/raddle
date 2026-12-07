@@ -8,8 +8,12 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+postgres-recovery = ["dep:raddle-postgres"]
+
 [dependencies]
 raddle.workspace = true
+raddle-postgres = { workspace = true, optional = true }
 lapin = { version = "4.12.3", default-features = false, features = ["tokio", "rustls", "rustls--ring", "rustls-webpki-roots-certs"] }
 futures-util.workspace = true
 tokio = { workspace = true, features = ["time"] }
