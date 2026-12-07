@@ -16,6 +16,21 @@ pub struct PostgresAgentStart {
 }
 
 impl PostgresAgentStart {
+    /// Registered cluster namespace for this factory.
+    pub fn namespace(&self) -> &str {
+        self.destination.namespace()
+    }
+
+    /// Owning node incarnation for this factory.
+    pub fn destination(&self) -> uuid::Uuid {
+        self.destination.instance()
+    }
+
+    /// Registered ordinary agent name.
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
     /// Claims the assignment for this route and queues its registered factory.
     ///
     /// `true` means queued, not ready. `false` means the route is busy or
@@ -23,6 +38,36 @@ impl PostgresAgentStart {
     /// cannot claim under superseded leadership. Once committed, the agent's
     /// own lease governs startup even if the issuing leader steps down.
     pub async fn request(&self, leadership: &Lease) -> Result<bool, ClusterError> {
+        self.request_with(self.cluster.acquire_for_start(
+            leadership,
+            &self.destination,
+            &self.agent,
+        ))
+        .await
+    }
+
+    /// Requests a start using the caller's authenticated member and fence.
+    /// The adapter must authenticate the caller in this namespace and verify
+    /// that the request addresses this registration. Success means queued.
+    #[cfg(feature = "postgres-agent-remote")]
+    pub async fn request_from(
+        &self,
+        authenticated_leader: uuid::Uuid,
+        leader_epoch: i64,
+    ) -> Result<bool, ClusterError> {
+        self.request_with(self.cluster.acquire_for_start_from(
+            authenticated_leader,
+            leader_epoch,
+            &self.destination,
+            &self.agent,
+        ))
+        .await
+    }
+
+    async fn request_with(
+        &self,
+        claim: impl Future<Output = Result<Option<Lease>, ClusterError>>,
+    ) -> Result<bool, ClusterError> {
         // Reserve first so a full or closed route cannot claim a lease.
         let Ok(mut start) = self.start.try_lock() else {
             return Ok(false);
@@ -30,11 +75,7 @@ impl PostgresAgentStart {
         if start.as_ref().is_none_or(oneshot::Sender::is_closed) {
             return Ok(false);
         }
-        let Some(lease) = self
-            .cluster
-            .acquire_for_start(leadership, &self.destination, &self.agent)
-            .await?
-        else {
+        let Some(lease) = claim.await? else {
             return Ok(false);
         };
         let Some(send) = start.take() else {
@@ -71,7 +112,7 @@ impl Host {
         let request = Arc::new(Mutex::new(Some(request)));
         let factory = Arc::new(factory);
         let run_cluster = cluster.clone();
-        self.service(agent, RestartPolicy::NEVER, move |mut context| {
+        self.cluster_service(agent, RestartPolicy::NEVER, move |mut context| {
             let (cluster, request, factory) =
                 (run_cluster.clone(), request.clone(), factory.clone());
             async move {
