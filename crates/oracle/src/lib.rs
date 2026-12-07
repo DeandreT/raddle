@@ -18,11 +18,13 @@ use uuid::Uuid;
 mod dead_letters;
 pub mod external_tables;
 pub mod inbox;
+mod inbox_nodes;
 pub mod native_queue;
 pub mod outbox;
 mod scheduled;
 mod scope;
 pub use dead_letters::{DeadLetter, DeadLetterRecord};
+pub use inbox_nodes::InboxNode;
 pub use scope::{Bind, QueryRow, Scope};
 
 /// An Oracle store operation failure. Driver failures omit SQL and credentials.
@@ -41,9 +43,15 @@ pub enum Error {
     /// No blocking session slot is currently available.
     #[error("oracle store session capacity reached")]
     Busy,
-    /// Another transaction owns the requested inbox row.
+    /// Another transaction owns the requested inbox or membership row.
     #[error("oracle inbox delivery is locked")]
     Locked,
+    /// The inbox delivery is still reserved for a persisted node.
+    #[error("oracle inbox delivery is reserved for a node")]
+    InboxOwned,
+    /// The inbox node is no longer registered or its deadline has expired.
+    #[error("oracle inbox node is no longer live")]
+    InboxNodeDeparted,
     /// The failed attempt no longer owns the same pending intake for settlement.
     #[error("oracle inbox delivery changed before dead-letter settlement")]
     StaleInboxDelivery,
@@ -144,7 +152,8 @@ impl DeliveryKey {
 /// Persisted inbox disposition for a single delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InboxState {
-    /// Custody is committed and eligible for handling.
+    /// Custody is committed and unhandled. An opt-in node reservation can hold
+    /// it out of ordinary polling; inspect it with [`Store::incoming_owner`].
     Pending,
     /// Waiting for a due-time promotion before handling.
     Scheduled,
@@ -198,7 +207,7 @@ impl Lane {
 
 fn inbox_state(state: &str) -> Result<InboxState, Error> {
     match state {
-        "P" => Ok(InboxState::Pending),
+        "P" | "N" => Ok(InboxState::Pending),
         "S" => Ok(InboxState::Scheduled),
         "H" => Ok(InboxState::Handled),
         _ => Err(Error::Custody),
@@ -284,12 +293,13 @@ impl Store {
         .await
     }
 
-    /// Locks one pending delivery, runs a synchronous handler and marks it handled.
+    /// Locks one unreserved pending delivery, runs a handler and marks it handled.
     ///
     /// Business DML, outgoing custody and the marker use the same session and
     /// commit together. A handler error rolls them back, leaving pending custody.
     /// The handler must not perform external side effects or use another session
     /// for work that is meant to be atomic here.
+    /// A delivery with a persisted node reservation returns [`Error::InboxOwned`].
     ///
     /// After dispatch to the blocking executor, dropping the future does not
     /// cancel the transaction. Use the original key to reconcile its outcome.
@@ -304,6 +314,9 @@ impl Store {
                 let Some((state, bytes)) = fetch(connection, &key, Lane::Incoming, true)? else {
                     return Ok(Handling::Missing);
                 };
+                if state == "N" {
+                    return Err(Error::InboxOwned);
+                }
                 match inbox_state(&state)? {
                     InboxState::Handled => Ok(Handling::AlreadyHandled),
                     InboxState::Scheduled => Ok(Handling::Scheduled),

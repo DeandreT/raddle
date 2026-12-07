@@ -17,6 +17,10 @@ mod dead_letter_replay;
 #[path = "custody/external_tables.rs"]
 mod external_tables;
 
+#[path = "custody/inbox_liveness.rs"]
+mod inbox_liveness;
+#[path = "custody/inbox_ownership.rs"]
+mod inbox_ownership;
 #[path = "custody/inbox_poll.rs"]
 mod inbox_poll;
 #[path = "custody/mixed_transport.rs"]

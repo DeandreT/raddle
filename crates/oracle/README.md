@@ -60,6 +60,75 @@ handler's transaction. Raddle's caller-polled worker takes the row lock and runs
 the synchronous handler in that same transaction; it needs neither a separate
 durable owner assignment nor a listener buffer.
 
+### Recovering an ordinary node's reserved inbox work
+
+Use `initialize_inbox_ownership` to opt into durable node reservations.
+Register each receiver with `register_inbox_node`, then use `InboxNode::admit`
+to commit incoming bytes and reserve that delivery for the registered
+incarnation. An identical admission cannot take over an existing reservation.
+The owning receiver can hand off its reservation with `InboxNode::handoff`;
+normal `InboxWorker` polling handles a row after handoff, in a separate
+transaction. `incoming_state` reports reserved work as pending;
+`incoming_owner` distinguishes it from pending work available to a poll.
+
+When the trusted host confirms an incarnation has departed, call
+`depart_inbox_node` with its ID. This changes membership only. A surviving
+registered node calls `InboxNode::recover_one` for an authorized binding. It
+changes at most one unlocked reservation whose owner is absent from the same
+schema's registry to ordinary pending custody. The reservation is released
+before normal handler dispatch; the envelope and delivery key are unchanged.
+Dropping a client or missing an OCI call deadline is not evidence of node
+departure. The application owns liveness detection and polling cadence.
+
+In Wolverine V6.62.0, an ordinary
+[`DurableReceiver`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/WorkerQueues/DurableReceiver.cs#L1504)
+persists its assigned node number before enqueueing; the
+[durable Oracle queue listener](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/Transport/OracleQueueListener.cs#L422)
+commits the node number at queue-to-inbox handoff. The shared
+[`NodeAgentController`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs)
+ejects stale peers through provider persistence. Oracle's node deletion also
+attempts to clear its inbox and outbox ownership. Separately, Oracle builds
+the shared [`DurabilityAgent`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/DurabilityAgent.cs);
+outside Solo mode, it schedules
+[`ReleaseOrphanedMessagesCommand`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Wolverine.RDBMS/Durability/ReleaseOrphanedMessagesCommand.cs)
+to find persisted owners absent from the active node list and release their
+rows. Oracle uses the command's unbatched update fallback. A later recovery
+pass claims globally owned incoming work by destination. Single-node
+listeners and global partition queues are excluded from that ordinary dispatch
+pass and are recovered on the listening node.
+
+Raddle models same-schema ordinary inbox membership and the separate orphan
+release step. It does not implement ancillary membership caching, exclusive
+listeners, or orphaned outbox recovery.
+
+#### Expired membership
+
+Wolverine's main Oracle store persists `health_check` with the node's identity
+and assignment capabilities. The
+[`OracleNodePersistence` heartbeat](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleNodePersistence.cs#L345)
+updates it using the Oracle clock. The shared
+[`NodeAgentController` health check](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs#L587)
+compares it against the stale timeout and requires consecutive stale
+observations before ejecting a peer. Only a node holding the leadership lock
+can eject the recorded leader. Capabilities and the optional load
+advertisement are for assignment, not proof of liveness.
+
+For an ordinary same-schema Oracle deployment, opt in with
+`initialize_inbox_heartbeats`, then register a new incarnation with
+`register_heartbeating_inbox_node` and renew it using `InboxNode::heartbeat`.
+Oracle computes and checks the persisted membership deadline. A missed
+deadline blocks the incarnation from renewing or acquiring or handing off
+work. The host can poll `InboxNode::reap_expired_peer` from a live
+heartbeating incarnation to remove at most one expired member. This scan
+does not name a victim or modify its inbox rows. A subsequent binding-scoped
+`recover_one` makes an orphaned reservation eligible for the normal worker.
+Manually registered nodes without a deadline still require an explicit
+departure and are excluded from the expiry scan.
+
+This is a caller-driven scan with a hard database-clock deadline, not
+Wolverine's repeated-observation or leader-protection policy. It starts no
+heartbeat or scheduler tasks and introduces no leader role or election.
+
 ### Terminal handler rejection
 
 After `Store::initialize`, create the separate table with
