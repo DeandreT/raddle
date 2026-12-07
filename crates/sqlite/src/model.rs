@@ -124,6 +124,7 @@ pub struct Claim {
     pub(crate) tenant: String,
     pub(crate) attempts: i64,
     pub(crate) max_attempts: i64,
+    pub(crate) promoted_schedule: bool,
 }
 
 impl std::fmt::Debug for Claim {
@@ -147,6 +148,11 @@ impl Claim {
     /// Original resolved destination.
     pub fn destination(&self) -> &str {
         &self.destination
+    }
+    /// True only for the first claim of an explicitly booked delivery. Retry
+    /// and recovery claims keep the original envelope without promoting it again.
+    pub fn promoted_schedule(&self) -> bool {
+        self.promoted_schedule
     }
     /// Validates the original stored envelope.
     pub fn envelope(&self) -> Result<Envelope, Error> {
