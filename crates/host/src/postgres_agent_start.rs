@@ -32,6 +32,10 @@ impl PostgresAgentStart {
         &self.agent
     }
 
+    pub(super) fn placement_target(&self) -> (&str, &Node) {
+        (&self.agent, &self.destination)
+    }
+
     /// Claims the assignment for this route and queues its registered factory.
     ///
     /// `true` means queued, not ready. `false` means the route is busy or
