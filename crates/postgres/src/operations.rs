@@ -76,7 +76,10 @@ impl Store {
         let mut tables = format!(
             "TRUNCATE TABLE ONLY {schema}.raddle_jobs,
                 ONLY {schema}.raddle_replay_audit, ONLY {schema}.raddle_discard_audit,
+                ONLY {schema}.raddle_dead_letter_history,
                 ONLY {schema}.raddle_batches, ONLY {schema}.raddle_batch_members,
+                ONLY {schema}.raddle_batch_commit_guards, ONLY {schema}.raddle_batch_commit_recovery,
+                ONLY {schema}.raddle_grouping_receipts,
                 ONLY {schema}.raddle_policy_attempts, ONLY {schema}.raddle_endpoint_policy_pauses,
                 ONLY {schema}.raddle_idempotency, ONLY {schema}.raddle_http_responses"
         );
