@@ -526,6 +526,28 @@ async fn dispatch(
     remaining: u32,
 ) -> Result<u32, Error> {
     let mut due: DateTime<Utc> = row.try_get("next_due")?;
+    let manual_at: Option<DateTime<Utc>> = row.try_get("manual_at")?;
+    let mut cadence_at: Option<DateTime<Utc>> = row.try_get("cadence_at")?;
+    let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
+    let mut repair: bool = row.try_get("pending_needs_repair")?;
+    if !repair && row.try_get::<bool, _>("missing")? {
+        // The row lock can see a concurrent poller's new pending IDs while
+        // the selecting statement's snapshot cannot see that poller's jobs.
+        // Check those IDs with a fresh snapshot while holding the row lock.
+        repair = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM unnest($1::uuid[]) AS pending(id) \
+             WHERE NOT EXISTS (SELECT 1 FROM raddle_jobs j WHERE j.id=pending.id))",
+        )
+        .bind(&pending)
+        .fetch_one(scope.connection())
+        .await?;
+        if !repair {
+            cadence_at = (due <= now).then_some(due);
+        }
+    }
+    if cadence_at.is_none() && manual_at.is_none() {
+        return Ok(0);
+    }
     let cadence = Cadence::from_row(row)?;
     let catch_up: i32 = row.try_get("catch_up")?;
     if !(0..=256).contains(&catch_up) {
@@ -540,8 +562,6 @@ async fn dispatch(
     Envelope::from_slice(&bytes, Default::default())?;
     let mut template: OccurrenceEnvelope =
         serde_json::from_slice(&bytes).map_err(raddle::wire::WireError::from)?;
-    let manual_at: Option<DateTime<Utc>> = row.try_get("manual_at")?;
-    let cadence_at: Option<DateTime<Utc>> = row.try_get("cadence_at")?;
     // Stable cadence wins exact ties. Do not clear the unchosen manual ID.
     if let Some(requested) =
         manual_at.filter(|requested| cadence_at.is_none_or(|cadence| *requested < cadence))
@@ -553,8 +573,6 @@ async fn dispatch(
         return Ok(1);
     }
     if row.try_get::<bool, _>("preschedule")? {
-        let pending: Vec<Uuid> = row.try_get("pending_jobs")?;
-        let repair = row.try_get::<bool, _>("pending_needs_repair")? || row.try_get("missing")?;
         // A due, already materialized occurrence can be picked up by ordinary
         // workers. The next poll tracks its successor, not its terminal tombstone.
         if due <= now && !pending.is_empty() && !repair {
