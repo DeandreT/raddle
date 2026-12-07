@@ -20,6 +20,83 @@ impl WireMessage for Order {
 }
 
 #[tokio::test]
+async fn provisioning_repairs_a_missing_queue_table_and_retains_neighboring_custody() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("repair.db");
+    let store = Store::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let orders = Queue::new("main", "orders").unwrap();
+    let reports = Queue::new("main", "reports").unwrap();
+    let other_prefix = Queue::new("billing", "orders").unwrap();
+    for queue in [&orders, &reports, &other_prefix] {
+        queue.provision(&store).await.unwrap();
+    }
+    let first = Envelope::encode(&Order(1)).unwrap();
+    let second = Envelope::encode(&Order(2)).unwrap();
+    let retained = Envelope::encode(&Order(3)).unwrap();
+    orders
+        .send_batch(&store, &[second.clone(), first.clone()])
+        .await
+        .unwrap();
+    reports.send(&store, &retained).await.unwrap();
+    other_prefix.send(&store, &retained).await.unwrap();
+
+    let now = Utc::now();
+    let due = now + TimeDelta::minutes(1);
+    let mut scope = store.begin().await.unwrap();
+    scope
+        .stage(
+            "app",
+            "north",
+            &retained,
+            &[Delivery::new(DeliveryKind::Remote, "publish", now)],
+        )
+        .await
+        .unwrap();
+    // The transport uses the hex-encoded queue name in its table names.
+    sqlx::query("DROP TABLE raddle_native_queue_6f7264657273_scheduled")
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    assert!(matches!(
+        orders.poll_buffered(&store, now, 8).await,
+        Err(Error::Database(_))
+    ));
+
+    let reopened = Store::open(&path).await.unwrap();
+    orders.provision(&reopened).await.unwrap();
+    orders.provision(&reopened).await.unwrap();
+    let ready = orders.poll_buffered(&reopened, now, 8).await.unwrap();
+    assert_eq!(
+        ready.iter().map(Envelope::id).collect::<Vec<_>>(),
+        [second.id(), first.id()]
+    );
+    assert_eq!(ready[0].to_vec().unwrap(), second.to_vec().unwrap());
+    orders.schedule(&reopened, &first, due).await.unwrap();
+    assert!(
+        orders
+            .poll_buffered(&reopened, now, 8)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        orders.poll_buffered(&reopened, due, 8).await.unwrap()[0].id(),
+        first.id()
+    );
+    assert_eq!(
+        reports.poll_buffered(&reopened, due, 8).await.unwrap()[0].id(),
+        retained.id()
+    );
+    assert_eq!(
+        other_prefix.poll_buffered(&reopened, due, 8).await.unwrap()[0].id(),
+        retained.id()
+    );
+    assert_eq!(reopened.custody_counts("north").await.unwrap().outgoing, 1);
+}
+
+#[tokio::test]
 async fn queues_and_prefixes_keep_ties_and_maintenance_separate_in_one_file() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("shared.db");
