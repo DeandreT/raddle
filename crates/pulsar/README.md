@@ -31,6 +31,34 @@ an exclusive receiver does not wait for the timestamp. Delivery precision
 depends on the broker's tick and strict-delivery settings. A send receipt
 confirms broker acceptance even when dispatch is still pending.
 
+Use `Connection::replay` to read the retained history of one non-partitioned
+persistent topic. It creates a non-durable reader and captures the broker's
+last message ID when the replay opens. `Replay::read_next` yields messages
+through that ID, inclusive, and returns `None` when done or when the snapshot
+was empty. Messages published after the snapshot are outside the window.
+The caller can decode and process replayed envelopes; the reader requires no
+application ACK and leaves every named durable subscription's cursor alone.
+
+With the `handler-replay` feature, bind a configured inline endpoint and
+trusted tenant/source using `MessageBus::bind_inline_ingress`, then call
+`Connection::replay_handlers`. It runs the endpoint's normal registered
+handlers one message at a time and counts them after successful completion.
+Envelope headers and publication routes do not select the endpoint or
+trusted origin. A read, decode or handler failure stops the replay.
+Cancellation abandons unfinished inline work; effects already performed
+remain. The replay does not save progress or retry; a fresh invocation can
+repeat those effects.
+
+`Connection::replay_range` and `Connection::replay_handlers_in_range` accept
+one optional inclusive `ReplayBound` at each edge: a `ReplayMessageId` from
+the same topic or a `SystemTime` compared to Pulsar's stored publish time.
+The edges may use different kinds. Envelope UUIDs, creation times, event
+times and headers do not set the bounds. The reader still takes a broker
+snapshot and stops at its end or at the first message strictly past the
+explicit upper bound, even if a later entry would have an earlier publish
+time. A window with no matches completes empty; `end_message_id` still
+reports the broker snapshot.
+
 Call `HeldMessage::complete` after committing custody or effects. It queues an
 individual ACK in the Rust client; it does not wait for a broker ACK receipt.
 If an ACK is lost before reaching the broker, a later receiver may see the
@@ -44,3 +72,6 @@ to its loopback endpoints and `RADDLE_PULSAR_TEST_NAMESPACE` naming a disposable
 
 The ignored pattern test also needs `RADDLE_PULSAR_TEST_OTHER_NAMESPACE` for
 a second disposable `public/<namespace>` on the same broker.
+
+The ignored `bounded_replay` tests use the same loopback and retention fixture
+as `subscription_initial_position`.

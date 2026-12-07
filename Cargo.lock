@@ -4607,6 +4607,7 @@ dependencies = [
  "futures-util",
  "pulsar",
  "raddle",
+ "raddle-messaging",
  "regex",
  "reqwest",
  "serde",
