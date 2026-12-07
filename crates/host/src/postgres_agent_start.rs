@@ -22,6 +22,7 @@ impl PostgresAgentStart {
     }
 
     /// Owning node incarnation for this factory.
+    #[cfg(feature = "postgres-agent-remote")]
     pub fn destination(&self) -> uuid::Uuid {
         self.destination.instance()
     }
