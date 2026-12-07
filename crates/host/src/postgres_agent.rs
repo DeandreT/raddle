@@ -1,0 +1,120 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease};
+use tokio::sync::watch;
+
+use crate::host::ServiceControl;
+use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
+
+/// A pause could not be persisted or the local stop could not be confirmed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PostgresAgentStopError {
+    /// The database could not confirm the hold for this assignment.
+    #[error(transparent)]
+    Lease(#[from] ClusterError),
+    /// The hold persisted, but the service reported failure or panicked.
+    #[error("agent lease paused; local task failed: {0:?}")]
+    TaskFailed(ServiceFailure),
+    /// The hold persisted, but no successful join was observed.
+    #[error("agent lease paused; local task stop unconfirmed")]
+    Unconfirmed,
+}
+
+/// Control of one registered agent lease on this local host.
+#[derive(Clone)]
+pub struct PostgresAgentHandle {
+    cluster: Cluster,
+    lease: Lease,
+    stop: watch::Sender<bool>,
+    joined: watch::Receiver<Option<Result<(), ServiceFailure>>>,
+}
+
+impl PostgresAgentHandle {
+    /// Persists the hold for this lease's epoch, requests cooperative stop, and
+    /// confirms success only after the local host joins a successful task exit.
+    /// The deadline applies to confirmation after persistence. An unconfirmed
+    /// stop leaves the hold and cancellation request in place; retry to wait
+    /// again. Do not resume until the task has stopped.
+    pub async fn pause(
+        &self,
+        leadership: &Lease,
+        confirmation_timeout: Duration,
+    ) -> Result<(), PostgresAgentStopError> {
+        self.cluster
+            .pause_agent_if_owned(leadership, &self.lease)
+            .await?;
+        self.stop.send_replace(true);
+        let mut joined = self.joined.clone();
+        tokio::time::timeout(confirmation_timeout, async {
+            let result = joined
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| PostgresAgentStopError::Unconfirmed)?;
+            match *result {
+                Some(Err(reason)) => Err(PostgresAgentStopError::TaskFailed(reason)),
+                Some(Ok(())) => Ok(()),
+                None => Err(PostgresAgentStopError::Unconfirmed),
+            }
+        })
+        .await
+        .map_err(|_| PostgresAgentStopError::Unconfirmed)?
+    }
+}
+
+impl Host {
+    /// Registers one local service for a previously acquired ordinary agent
+    /// lease, under the lease's name. The host checks the lease at startup.
+    /// The factory gets the lease for `Scope::enforce_agent` and a context
+    /// that observes both whole-host shutdown and this agent's local stop.
+    ///
+    /// Each registration runs at most once. The application still owns
+    /// member heartbeats, lease renewal, and acquisition after resume.
+    pub fn postgres_agent<F, Fut>(
+        &mut self,
+        cluster: Cluster,
+        lease: Lease,
+        factory: F,
+    ) -> Result<PostgresAgentHandle, HostError>
+    where
+        F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
+        if lease.agent() == LEADER_AGENT {
+            return Err(HostError::Invalid("leadership is not an application agent"));
+        }
+        let (stop, _) = watch::channel(false);
+        let (outcome, joined) = watch::channel(None);
+        let agent = PostgresAgentHandle {
+            cluster: cluster.clone(),
+            lease: lease.clone(),
+            stop: stop.clone(),
+            joined,
+        };
+        let factory = Arc::new(factory);
+        self.add_service(
+            agent.lease.agent(),
+            RestartPolicy::NEVER,
+            move |context| {
+                let (cluster, lease, factory) = (cluster.clone(), lease.clone(), factory.clone());
+                async move {
+                    match cluster.renew(&lease).await {
+                        Ok(()) if !*context.shutdown().borrow() => factory(context, lease).await,
+                        Ok(()) | Err(ClusterError::StaleLease) => Ok(()),
+                        Err(ClusterError::Database(_) | ClusterError::Timeout) => {
+                            Err(ServiceFailure::Transient)
+                        }
+                        Err(_) => Err(ServiceFailure::Permanent),
+                    }
+                }
+            },
+            Some(ServiceControl {
+                stop,
+                joined: outcome,
+            }),
+        )?;
+        Ok(agent)
+    }
+}
