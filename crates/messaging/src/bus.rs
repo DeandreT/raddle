@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
-use crate::tracking::ActivityTracker;
+use crate::tracking::{ActivityTracker, PendingDelivery};
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
 mod hosted_publish;
@@ -177,14 +177,26 @@ pub(crate) enum Endpoint {
     Remote(Arc<dyn Publisher>),
 }
 type Key = (String, u32);
-type Handler = Arc<
+type HandlerFn = Arc<
     dyn Fn(
             MessageContext,
             tokio::time::Instant,
-        ) -> BoxFuture<'static, Result<Vec<Envelope>, QueueError>>
+            Option<PendingDelivery>,
+        ) -> BoxFuture<'static, Result<HandlerOutcome, QueueError>>
         + Send
         + Sync,
 >;
+
+#[derive(Clone)]
+struct Handler {
+    execute: HandlerFn,
+    trackable: bool,
+}
+
+struct HandlerOutcome {
+    returned: Vec<Envelope>,
+    pending: Option<PendingDelivery>,
+}
 
 /// Typed registration shared by routed Send/Publish and scoped invocation. Its
 /// handler/resources are never retrieved through an untyped service locator.
@@ -589,36 +601,50 @@ impl BusBuilder {
             return Err(BusError::Invalid("duplicate handler"));
         }
         let handler = Arc::new(handler);
+        let execute: HandlerFn = Arc::new(move |context, deadline, pending| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let message = context
+                    .envelope()
+                    .decode::<M>()
+                    .map_err(|_| QueueError::Handler)?;
+                let observation = context.bus().and_then(|bus| bus.1.received(&context));
+                let cancellation = context.cancellation().clone();
+                let execution = async {
+                    tokio::select! {
+                        biased;
+                        () = cancellation.cancelled() => Err(QueueError::Cancelled),
+                        _ = tokio::time::sleep_until(deadline) => {
+                            cancellation.cancel();
+                            Err(QueueError::Handler)
+                        }
+                        result = handler(message, context) => result,
+                    }
+                };
+                let result = if let Some(observation) = observation {
+                    let result = crate::queue::handler_result(execution).await;
+                    observation.finished(result.as_ref().map(|_| ()).map_err(|&error| error));
+                    result
+                } else {
+                    execution.await
+                };
+                match result {
+                    Ok(returned) => Ok(HandlerOutcome { returned, pending }),
+                    Err(error) => {
+                        if let Some(pending) = pending {
+                            pending.finished(false);
+                        }
+                        Err(error)
+                    }
+                }
+            })
+        });
         self.handlers.insert(
             key,
-            Arc::new(move |context, deadline| {
-                let handler = Arc::clone(&handler);
-                Box::pin(async move {
-                    let message = context
-                        .envelope()
-                        .decode::<M>()
-                        .map_err(|_| QueueError::Handler)?;
-                    let observation = context
-                        .bus()
-                        .and_then(|bus| bus.1.received(&context));
-                    let cancellation = context.cancellation().clone();
-                    let execution = async {
-                        tokio::select! {
-                            biased;
-                            () = cancellation.cancelled() => Err(QueueError::Cancelled),
-                            _ = tokio::time::sleep_until(deadline) => { cancellation.cancel(); Err(QueueError::Handler) },
-                            result = handler(message, context) => result,
-                        }
-                    };
-                    if let Some(observation) = observation {
-                        let result = crate::queue::handler_result(execution).await;
-                        observation.finished(result.as_ref().map(|_| ()).map_err(|&error| error));
-                        result
-                    } else {
-                        execution.await
-                    }
-                })
-            }),
+            Handler {
+                execute,
+                trackable: true,
+            },
         );
         Ok(())
     }
@@ -654,24 +680,30 @@ impl BusBuilder {
         };
         self.handlers.insert(
             key,
-            Arc::new(move |context, deadline| {
-                let handler = Arc::clone(&handler);
-                let store = store.clone();
-                let flush = Arc::clone(&flush);
-                Box::pin(async move {
-                    let scope = store.begin().await.map_err(|_| QueueError::Handler)?;
-                    scoped::run::<M, H>(handler, scope, context, deadline, flush)
-                        .await
-                        .map(|_| Vec::new())
-                        .map_err(|error| {
-                            if matches!(error, Failure::Cancelled) {
-                                QueueError::Cancelled
-                            } else {
-                                QueueError::Handler
-                            }
-                        })
-                })
-            }),
+            Handler {
+                trackable: false,
+                execute: Arc::new(move |context, deadline, pending| {
+                    let handler = Arc::clone(&handler);
+                    let store = store.clone();
+                    let flush = Arc::clone(&flush);
+                    Box::pin(async move {
+                        let scope = store.begin().await.map_err(|_| QueueError::Handler)?;
+                        scoped::run::<M, H>(handler, scope, context, deadline, flush)
+                            .await
+                            .map(|_| HandlerOutcome {
+                                returned: Vec::new(),
+                                pending,
+                            })
+                            .map_err(|error| {
+                                if matches!(error, Failure::Cancelled) {
+                                    QueueError::Cancelled
+                                } else {
+                                    QueueError::Handler
+                                }
+                            })
+                    })
+                }),
+            },
         );
         Ok(registration)
     }
