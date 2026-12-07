@@ -1,0 +1,410 @@
+use chrono::{DateTime, Datelike, LocalResult, TimeZone, Utc, Weekday};
+use chrono_tz::{GapInfo, Tz};
+use croner::errors::CronError;
+use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
+use croner::{Cron, YEAR_LOWER_LIMIT, YEAR_UPPER_LIMIT};
+
+use crate::Error;
+
+/// A parsed five-field or seconds-first six-field schedule in an IANA time zone.
+#[derive(Clone, Debug)]
+pub struct CronSchedule {
+    expression: String,
+    zone: Tz,
+    cron: Cron,
+    last_day: Option<(u32, bool)>,
+}
+
+impl CronSchedule {
+    /// Parses a cron expression. Omit `timezone` for UTC.
+    pub fn new(expression: &str, timezone: Option<&str>) -> Result<Self, Error> {
+        let expression = expression.trim_matches([' ', '\t']);
+        if expression.len() > 512 || !expression.is_ascii() {
+            return Err(Error::Invalid("invalid recurring cron expression"));
+        }
+        let zone: Tz = timezone
+            .unwrap_or("UTC")
+            .parse()
+            .map_err(|_| Error::Invalid("invalid recurring cron time zone"))?;
+        let expanded = match expression.to_ascii_uppercase().as_str() {
+            "@YEARLY" | "@ANNUALLY" => "0 0 1 1 *",
+            "@MONTHLY" => "0 0 1 * *",
+            "@WEEKLY" => "0 0 * * 0",
+            "@DAILY" | "@MIDNIGHT" => "0 0 * * *",
+            "@HOURLY" => "0 * * * *",
+            "@EVERY_MINUTE" => "* * * * *",
+            "@EVERY_SECOND" => "* * * * * *",
+            _ => expression,
+        };
+        let mut fields: Vec<String> = expanded
+            .split([' ', '\t'])
+            .filter(|field| !field.is_empty())
+            .map(|field| field.replace('?', "*").to_ascii_uppercase())
+            .collect();
+        if fields.len() == 5 {
+            fields.insert(0, "0".into());
+        }
+        if fields.len() != 6 || expanded.contains(['@', '+', '\r', '\n']) {
+            return Err(Error::Invalid("invalid recurring cron expression"));
+        }
+
+        // Cronos treats ranges, steps, and wildcards as intervals even if the
+        // time fields happen to select a single value. Plain lists are fixed.
+        let interval = fields[..3]
+            .iter()
+            .any(|field| field.contains(['-', '/', '*']));
+        let last_day = if let Some(offset) = fields[3].strip_prefix("L-") {
+            let (offset, weekday) = offset
+                .strip_suffix('W')
+                .map_or((offset, false), |n| (n, true));
+            let offset = offset
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n <= 30)
+                .ok_or(Error::Invalid("invalid recurring cron last-day offset"))?;
+            fields[3] = "L".into();
+            Some((offset, weekday))
+        } else {
+            None
+        };
+        for (index, field) in fields.iter_mut().enumerate() {
+            *field = normalize_ranges(field, index)?;
+        }
+        let mut cron = CronParser::builder()
+            .seconds(Seconds::Required)
+            .year(Year::Disallowed)
+            .dom_and_dow(true)
+            .sloppy_ranges(true)
+            .fixed_time_rule(FixedTimeRule::NoWildcard)
+            .build()
+            .parse(&fields.join(" "))
+            .map_err(|_| Error::Invalid("invalid recurring cron expression"))?;
+        cron.pattern.seconds.from_wildcard = interval;
+        Ok(Self {
+            expression: expression.into(),
+            zone,
+            cron,
+            last_day,
+        })
+    }
+
+    /// The configured expression before normalization.
+    pub fn expression(&self) -> &str {
+        &self.expression
+    }
+
+    /// The configured IANA zone ID.
+    pub fn timezone(&self) -> &str {
+        self.zone.name()
+    }
+
+    /// Returns the next UTC occurrence strictly after `after`, if one is
+    /// found in the supported calendar (years 1 through 5000).
+    pub fn next_after(&self, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, Error> {
+        if !(YEAR_LOWER_LIMIT..=YEAR_UPPER_LIMIT).contains(&after.year()) {
+            return Err(Error::Invalid(
+                "recurring cron timestamp outside supported calendar",
+            ));
+        }
+        let next = match self.last_day {
+            Some((offset, weekday)) => self.next_with_month_end_offset(after, offset, weekday),
+            None => next_in_zone(&self.cron, self.zone, after),
+        };
+        next.map_err(|_| Error::Invalid("cannot compute next recurring cron occurrence"))
+    }
+
+    fn next_with_month_end_offset(
+        &self,
+        after: DateTime<Utc>,
+        offset: u32,
+        weekday: bool,
+    ) -> Result<Option<DateTime<Utc>>, CronError> {
+        let local = after.with_timezone(&self.zone).date_naive();
+        let mut month = local.with_day(1).ok_or(CronError::InvalidDate)?;
+        let mut cron = self.cron.clone();
+        // Gregorian dates and weekdays repeat every 400 years.
+        let last_year = (local.year() + 400).min(YEAR_UPPER_LIMIT);
+        while month.year() <= last_year {
+            let following = month
+                .checked_add_months(chrono::Months::new(1))
+                .ok_or(CronError::InvalidDate)?;
+            let end = following.pred_opt().ok_or(CronError::InvalidDate)?;
+            if self.cron.pattern.month_match(month.month())? && end.day() > offset {
+                let day = end.day() - offset;
+                let date = month.with_day(day).ok_or(CronError::InvalidDate)?;
+                let day = if weekday {
+                    match date.weekday() {
+                        Weekday::Sat if day == 1 => day + 2,
+                        Weekday::Sat => day - 1,
+                        Weekday::Sun if date == end => day - 2,
+                        Weekday::Sun => day + 1,
+                        _ => day,
+                    }
+                } else {
+                    day
+                };
+                let bounds = CronParser::builder()
+                    .seconds(Seconds::Required)
+                    .year(Year::Required)
+                    .build()
+                    .parse(&format!("0 0 0 {day} {} * {}", month.month(), month.year()))?
+                    .pattern;
+                cron.pattern.days = bounds.days;
+                cron.pattern.months = bounds.months;
+                cron.pattern.years = bounds.years;
+                if let Some(next) = next_in_zone(&cron, self.zone, after)? {
+                    return Ok(Some(next));
+                }
+            }
+            month = following;
+        }
+        Ok(None)
+    }
+}
+
+fn normalize_ranges(field: &str, index: usize) -> Result<String, Error> {
+    const MONTHS: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    const WEEKDAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    let (first, last) = [(0, 59), (0, 59), (0, 23), (1, 31), (1, 12), (0, 7)][index];
+    let value = |text: &str| {
+        let names: &[&str] = match index {
+            4 => &MONTHS,
+            5 => &WEEKDAYS,
+            _ => &[],
+        };
+        let number = text.parse::<i32>().ok().filter(|_| text.len() <= 2);
+        number
+            .or_else(|| {
+                names
+                    .iter()
+                    .position(|&name| name == text)
+                    .map(|n| n as i32 + first)
+            })
+            .filter(|n| (first..=last).contains(n))
+            .ok_or(Error::Invalid("invalid recurring cron range"))
+    };
+    let mut parts = Vec::new();
+    for part in field.split(',') {
+        let (range, step) = if let Some((range, step)) = part.split_once('/') {
+            let step = step
+                .parse::<i32>()
+                .ok()
+                .filter(|n| (1..=last).contains(n) && !range.is_empty())
+                .ok_or(Error::Invalid("invalid recurring cron step"))?;
+            (range, step)
+        } else {
+            (part, 1)
+        };
+        let Some((low, high)) = range.split_once('-') else {
+            parts.push(part.to_owned());
+            continue;
+        };
+        let (low, high) = (value(low)?, value(high)?);
+        if high >= low {
+            parts.push(part.to_owned());
+            continue;
+        }
+        // Cronos permits wraparound and carries the step phase through the
+        // boundary. A weekday wrap crosses Sunday once, even with its two aliases.
+        let end = if index == 5 { 6 } else { last };
+        let continuation = first + step - (end - low) % step - 1;
+        parts.extend(
+            (low..=end)
+                .step_by(step as usize)
+                .chain((continuation..=high).step_by(step as usize))
+                .map(|n| n.to_string()),
+        );
+    }
+    Ok(parts.join(","))
+}
+
+fn optional<T>(result: Result<T, CronError>) -> Result<Option<T>, CronError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(CronError::TimeSearchLimitExceeded) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn next_in_zone(
+    cron: &Cron,
+    zone: Tz,
+    after: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, CronError> {
+    // Match wall-clock fields independently of the offset so a missing local
+    // instant moves to the transition boundary for fixed and interval jobs.
+    let local = after.with_timezone(&zone);
+    let wall = optional(cron.find_next_occurrence(&local.naive_local().and_utc(), false))?;
+    let mut adjusted = None;
+    if let Some(wall) = wall {
+        let wall = wall.naive_utc();
+        match zone.from_local_datetime(&wall) {
+            LocalResult::None => {
+                adjusted = Some(
+                    GapInfo::new(&wall, &zone)
+                        .and_then(|gap| gap.end)
+                        .ok_or(CronError::InvalidTime)?
+                        .with_timezone(&Utc),
+                );
+            }
+            resolved
+                if !matches!(
+                    zone.from_local_datetime(&local.naive_local()),
+                    LocalResult::Ambiguous(..)
+                ) =>
+            {
+                return Ok(resolved.earliest().map(|time| time.with_timezone(&Utc)));
+            }
+            _ => {}
+        }
+    }
+    // In a fall-back repeat, a valid instant in the second pass through the
+    // hour can precede the next wall-clock match. Let Croner order both passes.
+    if matches!(
+        zone.from_local_datetime(&local.naive_local()),
+        LocalResult::Ambiguous(..)
+    ) {
+        let zoned = optional(cron.find_next_occurrence(&local, false))?
+            .map(|time| time.with_timezone(&Utc));
+        return Ok(adjusted
+            .into_iter()
+            .chain(zoned)
+            .filter(|time| *time > after)
+            .min());
+    }
+    Ok(adjusted)
+}
+
+pub(super) fn require_next(
+    schedule: &CronSchedule,
+    after: DateTime<Utc>,
+) -> Result<DateTime<Utc>, Error> {
+    schedule
+        .next_after(after)?
+        .ok_or(Error::Invalid("no next recurring cron occurrence"))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn time(value: &str) -> DateTime<Utc> {
+        value.parse().unwrap()
+    }
+
+    #[test]
+    fn next_is_exclusive_and_cronos_fields_use_and_and_sunday_aliases() {
+        for (expression, start, expected) in [
+            ("0 9 * * *", "2026-01-15T09:00:00Z", "2026-01-16T09:00:00Z"),
+            (
+                "30 0 9 * * *",
+                "2026-01-15T00:00:00Z",
+                "2026-01-15T09:00:30Z",
+            ),
+            (
+                "0 9 13 * FRI",
+                "2026-01-01T00:00:00Z",
+                "2026-02-13T09:00:00Z",
+            ),
+            ("0 9 * * 7", "2026-01-01T00:00:00Z", "2026-01-04T09:00:00Z"),
+            (
+                "0 9 ? * MON#2",
+                "2026-01-01T00:00:00Z",
+                "2026-01-12T09:00:00Z",
+            ),
+            (
+                "0 9 * * FRIL",
+                "2026-01-01T00:00:00Z",
+                "2026-01-30T09:00:00Z",
+            ),
+            ("0 9 LW 2 *", "2026-01-01T00:00:00Z", "2026-02-27T09:00:00Z"),
+            (
+                "0 9 L-2W 1 *",
+                "2026-01-01T00:00:00Z",
+                "2026-01-29T09:00:00Z",
+            ),
+            ("0 9 1W 2 *", "2026-01-01T00:00:00Z", "2026-02-02T09:00:00Z"),
+            (
+                "0 22-2 * * *",
+                "2026-01-15T23:00:00Z",
+                "2026-01-16T00:00:00Z",
+            ),
+            (
+                "5/10 * * * * *",
+                "2026-01-15T00:00:05Z",
+                "2026-01-15T00:00:15Z",
+            ),
+            (
+                "@every_second",
+                "2026-01-15T00:00:05Z",
+                "2026-01-15T00:00:06Z",
+            ),
+        ] {
+            let cron = CronSchedule::new(expression, None)
+                .unwrap_or_else(|error| panic!("{expression}: {error}"));
+            assert_eq!(
+                cron.next_after(time(start))
+                    .unwrap_or_else(|error| panic!("{expression}: {error}")),
+                Some(time(expected)),
+                "{expression}"
+            );
+        }
+        for invalid in ["", "* * * * * * *", "@reboot", "* * * * +MON", "0 25 * * *"] {
+            assert!(CronSchedule::new(invalid, None).is_err(), "{invalid}");
+        }
+        assert!(CronSchedule::new("0 9 * * *", Some("Missing/Zone")).is_err());
+        assert_eq!(
+            CronSchedule::new("0 9 30 2 *", None)
+                .unwrap()
+                .next_after(time("2026-01-15T00:00:00Z"))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn chicago_gap_and_fold_follow_the_expression_interval_class() {
+        for (expression, start, expected) in [
+            ("0 9 * * *", "2026-01-15T00:00:00Z", "2026-01-15T15:00:00Z"),
+            ("30 2 * * *", "2026-03-08T06:00:00Z", "2026-03-08T08:00:00Z"),
+            (
+                "*/15 2 * * *",
+                "2026-03-08T07:59:59Z",
+                "2026-03-08T08:00:00Z",
+            ),
+            ("30 1 * * *", "2026-11-01T00:00:00Z", "2026-11-01T06:30:00Z"),
+            ("30 1 * * *", "2026-11-01T06:30:00Z", "2026-11-02T07:30:00Z"),
+            (
+                "30 1,13 * * *",
+                "2026-11-01T06:30:00Z",
+                "2026-11-01T19:30:00Z",
+            ),
+            (
+                "30 1-1 * * *",
+                "2026-11-01T06:30:00Z",
+                "2026-11-01T07:30:00Z",
+            ),
+            (
+                "*/15 1 * * *",
+                "2026-11-01T06:45:00Z",
+                "2026-11-01T07:00:00Z",
+            ),
+            (
+                "*/15 1 * * *",
+                "2026-11-01T07:15:00Z",
+                "2026-11-01T07:30:00Z",
+            ),
+        ] {
+            let cron = CronSchedule::new(expression, Some("America/Chicago")).unwrap();
+            assert_eq!(
+                cron.next_after(time(start)).unwrap(),
+                Some(time(expected)),
+                "{expression} after {start}"
+            );
+        }
+    }
+}
