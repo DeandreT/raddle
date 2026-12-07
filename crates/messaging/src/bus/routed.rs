@@ -152,6 +152,7 @@ impl MessageBus {
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         self.dispatch(
             MessageContext::new(
                 origin,
@@ -169,6 +170,7 @@ impl MessageBus {
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         self.dispatch(
             MessageContext::new(
                 origin,
@@ -186,6 +188,7 @@ impl MessageBus {
         destination: &str,
         origin: TrustedOrigin,
     ) -> Result<ReceivingEndpoint, BusError> {
+        self.0.require_messaging()?;
         if self.0.is_partitioned(destination) {
             return Err(BusError::Invalid(
                 "grouped ingress requires a resolved publication route",
@@ -245,6 +248,7 @@ impl MessageBus {
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         if !self.0.endpoints.contains_key(endpoint) {
             return Err(BusError::Invalid("unknown endpoint"));
         }
@@ -531,6 +535,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
+        self.0.require_messaging()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         self.envelope_intents(envelope, context, required)
     }
@@ -545,6 +550,7 @@ impl MessageBus {
         mut options: raddle::grouping::DispatchOptions,
         required: bool,
     ) -> Result<Vec<PreparedOutgoing>, BusError> {
+        self.0.require_messaging()?;
         if self.0.propagate_group_key && options.partition_key.is_none() {
             options.partition_key = context
                 .envelope()
