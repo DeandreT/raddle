@@ -2329,10 +2329,12 @@ dependencies = [
 name = "raddle-host"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "raddle",
  "raddle-postgres",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
