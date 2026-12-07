@@ -172,9 +172,24 @@ impl Connection {
         position: InitialPosition,
     ) -> Result<Receiver, Error> {
         let consumer = self
-            .consumer(subscription, position, SubType::Shared)?
+            .consumer(subscription, position)?
             .with_topic(topic.as_str());
-        open_receiver(consumer).await
+        open_receiver(consumer, SubType::Shared).await
+    }
+
+    /// Opens a named Key_Shared subscription on one persistent topic. Pulsar
+    /// assigns a key to one active consumer; the caller processes one held
+    /// delivery at a time per receiver. Reopening preserves the broker cursor.
+    pub async fn receiver_key_shared(
+        &self,
+        topic: &Topic,
+        subscription: &str,
+        position: InitialPosition,
+    ) -> Result<Receiver, Error> {
+        let consumer = self
+            .consumer(subscription, position)?
+            .with_topic(topic.as_str());
+        open_receiver(consumer, SubType::KeyShared).await
     }
 
     /// Opens one named, exclusive listener over an explicit list of persistent
@@ -193,10 +208,8 @@ impl Connection {
             return Err(Error::Invalid("expected 1 to 32 explicit topic paths"));
         }
         let paths: BTreeSet<_> = topics.iter().map(Topic::as_str).collect();
-        let consumer = self
-            .consumer(subscription, position, SubType::Exclusive)?
-            .with_topics(paths);
-        open_receiver(consumer).await
+        let consumer = self.consumer(subscription, position)?.with_topics(paths);
+        open_receiver(consumer, SubType::Exclusive).await
     }
 
     /// Subscribes to persistent topics in one explicit `tenant/namespace`.
@@ -228,17 +241,16 @@ impl Connection {
         ))
         .map_err(invalid)?;
         let consumer = self
-            .consumer(subscription, position, SubType::Exclusive)?
+            .consumer(subscription, position)?
             .with_lookup_namespace(namespace)
             .with_topic_regex(pattern);
-        open_receiver(consumer).await
+        open_receiver(consumer, SubType::Exclusive).await
     }
 
     fn consumer(
         &self,
         subscription: &str,
         position: InitialPosition,
-        subscription_type: SubType,
     ) -> Result<ConsumerBuilder<TokioExecutor>, Error> {
         let subscription = SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription name"))?;
@@ -254,17 +266,21 @@ impl Connection {
             .0
             .consumer()
             .with_subscription(subscription.as_str())
-            .with_subscription_type(subscription_type)
             .with_batch_size(16)
             .with_options(options))
     }
 }
 
-async fn open_receiver(builder: ConsumerBuilder<TokioExecutor>) -> Result<Receiver, Error> {
-    timeout(OPERATION_TIMEOUT, builder.build::<Vec<u8>>())
+async fn open_receiver(
+    builder: ConsumerBuilder<TokioExecutor>,
+    subscription_type: SubType,
+) -> Result<Receiver, Error> {
+    let consumer = builder.with_subscription_type(subscription_type);
+    let native_retry = matches!(subscription_type, SubType::Shared | SubType::KeyShared);
+    timeout(OPERATION_TIMEOUT, consumer.build::<Vec<u8>>())
         .await
         .map_err(|_| Error::Broker)?
-        .map(Receiver)
+        .map(|consumer| Receiver::new(consumer, native_retry))
         .map_err(|_| Error::Broker)
 }
 
@@ -296,11 +312,26 @@ pub struct Publisher {
 
 impl Transport for Publisher {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
-        self.send(destination, envelope, None).await
+        self.send(destination, envelope, None, None).await
     }
 }
 
 impl Publisher {
+    /// Publishes with an explicit native UTF-8 partition key for Key_Shared
+    /// delivery. The key comes from the application, never from an envelope
+    /// header, and does not provide tenant or destination authority.
+    pub async fn publish_keyed(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        key: &str,
+    ) -> Result<(), TransportError> {
+        if key.is_empty() || key.len() > 256 {
+            return Err(TransportError::Rejected);
+        }
+        self.send(destination, envelope, None, Some(key)).await
+    }
+
     /// Publishes now with a broker delivery timestamp on the configured topic.
     ///
     /// Pulsar honors this timestamp for Shared and Key_Shared subscriptions
@@ -318,7 +349,7 @@ impl Publisher {
             .map_err(|_| TransportError::Rejected)?;
         let millis = i64::try_from(since_epoch.as_nanos().div_ceil(1_000_000))
             .map_err(|_| TransportError::Rejected)?;
-        self.send(destination, envelope, Some(millis)).await
+        self.send(destination, envelope, Some(millis), None).await
     }
 
     /// Like [`Self::publish_at`], with a delay measured from the caller's clock.
@@ -339,6 +370,7 @@ impl Publisher {
         destination: &str,
         envelope: &Envelope,
         deliver_at_time: Option<i64>,
+        key: Option<&str>,
     ) -> Result<(), TransportError> {
         if destination != self.alias.as_str() {
             return Err(TransportError::Rejected);
@@ -350,6 +382,7 @@ impl Publisher {
         let message = Message {
             payload: bytes,
             deliver_at_time,
+            partition_key: key.map(str::to_owned),
             ..Default::default()
         };
         let send = async {
