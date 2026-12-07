@@ -48,7 +48,7 @@ impl Receiver {
 /// A delivery tied to the consumer that issued it. Dropping it does not ACK.
 pub struct HeldMessage<'a> {
     consumer: &'a mut Consumer<Vec<u8>, TokioExecutor>,
-    message: Message<Vec<u8>>,
+    pub(crate) message: Message<Vec<u8>>,
     native_retry: bool,
 }
 
