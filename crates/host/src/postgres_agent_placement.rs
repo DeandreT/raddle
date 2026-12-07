@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
 
-use crate::PostgresAgentStart;
+use crate::{HostError, PostgresAgentStart};
 
 /// One placement pass. Queued starts are not readiness reports.
 #[derive(Debug, Default)]
@@ -24,6 +24,7 @@ pub struct PostgresAgentPlacement {
     member: Node,
     leadership: Option<Lease>,
     routes: BTreeMap<String, Vec<PostgresAgentStart>>,
+    companions: BTreeMap<String, String>,
 }
 
 impl PostgresAgentPlacement {
@@ -39,7 +40,25 @@ impl PostgresAgentPlacement {
             member,
             leadership: None,
             routes: by_agent,
+            companions: BTreeMap::new(),
         }
+    }
+
+    /// Prefer the companion's live owner when filling an ordinary vacancy.
+    /// The preferred owner still needs an eligible route. Existing assignments
+    /// are not moved.
+    pub fn prefer_companion(&mut self, agent: &str, companion: &str) -> Result<(), HostError> {
+        if agent == companion
+            || !self.routes.contains_key(agent)
+            || !self.cluster.has_application_agent(agent)
+            || !self.cluster.has_application_agent(companion)
+        {
+            return Err(HostError::Invalid(
+                "affinity needs distinct configured ordinary agents and a destination route",
+            ));
+        }
+        self.companions.insert(agent.into(), companion.into());
+        Ok(())
     }
 
     /// Heartbeats this member and fills vacancies only while elected.
@@ -98,7 +117,7 @@ impl PostgresAgentPlacement {
             ..Default::default()
         };
         for row in assignments
-            .into_iter()
+            .iter()
             .filter(|row| !row.live && row.agent != LEADER_AGENT)
         {
             let Some(routes) = self.routes.get(&row.agent) else {
@@ -107,6 +126,15 @@ impl PostgresAgentPlacement {
             if self.cluster.is_agent_paused(&row.agent).await? {
                 continue;
             }
+            let preferred_owner = self
+                .companions
+                .get(&row.agent)
+                .and_then(|name| {
+                    assignments
+                        .iter()
+                        .find(|companion| companion.live && &companion.agent == name)
+                })
+                .and_then(|companion| companion.owner);
             let mut eligible: Vec<_> = routes
                 .iter()
                 .filter_map(|route| {
@@ -118,7 +146,12 @@ impl PostgresAgentPlacement {
                         .then_some((instance, route))
                 })
                 .collect();
-            eligible.sort_by_key(|(instance, _)| load.get(instance).copied().unwrap_or_default());
+            eligible.sort_by_key(|(instance, _)| {
+                (
+                    Some(*instance) != preferred_owner,
+                    load.get(instance).copied().unwrap_or_default(),
+                )
+            });
             for (instance, route) in eligible {
                 match route.request(leadership).await {
                     Ok(true) => {
@@ -129,7 +162,7 @@ impl PostgresAgentPlacement {
                     Ok(false) => {}
                     Err(error) => {
                         // Reobserve on the next tick before trying another route.
-                        pass.unconfirmed.push((row.agent, error));
+                        pass.unconfirmed.push((row.agent.clone(), error));
                         break;
                     }
                 }
