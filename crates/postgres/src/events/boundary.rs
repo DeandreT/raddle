@@ -1,11 +1,11 @@
-use raddle::wire::Envelope;
+use raddle::wire::{Codecs, Envelope, WireMessage};
 use sqlx::PgConnection;
 
 use super::{
     AppendResult, EventError, EventOperation, EventStream, ExpectedRevision, RecordedEvent,
     page_valid, recorded, tenant_valid,
 };
-use crate::Scope;
+use crate::{Delivery, Error, HandlerFailure, Scope, Worker};
 
 /// Event and explicit application tags, independent of transport header claims.
 #[derive(Clone, Copy)]
@@ -14,6 +14,27 @@ pub struct TaggedEvent<'a> {
     pub envelope: &'a Envelope,
     /// Between one and sixteen exact tags.
     pub tags: &'a [&'a str],
+}
+
+/// An owned event the checked boundary handler appends as part of its decision.
+pub struct TaggedWrite {
+    /// The event envelope.
+    pub envelope: Envelope,
+    /// Exact tags for the event.
+    pub tags: Vec<String>,
+}
+
+/// Outputs produced by a boundary decider. The events and any outbox
+/// effects share the receiving worker's transaction and trusted tenant.
+pub struct BoundaryDecision {
+    /// Stream for the append; must belong to the worker's tenant.
+    pub stream: EventStream,
+    /// Optimistic concurrency rule for the target stream.
+    pub expected: ExpectedRevision,
+    /// Events and tags for the append.
+    pub events: Vec<TaggedWrite>,
+    /// Envelope and independently configured destinations for outgoing effects.
+    pub outgoing: Vec<(Envelope, Vec<Delivery>)>,
 }
 
 /// What a write decision requires when no events match the tag query.
@@ -85,6 +106,16 @@ impl LoadedBoundary<'_, '_> {
                 return Err(EventError::Invalid("event boundary tenant differs"));
             }
             validate_events(events)?;
+            if !events.iter().any(|event| {
+                event
+                    .tags
+                    .iter()
+                    .any(|tag| self.fence.tags.iter().any(|requested| requested == *tag))
+            }) {
+                return Err(EventError::Invalid(
+                    "no appended event changes the loaded boundary",
+                ));
+            }
             operation
                 .scope
                 .append_events_inner(stream, expected, events.iter().copied(), Some(&self.fence))
@@ -129,6 +160,13 @@ impl<'connection> Scope<'connection> {
         let operation = EventOperation::new(self);
         let result = async {
             tenant_valid(tenant)?;
+            if operation
+                .scope
+                .tenant()
+                .is_some_and(|trusted| trusted != tenant)
+            {
+                return Err(EventError::Invalid("boundary is outside the worker tenant"));
+            }
             page_valid(0, limit)?;
             validate_tags(tags)?;
             let through =
@@ -172,6 +210,85 @@ impl<'connection> Scope<'connection> {
             },
             events,
         })
+    }
+}
+
+impl Worker {
+    /// Registers a typed PostgreSQL boundary handler. The query is built from
+    /// the incoming command, then the decider receives the bounded cross-stream
+    /// snapshot before any events or outgoing effects are staged. The tenant
+    /// is supplied by the worker, never by the command or envelope metadata.
+    pub fn handle_boundary<M, Q, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        existence: BoundaryExistence,
+        limit: u32,
+        query: Q,
+        decide: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        Q: Fn(&M) -> Vec<String> + Send + Sync + 'static,
+        F: Fn(M, &[RecordedEvent]) -> Result<BoundaryDecision, HandlerFailure>
+            + Send
+            + Sync
+            + 'static,
+    {
+        page_valid(0, limit).map_err(|_| Error::Invalid("invalid boundary handler load limit"))?;
+        let query = std::sync::Arc::new(query);
+        let decide = std::sync::Arc::new(decide);
+        let source = subscription.to_owned();
+        self.handle::<M, _>(subscription, codecs, move |command, scope| {
+            let query = query.clone();
+            let decide = decide.clone();
+            let source = source.clone();
+            Box::pin(async move {
+                let tenant = scope.tenant().ok_or(HandlerFailure::Reject)?.to_owned();
+                let tags = query(&command);
+                let tags = tags.iter().map(String::as_str).collect::<Vec<_>>();
+                let loaded = scope
+                    .load_boundary(&tenant, &tags, existence, limit)
+                    .await
+                    .map_err(disposition)?;
+                let decision = decide(command, loaded.events())?;
+                let tags = decision
+                    .events
+                    .iter()
+                    .map(|event| event.tags.iter().map(String::as_str).collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                let append = decision
+                    .events
+                    .iter()
+                    .zip(&tags)
+                    .map(|(event, tags)| TaggedEvent {
+                        envelope: &event.envelope,
+                        tags,
+                    })
+                    .collect::<Vec<_>>();
+                loaded
+                    .append(&decision.stream, decision.expected, &append)
+                    .await
+                    .map_err(disposition)?;
+                for (envelope, deliveries) in decision.outgoing {
+                    scope
+                        .stage(&source, &tenant, &envelope, &deliveries)
+                        .await
+                        .map_err(|_| HandlerFailure::Retry)?;
+                }
+                Ok(())
+            })
+        })
+    }
+}
+
+fn disposition(error: EventError) -> HandlerFailure {
+    match error {
+        EventError::Database(_)
+        | EventError::Transaction(_)
+        | EventError::BoundaryConflict
+        | EventError::RevisionConflict { .. } => HandlerFailure::Retry,
+        _ => HandlerFailure::Reject,
     }
 }
 

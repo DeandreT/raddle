@@ -1,13 +1,16 @@
 //! Cross-stream decisions against a real isolated PostgreSQL store.
 #![allow(clippy::unwrap_used)]
 
-use std::borrow::Cow;
+use std::{borrow::Cow, time::Duration};
 
 use chrono::Utc;
-use raddle::wire::{Envelope, WireMessage};
+use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{
-    Delivery, DeliveryKind, Error, Scope, Store,
-    events::{BoundaryExistence, EventError, EventStream, ExpectedRevision, TaggedEvent},
+    Delivery, DeliveryKind, Error, JobStatus, RetryPolicy, Scope, Store, Worker,
+    events::{
+        BoundaryDecision, BoundaryExistence, EventError, EventStream, ExpectedRevision,
+        TaggedEvent, TaggedWrite,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -337,4 +340,142 @@ async fn migration_checksums(pool: &PgPool) -> Vec<(i64, Vec<u8>)> {
         .fetch_all(pool)
         .await
         .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires a real PostgreSQL server with isolated test databases"]
+async fn registered_handler_loads_trusted_boundary_and_stages_only_successful_decisions(
+    pool: PgPool,
+) {
+    let store = Store::new(pool.clone());
+    for tenant in ["north", "south"] {
+        let mut scope = store.begin().await.unwrap();
+        let seed = event(91);
+        scope
+            .append_tagged_events(
+                &stream(tenant),
+                ExpectedRevision::NoStream,
+                &[TaggedEvent {
+                    envelope: &seed,
+                    tags: &["seat-1"],
+                }],
+            )
+            .await
+            .unwrap();
+        scope.commit(Utc::now()).await.unwrap();
+    }
+    let policy = RetryPolicy::try_new(
+        Duration::from_millis(10),
+        Duration::from_millis(10),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let mut worker = Worker::new(store.clone(), policy);
+    let bound = stream("north");
+    let out = event(97);
+    let out_id = out.id();
+    worker
+        .handle_boundary::<Booked, _, _>(
+            "reserve",
+            Codecs::default(),
+            BoundaryExistence::RequireExisting,
+            8,
+            |command| vec![format!("seat-{}", command.0)],
+            move |command, prior| {
+                assert_eq!(
+                    command.0, 1,
+                    "missing boundary must stop before the decision"
+                );
+                assert!(matches!(prior.len(), 1 | 2));
+                assert!(prior.iter().all(|event| event.stream.tenant() == "north"));
+                Ok(BoundaryDecision {
+                    stream: bound.clone(),
+                    expected: ExpectedRevision::NoStream,
+                    events: vec![TaggedWrite {
+                        envelope: event(11),
+                        tags: vec!["seat-1".into()],
+                    }],
+                    outgoing: vec![(
+                        out.clone(),
+                        vec![Delivery::new(DeliveryKind::Remote, "audit", Utc::now())],
+                    )],
+                })
+            },
+        )
+        .unwrap();
+
+    let now = Utc::now();
+    let mut tx = store.begin().await.unwrap();
+    let good = event(1)
+        .with_header("tenant-id".into(), "south".into())
+        .unwrap();
+    let good_id = tx
+        .stage(
+            "app",
+            "north",
+            &good,
+            &[Delivery::new(DeliveryKind::Local, "reserve", now)],
+        )
+        .await
+        .unwrap()[0];
+    let missing_id = tx
+        .stage(
+            "app",
+            "north",
+            &event(2),
+            &[Delivery::new(DeliveryKind::Local, "reserve", now)],
+        )
+        .await
+        .unwrap()[0];
+    tx.commit(now).await.unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 2);
+    assert_eq!(
+        store
+            .inspect("north", good_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Completed
+    );
+    assert_eq!(
+        store
+            .inspect("north", missing_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Dead
+    );
+
+    // A second admitted command reaches the same checked handler, but the
+    // stream from the committed decision now conflicts with NoStream.
+    let mut tx = store.begin().await.unwrap();
+    let conflict_id = tx
+        .stage(
+            "app",
+            "north",
+            &event(1),
+            &[Delivery::new(DeliveryKind::Local, "reserve", Utc::now())],
+        )
+        .await
+        .unwrap()[0];
+    tx.commit(Utc::now()).await.unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 1);
+    let conflict = store.inspect("north", conflict_id).await.unwrap().unwrap();
+    assert_eq!(conflict.status, JobStatus::Ready);
+    assert_eq!(conflict.attempts, 1);
+
+    let outbox: Vec<(String, Uuid)> =
+        sqlx::query_as("SELECT tenant, message_id FROM raddle_jobs WHERE kind='remote'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(outbox, [("north".into(), out_id)]);
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT tenant,count(*) FROM raddle_events GROUP BY tenant ORDER BY tenant")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [("north".into(), 2), ("south".into(), 1)]);
 }
