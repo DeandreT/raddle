@@ -17,6 +17,8 @@ pub enum DeliveryKind {
     Remote,
     /// A durable inbox addressed to an explicitly configured exclusive listener.
     ExclusiveInbox,
+    /// A durable inbox whose listener runs under an elected leadership lease.
+    LeaderPinnedInbox,
 }
 
 /// Whether a failed attempt can run again.
@@ -35,6 +37,7 @@ impl DeliveryKind {
             Self::Local => "local",
             Self::Remote => "remote",
             Self::ExclusiveInbox => "exclusive-inbox",
+            Self::LeaderPinnedInbox => "leader-pinned-inbox",
         }
     }
 }

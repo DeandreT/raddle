@@ -54,5 +54,32 @@ V6.62.0 uses a [transport/endpoint agent identity][exclusive-agent] and a
 [listener-local recovery loop][exclusive-poll]. This integration uses a
 PostgreSQL singleton lease rather than Wolverine's leader-driven placement.
 
+### Hosted PostgreSQL leader-pinned inbox
+
+Configure `AgentSpec::leader(role)` and register the nodes. For a binding that
+must run on the elected leader, use `into_exclusive_inbox(tenant, destination)`
+followed by `coordinated_at_leader(cluster, node, leadership).await` and register
+the same `postgres_exclusive_inbox` service. Stage its deliveries as
+`DeliveryKind::LeaderPinnedInbox`. All hosts of the binding must use the same
+database, schema and cluster namespace. The store records the namespace for
+that tenant and destination.
+
+The application acquires and renews leadership and heartbeats membership.
+Give each service a Tokio watch receiver of `Option<Lease>`: publish that
+node's actual `_leader` lease to enable it, and publish `None` to put it on
+standby. The service checks the lease in PostgreSQL before recovery and again
+inside the handler transaction and failure disposition. It does not elect,
+observe or remove members, renew the lease, or release it on shutdown. To
+transfer leadership, drain or stop the old service as needed and use the
+normal cluster APIs to release and acquire leadership. Election and inbox
+completion are separate: a newly elected node stays on standby until its
+service receives the lease and successfully polls.
+
+Wolverine V6.62.0's [`ListenOnlyAtLeader()`][leader-option] uses a separate
+[agent family][leader-agent] assigned to the elected leader. Raddle's
+leader-pinned service uses PostgreSQL custody only.
+
 [exclusive-agent]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/ExclusiveListenerFamily.cs#L14-L41
 [exclusive-poll]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/exclusive-node-processing.md#inbox-recovery-ownership
+[leader-option]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Configuration/ListenerConfiguration.cs#L206-L218
+[leader-agent]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/LeaderPinnedAgentFamily.cs#L85-L124

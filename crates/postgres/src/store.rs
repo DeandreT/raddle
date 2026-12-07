@@ -162,7 +162,10 @@ impl Store {
         now: DateTime<Utc>,
         receipt: Option<(&str, &[Uuid])>,
     ) -> Result<Vec<Claim>, Error> {
-        if kind == DeliveryKind::ExclusiveInbox {
+        if matches!(
+            kind,
+            DeliveryKind::ExclusiveInbox | DeliveryKind::LeaderPinnedInbox
+        ) {
             return Err(Error::Invalid("exclusive inbox requires a listener"));
         }
         if !(1..=256).contains(&limit)

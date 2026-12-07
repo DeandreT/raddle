@@ -8,11 +8,15 @@ use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_host::{Host, HostError, HostHandle, PollSettings, RestartPolicy, ServiceFailure};
 use raddle_postgres::{
     Delivery, DeliveryKind, HandlerFailure, Job, JobStatus, RetryPolicy, Store, Worker,
-    cluster::{AgentSpec, Cluster, ClusterOptions, Node},
+    cluster::{AgentSpec, Cluster, ClusterOptions, LEADER_AGENT, Lease, Node},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
-use tokio::{sync::Notify, task::JoinHandle, time};
+use tokio::{
+    sync::{Notify, watch},
+    task::JoinHandle,
+    time,
+};
 use uuid::Uuid;
 
 #[path = "postgres_exclusive_inbox/shutdown_release.rs"]
@@ -157,14 +161,7 @@ async fn wait_status(store: &Store, job: Uuid, status: JobStatus) -> Job {
 }
 
 async fn setup(pool: &PgPool) -> ClusterOptions {
-    sqlx::query(
-        "CREATE TABLE handled_orders (
-            value integer PRIMARY KEY, host text, message_id uuid, envelope bytea
-        )",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    create_effects(pool).await;
     ClusterOptions::new(
         "orders-cluster",
         &["receiver"],
@@ -173,6 +170,201 @@ async fn setup(pool: &PgPool) -> ClusterOptions {
     .unwrap()
     .with_timing(Duration::from_secs(90), Duration::from_secs(45), WAIT)
     .unwrap()
+}
+
+async fn create_effects(pool: &PgPool) {
+    sqlx::query(
+        "CREATE TABLE handled_orders (
+            value integer PRIMARY KEY, host text, message_id uuid, envelope bytea
+        )",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn start_pinned(
+    store: Store,
+    cluster: Cluster,
+    node: Node,
+    label: &'static str,
+    leadership: watch::Receiver<Option<Lease>>,
+    standby_observed: Option<Arc<Notify>>,
+) -> (HostHandle, JoinHandle<Result<(), HostError>>) {
+    let settings = PollSettings::new(8, Duration::from_millis(100)).unwrap();
+    let mut host = Host::new(WAIT).unwrap();
+    host.service("leader-orders", RestartPolicy::NEVER, move |context| {
+        let mut worker = Worker::new(store.clone(), RetryPolicy::default());
+        worker
+            .handle::<Order, _>(ENDPOINT, Codecs::default(), move |order, scope| {
+                Box::pin(async move {
+                    let envelope = scope.envelope().unwrap().unwrap();
+                    sqlx::query("INSERT INTO handled_orders VALUES ($1, $2, $3, $4)")
+                        .bind(order.0)
+                        .bind(label)
+                        .bind(envelope.id())
+                        .bind(envelope.to_vec().unwrap())
+                        .execute(scope.connection())
+                        .await
+                        .unwrap();
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let (cluster, node) = (cluster.clone(), node.clone());
+        let leadership = leadership.clone();
+        let standby_observed = standby_observed.clone();
+        async move {
+            let mut listener = worker
+                .into_exclusive_inbox(TENANT, ENDPOINT)
+                .unwrap()
+                .coordinated_at_leader(cluster, node, leadership)
+                .await
+                .unwrap();
+            if let Some(observed) = standby_observed {
+                assert!(!listener.poll(8).await.unwrap());
+                observed.notify_one();
+            }
+            raddle_host::postgres_exclusive_inbox(&mut listener, settings, context).await
+        }
+    })
+    .unwrap();
+    (host.handle(), tokio::spawn(host.run()))
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn registered_leader_pinned_listener_follows_the_supplied_elected_leader(pool: PgPool) {
+    create_effects(&pool).await;
+    let peer = PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let options = ClusterOptions::new(
+        "orders-cluster",
+        &["receiver"],
+        vec![AgentSpec::leader("receiver").unwrap()],
+    )
+    .unwrap()
+    .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
+    .unwrap();
+    let cluster = Cluster::connect(pool.clone(), options.clone())
+        .await
+        .unwrap();
+    let successor = Cluster::connect(peer.clone(), options).await.unwrap();
+    let first = cluster.register("first", &["receiver"]).await.unwrap();
+    let next = successor.register("next", &["receiver"]).await.unwrap();
+    let original_lease = cluster.acquire_leadership(&first).await.unwrap().unwrap();
+    assert!(successor.acquire_leadership(&next).await.unwrap().is_none());
+
+    let store = Store::new(pool.clone());
+    let (first_job, first_envelope) = stage(&store, DeliveryKind::LeaderPinnedInbox, 10).await;
+    let (next_authority, next_leadership) = watch::channel(None);
+    let standby_observed = Arc::new(Notify::new());
+    let (next_host, next_task) = start_pinned(
+        Store::new(peer.clone()),
+        successor.clone(),
+        next.clone(),
+        "next",
+        next_leadership,
+        Some(standby_observed.clone()),
+    );
+    time::timeout(WAIT, standby_observed.notified())
+        .await
+        .unwrap();
+    assert!(next_host.snapshot().running);
+    assert!(!next_host.snapshot().ready);
+    successor.heartbeat(&next).await.unwrap();
+    let pending = store.inspect(TENANT, first_job).await.unwrap().unwrap();
+    assert_eq!((pending.status, pending.attempts), (JobStatus::Ready, 0));
+
+    let mut ordinary = Worker::new(store.clone(), RetryPolicy::default());
+    ordinary
+        .handle::<Order, _>(ENDPOINT, Codecs::default(), |_, _| {
+            Box::pin(async { panic!("ordinary worker must not claim pinned custody") })
+        })
+        .unwrap();
+    assert_eq!(ordinary.run_once(8).await.unwrap(), 0);
+    let (_first_authority, first_leadership) = watch::channel(Some(original_lease.clone()));
+    let (first_host, first_task) = start_pinned(
+        store.clone(),
+        cluster.clone(),
+        first.clone(),
+        "first",
+        first_leadership,
+        None,
+    );
+    wait_ready(&first_host).await;
+    wait_completed(&store, first_job).await;
+    let held = cluster.assignments(8).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].agent, LEADER_AGENT);
+    assert_eq!(held[0].owner, Some(first.instance()));
+    assert_eq!(held[0].epoch, original_lease.epoch());
+
+    // The first host retains the obsolete token. The database fence must
+    // demote it even before the application delivers the next owner's token.
+    cluster.release(&original_lease).await.unwrap();
+    let replacement = successor.acquire_leadership(&next).await.unwrap().unwrap();
+    assert_eq!(replacement.epoch(), original_lease.epoch() + 1);
+    let (dormant, envelope) = stage(&store, DeliveryKind::LeaderPinnedInbox, 20).await;
+    time::timeout(WAIT, async {
+        while first_host.snapshot().ready {
+            time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(first_host.snapshot().running);
+    assert!(!next_host.snapshot().ready);
+    let pending = store.inspect(TENANT, dormant).await.unwrap().unwrap();
+    assert_eq!((pending.status, pending.attempts), (JobStatus::Ready, 0));
+    assert_eq!(pending.message_id, envelope.id());
+
+    next_authority.send(Some(replacement.clone())).unwrap();
+    wait_ready(&next_host).await;
+    wait_completed(&store, dormant).await;
+    assert!(!first_host.snapshot().ready);
+    let effects: Vec<(i32, String, Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT * FROM handled_orders ORDER BY value")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        effects,
+        [
+            (
+                10,
+                "first".into(),
+                first_envelope.id(),
+                first_envelope.to_vec().unwrap()
+            ),
+            (20, "next".into(), envelope.id(), envelope.to_vec().unwrap()),
+        ],
+    );
+    first_host.shutdown();
+    next_host.shutdown();
+    for task in [first_task, next_task] {
+        time::timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+    }
+    let retained = successor.assignments(8).await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].owner, Some(next.instance()));
+    assert_eq!(retained[0].epoch, replacement.epoch());
+    assert!(retained[0].live);
+    successor.release(&replacement).await.unwrap();
+    cluster.leave(&first).await.unwrap();
+    successor.leave(&next).await.unwrap();
+    peer.close().await;
+    println!(
+        "healthy standby left {first_job} Ready at zero attempts; leader {} epoch {} handled it; elected successor {} epoch {} stayed standby until given authority, then completed original dormant job {dormant} message {} on attempt 1",
+        first.instance(),
+        original_lease.epoch(),
+        next.instance(),
+        replacement.epoch(),
+        envelope.id()
+    );
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]
