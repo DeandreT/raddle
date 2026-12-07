@@ -182,6 +182,11 @@ pub struct Node {
 }
 
 impl Node {
+    /// Cluster namespace in which this process was registered.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
     /// The random UUID generated for this particular registration.
     pub fn instance(&self) -> Uuid {
         self.instance
@@ -385,6 +390,26 @@ impl Cluster {
             ));
         }
         self.acquire_agent(destination, agent, Some(leadership))
+            .await
+    }
+
+    /// Acquires for an addressed start under an authenticated member's fence.
+    /// The caller must authenticate the member in this cluster namespace.
+    /// The database checks the current leadership and the assignment together.
+    pub async fn acquire_for_start_from(
+        &self,
+        authenticated_leader: Uuid,
+        leader_epoch: i64,
+        destination: &Node,
+        agent: &str,
+    ) -> Result<Option<Lease>, ClusterError> {
+        let leadership = Lease {
+            namespace: self.options.namespace.clone(),
+            agent: LEADER_AGENT.into(),
+            owner: authenticated_leader,
+            epoch: leader_epoch,
+        };
+        self.acquire_for_start(&leadership, destination, agent)
             .await
     }
 
