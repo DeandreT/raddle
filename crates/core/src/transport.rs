@@ -14,6 +14,12 @@ pub enum TransportError {
     /// The destination or message is permanently invalid.
     #[error("transport refused the destination or message")]
     Rejected,
+    /// The transport confirmed that no route exists for this send.
+    #[error("transport found no route")]
+    Unroutable,
+    /// The transport refused the envelope because it exceeds its size limit.
+    #[error("transport message size limit exceeded")]
+    Oversized,
 }
 
 /// A confirmed publisher. Success means broker acceptance, not consumer completion.

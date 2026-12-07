@@ -43,6 +43,6 @@ pub use worker::{
     CoordinatedExclusiveInbox, DurabilityExtension, DurabilityPass, DurabilityPassOptions,
     DurabilityPassReport, DurabilityProgress, DurabilityStage, DurabilityStageOutcome,
     DurabilityStepFuture, DurabilityStore, DurabilityStoresReport, ExclusiveInbox, HandlerFailure,
-    HandlerFuture, OutboxRecoveryReport, OutboxWorker, PassRetention, Worker,
+    HandlerFuture, OutboxRecoveryReport, OutboxWorker, PassRetention, SendingPolicies, Worker,
     run_durability_stores,
 };
