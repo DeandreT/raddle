@@ -12,7 +12,9 @@ use crate::execution::Execution;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
 
 mod scheduled;
+mod state;
 pub use scheduled::{Schedule, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector};
+pub use state::{CustodyCounts, DeliveryStatus};
 
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]

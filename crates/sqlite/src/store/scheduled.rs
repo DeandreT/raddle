@@ -3,6 +3,7 @@ use sqlx::{FromRow, QueryBuilder, Row, Sqlite, sqlite::SqliteRow};
 use uuid::Uuid;
 
 use super::Store;
+use super::state::validate_tenant;
 use crate::{DeliveryKind, Error};
 
 /// Exact filter for scheduled jobs. A job ID identifies a delivery, so another
@@ -105,9 +106,7 @@ impl Store {
         destination: &'a str,
         kind: DeliveryKind,
     ) -> Result<Schedule<'a>, Error> {
-        if tenant.is_empty() || tenant.len() > 128 {
-            return Err(Error::Invalid("invalid tenant"));
-        }
+        validate_tenant(tenant)?;
         raddle::SubscriptionName::try_new(destination)
             .map_err(|_| Error::Invalid("invalid destination"))?;
         Ok(Schedule {
