@@ -11,7 +11,7 @@ readme = "README.md"
 [features]
 event-model = ["dep:serde"]
 scenarios = ["dep:tokio"]
-scripted-requests = ["dep:raddle-messaging"]
+scripted-requests = ["dep:raddle-messaging", "raddle-messaging/testkit"]
 
 [dependencies]
 raddle.workspace = true
@@ -24,11 +24,12 @@ tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
 raddle-postgres.workspace = true
+raddle-tcp = { path = "../tcp", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "net", "time"] }
 
 [lints]
 workspace = true
