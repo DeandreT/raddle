@@ -1,5 +1,10 @@
 # raddle-testkit
 
+With `event-model-monitor`, `event_model::monitor::publish` sends the native
+JSON produced by `event_model::runtime::describe` to an explicit HTTP(S) URL
+using PUT. The caller sets the timeout and receives a typed error on failure;
+redirects are not followed. The report uses Raddle's native format.
+
 With the `event-model` feature, `event_model::scaffold::write_missing` writes
 Rust command, query, automation and aggregate skeletons into a selected
 directory. Pass the IDs of slices that the application already implements, and

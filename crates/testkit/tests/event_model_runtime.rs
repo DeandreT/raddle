@@ -154,3 +154,80 @@ async fn registered_request_roles_join_exact_slices_and_report_module_disagreeme
     assert_eq!(runtime.invoke(Read).await.unwrap(), Card);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
+
+#[cfg(feature = "event-model-monitor")]
+#[tokio::test]
+async fn monitor_receives_offline_model_json_as_put_and_rejects_non_success() {
+    use std::time::Duration;
+
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::routing::put;
+    use raddle_testkit::event_model::monitor::{PublishError, publish};
+
+    let mut builder = RuntimeBuilder::default();
+    builder.handle(|_: Read| async { Ok(Card) }).unwrap();
+    let runtime = builder.build();
+    let registered = [
+        Registered::query::<Read>(&runtime, "orders.find", "ordering")
+            .unwrap()
+            .unwrap(),
+    ];
+    let report = describe(&[], &registered, None).unwrap();
+    let offline = serde_json::to_vec(&report).unwrap();
+    let (received, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new()
+        .route(
+            "/report",
+            put(move |headers: HeaderMap, body: Bytes| async move {
+                received.send((headers, body)).unwrap();
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/redirect",
+            put(|| async {
+                (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, "/report")],
+                )
+            }),
+        )
+        .route(
+            "/rejected",
+            put(|| async { (StatusCode::SERVICE_UNAVAILABLE, "private monitor response") }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = shutdown.await;
+            })
+            .await
+    });
+
+    let budget = Duration::from_secs(5);
+    publish(&format!("{base}/report"), &report, budget)
+        .await
+        .unwrap();
+    let (headers, bytes) = requests.try_recv().unwrap();
+    assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+    assert_eq!(bytes.as_ref(), offline);
+    for (route, code) in [("redirect", 307), ("rejected", 503)] {
+        let error = publish(&format!("{base}/{route}"), &report, budget)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, PublishError::Rejected(status) if status == code));
+        assert!(!error.to_string().contains("private monitor response"));
+    }
+    assert!(matches!(
+        publish(&format!("{base}/report#fragment"), &report, budget).await,
+        Err(PublishError::InvalidUrl)
+    ));
+    assert!(requests.try_recv().is_err());
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

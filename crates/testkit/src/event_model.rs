@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use raddle::SubscriptionName;
 use serde::Serialize;
 
+#[cfg(feature = "event-model-monitor")]
+pub mod monitor;
 pub mod runtime;
 pub mod scaffold;
 
