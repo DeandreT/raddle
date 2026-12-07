@@ -476,6 +476,89 @@ async fn concurrent_duplicates_failures_and_corrected_retry_only_repeat_failed_w
 }
 
 #[sqlx::test(migrations = false)]
+async fn different_fingerprints_observe_the_active_claim_commit_boundary(pool: PgPool) {
+    setup(&pool).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    for (mode, active_mismatch_status) in [
+        (ReplayMode::SeparateClaim, 422),
+        (ReplayMode::SameTransaction, 409),
+    ] {
+        let key = format!("active-conflict-{mode:?}");
+        let winning = json!({"item":key}).to_string();
+        let conflicting = r#"{"item":"must-not-commit"}"#;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut endpoint = Write::<3>::new(Arc::clone(&calls));
+        endpoint.entered = Some(Arc::clone(&entered));
+        endpoint.release = Some(Arc::clone(&release));
+        let app = api(Store::new(pool.clone()), mode, endpoint);
+        let (url, server) = serve(&app).await;
+        let first = tokio::spawn({
+            let (client, url, key, body) =
+                (client.clone(), url.clone(), key.clone(), winning.clone());
+            async move { send(&client, &url, &key, &body, "allowed").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            send(&client, &url, &key, &winning, "allowed")
+                .await
+                .status(),
+            409
+        );
+        assert_eq!(
+            send(&client, &url, &key, conflicting, "allowed")
+                .await
+                .status(),
+            active_mismatch_status
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.notify_one();
+        let first = first.await.unwrap();
+        assert_eq!(first.status(), 201);
+        let saved = first.bytes().await.unwrap();
+
+        assert_eq!(
+            send(&client, &url, &key, conflicting, "allowed")
+                .await
+                .status(),
+            422
+        );
+        let replay = send(&client, &url, &key, &winning, "allowed").await;
+        assert_eq!(replay.status(), 201);
+        assert_eq!(replay.headers()["location"], "/committed/items");
+        assert!(!replay.headers().contains_key("x-first-only"));
+        assert_eq!(replay.bytes().await.unwrap(), saved);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+    let items: Vec<String> = sqlx::query_scalar("SELECT item FROM http_business ORDER BY item")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        items,
+        [
+            "active-conflict-SameTransaction",
+            "active-conflict-SeparateClaim"
+        ]
+    );
+    let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM http_effects")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(effects, 2);
+}
+
+#[sqlx::test(migrations = false)]
 async fn owned_process_crashes_before_and_after_commit_observe_explicit_boundaries(pool: PgPool) {
     setup(&pool).await;
     for (mode, stage, expected_status, expected_writes) in [
