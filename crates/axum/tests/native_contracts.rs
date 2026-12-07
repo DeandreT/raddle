@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -14,8 +15,8 @@ use raddle_axum::native::{
     ApiVersion, BindingPolicy, BodyMode, Endpoint, EndpointContext, EndpointContract,
     EndpointEffect, EndpointOutput, EndpointRegistration, EndpointResponse, HttpMethod,
     MissingResponse, NativeApiBuilder, Negotiation, Parameter, ParameterSource, Problem,
-    RequestInput, ResourceWriter, ResponseKind, RoutePrefixes, Validation, VersionReader,
-    Versioning,
+    RateAlgorithm, RateLimiter, RatePolicy, RequestInput, ResourceWriter, ResponseKind,
+    RoutePrefixes, Validation, VersionReader, Versioning,
 };
 use raddle_axum::{Api, ApiError, Permission, Principal};
 use serde_json::{Value, json};
@@ -946,6 +947,109 @@ async fn version_expansion_header_query_media_metadata_and_headers_on_validation
     assert!(api.specification()["paths"]["/v/2/items"]["get"].is_object());
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn resolved_url_version_headers_survive_auth_and_rate_middleware() {
+    const SUNSET: &str = "Sun, 01 Nov 2026 00:00:00 GMT";
+    const DEPRECATION: &str = "@1793491200";
+    const LINK: &str = "</migration>; rel=\"sunset\"";
+    let mut version = ApiVersion::new("1");
+    version.sunset = Some(SUNSET.into());
+    version.deprecation = Some(DEPRECATION.into());
+    version.link = Some(LINK.into());
+    let mut route = contract(
+        HttpMethod::Get,
+        "/v/{version}/items",
+        "limited-version",
+        false,
+    );
+    route.versioning = Some(Versioning {
+        supported: vec![version, ApiVersion::new("2"), ApiVersion::new("3")],
+        mapped: vec!["1".into(), "2".into()],
+        readers: vec![
+            VersionReader::UrlSegment,
+            VersionReader::Header("x-api-version".into()),
+        ],
+        default: None,
+        neutral: false,
+    });
+    let window = Duration::from_secs(3600);
+    route.rate = Some(
+        RatePolicy::new(
+            "versioned-read",
+            RateLimiter::new(RateAlgorithm::Fixed { permits: 1, window }, 4, window).unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut runtime = RuntimeBuilder::default();
+    let probe = Probe::<42>::new(false);
+    let calls = Arc::clone(&probe.calls);
+    let registration = EndpointRegistration::prepare(&mut runtime, route, probe).unwrap();
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder.endpoint(registration).unwrap();
+    let spec = builder.specification_for_version(Some("1")).unwrap();
+    for status in ["200", "401", "403", "429"] {
+        let headers = &spec["paths"]["/v/1/items"]["get"]["responses"][status]["headers"];
+        for name in ["api-supported-versions", "sunset", "deprecation", "link"] {
+            assert_eq!(headers[name]["schema"]["type"], "string", "{status} {name}");
+        }
+    }
+    assert!(builder.specification_for_version(Some("3")).is_none());
+    let (url, server) = serve(&builder.build()).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (token, status) in [
+        (None, 401),
+        (Some("denied"), 403),
+        (Some("allowed"), 200),
+        (Some("allowed"), 429),
+    ] {
+        let request = client.get(format!("{url}/v/1/items"));
+        let request = match token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["api-supported-versions"], "1, 2");
+        assert_eq!(response.headers()["sunset"], SUNSET);
+        assert_eq!(response.headers()["deprecation"], DEPRECATION);
+        assert_eq!(response.headers()["link"], LINK);
+        assert_eq!(
+            response.headers().contains_key("www-authenticate"),
+            status == 401
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let second = client
+        .get(format!("{url}/v/2/items"))
+        .bearer_auth("other")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.headers()["api-supported-versions"], "1, 2");
+    for name in ["sunset", "deprecation", "link"] {
+        assert!(!second.headers().contains_key(name));
+    }
+    let conflict = client
+        .get(format!("{url}/v/1/items"))
+        .header("x-api-version", "2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 400);
+    assert!(!conflict.headers().contains_key("api-supported-versions"));
+    let unmapped = client.get(format!("{url}/v/3/items")).send().await.unwrap();
+    assert_eq!(unmapped.status(), 404);
+    assert!(!unmapped.headers().contains_key("api-supported-versions"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
