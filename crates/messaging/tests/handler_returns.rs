@@ -50,6 +50,22 @@ impl Transport for Capture {
     }
 }
 
+struct TenantCapture(Capture);
+
+impl Transport for TenantCapture {
+    fn preflight_publish(&self, _: &str, tenant: Option<&str>) -> Result<(), TransportError> {
+        if tenant == Some("tenant") {
+            Ok(())
+        } else {
+            Err(TransportError::Rejected)
+        }
+    }
+
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        self.0.publish(destination, envelope).await
+    }
+}
+
 fn origin() -> TrustedOrigin {
     TrustedOrigin::authenticated("tenant", "caller", None).unwrap()
 }
@@ -95,7 +111,9 @@ async fn inline_requested_and_ordinary_returns_keep_their_original_routes() {
     let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
     builder.local("handler", queue.clone()).unwrap();
     builder.local("notice", queue).unwrap();
-    builder.remote("reply", Capture(replies)).unwrap();
+    builder
+        .remote("reply", TenantCapture(Capture(replies)))
+        .unwrap();
     builder.remote("events", Capture(events)).unwrap();
     builder.response_route(&origin(), "reply").unwrap();
     builder.route::<Work>("handler").unwrap();

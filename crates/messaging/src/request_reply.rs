@@ -258,6 +258,8 @@ impl<T: Transport + 'static> RemoteInvoker for ReplyHubInvoker<T> {
                 .responders
                 .get(destination)
                 .ok_or(BusError::RemoteDisabled)?;
+            let tenant = Some(context.origin().tenant());
+            self.transport.preflight_publish(destination, tenant)?;
             #[cfg(feature = "serialization-rpc")]
             let selected_reply = if let Some(selected) = &self.selected {
                 let pair = selected.pair(context.envelope())?;
@@ -311,7 +313,9 @@ impl<T: Transport + 'static> RemoteInvoker for ReplyHubInvoker<T> {
             } else {
                 request
             };
-            self.transport.publish(destination, &request).await?;
+            self.transport
+                .publish_scoped(destination, tenant, &request)
+                .await?;
             // MessageBus owns the effective request deadline and drops this future
             // on timeout/cancellation, which removes BOTH registries through Drop.
             let reply = waiter
@@ -434,6 +438,8 @@ impl<T: Transport> RemoteResponder<T> {
         if !self.reply_endpoints.contains(reply_to) {
             return Err(BusError::RemoteDisabled);
         }
+        let tenant = Some(context.origin().tenant());
+        self.transport.preflight_publish(reply_to, tenant)?;
         let token = context
             .header::<Uuid>(TOKEN)
             .map_err(|_| BusError::Invalid("invalid request token"))?;
@@ -467,13 +473,17 @@ impl<T: Transport> RemoteResponder<T> {
                 response,
             })?
             .correlated(token, context.envelope().id())?;
-            self.transport.publish(reply_to, &reply).await?;
+            self.transport
+                .publish_scoped(reply_to, tenant, &reply)
+                .await?;
             return Ok(());
         }
         let body = body.as_ref().map(Envelope::to_vec).transpose()?;
         let reply =
             Envelope::encode(&ReplyFrame { body })?.correlated(token, context.envelope().id())?;
-        self.transport.publish(reply_to, &reply).await?;
+        self.transport
+            .publish_scoped(reply_to, tenant, &reply)
+            .await?;
         Ok(())
     }
 

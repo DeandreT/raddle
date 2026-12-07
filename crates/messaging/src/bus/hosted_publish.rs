@@ -1,4 +1,4 @@
-use raddle::transport::Transport;
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_policies::{CircuitAdmission, CircuitBreaker};
 use tokio::sync::{Mutex, watch};
@@ -40,9 +40,14 @@ impl Drop for SendingProbe<'_> {
 }
 
 impl<T: Transport> Publisher for HostedPublisher<T> {
+    fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError> {
+        self.transport.preflight_publish(destination, Some(tenant))
+    }
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
+        tenant: Option<&'a str>,
         envelope: &'a Envelope,
     ) -> BoxFuture<'a, Result<(), BusError>> {
         Box::pin(async move {
@@ -69,7 +74,7 @@ impl<T: Transport> Publisher for HostedPublisher<T> {
                 _ = shutdown.wait_for(|stopping| *stopping) => None,
                 result = async {
                     sending = true;
-                    self.transport.publish(destination, envelope).await
+                    self.transport.publish_scoped(destination, tenant, envelope).await
                 } => Some(result),
             };
             let result = match outcome {

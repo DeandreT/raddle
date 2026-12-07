@@ -32,8 +32,16 @@ impl WireMessage for Work {
 // codec succeeds. It is a test protocol, not a new production broker adapter.
 struct ConfirmedTcp {
     address: SocketAddr,
+    tenant: Option<&'static str>,
 }
 impl Transport for ConfirmedTcp {
+    fn preflight_publish(&self, _: &str, tenant: Option<&str>) -> Result<(), TransportError> {
+        if self.tenant.is_some() && tenant != self.tenant {
+            return Err(TransportError::Rejected);
+        }
+        Ok(())
+    }
+
     async fn publish(&self, _: &str, envelope: &Envelope) -> Result<(), TransportError> {
         let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
         let mut socket = TcpStream::connect(self.address)
@@ -53,6 +61,61 @@ impl Transport for ConfirmedTcp {
             Err(_) => Err(TransportError::Transient),
         }
     }
+}
+
+#[tokio::test]
+async fn encrypted_publication_preserves_preflight_and_trusted_tenant() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let keys = keys();
+    let transport = EncryptedTransport::new(
+        ConfirmedTcp {
+            address,
+            tenant: Some("verified"),
+        },
+        codec(keys.clone()),
+    );
+    let envelope = Envelope::encode(&Work(7))
+        .unwrap()
+        .with_header("tenant".into(), "misleading".into())
+        .unwrap();
+    assert_eq!(
+        transport.preflight_publish("receive", Some("wrong")),
+        Err(TransportError::Rejected)
+    );
+    assert_eq!(
+        transport.publish("receive", &envelope).await,
+        Err(TransportError::Rejected)
+    );
+    assert_eq!(
+        transport
+            .publish_scoped("receive", Some("wrong"), &envelope)
+            .await,
+        Err(TransportError::Rejected)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let count = socket.read_u32().await.unwrap() as usize;
+        assert!(count <= EnvelopeLimits::default().max_bytes);
+        let mut bytes = vec![0; count];
+        socket.read_exact(&mut bytes).await.unwrap();
+        let envelope = codec(keys).decode_bytes(&bytes).await.unwrap();
+        assert_eq!(envelope.decode::<Work>().unwrap().0, 7);
+        socket.write_u8(1).await.unwrap();
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        transport.publish_scoped("receive", Some("verified"), &envelope),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
 }
 
 fn keys() -> RotatingKeys {
@@ -98,7 +161,13 @@ async fn confirmed_wire_publication_and_receive_failures_isolate_first_middle_la
                 socket.write_u8(1).await.unwrap(); // only then is publication confirmed
             }
         });
-        let transport = EncryptedTransport::new(ConfirmedTcp { address }, codec(keys));
+        let transport = EncryptedTransport::new(
+            ConfirmedTcp {
+                address,
+                tenant: None,
+            },
+            codec(keys),
+        );
         let executor = PolicyExecutor::new(PolicySet::default());
         let mut sending = InMemoryEndpoint::new("send", Direction::Sending, 3).unwrap();
         let mut receiving = InMemoryEndpoint::new("receive", Direction::Handling, 3).unwrap();

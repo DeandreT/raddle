@@ -16,6 +16,7 @@ mod runtime_health;
 pub mod signalr;
 mod specification;
 mod streaming;
+pub mod transport;
 
 pub use api::{Accepted, Api, ApiBuilder};
 pub use authentication::{Authenticated, Authenticator, Permission, Principal};
@@ -23,4 +24,4 @@ pub use binding::{HeaderParameter, HttpRequest};
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use limits::RequestLimits;
 pub use runtime_health::{ListenerHealth, ListenerState};
-pub use streaming::{EventStream, StreamOptions};
+pub use streaming::{EventStream, StreamOptions, sse_response, stream_response};

@@ -80,17 +80,18 @@ impl BusBuilder {
         endpoint: &str,
     ) -> Result<(), BusError> {
         self.require_messaging()?;
-        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Remote(_))) {
+        let Some(Endpoint::Remote(transport)) = self.endpoints.get(endpoint) else {
             return Err(BusError::Invalid(
                 "response needs a configured remote route",
             ));
-        }
+        };
         let key = (caller.tenant().to_owned(), caller.source().to_owned());
         if self.response_routes.len() >= 256 || self.response_routes.contains_key(&key) {
             return Err(BusError::Invalid(
                 "duplicate response route or capacity exceeded",
             ));
         }
+        transport.preflight_publish(endpoint, caller.tenant())?;
         self.response_routes.insert(key, endpoint.to_owned());
         Ok(())
     }
@@ -140,6 +141,7 @@ impl MessageBus {
     /// as a separate message. Returns after broker acceptance of the request.
     /// Register ordinary handlers on the reply listener for `R` and, if needed,
     /// [`MissingResponse`]; no waiter is created.
+    /// The request has no trusted tenant to pass to tenant-bound transports.
     pub async fn send_requiring_response<M: WireMessage, R: WireMessage>(
         &self,
         message: &M,
@@ -164,7 +166,7 @@ impl MessageBus {
         let sent = envelope.id();
         // As with typed invoke, publication projections cannot replace the
         // identity whose response the caller will observe.
-        transport.publish(alias, &envelope).await?;
+        transport.publish(alias, None, &envelope).await?;
         Ok(sent)
     }
 }
@@ -201,6 +203,7 @@ impl MessageContext {
         required: Option<RequiredResponse<'_>>,
         buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
+        let tenant = self.origin().tenant();
         let mut failure = None;
         if let Some(required) = &required
             && !returned.iter().any(|message| required.matches(message))
@@ -211,7 +214,7 @@ impl MessageContext {
             })
             .and_then(|message| self.outgoing(message, &bus.0.propagated));
             failure = match missing {
-                Ok(message) => publish_response(bus, required.endpoint, &message)
+                Ok(message) => publish_response(bus, required.endpoint, tenant, &message)
                     .await
                     .err(),
                 Err(error) => Some(error.into()),
@@ -224,7 +227,7 @@ impl MessageContext {
                 .map(|required| required.endpoint);
             let result = match self.outgoing(message, &bus.0.propagated) {
                 Ok(message) => match response_route {
-                    Some(endpoint) => publish_response(bus, endpoint, &message).await,
+                    Some(endpoint) => publish_response(bus, endpoint, tenant, &message).await,
                     None => {
                         bus.dispatch_from(self.for_return(message), false, buffered_parent)
                             .await
@@ -281,12 +284,13 @@ impl MessageContext {
 async fn publish_response(
     bus: &MessageBus,
     endpoint: &str,
+    tenant: &str,
     response: &Envelope,
 ) -> Result<(), BusError> {
     // Bypass publication and its projections. Registration guarantees a remote endpoint.
     let Endpoint::Remote(transport) = &bus.0.endpoints[endpoint] else {
         unreachable!("response route is validated at registration");
     };
-    transport.publish(endpoint, response).await?;
+    transport.publish(endpoint, Some(tenant), response).await?;
     Ok(())
 }
