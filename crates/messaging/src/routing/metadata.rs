@@ -8,7 +8,8 @@ use raddle::wire::WireMessage;
 use super::{Key, RoutingError, key, name};
 
 /// Declared native use, not inferred from a CLR or Rust type hierarchy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum MessageRole {
     /// An explicitly registered concrete receiving contract.

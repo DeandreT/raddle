@@ -16,6 +16,7 @@ use crate::{
     BoxFuture, LocalQueue, MessageContext, MessageStartAudit, QueueError, QueueMode, TrustedOrigin,
 };
 
+pub mod diagnostics;
 mod hosted_publish;
 mod response;
 mod routed;

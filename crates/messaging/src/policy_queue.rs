@@ -50,6 +50,7 @@ pub struct PolicyQueue {
     capacity: Arc<Semaphore>,
     state: Arc<StdMutex<Vec<MemoryDelivery>>>,
     identities: SharedIdentities,
+    pub(crate) diagnostics: Arc<crate::diagnostics::PolicyQueueDescription>,
 }
 impl PolicyQueue {
     /// Explicit configured name; bus aliases must match it.
@@ -260,12 +261,20 @@ impl PolicyQueueBuilder {
         let (sender, receiver) = mpsc::channel(self.capacity);
         let state = Arc::new(StdMutex::new(Vec::new()));
         let identities = Arc::new(StdMutex::new(BTreeMap::new()));
+        let diagnostics = Arc::new(crate::diagnostics::PolicyQueueDescription::new(
+            self.capacity,
+            self.timeout,
+            &self.name,
+            self.handlers.keys(),
+            self.policies.executor.policies(),
+        ));
         let queue = PolicyQueue {
             name: self.name,
             sender,
             capacity: Arc::new(Semaphore::new(self.capacity)),
             state: Arc::clone(&state),
             identities: Arc::clone(&identities),
+            diagnostics,
         };
         let runner = PolicyQueueRunner {
             queue: endpoint,
