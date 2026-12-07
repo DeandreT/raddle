@@ -7,17 +7,21 @@ The CLI prints neither its connection string nor underlying database errors.
 
 ```sh
 raddle-admin check
+raddle-admin setup --confirm-setup
 raddle-admin stats <trusted-tenant>
 raddle-admin inspect <trusted-tenant> <job-uuid>
 raddle-admin replay <trusted-tenant> <job-uuid> <actor> '<reason>' --confirm-replay
 raddle-admin storage rebuild <database> <schema> [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild
 ```
 
-`check`, `stats`, `inspect`, and `replay` use `DATABASE_URL`. The first three
+`check`, `setup`, `stats`, `inspect`, and `replay` use `DATABASE_URL`. `check`, `stats`, and `inspect`
 open server-enforced read-only connections. Replay requires confirmation, actor
 and reason, uses the normal tenant-scoped replay rules, and records an audit row.
+`setup --confirm-setup` applies pending versioned PostgreSQL migrations to the
+configured database without clearing envelope or application data.
 Database permissions and the process operator remain the authorization boundary.
-Each invocation has a 20-second overall budget and two-second pool acquisition.
+Setup has a five-minute overall budget. Other commands have a 20-second budget.
+Pool acquisition is bounded to two seconds.
 
 ## Rebuild one PostgreSQL envelope store
 
