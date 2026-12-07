@@ -16,7 +16,7 @@ use crate::failure;
 use crate::offsets::{Commit, Ledger, Token};
 use crate::{
     ClientSettings, CommitStrategy, ConfigurationWarning, ConsumerSettings, Error, Failure,
-    FailureHandoff, Limits, Publication, Publisher, Topic,
+    FailureHandoff, Header, Limits, Publication, Publisher, Topic,
 };
 
 type Partition = (String, i32);
@@ -435,6 +435,18 @@ impl Receiver {
         destination: &str,
         cause: Failure<'_>,
     ) -> Result<FailureHandoff, Error> {
+        self.handoff_with(record, destination, |record| {
+            cause.headers(record.message())
+        })
+        .await
+    }
+
+    pub(crate) async fn handoff_with(
+        &mut self,
+        record: &mut Received,
+        destination: &str,
+        headers: impl FnOnce(&Received) -> Result<Vec<Header>, Error>,
+    ) -> Result<FailureHandoff, Error> {
         if record.owner != self.owner {
             return Err(Error::Stale);
         }
@@ -459,7 +471,7 @@ impl Receiver {
                 .failure_publisher
                 .as_ref()
                 .ok_or(Error::Configuration)?;
-            let headers = cause.headers(record.message())?;
+            let headers = headers(record)?;
             let copy = publisher
                 .publish_record(destination, failure::record(record.message(), &headers))
                 .await?;
@@ -470,6 +482,10 @@ impl Receiver {
             publication,
             settlement: self.complete(record).await,
         })
+    }
+
+    pub(crate) fn is_current(&self, record: &Received) -> bool {
+        self.owned_partition(record).is_ok()
     }
 
     fn owned_partition(&self, record: &Received) -> Result<&PartitionState, Error> {

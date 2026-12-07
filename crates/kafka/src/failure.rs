@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use rdkafka::message::{Headers, Message};
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Header, Publication, Record, Settlement};
 
@@ -32,6 +33,14 @@ pub struct FailureHandoff {
 
 impl Failure<'_> {
     pub(crate) fn headers(&self, original: &impl Message) -> Result<Vec<Header>, Error> {
+        self.headers_for(original, &Origin::from_message(original))
+    }
+
+    pub(crate) fn headers_for(
+        &self,
+        message: &impl Message,
+        original: &Origin,
+    ) -> Result<Vec<Header>, Error> {
         if self.attempts == 0
             || self.exception_type.is_empty()
             || self.exception_type.len() > 1024
@@ -40,8 +49,8 @@ impl Failure<'_> {
             return Err(Error::Rejected);
         }
         let mut result = Vec::new();
-        if let Some(headers) = original.headers() {
-            for header in headers.iter() {
+        if let Some(headers) = message.headers() {
+            for header in headers.iter().take(original.header_count) {
                 result.push(Header::try_new(
                     header.key,
                     header.value.map(<[u8]>::to_vec),
@@ -63,20 +72,36 @@ impl Failure<'_> {
                 "failed-at",
                 self.failed_at.timestamp_millis().to_string().into_bytes(),
             ),
-            ("original-destination", original.topic().as_bytes().to_vec()),
+            ("original-destination", original.topic.as_bytes().to_vec()),
             (
                 "original-partition",
-                original.partition().to_string().into_bytes(),
+                original.partition.to_string().into_bytes(),
             ),
-            (
-                "original-offset",
-                original.offset().to_string().into_bytes(),
-            ),
+            ("original-offset", original.offset.to_string().into_bytes()),
             ("attempts", self.attempts.to_string().into_bytes()),
         ] {
             result.push(Header::try_new(name, Some(value))?);
         }
         Ok(result)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Origin {
+    pub(crate) topic: String,
+    pub(crate) partition: i32,
+    pub(crate) offset: i64,
+    pub(crate) header_count: usize,
+}
+
+impl Origin {
+    pub(crate) fn from_message(record: &impl Message) -> Self {
+        Self {
+            topic: record.topic().into(),
+            partition: record.partition(),
+            offset: record.offset(),
+            header_count: record.headers().map_or(0, Headers::count),
+        }
     }
 }
 
