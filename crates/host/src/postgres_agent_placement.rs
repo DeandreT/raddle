@@ -4,7 +4,9 @@ use std::{
     time::Duration,
 };
 
-use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
+use raddle_postgres::cluster::{
+    Cluster, ClusterError, DatabaseAgentGroup, LEADER_AGENT, Lease, MemberMode, Node,
+};
 
 use crate::{HostError, PostgresAgentHandle, PostgresAgentStart, PostgresAgentStopError};
 
@@ -94,6 +96,7 @@ pub struct PostgresAgentPlacement {
     companions: BTreeMap<String, String>,
     projection_stores: BTreeMap<String, String>,
     durability_stores: BTreeMap<String, String>,
+    group_sizes: BTreeMap<String, usize>,
     relocation: BTreeMap<String, Duration>,
     relocation_sources: Vec<PostgresAgentHandle>,
     capacity: Option<CapacityAdmission>,
@@ -115,10 +118,31 @@ impl PostgresAgentPlacement {
             companions: BTreeMap::new(),
             projection_stores: BTreeMap::new(),
             durability_stores: BTreeMap::new(),
+            group_sizes: BTreeMap::new(),
             relocation: BTreeMap::new(),
             relocation_sources: Vec::new(),
             capacity: None,
         }
+    }
+
+    /// Includes a database group's worker count in placement. Each route
+    /// for the group names one factory that owns and joins all its workers.
+    /// A host unable to run every worker should not register that route.
+    pub fn register_database_group(
+        &mut self,
+        group: &DatabaseAgentGroup,
+        workers: u16,
+    ) -> Result<(), HostError> {
+        let agent = group.agent();
+        if !self.cluster.has_application_agent(agent)
+            || !self.routes.contains_key(agent)
+            || workers == 0
+            || self.group_sizes.contains_key(agent)
+        {
+            return Err(HostError::Invalid("invalid or duplicate database group"));
+        }
+        self.group_sizes.insert(agent.into(), usize::from(workers));
+        Ok(())
     }
 
     /// Prefer the companion's live owner when filling an ordinary vacancy.
@@ -330,7 +354,9 @@ impl PostgresAgentPlacement {
             }
         }
 
-        let assignments = self.cluster.assignments(256).await?;
+        let mut assignments = self.cluster.assignments(256).await?;
+        let size_of = |agent: &str| self.group_sizes.get(agent).copied().unwrap_or(1);
+        assignments.sort_by_key(|row| Reverse(size_of(&row.agent)));
         let mut load = BTreeMap::<_, usize>::new();
         let mut projection_counts = BTreeMap::<&str, BTreeMap<_, usize>>::new();
         for row in assignments
@@ -338,7 +364,7 @@ impl PostgresAgentPlacement {
             .filter(|row| row.live && row.agent != LEADER_AGENT)
         {
             if let Some(owner) = row.owner {
-                *load.entry(owner).or_default() += 1;
+                *load.entry(owner).or_default() += size_of(&row.agent);
                 if let Some(store) = self.projection_stores.get(&row.agent) {
                     *projection_counts
                         .entry(store)
@@ -361,6 +387,7 @@ impl PostgresAgentPlacement {
             let Some(routes) = self.routes.get(&row.agent) else {
                 continue;
             };
+            let group_vacancy = !row.live && self.group_sizes.contains_key(&row.agent);
             let shed = shedding.filter(|_| {
                 row.owner
                     .and_then(|owner| admission.get(&owner).copied().flatten())
@@ -417,7 +444,7 @@ impl PostgresAgentPlacement {
                     UnplacedAgent::MissingMonitor
                 };
                 eligible.retain(|(instance, _)| {
-                    admission[instance].is_some_and(|reading| reading.accepts)
+                    admission[instance].is_some_and(|reading| reading.accepts || group_vacancy)
                 });
                 if eligible.is_empty() {
                     if !row.live {
@@ -494,9 +521,9 @@ impl PostgresAgentPlacement {
                     match route.receive_relocation(leadership, &source, confirm).await {
                         Ok(true) => {
                             if let Some(load) = load.get_mut(&owner) {
-                                *load -= 1;
+                                *load -= size_of(&row.agent);
                             }
-                            *load.entry(instance).or_default() += 1;
+                            *load.entry(instance).or_default() += size_of(&row.agent);
                             pass.queued += 1;
                             pass.relocated += 1;
                             pass.shed += usize::from(shed.is_some());
@@ -513,6 +540,12 @@ impl PostgresAgentPlacement {
             }
             eligible.sort_by_key(|(instance, _)| {
                 (
+                    group_vacancy
+                        && admission
+                            .get(instance)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|reading| !reading.accepts),
                     Some(*instance) != preferred_owner,
                     load.get(instance).copied().unwrap_or_default(),
                 )
@@ -520,7 +553,7 @@ impl PostgresAgentPlacement {
             for (instance, route) in eligible {
                 match route.request(leadership).await {
                     Ok(true) => {
-                        *load.entry(instance).or_default() += 1;
+                        *load.entry(instance).or_default() += size_of(&row.agent);
                         pass.queued += 1;
                         break;
                     }

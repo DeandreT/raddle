@@ -174,6 +174,16 @@ overloaded owner keeps its work unless another eligible route reports load at
 or below the resume threshold. The per-owner limit applies on each pass, and a
 successor starts only after the previous factory has joined.
 
+For a multi-database event store, use `DatabaseAgentGroup` with the stable
+store, physical database and compatible deployment partition. Define one
+`AgentSpec::database_group` per partition, then register a normal START factory
+on each host capable of running the whole group. The factory owns and joins
+all its workers under the one lease; individual workers are not separately
+placed. `register_database_group` places larger groups first and counts their
+workers when comparing destinations. A measured but overloaded capable node
+remains a fallback for a vacant group. The lease fences database work only in
+its own database.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
