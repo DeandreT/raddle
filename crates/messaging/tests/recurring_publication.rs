@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
+    convert::Infallible,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -10,8 +11,8 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use raddle::{RuntimeBuilder, wire::WireMessage};
-use raddle_host::Host;
+use raddle::{Request, RuntimeBuilder, wire::WireMessage};
+use raddle_host::{Host, LocalCronTriggerError};
 use raddle_messaging::{BusBuilder, BusError, LocalQueue, QueueMode, QueueSettings, TrustedOrigin};
 use raddle_postgres::{CronExecutionOptions, CronExecutionPath, CronSchedule};
 use serde::{Deserialize, Serialize};
@@ -160,4 +161,102 @@ async fn configured_local_timer_publishes_on_the_grid_despite_failure_and_a_bloc
     timeout(grace, task).await.unwrap().unwrap().unwrap();
     let roots = traces.0.lock().unwrap();
     assert!(roots.len() >= 3 && roots.iter().all(|root| *root));
+}
+
+struct InvokeTick(DateTime<Utc>);
+
+impl Request for InvokeTick {
+    type Reply = ();
+    type Error = Infallible;
+}
+
+#[tokio::test]
+async fn manual_trigger_publishes_while_timed_invocation_is_blocked_and_refuses_pause() {
+    let grace = Duration::from_secs(8);
+    let mut host = Host::new(grace).unwrap();
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 4,
+        parallelism: 1,
+    })
+    .unwrap();
+    runner.attach(&mut host, "subscriber").unwrap();
+    let (delivered, mut publications) = mpsc::unbounded_channel();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("subscriber", queue).unwrap();
+    builder.route::<Tick>("subscriber").unwrap();
+    builder
+        .handle("subscriber", move |Tick(due): Tick, _| {
+            let delivered = delivered.clone();
+            async move {
+                delivered.send(due).unwrap();
+                Ok(())
+            }
+        })
+        .unwrap();
+    let bus = builder.build();
+
+    let (entered, mut invocations) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(move |InvokeTick(due): InvokeTick| {
+            let (entered, gate) = (entered.clone(), gate.clone());
+            async move {
+                entered.send(due).unwrap();
+                gate.notified().await;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let runtime = runtime.build();
+    let control = host
+        .cron_timer_with_control(
+            "ticks",
+            CronSchedule::new("* * * * * *", None).unwrap(),
+            move |due| {
+                let runtime = runtime.clone();
+                async move { runtime.invoke(InvokeTick(due)).await.unwrap() }
+            },
+            move |due| {
+                let bus = bus.clone();
+                async move {
+                    let origin = TrustedOrigin::authenticated("tenant", "cron", None).unwrap();
+                    bus.publish(&Tick(due), origin).await
+                }
+            },
+        )
+        .unwrap();
+    let stop = host.handle();
+    let task = tokio::spawn(host.run());
+    let first = timeout(grace, invocations.recv()).await.unwrap().unwrap();
+    assert!(publications.try_recv().is_err());
+    let requested = Utc::now();
+    timeout(grace, control.trigger()).await.unwrap().unwrap();
+    let manual = timeout(grace, publications.recv()).await.unwrap().unwrap();
+    assert!(requested <= manual && manual <= Utc::now());
+    assert!(invocations.try_recv().is_err());
+
+    control.pause();
+    assert!(matches!(
+        control.trigger().await,
+        Err(LocalCronTriggerError::Paused)
+    ));
+    release.notify_one();
+    assert!(
+        timeout(Duration::from_millis(1500), invocations.recv())
+            .await
+            .is_err()
+    );
+    let resumed = Utc::now();
+    control.resume();
+    let next = timeout(grace, invocations.recv()).await.unwrap().unwrap();
+    assert!(next > resumed && next > first);
+    assert_eq!(next.timestamp_subsec_nanos(), 0);
+    assert!(publications.try_recv().is_err());
+
+    stop.shutdown();
+    release.notify_one();
+    timeout(grace, task).await.unwrap().unwrap().unwrap();
 }
