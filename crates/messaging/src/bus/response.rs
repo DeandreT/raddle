@@ -1,0 +1,290 @@
+use raddle::wire::{Envelope, WireError, WireMessage};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
+use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, TrustedOrigin};
+
+pub(super) const RESPONSE_TO: &str = "raddle-response-to";
+pub(super) const REQUIRED_RESPONSE: &str = "raddle-required-response";
+
+pub(super) struct RequiredResponse<'a> {
+    contract: &'a str,
+    version: u32,
+    endpoint: &'a str,
+}
+
+impl RequiredResponse<'_> {
+    fn matches(&self, message: &Envelope) -> bool {
+        message.contract() == self.contract && message.version() == self.version
+    }
+}
+
+/// A requested-response send completed at the handler without producing the
+/// declared wire contract. Delivered to the caller's configured reply endpoint.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingResponse {
+    /// The requested stable wire contract.
+    pub contract: String,
+    /// The requested wire schema version.
+    pub version: u32,
+}
+
+impl WireMessage for MissingResponse {
+    const NAME: &'static str = "raddle.missing-response";
+    const VERSION: u32 = 1;
+}
+
+/// The ordinary wire messages produced by a local handler. A unit, single
+/// message, or tuple of two or three needs no response-specific wrapper.
+pub trait ReturnedMessages<const N: usize> {
+    /// Encodes the entire result before any child is sent.
+    fn into_envelopes(self) -> Result<[Envelope; N], WireError>;
+}
+
+impl ReturnedMessages<0> for () {
+    fn into_envelopes(self) -> Result<[Envelope; 0], WireError> {
+        Ok([])
+    }
+}
+
+impl<M: WireMessage> ReturnedMessages<1> for M {
+    fn into_envelopes(self) -> Result<[Envelope; 1], WireError> {
+        Ok([Envelope::encode(&self)?])
+    }
+}
+
+impl<A: WireMessage, B: WireMessage> ReturnedMessages<2> for (A, B) {
+    fn into_envelopes(self) -> Result<[Envelope; 2], WireError> {
+        Ok([Envelope::encode(&self.0)?, Envelope::encode(&self.1)?])
+    }
+}
+
+impl<A: WireMessage, B: WireMessage, C: WireMessage> ReturnedMessages<3> for (A, B, C) {
+    fn into_envelopes(self) -> Result<[Envelope; 3], WireError> {
+        let (first, second, third) = self;
+        Ok([
+            Envelope::encode(&first)?,
+            Envelope::encode(&second)?,
+            Envelope::encode(&third)?,
+        ])
+    }
+}
+
+impl BusBuilder {
+    /// Binds one confirmed remote reply route to an authenticated tenant and
+    /// source. The route is registered with [`Self::remote`] before calling this.
+    pub fn response_route(
+        &mut self,
+        caller: &TrustedOrigin,
+        endpoint: &str,
+    ) -> Result<(), BusError> {
+        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Remote(_))) {
+            return Err(BusError::Invalid(
+                "response needs a configured remote route",
+            ));
+        }
+        let key = (caller.tenant().to_owned(), caller.source().to_owned());
+        if self.response_routes.len() >= 256 || self.response_routes.contains_key(&key) {
+            return Err(BusError::Invalid(
+                "duplicate response route or capacity exceeded",
+            ));
+        }
+        self.response_routes.insert(key, endpoint.to_owned());
+        Ok(())
+    }
+
+    /// Registers a local handler that returns ordinary wire messages.
+    /// Inline handlers send requested results to the validated reply route.
+    /// A request for a result on a buffered binding is rejected before queue
+    /// admission. Ordinary returns use publication routes in either mode.
+    /// A buffered dispatch acknowledges admission only; its host publishes
+    /// returns when the handler runs. A return to its own full queue fails
+    /// rather than blocking the worker that needs to drain it.
+    /// Routing attempts continue after an error within the handler deadline.
+    /// Sends are not part of a durable transaction.
+    pub fn handle_returning<M, F, Fut, R, const N: usize>(
+        &mut self,
+        endpoint: &str,
+        handler: F,
+    ) -> Result<(), BusError>
+    where
+        M: WireMessage,
+        F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<R, QueueError>> + Send + 'static,
+        R: ReturnedMessages<N>,
+    {
+        if matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(queue)) if queue.is_partitioned())
+        {
+            return Err(BusError::Invalid(
+                "ordinary returns require an unpartitioned local handler",
+            ));
+        }
+        self.register_handler(endpoint, move |message, context| {
+            let future = handler(message, context);
+            async move {
+                future
+                    .await?
+                    .into_envelopes()
+                    .map(Vec::from)
+                    .map_err(|_| QueueError::Handler)
+            }
+        })
+    }
+}
+
+impl MessageBus {
+    /// Sends a message asking the receiver for the declared wire contract and
+    /// version from one direct inline handler. Each matching return is sent
+    /// as a separate message. Returns after broker acceptance of the request.
+    /// Register ordinary handlers on the reply listener for `R` and, if needed,
+    /// [`MissingResponse`]; no waiter is created.
+    pub async fn send_requiring_response<M: WireMessage, R: WireMessage>(
+        &self,
+        message: &M,
+        reply_to: &str,
+    ) -> Result<Uuid, BusError> {
+        let (contract, version) = key::<R>()?;
+        let envelope = Envelope::encode(message)?
+            .with_header(REQUIRED_RESPONSE.into(), format!("{contract}:{version}"))?;
+        raddle::SubscriptionName::try_new(reply_to)
+            .map_err(|_| BusError::Invalid("invalid response route alias"))?;
+        let contract = (envelope.contract().to_owned(), envelope.version());
+        let alias = match self.0.resolver.invocation(&contract) {
+            [] => return Err(BusError::NoRoute),
+            [alias] => alias,
+            _ => return Err(BusError::Ambiguous),
+        };
+        let Some(Endpoint::Remote(transport)) = self.0.endpoints.get(alias) else {
+            return Err(BusError::Invalid("response request needs a remote route"));
+        };
+        let envelope = envelope.with_header(RESPONSE_TO.into(), reply_to.into())?;
+        let sent = envelope.id();
+        // As with typed invoke, publication projections cannot replace the
+        // identity whose response the caller will observe.
+        transport.publish(alias, &envelope).await?;
+        Ok(sent)
+    }
+}
+
+impl MessageContext {
+    pub(super) fn complete_returns<'a>(
+        &'a self,
+        bus: &'a MessageBus,
+        returned: Vec<Envelope>,
+        required: Option<RequiredResponse<'a>>,
+        deadline: tokio::time::Instant,
+        buffered_parent: Option<&'a LocalQueue>,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            if returned.is_empty() && required.is_none() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = self.cancellation().cancelled() => Err(QueueError::Cancelled.into()),
+                _ = tokio::time::sleep_until(deadline) => {
+                    self.cancellation().cancel();
+                    Err(QueueError::Handler.into())
+                }
+                result = self.route_returned_messages(bus, returned, required, buffered_parent) => result,
+            }
+        })
+    }
+
+    async fn route_returned_messages(
+        &self,
+        bus: &MessageBus,
+        returned: Vec<Envelope>,
+        required: Option<RequiredResponse<'_>>,
+        buffered_parent: Option<&LocalQueue>,
+    ) -> Result<(), BusError> {
+        let mut failure = None;
+        if let Some(required) = &required
+            && !returned.iter().any(|message| required.matches(message))
+        {
+            let missing = Envelope::encode(&MissingResponse {
+                contract: required.contract.to_owned(),
+                version: required.version,
+            })
+            .and_then(|message| self.outgoing(message, &bus.0.propagated));
+            failure = match missing {
+                Ok(message) => publish_response(bus, required.endpoint, &message)
+                    .await
+                    .err(),
+                Err(error) => Some(error.into()),
+            };
+        }
+        for message in returned {
+            let response_route = required
+                .as_ref()
+                .filter(|required| required.matches(&message))
+                .map(|required| required.endpoint);
+            let result = match self.outgoing(message, &bus.0.propagated) {
+                Ok(message) => match response_route {
+                    Some(endpoint) => publish_response(bus, endpoint, &message).await,
+                    None => {
+                        bus.dispatch_from(self.for_return(message), false, buffered_parent)
+                            .await
+                    }
+                },
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result
+                && failure.is_none()
+            {
+                failure = Some(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn required_response<'a>(
+        &'a self,
+        bus: &'a MessageBus,
+    ) -> Result<Option<RequiredResponse<'a>>, BusError> {
+        let Some(value) = self.envelope().headers().get(REQUIRED_RESPONSE) else {
+            return Ok(None);
+        };
+        let invalid = BusError::Invalid("invalid required response contract");
+        let (contract, version) = value.split_once(':').ok_or(invalid)?;
+        raddle::SubscriptionName::try_new(contract)
+            .map_err(|_| BusError::Invalid("invalid required response contract"))?;
+        let version = version
+            .parse::<std::num::NonZeroU32>()
+            .map_err(|_| BusError::Invalid("invalid required response version"))?;
+        Ok(Some(RequiredResponse {
+            contract,
+            version: version.get(),
+            endpoint: self.configured_response_route(bus)?,
+        }))
+    }
+
+    fn configured_response_route<'a>(&self, bus: &'a MessageBus) -> Result<&'a str, BusError> {
+        let key = (
+            self.origin().tenant().to_owned(),
+            self.origin().source().to_owned(),
+        );
+        bus.0
+            .response_routes
+            .get(&key)
+            .filter(|alias| self.envelope().headers().get(RESPONSE_TO) == Some(*alias))
+            .map(String::as_str)
+            .ok_or(BusError::Invalid(
+                "response route is missing or not allowed for sender",
+            ))
+    }
+}
+
+async fn publish_response(
+    bus: &MessageBus,
+    endpoint: &str,
+    response: &Envelope,
+) -> Result<(), BusError> {
+    // Bypass publication and its projections. Registration guarantees a remote endpoint.
+    let Endpoint::Remote(transport) = &bus.0.endpoints[endpoint] else {
+        unreachable!("response route is validated at registration");
+    };
+    transport.publish(endpoint, response).await?;
+    Ok(())
+}

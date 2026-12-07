@@ -108,6 +108,15 @@ double-acknowledges **after** the application commits inbox custody or handling.
 A crash between copy and TERM can duplicate the copy; its deterministic native
 dedup key only protects the broker's configured deduplication window.
 
+Pull receive releases the SDK payload reference when the body exceeds
+`Bounds::envelope.max_bytes` (configurable from 1 byte to 1 MiB). The receipt still
+reports the size error and retains its broker position and settlement authority.
+`async-nats` has already buffered and parsed the native frame at that point.
+Its read-buffer capacity is an initial allocation, not a receive cap. Configure
+server `max_payload` or stream `max_message_size` separately to restrict what can
+be published; a pull request's byte budget limits the broker's batch, not the
+client parser or an individual envelope.
+
 Each pull uses a fresh SDK inbox and collects for at most half AckWait. Its
 receipt deadlines start conservatively before that request, not when an SDK
 buffer happens to be read. Empty pulls repeat within the caller's total wait;

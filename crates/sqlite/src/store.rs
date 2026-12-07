@@ -7,20 +7,33 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use uuid::Uuid;
 
 use crate::clock::Clock;
+use crate::dead_letters::Diagnostic;
+use crate::events::{self, Boundary, BoundaryExistence, EventError, EventPage, EventStream};
 use crate::execution::Execution;
 use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
+
+mod clear;
+mod scheduled;
+mod state;
+pub use clear::ClearedCustody;
+pub use scheduled::{Schedule, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector};
+pub use state::{CustodyCounts, DeliveryStatus};
 
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 impl Store {
     /// Opens an embedded database without silently running schema migrations.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_file(path.as_ref(), true).await
+    }
+
+    pub(crate) async fn open_file(path: &Path, create: bool) -> Result<Self, Error> {
         let options = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true)
+            .create_if_missing(create)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
@@ -40,6 +53,35 @@ impl Store {
     /// Applies versioned checksummed migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
+    }
+    /// Loads a bounded, revision-ordered page from a committed read snapshot.
+    /// `after_revision` is exclusive; `limit` is 1 through 256. `None` means
+    /// the stream does not exist in the application-authorized tenant.
+    pub async fn load_events(
+        &self,
+        stream: &EventStream,
+        after_revision: u64,
+        limit: u32,
+    ) -> Result<Option<EventPage>, EventError> {
+        let mut transaction = self.pool.begin().await?;
+        let page = events::load_page(&mut transaction, stream, after_revision, limit).await?;
+        transaction.commit().await?;
+        Ok(page)
+    }
+    /// Reads a committed cross-stream boundary for the trusted tenant.
+    /// Append against the returned snapshot in a later write scope.
+    pub async fn load_boundary(
+        &self,
+        tenant: &str,
+        tags: &[&str],
+        existence: BoundaryExistence,
+        limit: u32,
+    ) -> Result<Boundary, EventError> {
+        let mut transaction = self.pool.begin().await?;
+        let boundary =
+            events::load_boundary(&mut transaction, tenant, tags, existence, limit).await?;
+        transaction.commit().await?;
+        Ok(boundary)
     }
     /// Starts an immediate write transaction, preventing deferred upgrade races.
     pub async fn begin(&self) -> Result<Scope<'static>, Error> {
@@ -120,9 +162,12 @@ impl Store {
             .checked_add(lease.as_millis() as i64)
             .ok_or(Error::Invalid("lease overflow"))?;
         let mut expired = QueryBuilder::<Sqlite>::new(
-            "UPDATE raddle_jobs SET status='dead',last_error='expired-or-exhausted',lease_until=NULL WHERE kind=",
+            "UPDATE raddle_jobs SET status='dead',last_error='expired-or-exhausted',lease_until=NULL,failed_at=",
         );
-        expired.push_bind(kind.as_str());
+        expired
+            .push_bind(now)
+            .push(" WHERE kind=")
+            .push_bind(kind.as_str());
         restrict_destinations(&mut expired, "destination", destinations);
         expired.push(" AND (expires_at<=").push_bind(now)
             .push(" OR attempts>=max_attempts) AND (status='ready' OR (status='active' AND lease_until<=")
@@ -141,7 +186,8 @@ impl Store {
             .push_bind(now)
             .push(")) AND NOT EXISTS(SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence<j.sequence AND previous.status NOT IN ('completed','dead')) ORDER BY j.sequence LIMIT ")
             .push_bind(i64::from(limit))
-            .push(") RETURNING id,generation,envelope,destination,tenant,attempts,max_attempts");
+            .push(") RETURNING id,generation,envelope,destination,tenant,attempts,max_attempts, \
+                 (scheduled_contract IS NOT NULL AND generation=1) AS promoted_schedule");
         let rows = selection.build().fetch_all(&mut *transaction).await?;
         let claims = rows
             .into_iter()
@@ -154,6 +200,7 @@ impl Store {
                     tenant: row.try_get("tenant")?,
                     attempts: row.try_get("attempts")?,
                     max_attempts: row.try_get("max_attempts")?,
+                    promoted_schedule: row.try_get("promoted_schedule")?,
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
@@ -218,6 +265,36 @@ impl Store {
         disposition: FailureDisposition,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
+        self.fail_inner(claim, disposition, now, None).await
+    }
+
+    /// Settles a failed claim like [`Self::fail`], attaching explicitly
+    /// supplied redacted text and a native fingerprint to a terminal episode.
+    /// Transient retries do not retain the diagnostic.
+    pub async fn fail_with_diagnostic(
+        &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        diagnostic: &Diagnostic<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        if diagnostic
+            .message
+            .is_some_and(|message| message.len() > 1024 || message.contains('\0'))
+        {
+            return Err(Error::Invalid("invalid failure diagnostic"));
+        }
+        self.fail_inner(claim, disposition, now, Some(diagnostic))
+            .await
+    }
+
+    async fn fail_inner(
+        &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        now: DateTime<Utc>,
+        diagnostic: Option<&Diagnostic<'_>>,
+    ) -> Result<(), Error> {
         let clock = Clock::new(now);
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = clock.now()?;
@@ -229,8 +306,12 @@ impl Store {
         let due = now
             .checked_add(delay)
             .ok_or(Error::Invalid("retry overflow"))?;
-        let result=sqlx::query("UPDATE raddle_jobs SET status=?,available_at=?,lease_until=NULL,last_error=? WHERE id=? AND generation=? AND status='active' AND lease_until>?")
-            .bind(if terminal{"dead"}else{"ready"}).bind(due).bind(if terminal{"rejected-or-exhausted"}else{"retry"}).bind(&claim.id).bind(claim.generation).bind(now).execute(&mut *transaction).await?;
+        let diagnostic = diagnostic.filter(|_| terminal);
+        let result=sqlx::query("UPDATE raddle_jobs SET status=?,available_at=?,lease_until=NULL,last_error=?,failed_at=?,diagnostic_category=?,diagnostic_site=?,diagnostic_message=?,failure_fingerprint=? WHERE id=? AND generation=? AND status='active' AND lease_until>?")
+            .bind(if terminal{"dead"}else{"ready"}).bind(due).bind(if terminal{"rejected-or-exhausted"}else{"retry"}).bind(terminal.then_some(now))
+            .bind(diagnostic.map(|value| value.category.as_str())).bind(diagnostic.map(|value| value.site.as_str()))
+            .bind(diagnostic.and_then(|value| value.message)).bind(diagnostic.map(|value| value.fingerprint().as_bytes().to_vec()))
+            .bind(&claim.id).bind(claim.generation).bind(now).execute(&mut *transaction).await?;
         if result.rows_affected() == 1 {
             transaction.commit().await?;
             Ok(())
@@ -255,46 +336,6 @@ impl Store {
             })
         })
         .transpose()
-    }
-    /// Requeues dead work with a retained operator audit, without reviving expired work.
-    pub async fn replay(
-        &self,
-        tenant: &str,
-        id: Uuid,
-        actor: &str,
-        reason: &str,
-        now: DateTime<Utc>,
-    ) -> Result<bool, Error> {
-        if actor.is_empty() || actor.len() > 128 || reason.is_empty() || reason.len() > 1024 {
-            return Err(Error::Invalid("invalid audit"));
-        }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let replayable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_jobs WHERE tenant=? AND id=? AND status='dead' AND (expires_at IS NULL OR expires_at>?))")
-            .bind(tenant).bind(id.to_string()).bind(now.timestamp_millis()).fetch_one(&mut *transaction).await?;
-        if !replayable {
-            return Ok(false);
-        }
-        let (pending, capacity): (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM raddle_jobs WHERE tenant=? AND status IN ('ready','active')),max_pending FROM raddle_quotas WHERE tenant=?")
-            .bind(tenant).bind(tenant).fetch_one(&mut *transaction).await?;
-        if pending >= capacity {
-            return Err(Error::Capacity);
-        }
-        let result=sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=?,attempts=0,last_error=NULL WHERE tenant=? AND id=? AND status='dead' AND (expires_at IS NULL OR expires_at>?)")
-            .bind(now.timestamp_millis()).bind(tenant).bind(id.to_string()).bind(now.timestamp_millis()).execute(&mut *transaction).await?;
-        if result.rows_affected() == 0 {
-            return Ok(false);
-        }
-        sqlx::query(
-            "INSERT INTO raddle_replay_audit(job_id,actor,reason,replayed_at) VALUES(?,?,?,?)",
-        )
-        .bind(id.to_string())
-        .bind(actor)
-        .bind(reason)
-        .bind(now.timestamp_millis())
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(true)
     }
     /// Removes a bounded tenant-scoped page of old completed tombstones without replay audits.
     pub async fn prune_completed(

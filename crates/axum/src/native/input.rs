@@ -123,6 +123,27 @@ impl RequestInput {
     /// Reads required/optional JSON using transport body presence, not length alone.
     /// A declared body whose actual stream is empty is malformed, not missing.
     pub async fn json<T: DeserializeOwned>(&mut self) -> Result<Option<T>, Problem> {
+        let optional = matches!(self.mode, BodyMode::Json { optional: true, .. });
+        self.json_with(|bytes| {
+            if optional {
+                serde_json::from_slice::<Option<T>>(bytes).map_err(|_| Problem::invalid("body"))
+            } else {
+                serde_json::from_slice(bytes)
+                    .map(Some)
+                    .map_err(|_| Problem::invalid("body"))
+            }
+        })
+        .await
+    }
+
+    /// Applies an endpoint-selected JSON decoder to the same bounded request
+    /// bytes used by [`Self::json`]. The decoder handles JSON syntax, UTF-8
+    /// and optional nulls. A declared-but-empty stream is rejected before
+    /// decoding; a transport-declared missing optional body skips the decoder.
+    pub async fn json_with<T>(
+        &mut self,
+        decode: impl FnOnce(&[u8]) -> Result<Option<T>, Problem>,
+    ) -> Result<Option<T>, Problem> {
         let BodyMode::Json { optional, .. } = self.mode else {
             return Err(Problem::invalid("body reader"));
         };
@@ -141,12 +162,14 @@ impl RequestInput {
             return Err(Problem::new(StatusCode::UNSUPPORTED_MEDIA_TYPE));
         }
         let bytes = self.capture().await?;
-        if optional {
-            serde_json::from_slice::<Option<T>>(bytes).map_err(|_| Problem::invalid("body"))
+        if bytes.is_empty() {
+            return Err(Problem::invalid("body"));
+        }
+        let value = decode(bytes)?;
+        if !optional && value.is_none() {
+            Err(Problem::invalid("body"))
         } else {
-            serde_json::from_slice(bytes)
-                .map(Some)
-                .map_err(|_| Problem::invalid("body"))
+            Ok(value)
         }
     }
 

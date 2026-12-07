@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+// Independent wire schema for the Status fields used by this fixture.
+package google.rpc;
+
+import "google/protobuf/any.proto";
+
+message Status {
+  int32 code = 1;
+  string message = 2;
+  repeated google.protobuf.Any details = 3;
+}
+
+message BadRequest {
+  message FieldViolation {
+    string field = 1;
+    string description = 2;
+  }
+  repeated FieldViolation field_violations = 1;
+}
+
+message ErrorInfo {
+  string reason = 1;
+  string domain = 2;
+}

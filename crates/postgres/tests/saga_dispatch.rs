@@ -1,6 +1,9 @@
 //! Typed saga dispatch on the worker's existing transaction and trusted tenant.
 #![allow(clippy::unwrap_used)]
 
+#[path = "saga_dispatch/lifecycle.rs"]
+mod lifecycle;
+
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};

@@ -8,15 +8,25 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+event-model = ["dep:serde"]
+scenarios = ["dep:tokio"]
+
 [dependencies]
 raddle.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
+serde = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
+raddle-postgres.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["sqlite"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

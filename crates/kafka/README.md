@@ -84,6 +84,35 @@ do not require nonexistent records. A broker-confirmed safe prefix returns
 without repeating business work. Another receiver's or assignment's handles cannot
 complete the current owner's records.
 
+`Receiver::connect_with_failure_routes` opts a listener into copying failed
+records to pre-existing topic aliases on the same configured Kafka cluster.
+`handoff_failure` keeps the original pending until the copy has a positive
+delivery report. It preserves the native body, key and headers and appends local
+diagnostics, including the original topic/partition/offset. Those headers are
+not an authentication mechanism. Separate tenant clusters use separate bindings.
+
+A confirmed copy and its offset settlement are returned separately. Repeating
+the handoff on the same held receipt and same alias retries only settlement.
+After an uncertain publish or a process restart between copy and commit, the copy
+can appear twice; the original offset is never advanced based on an unconfirmed
+copy. Failure routes do not provision topics.
+
+For fixed-delay retry topics, use `RetryPlan` on the application's default
+cluster. Provision the derived retry topics and the configured terminal DLQ,
+then poll the source and each tier independently. A matching local exception
+copies the record before completing the source; a different exception leaves
+the usual application policy in charge. A tier retains fetched records until
+their persisted due time and continues to service Kafka group membership.
+Keep retry-topic write authority within this application. Each tier steps the
+attempt counter and carries the original coordinates and first-failure time
+forward. With two tiers, the third failure is terminal.
+
+These delays are consumer-side floors, not broker scheduling. Later source work
+can advance, and retries do not promise original ordering. Keep polling while
+work is waiting; no hidden consumer or timer runs in the background. Tiered
+retry on a tenant cluster is refused. Its ordinary native DLQ can still use the
+confirmed failure-copy API on that same cluster.
+
 Canceled polling/commit waits retain their task and result in the receiver; a
 successor call joins them before advancing. Dropping an uncompleted `Received`
 does not acknowledge it: its partition remains blocked until recovery. Admission
@@ -128,7 +157,68 @@ an async worker. Unfinished records remain uncommitted. Native shutdown/Drop its
 is not a hard-deadline guarantee. Await shutdown to completion: cancelling during
 its preliminary flush or simply dropping a Receiver is not graceful close and can
 run native destruction on the dropping thread. This native profile does not establish durable
-key scheduling, replay/hot-tail, retry/DLQ topic workflows or schema interoperability.
+key scheduling, retry/DLQ topic workflows or schema interoperability.
+
+## Bounded offset replay
+
+Enable the `replay` feature and pass the application's Kafka `ClientSettings`,
+live `ConsumerSettings`, a `ReplayRequest`, and the normal listener's
+`MessageBus::receiving_endpoint` binding to `raddle_kafka::replay`. The binding
+supplies trusted origin and destination. Envelope metadata cannot select
+either one. The replay decodes the original Raddle envelope without changing its
+ID, payload, or headers. Inline handlers finish before the next admission;
+buffered and durable endpoints report their normal admission/custody outcomes.
+
+An explicit request selects one partition and can set an inclusive start and
+exclusive end. The default start is earliest retained and the default end is the
+high watermark fetched once before dispatch. Explicit bounds are clipped to
+that retained interval. New appends at or after the captured end are excluded
+even during a handler. The report gives the effective range and number of
+records accepted; broker positions in record/dispatch errors refer to the
+selected partition. Empty windows accept zero records.
+
+Use `replay_topic` with `TopicReplayRequest` to replay a topic without listing
+its partitions. Omitting the selection or passing an empty slice selects all
+partitions discovered in one broker metadata lookup. A nonempty selection
+intersects that set; duplicates or unknown IDs add no work. The same optional
+absolute bounds apply to each partition and are clipped separately.
+
+Both replay requests accept `with_timestamps(start, end)`. Kafka looks up
+the first record at or after each timestamp, at millisecond precision, per
+partition. The start includes that offset and the end excludes it. Either
+edge can use an offset or a timestamp, but supplying both for the same edge
+is a configuration error. A timestamp with no match uses that partition's
+captured high watermark: a future starting timestamp gives an empty window,
+while a future ending timestamp allows replay through the captured end. The
+lookup uses Kafka record timestamps, not envelope time or headers.
+
+All selected windows are captured before any dispatch, with a separate
+watermark read per partition. This is neither an atomic topic-wide cut nor a
+cross-partition order guarantee. The report lists each selected partition's
+range and accepted count, including zero for an empty window. A missing topic
+or planning error stops the request before dispatch; a read or dispatch error
+stops replay and identifies the failed partition. All partitions share the
+request deadline and the receiving endpoint.
+
+A separate assign-only consumer seeks directly to the requested start. It
+neither joins the live subscription nor reads, stores or commits group offsets.
+The default replay group ID is unique under the configured live subscription's
+prefix (shortened only if needed for the ID limit); use `with_group_id` for a
+literal authorized ID. The call uses the broker in `ClientSettings`.
+For multiple Kafka clusters, keep separate `ClientSettings` configurations
+and pass the selected one with its matching subscription and receiving
+endpoint. This is the explicit native equivalent of Wolverine's default and
+named-broker replay overloads; one call targets one cluster. Wolverine's
+`TailFromLatest()` is a separate live broadcast listener. Bounded replay does
+not implement that listener or extend its captured end to follow new writes.
+
+Replay stops on a read, validation or admission failure or when its deadline
+expires. An EOF can come from a lagging fetch replica or reflect a lower last
+stable offset. Replay completes at EOF only if the consumer position confirms
+the captured end. If progress cannot be established, the request reaches its
+deadline instead of reporting success.
+Earlier admissions may already have effects. A new request can revisit the
+same messages; use the listener's normal deduplication or idempotence rules.
 
 The SDK owns native worker threads. Call `Publisher::shutdown().await` to flush
 and destroy the producer off an asynchronous worker. Native destruction is not a

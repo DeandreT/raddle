@@ -5,6 +5,7 @@ use std::time::Duration;
 use raddle::SubscriptionName;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, EnvelopeLimits};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header as NativeHeader, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
@@ -161,10 +162,19 @@ impl Publisher {
                 .tasks
                 .spawn_blocking(move || {
                     let _permit = permit;
-                    let metadata = producer
+                    let metadata = match producer
                         .client()
                         .fetch_metadata(Some(&name), Timeout::After(timeout))
-                        .map_err(|_| Error::Uncertain)?;
+                    {
+                        Ok(metadata) => metadata,
+                        // librdkafka can return a cached unknown-topic status
+                        // instead of a metadata item carrying that status.
+                        Err(KafkaError::MetadataFetch(
+                            RDKafkaErrorCode::UnknownTopic
+                            | RDKafkaErrorCode::UnknownTopicOrPartition,
+                        )) => return Ok(false),
+                        Err(_) => return Err(Error::Uncertain),
+                    };
                     Ok::<_, Error>(
                         metadata
                             .topics()
