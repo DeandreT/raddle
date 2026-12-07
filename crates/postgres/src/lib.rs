@@ -33,7 +33,7 @@ pub use logical_deduplication::{LogicalDeduplicationMode, LogicalDeduplicationSc
 pub use outgoing_maintenance::OutgoingMaintenance;
 pub use recurring::{
     MissedTickPolicy, RecurringSchedule, RecurringScheduler, ScheduleFailure, ScheduleKey,
-    SchedulePage,
+    SchedulePage, ScheduleState,
 };
 pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
