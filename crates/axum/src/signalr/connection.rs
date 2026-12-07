@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use raddle::wire::Envelope;
 use raddle_messaging::MessageContext;
-use tokio::sync::mpsc::{WeakSender, error::TrySendError};
+use tokio::sync::mpsc::{OwnedPermit, WeakSender, error::TrySendError};
+use uuid::Uuid;
 
 use super::{Error, Utf8Bytes, caller::Caller, publication};
 
@@ -13,6 +14,7 @@ use super::{Error, Utf8Bytes, caller::Caller, publication};
 /// a reconnect. Application policy decides which targets to retain and use.
 #[derive(Clone)]
 pub struct ConnectionTarget {
+    pub(super) id: Uuid,
     pub(super) source: Arc<str>,
     pub(super) operation: Arc<str>,
     pub(super) frames: WeakSender<Utf8Bytes>,
@@ -47,16 +49,20 @@ impl ConnectionTarget {
     /// or guarantee of receipt. A closed target never falls back to broadcast
     /// or a replacement connection.
     pub fn publish(&self, envelope: &Envelope) -> Result<(), ConnectionPublishError> {
+        self.reserve()?
+            .send(publication(&self.source, &self.operation, envelope)?);
+        Ok(())
+    }
+
+    pub(super) fn reserve(&self) -> Result<OwnedPermit<Utf8Bytes>, ConnectionPublishError> {
         let sender = self
             .frames
             .upgrade()
             .ok_or(ConnectionPublishError::Closed)?;
-        let permit = sender.try_reserve().map_err(|error| match error {
-            TrySendError::Closed(()) => ConnectionPublishError::Closed,
-            TrySendError::Full(()) => ConnectionPublishError::Full,
-        })?;
-        permit.send(publication(&self.source, &self.operation, envelope)?);
-        Ok(())
+        sender.try_reserve_owned().map_err(|error| match error {
+            TrySendError::Closed(_) => ConnectionPublishError::Closed,
+            TrySendError::Full(_) => ConnectionPublishError::Full,
+        })
     }
 
     /// Waits for the original socket's outbound queue to close. This does

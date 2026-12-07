@@ -17,12 +17,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use url::Url;
 use uuid::Uuid;
 
-#[cfg(feature = "transport-messaging")]
-use super::{DEFAULT_PUBLICATION_OPERATION, KEEP_ALIVE, ingress::Receiver, publication_operation};
 use super::{
-    Error, IO_TIMEOUT, MAX_CLIENT_INVOCATION_BYTES, MAX_FRAME_BYTES, SEPARATOR, event_json,
-    validate_source,
+    DEFAULT_PUBLICATION_OPERATION, Error, IO_TIMEOUT, MAX_CLIENT_INVOCATION_BYTES, MAX_FRAME_BYTES,
+    SEPARATOR, event_json, validate_source,
 };
+#[cfg(feature = "transport-messaging")]
+use super::{KEEP_ALIVE, RECEIVE_COALESCED_MESSAGES, ingress::Receiver, publication_operation};
 
 const MAX_NEGOTIATE_BYTES: usize = 8192;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -258,7 +258,7 @@ impl Client {
         let mut frame = json!({
             "type": 1,
             "invocationId": invocation_id,
-            "target": "ReceiveMessage",
+            "target": DEFAULT_PUBLICATION_OPERATION,
             "arguments": [event_json(&self.source, envelope)?],
         })
         .to_string();
@@ -282,8 +282,10 @@ impl Client {
         result
     }
 
-    /// Waits for one ordinary hub publication accepted by the configured bus.
-    /// Invalid or unregistered events are ignored. No reply goes to the hub.
+    /// Waits for a hub publication accepted by the configured bus. A coalesced
+    /// invocation dispatches all its individual publications in wire order
+    /// before returning. Invalid or unregistered events are ignored. No reply
+    /// goes to the hub.
     /// The connection is driven while waiting; cancelling this call closes it.
     #[cfg(feature = "transport-messaging")]
     pub async fn receive(&mut self) -> Result<(), ClientError> {
@@ -358,22 +360,40 @@ impl Client {
         let Some(receiver) = &self.receiver else {
             return false;
         };
-        // The ordinary Wolverine hub broadcast is a send, not a
-        // client-result invocation. There is no completion to synthesize.
-        let Some(target) = message["target"].as_str() else {
+        // Outbound publications do not ask for a client result.
+        if message.get("invocationId").is_some() {
+            return false;
+        }
+        let (Some(target), Some([Value::String(payload)])) = (
+            message["target"].as_str(),
+            message["arguments"].as_array().map(Vec::as_slice),
+        ) else {
             return false;
         };
         let matches = target == self.receive_operation.as_ref()
             || (self.receive_operation.as_ref() == DEFAULT_PUBLICATION_OPERATION
                 && target.eq_ignore_ascii_case(DEFAULT_PUBLICATION_OPERATION));
-        if message.get("invocationId").is_some() || !matches {
+        if matches {
+            return receiver.dispatch(payload, None).await;
+        }
+        if !target.eq_ignore_ascii_case(RECEIVE_COALESCED_MESSAGES) {
             return false;
         }
-        match message["arguments"].as_array().map(Vec::as_slice) {
-            Some([Value::String(payload)]) => receiver.dispatch(payload, None).await,
-            _ => false,
+        let Ok(batch) = serde_json::from_str::<Coalesced>(payload) else {
+            return false;
+        };
+        let mut accepted = false;
+        for item in batch.items {
+            accepted |= receiver.dispatch(&item, None).await;
         }
+        accepted
     }
+}
+
+#[cfg(feature = "transport-messaging")]
+#[derive(Deserialize)]
+struct Coalesced {
+    items: Vec<String>,
 }
 
 struct Connection {

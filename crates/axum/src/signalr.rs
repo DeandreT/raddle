@@ -33,6 +33,8 @@ use raddle_messaging::MessageBus;
 mod caller;
 #[cfg(feature = "transport-messaging")]
 pub use caller::{ReplyError, respond_to_caller};
+mod coalescing;
+pub use coalescing::{CoalescingError, CoalescingOptions, CoalescingPublisher, CoalescingWorker};
 #[cfg(feature = "transport-messaging")]
 mod connection;
 #[cfg(feature = "transport-messaging")]
@@ -47,6 +49,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const DEFAULT_PUBLICATION_OPERATION: &str = "ReceiveMessage";
+const RECEIVE_COALESCED_MESSAGES: &str = "ReceiveCoalescedMessages";
 
 /// Maximum WebSocket text message size accepted from a client. The native
 /// client checks the same limit for an invocation, including its record separator.
@@ -161,10 +164,14 @@ impl Hub {
 }
 
 fn publication(source: &str, operation: &str, envelope: &Envelope) -> Result<Utf8Bytes, Error> {
+    invocation(operation, &event_json(source, envelope)?)
+}
+
+fn invocation(operation: &str, argument: &str) -> Result<Utf8Bytes, Error> {
     let mut frame = json!({
         "type": 1,
         "target": operation,
-        "arguments": [event_json(source, envelope)?],
+        "arguments": [argument],
     })
     .to_string();
     frame.push(SEPARATOR);
@@ -180,7 +187,7 @@ fn publication_operation(name: &str) -> Result<Arc<str>, Error> {
         || !name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        || name.eq_ignore_ascii_case("ReceiveCoalescedMessages")
+        || name.eq_ignore_ascii_case(RECEIVE_COALESCED_MESSAGES)
     {
         return Err(Error::InvalidPublicationOperation);
     }

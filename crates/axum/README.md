@@ -125,6 +125,30 @@ never broadcasts or targets a replacement socket. `target.closed().await`
 observes queue closure, not delivery. Handles are process-local and cannot
 be serialized or restored by a durable workflow.
 
+### Coalesce outbound publications
+
+Call `hub.coalesce_outgoing(CoalescingOptions::default())` to get a publisher
+for a configured hub and its worker. Register `worker.run(service.cancelled())`
+as an application host service. Use the publisher from a registered bus
+handler to submit original envelopes for broadcast, a named group, or a
+retained connection on that hub. Existing immediate sends stay immediate.
+
+Each audience has its own window within a worker.
+Defaults are 100 ms from the first buffered item or 200 items,
+whichever flushes first. The native sender also flushes early to stay within
+its 1 MiB frame and bounded window budgets. A multi-item window sends one
+JSON Hub invocation named `ReceiveCoalescedMessages`. Its string argument
+contains `{"wolverineBatch":true,"items":[...]}`; each item is a complete
+CloudEvents JSON string in submission order. A singleton keeps the worker's
+configured ordinary operation (`ReceiveMessage` by default).
+
+Publish success means admission to the worker's bounded input queue. Clean
+shutdown closes admission and drains accepted items to the available socket
+queues; keep the sockets live while joining the worker. A receiver that
+disconnects or cannot accept a frame can miss the publication. Group
+membership is evaluated at flush time. Flush does not acknowledge socket
+receipt or client handling.
+
 ### Publish through a remote hub
 
 Enable `signalr-client` and construct
@@ -164,7 +188,10 @@ string and no invocation ID. It produces no protocol completion or application
 reply to the hub. A supplied UUID, type, data, timestamp, and UUID correlation
 are mapped to the native envelope. The configured `TrustedOrigin` supplies the
 tenant and origin; remote claims and arbitrary extensions do not override it.
-Coalesced batches and hub-to-client result invocations are outside this profile.
+The native client also unwraps `ReceiveCoalescedMessages` through the same
+registered bus path, in item order. One call to `receive` can therefore
+dispatch multiple accepted messages. Hub-to-client result invocations are
+outside this profile.
 
 ### Name an ordinary server publication operation
 
@@ -182,6 +209,8 @@ operation names select application handlers, not who is authorized to see
 the data. An unmatched broadcast can traverse the client's socket without
 entering its registered handler. Configuration sets the operation independently
 of envelope headers.
-The special `ReceiveCoalescedMessages` target is reserved, and configured
-names here apply to ordinary single-message publications only. The batch
-wrapper does not specify the original operation for each item.
+To coalesce a named operation, configure the hub handle before calling
+`coalesce_outgoing`. Each worker has its own windows for broadcast, group and
+connection audiences. A multi-item batch uses the fixed `ReceiveCoalescedMessages`
+operation and has no per-item operation name. Native receivers on that audience
+dispatch matching message contracts regardless of their ordinary receive operation.
