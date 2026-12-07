@@ -26,9 +26,13 @@ pub struct Store {
 impl Store {
     /// Opens an embedded database without silently running schema migrations.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open_file(path.as_ref(), true).await
+    }
+
+    pub(crate) async fn open_file(path: &Path, create: bool) -> Result<Self, Error> {
         let options = SqliteConnectOptions::new()
             .filename(path)
-            .create_if_missing(true)
+            .create_if_missing(create)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)

@@ -10,6 +10,13 @@ use crate::clock::Clock;
 use crate::execution::Execution;
 use crate::{Claim, Delivery, Error};
 
+#[derive(Clone, Copy)]
+enum StageMode {
+    Ordinary,
+    Scheduled,
+    Received,
+}
+
 enum ScopeTransaction<'connection> {
     Enrolled(Transaction<'connection, Sqlite>),
     Execution(Execution),
@@ -144,7 +151,7 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
-        self.stage_deliveries(source, tenant, envelope, deliveries, false)
+        self.stage_deliveries(source, tenant, envelope, deliveries, StageMode::Ordinary)
             .await
     }
 
@@ -159,7 +166,20 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
-        self.stage_deliveries(source, tenant, envelope, deliveries, true)
+        self.stage_deliveries(source, tenant, envelope, deliveries, StageMode::Scheduled)
+            .await
+    }
+
+    /// Stages validated ingress while retaining the original arrival time on
+    /// redelivery. All other immutable delivery options must still match.
+    pub async fn stage_received(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+    ) -> Result<Vec<Uuid>, Error> {
+        self.stage_deliveries(source, tenant, envelope, deliveries, StageMode::Received)
             .await
     }
 
@@ -169,12 +189,12 @@ impl<'connection> Scope<'connection> {
         tenant: &str,
         envelope: &Envelope,
         deliveries: &[Delivery],
-        scheduled: bool,
+        mode: StageMode,
     ) -> Result<Vec<Uuid>, Error> {
         let operation = self.write_operation()?;
         let result = operation
             .scope
-            .stage_inner(source, tenant, envelope, deliveries, scheduled)
+            .stage_inner(source, tenant, envelope, deliveries, mode)
             .await;
         operation.finish(result)
     }
@@ -184,7 +204,7 @@ impl<'connection> Scope<'connection> {
         tenant: &str,
         envelope: &Envelope,
         deliveries: &[Delivery],
-        scheduled: bool,
+        mode: StageMode,
     ) -> Result<Vec<Uuid>, Error> {
         envelope.require_legacy_dispatch()?;
         if source.is_empty()
@@ -197,6 +217,7 @@ impl<'connection> Scope<'connection> {
         }
         envelope.validate(Default::default())?;
         let bytes = envelope.to_vec()?;
+        let scheduled = matches!(mode, StageMode::Scheduled);
         let contract = scheduled.then(|| envelope.contract());
         let saga = contract.and_then(|_| envelope.headers().get("saga-id"));
         let mut ids = Vec::with_capacity(deliveries.len());
@@ -218,10 +239,24 @@ impl<'connection> Scope<'connection> {
                 digest.update(b"\0raddle.sqlite.scheduled");
             }
             let fingerprint = digest.finalize().to_vec();
-            let existing=sqlx::query("SELECT id,fingerprint FROM raddle_jobs WHERE source=? AND tenant=? AND destination=? AND kind=? AND message_id=?")
+            let existing=sqlx::query("SELECT id,fingerprint,envelope,expires_at,partition_key,max_attempts,scheduled_contract FROM raddle_jobs WHERE source=? AND tenant=? AND destination=? AND kind=? AND message_id=?")
                 .bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id().to_string()).fetch_optional(self.transaction.connection()).await?;
             if let Some(existing) = existing {
-                if existing.try_get::<Vec<u8>, _>("fingerprint")? != fingerprint {
+                let equivalent = if matches!(mode, StageMode::Received) {
+                    existing.try_get::<Vec<u8>, _>("envelope")? == bytes
+                        && existing.try_get::<Option<i64>, _>("expires_at")?
+                            == delivery.expires_at.map(|time| time.timestamp_millis())
+                        && existing.try_get::<Option<String>, _>("partition_key")?
+                            == delivery.partition_key
+                        && existing.try_get::<i64, _>("max_attempts")?
+                            == i64::from(delivery.max_attempts)
+                        && existing
+                            .try_get::<Option<String>, _>("scheduled_contract")?
+                            .is_none()
+                } else {
+                    existing.try_get::<Vec<u8>, _>("fingerprint")? == fingerprint
+                };
+                if !equivalent {
                     return Err(Error::IdentityConflict);
                 }
                 ids.push(

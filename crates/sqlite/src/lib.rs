@@ -8,6 +8,7 @@ pub mod events;
 mod execution;
 pub mod external_tables;
 mod model;
+pub mod native_queue;
 mod outgoing_maintenance;
 mod scope;
 mod store;
