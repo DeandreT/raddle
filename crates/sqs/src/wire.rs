@@ -9,7 +9,6 @@ use chrono::{DateTime, Utc};
 use raddle::wire::{Envelope, EnvelopeLimits, EnvelopeMetadata, WireMessage};
 use raddle_serialization::cloudevents::{EventMetadata, Mapper};
 use serde::Deserialize;
-use serde_json::Value;
 use uuid::Uuid;
 
 use crate::Error;
@@ -238,14 +237,12 @@ impl EnvelopeMapper for RawJson {
         if envelope.contract() != self.contract || envelope.version() != self.version {
             return Err(Error::Mapping);
         }
-        #[derive(Deserialize)]
-        struct Payload {
-            payload: Value,
-        }
-        let body = envelope.to_vec().map_err(|_| Error::Mapping)?;
-        let payload: Payload = serde_json::from_slice(&body).map_err(|_| Error::Mapping)?;
+        envelope
+            .require_legacy_dispatch()
+            .map_err(|_| Error::Rejected)?;
+        let payload = envelope.plaintext_payload().map_err(|_| Error::Mapping)?;
         Ok(Message {
-            body: payload.payload.to_string(),
+            body: payload.to_string(),
             attributes: BTreeMap::new(),
         })
     }

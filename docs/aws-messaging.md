@@ -52,6 +52,32 @@ scheduling for later dates or FIFO. For `Schedule::Durable`, enqueue the
 original envelope in the application's scheduled outbox with its intended due
 time. SNS does not support native scheduled publication.
 
+### Native dispatch on the application bus
+
+`MessageBus::send_with_options` and `send_to_with_options` can send an explicitly
+grouped canonical envelope through a registered AWS publisher. The bus
+preflights the exact envelope on every destination before starting fan-out.
+The contextual and wire-ingress bus entry points retain the refusal for
+remote dispatch; incoming metadata cannot enable grouped egress.
+SQS projects `Dispatch.group()` on FIFO and opt-in fair-standard queues. SNS
+projects it on FIFO topics and can pass it through standard-topic subscriptions
+to standard SQS queues for fairness. This gives no global execution ownership
+or SQL predecessor ordering.
+
+A stamped group takes precedence over the route's fallback group. An explicit
+per-send AWS group that conflicts with it, a distinct `Dispatch.partition_key()`,
+or an empty/invalid AWS group is refused. Ordinary standard SQS and raw,
+CloudEvents, or custom mapper routes refuse dispatch-bearing envelopes before
+encoding. Default transport wrappers do not inherit AWS support automatically.
+This path does not change grouped durable outbox or transactional return admission.
+
+By default, inbound dispatch is refused. A canonical inline SQS receiver can
+install `Receiver::verify_dispatch` to validate producer authority before
+preserving the encoded Raddle dispatch. The callback must apply the
+application's trust policy. A `Delivery::group()` value or application header
+never creates trusted dispatch or selects a Raddle scheduler. Standard queue
+fairness and FIFO broker ordering do not authenticate producer intent.
+
 Batch sends are chunked for native size and count limits. Their results match
 the input positions, including local mapper failures and partial AWS outcomes.
 Retry only eligible items and reuse the original stable IDs. If successors
@@ -118,7 +144,8 @@ amd64 manifest below contains that release.
   trap 'docker rm -fv "$fixture" >/dev/null' EXIT
   export RADDLE_FLOCI_ENDPOINT=http://$(docker port "$fixture" 4566/tcp)
   curl -fsS --retry 5 --retry-all-errors --retry-max-time 20 "$RADDLE_FLOCI_ENDPOINT/health"
-  cargo test --locked -p raddle-sns --test floci -- --ignored --test-threads=1
+  cargo test --locked -p raddle-sns --test floci -- --ignored --test-threads=1 \
+    --skip mixed_postgres_and_aws_enforce_receipt_and_dispatch_preflights
 )
 ```
 
@@ -126,6 +153,10 @@ The behavioral reference is the [Wolverine V6.62.0 AWS source][upstream].
 These tests qualify native Raddle paths in this local fixture. They do not
 qualify managed AWS IAM, service quotas, production scheduling/failover, or
 the Wolverine, MassTransit and NServiceBus wire formats.
+The mixed PostgreSQL/AWS test additionally requires a disposable
+`DATABASE_URL` with SQLx test database creation privileges. It verifies
+non-atomic explicit fan-out and refuses unsupported or conflicting branches
+before sibling admission. PostgreSQL custody does not confirm AWS delivery.
 
 [floci-license]: https://github.com/floci-io/floci/blob/2.6.0/LICENSE
 [upstream]: https://github.com/JasperFx/wolverine/tree/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/AWS

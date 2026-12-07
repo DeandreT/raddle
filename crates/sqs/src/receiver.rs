@@ -13,11 +13,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::config::{MAX_VISIBILITY, NATIVE_BATCH, client_without_retries};
+use crate::config::{MAX_VISIBILITY, NATIVE_BATCH, client_without_retries, project_broker_group};
 use crate::error::{classify, entry_error};
 use crate::publisher::one_outcome;
 use crate::wire::Notification;
-use crate::{Canonical, EnvelopeMapper, Error, Inbound, Message, Queue, Timing, fragments};
+use crate::{
+    Canonical, DeliveryOptions, EnvelopeMapper, Error, Inbound, Message, Queue, Timing, fragments,
+};
 
 /// Listener execution contract.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -223,12 +225,15 @@ pub struct Receiver {
     client: Client,
     queue: Queue,
     settings: ReceiveSettings,
-    mapper: Arc<dyn EnvelopeMapper>,
+    mapper: Option<Arc<dyn EnvelopeMapper>>,
+    dispatch_verifier: Option<Box<DispatchVerifier>>,
     owner: Uuid,
     identity: Uuid,
     permits: Arc<Semaphore>,
     partials: fragments::Reassembler,
 }
+
+type DispatchVerifier = dyn Fn(&Envelope) -> Result<(), Error> + Send + Sync;
 
 impl Receiver {
     /// Binds an SQS client, queue and explicit receive settings.
@@ -259,7 +264,8 @@ impl Receiver {
         Ok(Self {
             client: client_without_retries(&client),
             queue,
-            mapper: Arc::new(Canonical),
+            mapper: None,
+            dispatch_verifier: None,
             owner: Uuid::new_v4(),
             identity,
             permits: Arc::new(Semaphore::new(if fifo {
@@ -274,8 +280,23 @@ impl Receiver {
 
     /// Selects the same endpoint mapping as senders, or a receive-only mapping.
     pub fn mapper(mut self, mapper: Arc<dyn EnvelopeMapper>) -> Self {
-        self.mapper = mapper;
+        self.mapper = Some(mapper);
         self
+    }
+
+    /// Requires explicit application verification before accepting canonical
+    /// dispatch on an inline receiver. The verifier must establish the producer's
+    /// authority to set dispatch; broker groups and plain headers are not proof.
+    /// Custom mapping and native-ack processing cannot accept canonical dispatch.
+    pub fn verify_dispatch(
+        mut self,
+        verify: impl Fn(&Envelope) -> Result<(), Error> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        if self.settings.mode != ListenMode::Inline || self.mapper.is_some() {
+            return Err(Error::Configuration);
+        }
+        self.dispatch_verifier = Some(Box::new(verify));
+        Ok(self)
     }
 
     /// Bounded poll; expired incomplete fragments are released locally without deletion.
@@ -377,25 +398,23 @@ impl Receiver {
             let first = receipts.first().ok_or(Error::Mapping)?;
             if let Some(topic) = &self.settings.wrapped_sns_topic {
                 let (wrapper, inner) = Notification::decode(message, Some(topic))?;
-                return self.mapper.decode(
+                return self.decode(
                     &inner,
                     Inbound {
                         id: self.id("sns", &wrapper.message_id),
                         created_at: wrapper.timestamp.unwrap_or(DateTime::UNIX_EPOCH),
                         topic: Some(&wrapper.topic_arn),
                     },
-                    self.settings.limits,
                 );
             }
             let id = self.id("sqs", first.message_id.as_deref().ok_or(Error::Mapping)?);
-            self.mapper.decode(
+            self.decode(
                 message,
                 Inbound {
                     id,
                     created_at: first.sent.unwrap_or(DateTime::UNIX_EPOCH),
                     topic: None,
                 },
-                self.settings.limits,
             )
         });
         Delivery {
@@ -405,6 +424,28 @@ impl Receiver {
             receipts,
             forwarded_to: None,
         }
+    }
+
+    fn decode(&self, message: &Message, inbound: Inbound<'_>) -> Result<Envelope, Error> {
+        let envelope = self.mapper.as_deref().unwrap_or(&Canonical).decode(
+            message,
+            inbound,
+            self.settings.limits,
+        )?;
+        if envelope.dispatch().is_some() {
+            if self.mapper.is_some() {
+                return Err(Error::Rejected);
+            }
+            let verify = self.dispatch_verifier.as_deref().ok_or(Error::Rejected)?;
+            let group = project_broker_group(&envelope, None)?;
+            DeliveryOptions {
+                group,
+                ..Default::default()
+            }
+            .keys(false, envelope.id())?;
+            verify(&envelope)?;
+        }
+        Ok(envelope)
     }
 
     fn id(&self, kind: &str, id: &str) -> Uuid {
