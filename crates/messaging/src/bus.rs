@@ -12,7 +12,9 @@ use tokio::sync::oneshot;
 use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::tracking::{ActivityTracker, PendingDelivery};
-use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
+use crate::{
+    BoxFuture, LocalQueue, MessageContext, MessageStartAudit, QueueError, QueueMode, TrustedOrigin,
+};
 
 mod hosted_publish;
 mod response;
@@ -594,6 +596,35 @@ impl BusBuilder {
         self.register_handler(endpoint, move |message, context| {
             let handled = handler(message, context);
             async move { handled.await.map(|()| Vec::new()) }
+        })
+    }
+
+    /// Registers an ordinary local handler with opt-in business-member logging.
+    ///
+    /// The audit runs after decoding, when the admitted handler starts. It is
+    /// independent of the handler outcome and of endpoint observations.
+    pub fn handle_with_start_audit<M, F, Fut>(
+        &mut self,
+        endpoint: &str,
+        audit: MessageStartAudit<M>,
+        handler: F,
+    ) -> Result<(), BusError>
+    where
+        M: WireMessage,
+        F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), QueueError>> + Send + 'static,
+    {
+        let audit = Arc::new(audit);
+        let handler = Arc::new(handler);
+        self.handle(endpoint, move |message, context| {
+            let audit = Arc::clone(&audit);
+            let handler = Arc::clone(&handler);
+            // Keep the log inside the future: a cancelled or expired admission
+            // can discard it without starting the handler.
+            async move {
+                audit.record(&message, context.envelope());
+                handler(message, context).await
+            }
         })
     }
 

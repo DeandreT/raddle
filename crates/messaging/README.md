@@ -14,6 +14,16 @@ Opt-in [buffered native grouping](../../docs/native-grouping.md) adds logical
 group resolution and finite process-local slots over the same publication
 resolver. Unsupported custody and codec profiles are explicitly refused.
 
+## Opt-in message start logging
+
+Use `BusBuilder::handle_with_start_audit` in place of `handle` to register a
+`MessageStartAudit` with a level and typed member selections. For example,
+`MessageStartAudit::new(tracing::Level::INFO).member("category", |m: &Notice| &m.category)`
+logs only the declared business value when the decoded message enters the
+handler. Each declared member has its own structured `message_start_audit`
+event at that level. Ordinary registrations and `LevelFilter::OFF` emit no
+business-member events.
+
 ## Tracking local handlers in tests
 
 Start `bus.track_activity()?` before sending messages on the normal `MessageBus`.
