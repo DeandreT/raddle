@@ -18,6 +18,7 @@ use crate::{
 mod durability_pass;
 mod exclusive_inbox;
 mod outbox_recovery;
+mod sending;
 pub use durability_pass::{
     DurabilityExtension, DurabilityPass, DurabilityPassOptions, DurabilityPassReport,
     DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture,
@@ -25,6 +26,7 @@ pub use durability_pass::{
 };
 pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
 pub use outbox_recovery::OutboxRecoveryReport;
+pub use sending::SendingPolicies;
 
 type Assignment<'a> = Option<(&'a Cluster, &'a Lease)>;
 
@@ -466,6 +468,7 @@ pub struct OutboxWorker<T> {
     store: Store,
     transport: T,
     policy: RetryPolicy,
+    sending: Option<SendingPolicies>,
 }
 
 impl<T: Transport> OutboxWorker<T> {
@@ -475,7 +478,15 @@ impl<T: Transport> OutboxWorker<T> {
             store,
             transport,
             policy,
+            sending: None,
         }
+    }
+
+    /// Installs bounded sender recovery for explicitly configured remote aliases.
+    /// Ordinary same-store transfers and unconfigured aliases retain their existing path.
+    pub fn with_sending_policies(mut self, sending: SendingPolicies) -> Self {
+        self.sending = Some(sending);
+        self
     }
 
     /// Returns the owned transport for explicit shutdown after batch futures finish.
@@ -575,6 +586,14 @@ impl<T: Transport> OutboxWorker<T> {
         mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
         database_clock: bool,
     ) -> Result<(), Error> {
+        if !claim.same_store_queue
+            && let Some(sending) = &self.sending
+            && let Some(endpoint) = sending.endpoint(claim.destination())
+        {
+            return self
+                .publish_with_policy(sending, endpoint, &claim, shutdown, database_clock)
+                .await;
+        }
         enum Completion {
             Published,
             Transferred,
@@ -607,9 +626,11 @@ impl<T: Transport> OutboxWorker<T> {
             .await
             {
                 Ok(Ok(())) => Ok(Completion::Published),
-                Ok(Err(TransportError::Rejected)) => {
-                    Err((FailureDisposition::Reject, "publish-failed"))
-                }
+                Ok(Err(
+                    TransportError::Rejected
+                    | TransportError::Unroutable
+                    | TransportError::Oversized,
+                )) => Err((FailureDisposition::Reject, "publish-failed")),
                 _ => Err((FailureDisposition::Retry, "publish-failed")),
             }
         };

@@ -470,6 +470,14 @@ impl Store {
     /// Returns an interrupted outbox claim without recording a send outcome.
     /// Only the current, unexpired owner can undo its own claim increment.
     pub(crate) async fn release_interrupted_send(&self, claim: &Claim) -> Result<(), Error> {
+        self.release_unsent(claim, None).await
+    }
+
+    pub(crate) async fn release_unsent(
+        &self,
+        claim: &Claim,
+        not_before: Option<DateTime<Utc>>,
+    ) -> Result<(), Error> {
         let kind = if claim.same_store_queue {
             DeliveryKind::SameStoreQueue
         } else {
@@ -481,13 +489,15 @@ impl Store {
                 WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND kind=$4
                 FOR UPDATE
              )
-             UPDATE raddle_jobs j SET status='ready',attempts=j.attempts-1,owner=NULL,lease_until=NULL
+             UPDATE raddle_jobs j SET status='ready',attempts=j.attempts-1,
+                available_at=GREATEST(j.available_at,$5),owner=NULL,lease_until=NULL
              FROM owned WHERE j.id=owned.id AND owned.lease_until > clock_timestamp()",
         )
         .bind(claim.id)
         .bind(claim.owner)
         .bind(claim.generation)
         .bind(kind.as_str())
+        .bind(not_before)
         .execute(&self.pool)
         .await?;
         if changed.rows_affected() == 1 {
