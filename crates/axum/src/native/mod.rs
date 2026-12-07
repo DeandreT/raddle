@@ -10,6 +10,7 @@ mod contract;
 mod diagnostics;
 mod endpoint;
 mod input;
+mod offline_openapi;
 mod problem;
 mod rate;
 mod response;

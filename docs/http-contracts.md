@@ -176,6 +176,19 @@ Each document contains only the selected operations and their reachable schemas;
 the served `/openapi.json` remains the aggregate. This is a native API, independent
 of Asp.Versioning and Swagger integrations.
 
+An application can handle an `openapi` subcommand by passing its remaining
+arguments to `NativeApiBuilder::run_openapi_command` after mounting endpoints
+and before starting the HTTP host. The native example supports listing
+documents and writing a filtered document:
+
+```sh
+cargo run -p raddle-axum --example native_contract -- openapi --list
+cargo run -p raddle-axum --example native_contract -- openapi --document unversioned --route /items --output items.json
+```
+
+The command reads the builder's registered native routes. Routes mounted in a
+separate Axum router are not part of that registry.
+
 ## Caching, limits and sessions
 
 `ResponseCache` writes Cache-Control/Vary headers only. It does not store a result
