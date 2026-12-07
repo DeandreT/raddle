@@ -20,6 +20,11 @@ the original envelope using the carrier's persisted store key. Keep old keys
 and their store authorities available through the retry and dead-letter replay
 window. An uncertain publish or worker attempt does not delete the claim.
 
+`hosted-expiry` enables registration of one bounded cleanup service per
+configured filesystem, PostgreSQL or JetStream binding. Use provider lifecycle
+rules for managed object-store expiration. Services remove only payloads past
+their recorded retention deadline and retain scan progress between batches.
+
 See the [claim-check guide](https://github.com/DeandreT/raddle/blob/main/docs/claim-check.md)
 for retention, store configuration and the isolated fixture.
 The `message-data` feature reads a selected MassTransit MessageData property:
