@@ -1,4 +1,4 @@
-//! Deterministic fault injection without background tasks, sleeps, or real brokers.
+//! Deterministic clocks, custody checks, fault injection, and application test helpers.
 
 #[cfg(feature = "scenarios")]
 mod case_events;
@@ -6,6 +6,8 @@ mod clock;
 pub mod conformance;
 #[cfg(feature = "event-model")]
 pub mod event_model;
+#[cfg(feature = "tracked-http")]
+pub mod http;
 #[cfg(feature = "scripted-requests")]
 mod requests;
 #[cfg(feature = "scenarios")]

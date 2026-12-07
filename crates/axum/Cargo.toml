@@ -41,6 +41,7 @@ tokio-tungstenite = { version = "0.29", optional = true, features = ["rustls-tls
 [dev-dependencies]
 raddle-host.workspace = true
 raddle-messaging = { path = "../messaging", version = "0.1.0" }
+raddle-testkit = { workspace = true, features = ["tracked-http"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }
 tokio-tungstenite = "0.29"

@@ -14,6 +14,7 @@ event-model-http = ["event-model", "dep:raddle-axum"]
 event-model-monitor = ["event-model", "dep:reqwest"]
 scenarios = ["dep:tokio"]
 scripted-requests = ["dep:raddle-messaging", "raddle-messaging/testkit"]
+tracked-http = ["dep:raddle-messaging"]
 
 [[example]]
 name = "inspect_event_model"
