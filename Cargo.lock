@@ -4722,6 +4722,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "raddle",
+ "raddle-messaging",
  "raddle-postgres",
  "serde",
  "serde_json",
