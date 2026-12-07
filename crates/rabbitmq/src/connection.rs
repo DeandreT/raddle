@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use lapin::options::{
     BasicCancelOptions, BasicConsumeOptions, BasicPublishOptions, BasicQosOptions,
@@ -310,20 +310,51 @@ pub struct Publisher {
     _connection: Arc<lapin::Connection>,
 }
 impl Transport for Publisher {
+    fn supports_expiration(&self) -> bool {
+        true
+    }
+
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
-        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
-        self.publish_native(
-            destination,
-            &bytes,
-            &BasicProperties::default()
-                .with_delivery_mode(2)
-                .with_content_type("application/json".into())
-                .with_message_id(envelope.id().to_string().into()),
-        )
-        .await
+        self.publish_envelope(destination, envelope, None).await
+    }
+
+    async fn publish_expiring(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        expires_at: SystemTime,
+    ) -> Result<(), TransportError> {
+        self.publish_envelope(destination, envelope, Some(expires_at))
+            .await
     }
 }
+
 impl Publisher {
+    async fn publish_envelope(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        expires_at: Option<SystemTime>,
+    ) -> Result<(), TransportError> {
+        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
+        let mut properties = BasicProperties::default()
+            .with_delivery_mode(2)
+            .with_content_type("application/json".into())
+            .with_message_id(envelope.id().to_string().into());
+        if let Some(expires_at) = expires_at {
+            let Ok(remaining) = expires_at.duration_since(SystemTime::now()) else {
+                return Ok(());
+            };
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            // Do not round a still-live delivery down to zero milliseconds.
+            let milliseconds = remaining.as_nanos().div_ceil(1_000_000);
+            properties = properties.with_expiration(milliseconds.to_string().into());
+        }
+        self.publish_native(destination, &bytes, &properties).await
+    }
+
     /// Publishes an explicitly mapped body with bounded native properties.
     /// Only the configured alias chooses the destination. Success requires a
     /// mandatory publish that the broker ACKs without returning.

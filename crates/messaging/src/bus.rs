@@ -142,6 +142,17 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 }
 
 pub(crate) trait Publisher: Send + Sync {
+    fn publish_expiring<'a>(
+        &'a self,
+        _destination: &'a str,
+        _envelope: &'a Envelope,
+        _expires_at: std::time::SystemTime,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(std::future::ready(Err(BusError::Invalid(
+            "destination does not support direct delivery expiration",
+        ))))
+    }
+
     fn preflight_dispatch(
         &self,
         _destination: &str,
@@ -158,6 +169,25 @@ pub(crate) trait Publisher: Send + Sync {
 }
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
+    fn publish_expiring<'a>(
+        &'a self,
+        destination: &'a str,
+        envelope: &'a Envelope,
+        expires_at: std::time::SystemTime,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            if !self.0.supports_expiration() {
+                return Err(BusError::Invalid(
+                    "destination does not support direct delivery expiration",
+                ));
+            }
+            Ok(self
+                .0
+                .publish_expiring(destination, envelope, expires_at)
+                .await?)
+        })
+    }
+
     fn preflight_dispatch(
         &self,
         destination: &str,

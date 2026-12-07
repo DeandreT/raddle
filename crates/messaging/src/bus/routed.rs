@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
@@ -307,6 +309,30 @@ impl MessageBus {
         self.send_to_with_options(endpoint, message, origin, Default::default())
             .await
     }
+
+    /// Sends to one configured direct remote publisher with native message
+    /// expiry. Already-expired messages are skipped. This does not set local
+    /// delivery defaults or a destination queue TTL.
+    pub async fn send_to_expiring<M: WireMessage>(
+        &self,
+        endpoint: &str,
+        message: &M,
+        expires_at: SystemTime,
+    ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
+        let Some(Endpoint::Remote(transport)) = self.0.endpoints.get(endpoint) else {
+            return Err(BusError::Invalid(
+                "delivery expiration requires a configured remote sender",
+            ));
+        };
+        let envelope = Envelope::encode(message)?;
+        self.with_endpoint_deadline(
+            endpoint,
+            transport.publish_expiring(endpoint, &envelope, expires_at),
+        )
+        .await
+    }
+
     /// Explicit destination with native dispatch overrides, subject to admission checks.
     pub async fn send_to_with_options<M: WireMessage>(
         &self,
@@ -551,6 +577,14 @@ impl MessageBus {
             path,
             route_plan,
         );
+        self.with_endpoint_deadline(destination, admission).await
+    }
+
+    async fn with_endpoint_deadline(
+        &self,
+        destination: &str,
+        admission: impl Future<Output = Result<(), BusError>>,
+    ) -> Result<(), BusError> {
         if let Some(deadline) = self.0.endpoint_configuration[destination].deadline {
             tokio::time::timeout(deadline.0, admission)
                 .await
