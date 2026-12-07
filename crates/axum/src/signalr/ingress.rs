@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::caller::Caller;
+use super::calling_connection_selector;
+use super::returns::InheritedConnection;
 use super::{SEPARATOR, Utf8Bytes};
 
 #[derive(Clone)]
@@ -15,6 +17,7 @@ pub(super) struct Registration {
     pub(super) bus: MessageBus,
     pub(super) contract: &'static str,
     pub(super) version: u32,
+    pub(super) inherit_connection: bool,
 }
 
 pub(super) struct Receiver {
@@ -63,6 +66,7 @@ impl Receiver {
                 bus,
                 contract: M::NAME,
                 version: M::VERSION,
+                inherit_connection: false,
             },
             origin,
         }
@@ -113,6 +117,13 @@ impl Receiver {
         let context = match caller {
             Some(caller) => context.with_local_data(caller.clone()),
             None => context,
+        };
+        let context = if self.registration.inherit_connection
+            && let Some(selector) = calling_connection_selector(&context)
+        {
+            context.with_return_data(InheritedConnection(selector))
+        } else {
+            context
         };
         // As with the pinned hub, receiving failures do not become a hub-method
         // result or a delivery acknowledgment.

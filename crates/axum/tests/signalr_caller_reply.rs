@@ -13,8 +13,8 @@ use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_axum::signalr::{
     CoalescingError, CoalescingOptions, CoalescingWorker, ConnectionPublishError,
-    ConnectionSelector, ConnectionTarget, GroupPublication, Hub, ReplyError, add_caller_to_group,
-    calling_connection, calling_connection_selector,
+    ConnectionSelector, ConnectionTarget, GroupPublication, Hub, ReplyError, ReturnAudience,
+    add_caller_to_group, calling_connection, calling_connection_selector,
     client::{Client, ClientEndpoint},
     remove_caller_from_group, respond_to_caller,
 };
@@ -1019,6 +1019,166 @@ async fn serialized_continuation_selects_the_original_live_connection() {
         };
         assert!(timeout(Duration::from_millis(150), observe).await.is_err());
         println!("a decoded stale selector returned Closed; the live sibling and replacement saw only the control");
+        shutdown.shutdown();
+        hosted.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Deserialize, Serialize)]
+struct CalculateOrder(u32);
+
+impl WireMessage for CalculateOrder {
+    const NAME: &'static str = "calculate_order";
+    const VERSION: u32 = 1;
+}
+
+#[tokio::test]
+async fn plain_buffered_returns_inherit_the_calling_connection_unless_overridden() {
+    timeout(WAIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let operation = "Orders.Calculated";
+        let hub = Hub::new("order-service")
+            .unwrap()
+            .with_publication_operation(operation)
+            .unwrap();
+        let ingress = TrustedOrigin::authenticated("orders", "configured-hub", None).unwrap();
+        let membership = TrustedOrigin::authenticated("orders", "member-endpoint", None).unwrap();
+        let (math, runner) = queue(QueueMode::Buffered);
+        math.pause().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.local("start", queue(QueueMode::Inline).0).unwrap();
+        bus.local("math", math.clone()).unwrap();
+        bus.local("publish", queue(QueueMode::Inline).0).unwrap();
+        bus.route::<OrderRequest>("start").unwrap();
+        bus.route::<MembershipChange>("start").unwrap();
+        bus.route::<CalculateOrder>("math").unwrap();
+        bus.route::<OrderNotice>("publish").unwrap();
+        bus.handle("start", {
+            let membership = membership.clone();
+            move |_: MembershipChange, context: MessageContext| {
+                assert_eq!(context.origin(), &membership);
+                async move {
+                    add_caller_to_group(&context, ORDERS_GROUP).map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        bus.handle_returning("start", |request: OrderRequest, _| async move {
+            Ok(CalculateOrder(request.number))
+        })
+        .unwrap();
+        bus.handle_returning("math", {
+            let ingress = ingress.clone();
+            move |work: CalculateOrder, context: MessageContext| {
+                assert_eq!(context.origin(), &ingress);
+                assert!(calling_connection(&context).is_none());
+                assert!(calling_connection_selector(&context).is_none());
+                async move {
+                    Ok(OrderNotice {
+                        number: work.0 * 2,
+                        text: "calculated order".into(),
+                    })
+                }
+            }
+        })
+        .unwrap();
+        hub.register_return_publication(
+            &mut bus,
+            "publish",
+            |notice: &OrderNotice, origin| {
+                assert_eq!(origin.source(), "configured-hub");
+                if notice.number == 14 {
+                    ReturnAudience::Group(ORDERS_GROUP.into())
+                } else {
+                    ReturnAudience::InheritedConnection
+                }
+            },
+        )
+        .unwrap();
+        let bus = bus.build();
+        let router = Router::new()
+            .nest(
+                "/orders",
+                hub.router_with_returning_ingress::<OrderRequest>(bus.clone())
+                    .layer(Extension(ingress.clone())),
+            )
+            .nest(
+                "/members",
+                hub.router_with_ingress::<MembershipChange>(bus.clone())
+                    .layer(Extension(membership)),
+            );
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        register_hub(&mut host, listener, router);
+        runner.attach(&mut host, "order-math").unwrap();
+        let shutdown = host.handle();
+        let hosted = tokio::spawn(host.run());
+        let source = ClientEndpoint::new(&format!("http://{address}/orders"), "caller")
+            .unwrap()
+            .with_receive_operation(operation)
+            .unwrap();
+        let member = ClientEndpoint::new(&format!("http://{address}/members"), "member")
+            .unwrap()
+            .with_receive_operation(operation)
+            .unwrap();
+        let mut caller = RegisteredPeer::connect(&source, "caller").await;
+        let mut sibling = RegisteredPeer::connect(&member, "sibling").await;
+        sibling.change_membership(MembershipChange::Join).await;
+
+        let first = Envelope::encode(&OrderRequest { number: 5 }).unwrap();
+        caller.client.publish(&first).await.unwrap();
+        // Void completion followed the inline return's buffered admission,
+        // but the child cannot start until its host-owned queue resumes.
+        assert_eq!(math.snapshot().buffered, 1);
+        assert_eq!(math.snapshot().active, 0);
+        assert_eq!(math.snapshot().completed, 0);
+        math.resume();
+        caller.client.receive().await.unwrap();
+        let (notice, context) = caller.seen.try_recv().unwrap();
+        assert_eq!(notice.number, 10);
+        assert_eq!(notice.text, "calculated order");
+        assert_eq!(context.origin(), &caller.origin);
+        assert_eq!(context.envelope().correlation_id(), Some(first.id()));
+        assert_ne!(context.envelope().id(), first.id());
+        println!("after ingress completed, the buffered handler's plain return reached only the inherited caller");
+
+        let second = Envelope::encode(&OrderRequest { number: 7 }).unwrap();
+        caller.client.publish(&second).await.unwrap();
+        sibling.client.receive().await.unwrap();
+        let (notice, context) = sibling.seen.try_recv().unwrap();
+        assert_eq!(notice.number, 14);
+        assert_eq!(notice.text, "calculated order");
+        assert_eq!(context.origin(), &sibling.origin);
+        assert_eq!(context.envelope().correlation_id(), Some(second.id()));
+        println!("the registered route's explicit group took precedence over the inherited caller");
+
+        let unbound = OrderNotice {
+            number: 99,
+            text: "no inherited connection".into(),
+        };
+        assert!(matches!(
+            bus.publish(&unbound, ingress).await,
+            Err(raddle_messaging::BusError::Queue(QueueError::Handler))
+        ));
+
+        let control = Envelope::encode(&OrderNotice {
+            number: 0,
+            text: "live control".into(),
+        })
+        .unwrap();
+        assert_eq!(hub.publish(&control).unwrap(), 2);
+        for peer in [&mut caller, &mut sibling] {
+            peer.expect(control.id(), 0, "live control").await;
+        }
+        let observe = async {
+            tokio::select! {
+                r = caller.client.receive() => panic!("caller received extra work or closed: {r:?}"),
+                r = sibling.client.receive() => panic!("sibling received extra work or closed: {r:?}"),
+            }
+        };
+        assert!(timeout(Duration::from_millis(150), observe).await.is_err());
         shutdown.shutdown();
         hosted.await.unwrap().unwrap();
     })
