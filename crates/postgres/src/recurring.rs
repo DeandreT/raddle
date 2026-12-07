@@ -297,20 +297,59 @@ impl Scope<'_> {
         .fetch_optional(self.connection())
         .await?
         .ok_or(Error::UnknownSchedule)?;
-        if row.try_get::<bool, _>("cancelled")? {
-            return Err(Error::ScheduleCancelled);
-        }
-        if row
-            .try_get::<Option<DateTime<Utc>>, _>("paused_at")?
-            .is_some()
-        {
-            return Err(Error::SchedulePaused);
-        }
-        if !row.try_get::<bool, _>("is_cron")? {
-            return Err(Error::Invalid("cron timer requires a cron definition"));
-        }
+        require_active_cron(&row)?;
         let mut template = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?;
         template.materialize(due, occurrence_id(row.try_get("incarnation")?, due))
+    }
+
+    /// Stages one immediate, manual firing for a configured cron timer.
+    ///
+    /// Uses the registered routes in this transaction without advancing the cron
+    /// grid or replacing its pending scheduled delivery. If the scheduled path
+    /// already recorded a manual trigger, take over that exact request and clear
+    /// it only with the commit that stages its original occurrence identity.
+    pub async fn stage_manual_cron_occurrence(
+        &mut self,
+        key: &ScheduleKey,
+    ) -> Result<Vec<Uuid>, Error> {
+        let operation = RecurringOperation::new(self);
+        let result = async {
+            let row = sqlx::query(
+                "SELECT envelope,deliveries,cron_expression IS NOT NULL AS is_cron,paused_at, \
+                        cancelled,trigger_requested_at,trigger_id,clock_timestamp() AS requested \
+                 FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE",
+            )
+            .bind(&key.tenant)
+            .bind(&key.source)
+            .bind(&key.name)
+            .fetch_optional(operation.scope.connection())
+            .await?
+            .ok_or(Error::UnknownSchedule)?;
+            require_active_cron(&row)?;
+            let requested: Option<DateTime<Utc>> = row.try_get("trigger_requested_at")?;
+            let (due, id) = match requested {
+                Some(due) => (due, row.try_get("trigger_id")?),
+                None => (row.try_get("requested")?, Uuid::new_v4()),
+            };
+            let routes = recurring_routes(&row)?;
+            let mut template = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?;
+            let jobs =
+                dispatch_occurrence(operation.scope, key, &mut template, &routes, due, id).await?;
+            if requested.is_some() {
+                sqlx::query(
+                    "UPDATE raddle_recurring SET trigger_requested_at=NULL,trigger_id=NULL \
+                     WHERE tenant=$1 AND source=$2 AND name=$3",
+                )
+                .bind(&key.tenant)
+                .bind(&key.source)
+                .bind(&key.name)
+                .execute(operation.scope.connection())
+                .await?;
+            }
+            Ok(jobs)
+        }
+        .await;
+        operation.finish(result)
     }
 
     /// Registers without resetting progress. Equivalent registration is idempotent;
@@ -609,11 +648,7 @@ async fn dispatch(
     if !(0..=256).contains(&catch_up) {
         return Err(Error::Invalid("invalid persisted recurring bounds"));
     }
-    let routes: Vec<Route> = serde_json::from_value(row.try_get("deliveries")?)
-        .map_err(raddle::wire::WireError::from)?;
-    if routes.is_empty() || routes.len() > 256 {
-        return Err(Error::Invalid("invalid recurring fan-out"));
-    }
+    let routes = recurring_routes(row)?;
     let mut template = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?;
     // Stable cadence wins exact ties. Do not clear the unchosen manual ID.
     if let Some(requested) =
@@ -730,6 +765,31 @@ fn occurrence_id(incarnation: Uuid, due: DateTime<Utc>) -> Uuid {
     id[6] = (id[6] & 0x0f) | 0x80;
     id[8] = (id[8] & 0x3f) | 0x80;
     Uuid::from_bytes(id)
+}
+
+fn require_active_cron(row: &PgRow) -> Result<(), Error> {
+    if row.try_get::<bool, _>("cancelled")? {
+        return Err(Error::ScheduleCancelled);
+    }
+    if row
+        .try_get::<Option<DateTime<Utc>>, _>("paused_at")?
+        .is_some()
+    {
+        return Err(Error::SchedulePaused);
+    }
+    if !row.try_get::<bool, _>("is_cron")? {
+        return Err(Error::Invalid("cron timer requires a cron definition"));
+    }
+    Ok(())
+}
+
+fn recurring_routes(row: &PgRow) -> Result<Vec<Route>, Error> {
+    let routes: Vec<Route> = serde_json::from_value(row.try_get("deliveries")?)
+        .map_err(raddle::wire::WireError::from)?;
+    if routes.is_empty() || routes.len() > 256 {
+        return Err(Error::Invalid("invalid recurring fan-out"));
+    }
+    Ok(routes)
 }
 
 async fn dispatch_occurrence(
