@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgConnectOptions};
 use uuid::Uuid;
 
 use crate::grouping::{self, Prepared};
@@ -24,6 +24,7 @@ pub struct Scope<'connection> {
     poisoned: bool,
     claim: Option<Claim>,
     saga_id: Option<String>,
+    store_options: Option<Arc<PgConnectOptions>>,
     grouped_pool: Option<PgPool>,
     guard_commit: bool,
 }
@@ -70,6 +71,7 @@ impl<'connection> Scope<'connection> {
             poisoned: false,
             claim: None,
             saga_id: None,
+            store_options: None,
             grouped_pool: None,
             guard_commit: false,
         }
@@ -152,9 +154,23 @@ impl<'connection> Scope<'connection> {
     }
 
     pub(crate) fn with_grouped_pool(mut self, pool: PgPool, guard_commit: bool) -> Self {
+        self.store_options = Some(pool.connect_options());
         self.grouped_pool = Some(pool);
         self.guard_commit = guard_commit;
         self
+    }
+
+    pub(crate) fn with_store(mut self, store: &crate::Store) -> Self {
+        self.store_options = Some(store.pool.connect_options());
+        self
+    }
+
+    /// Whether this transaction was opened by the selected Store's pool.
+    /// An application-enrolled transaction has no runtime store binding.
+    pub fn shares_store(&self, store: &crate::Store) -> bool {
+        self.store_options
+            .as_ref()
+            .is_some_and(|options| Arc::ptr_eq(options, &store.pool.connect_options()))
     }
 
     /// Whether this worker transaction can stage effects for the exact same
@@ -503,3 +519,4 @@ impl<'connection> Scope<'connection> {
     }
 }
 use std::borrow::Cow;
+use std::sync::Arc;
