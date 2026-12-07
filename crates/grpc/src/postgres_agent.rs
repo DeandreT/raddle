@@ -1,6 +1,11 @@
 //! Owner-addressed PostgreSQL agent control over authenticated Dispatch.
 
+mod broadcast;
 mod start;
+pub use broadcast::{
+    PostgresBroadcastError, PostgresBroadcastRefused, PostgresBroadcastReport,
+    PostgresNodeBroadcast, PostgresNodeInbox,
+};
 pub use start::command::{
     PostgresAgentCommand, PostgresAgentCommandError, PostgresAgentCommandRefused,
     forward_postgres_agent_command,
