@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle_postgres::cluster::{AgentSpec, Cluster, ClusterError, ClusterOptions, LEADER_AGENT};
-use raddle_postgres::{Error, Scope};
+use raddle_postgres::{Error, Scope, Store};
 use sqlx::{
     ConnectOptions, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -185,6 +185,271 @@ async fn concurrent_nodes_have_one_agent_and_one_leader_winner(pool: PgPool) {
         2
     );
     peer.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn named_agent_release_and_operator_pause(pool: PgPool) {
+    sqlx::query("CREATE TABLE business(value integer PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let peer = peer_pool(&pool).await;
+    let cluster = Cluster::connect(pool.clone(), options("test"))
+        .await
+        .unwrap();
+    let contender = Cluster::connect(peer.clone(), options("test"))
+        .await
+        .unwrap();
+    let incumbent = cluster.register("incumbent", &["worker"]).await.unwrap();
+    let owner = contender.register("owner", &["worker"]).await.unwrap();
+    let leader = cluster
+        .acquire_leadership(&incumbent)
+        .await
+        .unwrap()
+        .unwrap();
+    let released = cluster
+        .acquire(&incumbent, "cleanup")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        contender
+            .acquire(&owner, "cleanup")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cluster.release(&released).await.unwrap();
+    let current = contender.acquire(&owner, "cleanup").await.unwrap().unwrap();
+    assert_eq!(current.epoch(), released.epoch() + 1);
+
+    let other = Cluster::connect(peer.clone(), options("other"))
+        .await
+        .unwrap();
+    let other_node = other.register("other", &["worker"]).await.unwrap();
+    let other_leader = other
+        .acquire_leadership(&other_node)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        cluster.pause_agent(&other_leader, "cleanup").await,
+        Err(ClusterError::StaleLease)
+    ));
+    assert!(matches!(
+        contender.pause_agent(&current, "cleanup").await,
+        Err(ClusterError::Invalid(_))
+    ));
+    for invalid in [LEADER_AGENT, "unconfigured"] {
+        assert!(matches!(
+            cluster.pause_agent(&leader, invalid).await,
+            Err(ClusterError::Invalid(_))
+        ));
+    }
+
+    let mut inflight = Scope::enroll(peer.begin().await.unwrap());
+    inflight.enforce_agent(&contender, &current).await.unwrap();
+    sqlx::query("INSERT INTO business VALUES(1)")
+        .execute(inflight.connection())
+        .await
+        .unwrap();
+    let mut pause = Box::pin(cluster.pause_agent(&leader, "cleanup"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut pause)
+            .await
+            .is_err()
+    );
+    assert!(!contender.is_agent_paused("cleanup").await.unwrap());
+    inflight.commit(Utc::now()).await.unwrap();
+    pause.await.unwrap();
+    cluster.pause_agent(&leader, "cleanup").await.unwrap();
+    assert!(contender.is_agent_paused("cleanup").await.unwrap());
+    let paused = contender
+        .assignments(256)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.agent == "cleanup")
+        .unwrap();
+    assert_eq!(paused.epoch, current.epoch());
+    assert!(paused.owner.is_none() && paused.lease_until.is_none() && !paused.live);
+    assert!(matches!(
+        contender.renew(&current).await,
+        Err(ClusterError::StaleLease)
+    ));
+    synchronize_namespace(&pool).await;
+    let mut stale = Scope::enroll(peer.begin().await.unwrap());
+    assert!(matches!(
+        stale.enforce_agent(&contender, &current).await,
+        Err(ClusterError::StaleLease)
+    ));
+    assert!(matches!(
+        stale.commit(Utc::now()).await,
+        Err(Error::RollbackOnly)
+    ));
+    assert!(
+        contender
+            .acquire(&owner, "cleanup")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    eprintln!(
+        "pause waited for the fenced commit, retained epoch {}, and blocked the still-live owner",
+        current.epoch()
+    );
+
+    assert!(
+        other
+            .acquire(&other_node, "cleanup")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let unrelated = contender
+        .acquire(&owner, "scheduler")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut scope = Scope::enroll(peer.begin().await.unwrap());
+    scope.enforce_agent(&contender, &unrelated).await.unwrap();
+    sqlx::query("INSERT INTO business VALUES(2)")
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+
+    contender.leave(&owner).await.unwrap();
+    cluster.leave(&incumbent).await.unwrap();
+    let reopened = Cluster::connect(peer.clone(), options("test"))
+        .await
+        .unwrap();
+    let successor = reopened.register("successor", &["worker"]).await.unwrap();
+    let new_leader = reopened
+        .acquire_leadership(&successor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(new_leader.epoch(), leader.epoch() + 1);
+    assert!(matches!(
+        reopened.resume_agent(&leader, "cleanup").await,
+        Err(ClusterError::StaleLease)
+    ));
+    assert!(reopened.is_agent_paused("cleanup").await.unwrap());
+    assert!(
+        reopened
+            .acquire(&successor, "cleanup")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    reopened.resume_agent(&new_leader, "cleanup").await.unwrap();
+    assert!(!reopened.is_agent_paused("cleanup").await.unwrap());
+    let resumed = reopened
+        .acquire(&successor, "cleanup")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.epoch(), current.epoch() + 1);
+    reopened.resume_agent(&new_leader, "cleanup").await.unwrap();
+    let mut scope = Scope::enroll(peer.begin().await.unwrap());
+    scope.enforce_agent(&reopened, &resumed).await.unwrap();
+    sqlx::query("INSERT INTO business VALUES(3)")
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT value FROM business ORDER BY value")
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        vec![1, 2, 3]
+    );
+    eprintln!(
+        "new leader epoch {} still saw the pause after both departures; explicit resume allowed agent epoch {} to commit",
+        new_leader.epoch(),
+        resumed.epoch()
+    );
+    peer.close().await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn agent_pause_upgrade_preserves_leases_and_fails_closed_for_legacy_claims(pool: PgPool) {
+    let mut initial = sqlx::migrate!();
+    // Start with the public schema, including newer migrations already
+    // installed there, and leave only the incoming pause migration unapplied.
+    initial.migrations = std::borrow::Cow::Owned(
+        initial
+            .iter()
+            .filter(|migration| migration.version != 20261203210000)
+            .cloned()
+            .collect(),
+    );
+    initial.run(&pool).await.unwrap();
+    let cluster = Cluster::connect(pool.clone(), options("test"))
+        .await
+        .unwrap();
+    let node = cluster
+        .register("before-upgrade", &["worker"])
+        .await
+        .unwrap();
+    // The public-base claim predicate has no pause check.
+    let legacy_claim = "UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond' WHERE namespace=$1 AND name=$2 AND EXISTS(SELECT 1 FROM raddle_cluster_members applicant WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp()) AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=a.owner AND m.expires_at>clock_timestamp())) RETURNING epoch";
+    let claim = || {
+        sqlx::query_scalar::<_, i64>(legacy_claim)
+            .bind("test")
+            .bind("cleanup")
+            .bind(node.instance())
+            .bind(300_000_i64)
+    };
+    let before = claim().fetch_one(&pool).await.unwrap();
+    let old_deadline: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT lease_until FROM raddle_cluster_agents WHERE namespace='test' AND name='cleanup'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    Store::new(pool.clone()).migrate().await.unwrap();
+    assert!(!cluster.is_agent_paused("cleanup").await.unwrap());
+    let existing = cluster
+        .assignments(256)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.agent == "cleanup")
+        .unwrap();
+    assert_eq!(existing.owner, Some(node.instance()));
+    assert_eq!(existing.epoch, before);
+    assert_eq!(existing.lease_until, Some(old_deadline));
+    assert!(existing.live);
+    let stale_leadership = cluster.acquire_leadership(&node).await.unwrap().unwrap();
+    cluster.release(&stale_leadership).await.unwrap();
+    let leadership = cluster.acquire_leadership(&node).await.unwrap().unwrap();
+    assert!(matches!(
+        cluster.pause_agent(&stale_leadership, "cleanup").await,
+        Err(ClusterError::StaleLease)
+    ));
+    cluster.pause_agent(&leadership, "cleanup").await.unwrap();
+    match claim().fetch_one(&pool).await.unwrap_err() {
+        sqlx::Error::Database(error) => {
+            assert_eq!(error.code().as_deref(), Some("23514"));
+            assert_eq!(
+                error.constraint(),
+                Some("raddle_cluster_agents_pause_unowned")
+            );
+        }
+        other => panic!("expected a pause constraint violation, got {other}"),
+    }
+    assert!(cluster.acquire(&node, "cleanup").await.unwrap().is_none());
+    cluster.resume_agent(&leadership, "cleanup").await.unwrap();
+    assert_eq!(claim().fetch_one(&pool).await.unwrap(), before + 1);
+    eprintln!(
+        "populated upgrade preserved the live lease; legacy claim failed closed during pause and succeeded at the next epoch after resume"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
