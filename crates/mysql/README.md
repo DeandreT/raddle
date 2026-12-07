@@ -54,6 +54,22 @@ copy leaves both rows in place. `NativeQueue::received` reads the committed
 envelope by identity. Handoff does not establish handler execution. This
 sender does not publish remote rows or infer routing from envelope headers.
 
+### One-time native scheduling
+
+Inside `Store::outbox_transaction`, call
+`Scope::stage_native_at(destination, &envelope, not_before)` to persist a
+UTC deadline and the original envelope with your business writes. Deadlines
+are rounded up to database microseconds; an already reached deadline can
+be handed off on the next poll. This uses the existing indexed outbox
+`ready_at` column and leaves the envelope bytes and UUID unchanged.
+
+The configured queue's `NativeQueue::handoff_once` compares the deadline
+with database UTC. Until then, the message remains in outgoing custody
+and cannot be admitted or handled. Once due, the same handoff, admission,
+and registered worker path handles it as an ordinary native delivery.
+Applications can explicitly register these polls with `raddle_host::Host`
+and choose their cadence. See the [hosted MariaDB case](tests/outbox/scheduled.rs).
+
 ## Native queue recipient
 
 `NativeQueue::admit_once` commits one queued delivery into the durable inbox.
