@@ -100,13 +100,30 @@ instance and its clones; disconnect removes it, and reconnect starts without
 groups. A connection can join up to 16 groups.
 
 An application route or handler can call `hub.publish_to_group(group, &envelope)`
-to send the same `ReceiveMessage` publication only to the connected members of
+to publish on its configured operation only to the connected members of
 that group. The result counts queues that accepted it and members skipped
 because their queue was full or closed. A group without members sends to no one.
 Group publications share each socket's bounded queue with caller replies.
 Leaving a group does not retract an already queued frame. Queue acceptance is
 volatile and does not confirm receipt or handling; there is no cross-host
 membership or delivery.
+
+### Publish later to a selected connection
+
+During a dispatch from `router_with_ingress`, application code can get a
+`ConnectionTarget` using `signalr::calling_connection(&context)` and retain it
+for a later local handler or job. The server binds the handle to the actual
+socket and hub during ingress. Decide which handle to retain using server-side
+policy; negotiation identifiers and client-supplied envelope data are not
+selectors. No caller context is required when publishing later.
+
+Use `target.publish(&envelope)` to send the application's original v1
+envelope to that socket using its captured publication operation. Success means
+enqueue, and a disconnect can still
+discard queued work. A full or closed queue returns an error; a stale handle
+never broadcasts or targets a replacement socket. `target.closed().await`
+observes queue closure, not delivery. Handles are process-local and cannot
+be serialized or restored by a durable workflow.
 
 ### Publish through a remote hub
 
