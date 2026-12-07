@@ -11,8 +11,8 @@ use futures_util::FutureExt;
 use raddle::wire::WireMessage;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceFailure};
 use raddle_policies::{
-    Direction, DriverError, InMemoryEndpoint, MemoryDelivery, PolicyError, ReplaySafety,
-    ScopedQuotas, UnknownMessageHandler,
+    Direction, DriverError, InMemoryEndpoint, MemoryDelivery, MemoryStatus, PolicyError,
+    ReplaySafety, ScopedQuotas, UnknownMessageHandler,
 };
 use raddle_postgres::Store;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::policy::AttemptFailure;
 use crate::scoped::{self, Flush, ScopedHandler};
+use crate::tracking::ActivityKind;
 use crate::{BoxFuture, Cancellation, EndpointPolicies, MessageContext};
 
 type Key = (String, u32);
@@ -66,6 +67,7 @@ impl PolicyQueue {
     }
     /// Nonblocking bounded memory custody. A full retained-identity budget is an
     /// explicit refusal rather than an indefinitely waiting hidden backlog.
+    /// Dispatch through `MessageBus` to observe attempts in that bus's tracking.
     pub async fn submit(&self, context: MessageContext) -> Result<(), DriverError> {
         context
             .envelope()
@@ -277,7 +279,7 @@ impl PolicyQueueBuilder {
             self.policies.executor.policies(),
         ));
         let queue = PolicyQueue {
-            name: self.name,
+            name: self.name.clone(),
             sender,
             capacity: Arc::new(Semaphore::new(self.capacity)),
             state: Arc::clone(&state),
@@ -286,6 +288,7 @@ impl PolicyQueueBuilder {
             diagnostics,
         };
         let runner = PolicyQueueRunner {
+            name: self.name,
             queue: endpoint,
             executor: self.policies.executor,
             handlers: self.handlers,
@@ -306,6 +309,7 @@ pub struct PolicyTimeout;
 
 /// Sole owned receiving block; cannot be started twice or silently rebuilt empty.
 pub struct PolicyQueueRunner {
+    name: String,
     queue: InMemoryEndpoint,
     executor: raddle_policies::PolicyExecutor,
     handlers: Registry,
@@ -426,6 +430,8 @@ impl PolicyQueueRunner {
         }
         let handlers = &self.handlers;
         let contexts = &self.contexts;
+        let name = &self.name;
+        let mut observation = None;
         // run_joined already retains outer errors without a policy/circuit
         // sample. Distinguish this one typed outcome from shared infrastructure
         // failure without changing the lower-level driver's error contract.
@@ -434,13 +440,20 @@ impl PolicyQueueRunner {
         let mut result = self
             .queue
             .run_joined(&self.executor, now, stop, |envelope| {
-                let entry = contexts.get(&envelope.id());
-                let handler = handlers.get(&(envelope.contract().to_owned(), envelope.version()));
                 let message_id = envelope.id();
+                let context = contexts.get(&message_id).map(|(context, _)| {
+                    context.clone().with_cancellation(shutdown.child())
+                });
+                let handler = handlers.get(&(envelope.contract().to_owned(), envelope.version()));
+                // The typed body was checked before the driver admitted this attempt.
+                observation = context.as_ref().and_then(|context| {
+                    context
+                        .bus()
+                        .and_then(|bus| bus.activity_tracker().received(name, context, None))
+                });
                 async move {
-                    let (context, _) = entry.ok_or(DriverError::Custody)?;
+                    let context = context.ok_or(DriverError::Custody)?;
                     let registered = handler.ok_or(DriverError::Invalid)?;
-                    let context = context.clone().with_cancellation(shutdown.child());
                     let outcome = AssertUnwindSafe(async { (registered.handler)(context).await })
                         .catch_unwind()
                         .await
@@ -469,8 +482,7 @@ impl PolicyQueueRunner {
             && matches!(result, Err(DriverError::Custody))
             && active_id.is_some_and(|id| {
                 self.queue.deliveries().iter().any(|delivery| {
-                    delivery.envelope.id() == id
-                        && delivery.status == raddle_policies::MemoryStatus::Interrupted
+                    delivery.envelope.id() == id && delivery.status == MemoryStatus::Interrupted
                 })
             })
         {
@@ -481,6 +493,27 @@ impl PolicyQueueRunner {
         if result.is_err() {
             let _ = self.queue.recover_interrupted();
         }
+        // Capture this attempt's settlement before operator commands can
+        // change it; publish the outcome only after updating the snapshot.
+        let activity = observation
+            .filter(|_| result.is_ok())
+            .and_then(|observation| {
+                let id = active_id?;
+                let delivery = self
+                    .queue
+                    .deliveries()
+                    .iter()
+                    .find(|delivery| delivery.envelope.id() == id)?;
+                let kind = match delivery.status {
+                    MemoryStatus::Ready => ActivityKind::RetryScheduled,
+                    MemoryStatus::Completed => ActivityKind::Succeeded,
+                    MemoryStatus::Discarded | MemoryStatus::DeadLetter { .. } => {
+                        ActivityKind::Failed
+                    }
+                    MemoryStatus::Interrupted | MemoryStatus::Active => return None,
+                };
+                Some((observation, kind))
+            });
         // Admission acknowledgements can arrive through the bounded channel
         // while this owner executes a handler. Merge that accepted frontier
         // before giving a recovered item its actual application queue-tail slot.
@@ -494,13 +527,15 @@ impl PolicyQueueRunner {
         }
         if let Some(id) = active_id
             && self.queue.deliveries().iter().any(|delivery| {
-                delivery.envelope.id() == id
-                    && delivery.status == raddle_policies::MemoryStatus::Ready
+                delivery.envelope.id() == id && delivery.status == MemoryStatus::Ready
             })
         {
             self.queue.move_ready_to_tail(id)?;
         }
         self.snapshot()?;
+        if let Some((observation, kind)) = activity {
+            observation.outcome(kind);
+        }
         result.map(|_| ())
     }
 }

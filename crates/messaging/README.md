@@ -41,6 +41,11 @@ after it is persisted (`RetryScheduled`), but does not satisfy a typed wait.
 Scheduled admission, unpersisted retry decisions, broker confirmation, and
 remote execution do not produce typed outcomes.
 
+For Host-owned volatile policy queues, attempts dispatched through the bus
+produce outcomes after the queue updates its in-memory state. These records
+have no durable delivery ID. `RetryScheduled` also does not satisfy a typed wait
+for these queues.
+
 Use `also_track` to enroll another bus and `wait_for_message_at` to select it
 for a typed wait. Tenant, correlation and causation do not filter the wait
 itself; observation filters can select which handler records are retained.
