@@ -8,7 +8,7 @@ mod receiver;
 mod topology;
 mod wire;
 
-pub use config::{DeliveryOptions, Queue, QueueName, Schedule, Timing};
+pub use config::{DeliveryOptions, Queue, QueueName, Schedule, Timing, project_broker_group};
 pub use error::Error;
 pub use publisher::{Publication, Publisher, Route};
 pub use receiver::{Delivery, Disposition, ListenMode, ReceiveSettings, Receiver};

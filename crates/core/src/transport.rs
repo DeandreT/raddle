@@ -18,6 +18,20 @@ pub enum TransportError {
 
 /// A confirmed publisher. Success means broker acceptance, not consumer completion.
 pub trait Transport: Send + Sync {
+    /// Checks whether this exact envelope's native dispatch metadata can be
+    /// preserved and projected at the configured destination. This is a
+    /// side-effect-free admission check, not a broker send or custody promise.
+    /// Absent an implementation, dispatch-bearing envelopes are refused.
+    fn preflight_dispatch(
+        &self,
+        _destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        envelope
+            .require_legacy_dispatch()
+            .map_err(|_| TransportError::Rejected)
+    }
+
     /// Publishes to an application-configured endpoint alias, never an untrusted URI.
     fn publish(
         &self,
