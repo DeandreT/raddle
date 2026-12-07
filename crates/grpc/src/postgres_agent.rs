@@ -1,6 +1,10 @@
 //! Owner-addressed PostgreSQL agent control over authenticated Dispatch.
 
 mod start;
+pub use start::command::{
+    PostgresAgentCommand, PostgresAgentCommandError, PostgresAgentCommandRefused,
+    forward_postgres_agent_command,
+};
 pub use start::{PostgresStartEndpoint, StartPostgresAgent, StartRequestRefused};
 
 use std::{collections::BTreeMap, time::Duration};

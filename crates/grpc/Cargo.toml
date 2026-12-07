@@ -11,7 +11,7 @@ readme = "README.md"
 [features]
 default = []
 messaging = ["dep:chrono", "dep:raddle-messaging", "dep:raddle-postgres", "dep:sqlx"]
-postgres-agent = ["dep:raddle-host", "dep:raddle-postgres"]
+postgres-agent = ["dep:chrono", "dep:raddle-host", "dep:raddle-postgres"]
 
 [dependencies]
 bytes = "1"

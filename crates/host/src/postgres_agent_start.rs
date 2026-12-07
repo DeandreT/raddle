@@ -80,6 +80,22 @@ impl PostgresAgentStart {
         self.active.borrow().clone()
     }
 
+    /// Returns the serving registration's authority for this exact generation.
+    /// An authenticated adapter must still fence it in the command's SQL scope.
+    #[cfg(feature = "postgres-agent-remote")]
+    pub fn running_command_lease(&self, epoch: i64) -> Option<(Cluster, Lease)> {
+        if self.destination.mode() != MemberMode::Serving {
+            return None;
+        }
+        self.active()
+            .filter(|agent| {
+                agent.lease.epoch() == epoch
+                    && !*agent.stop.borrow()
+                    && agent.joined.borrow().is_none()
+            })
+            .map(|agent| (agent.cluster, agent.lease))
+    }
+
     pub(super) async fn receive_relocation(
         &self,
         leadership: &Lease,

@@ -9,6 +9,8 @@ use uuid::Uuid;
 use super::RemotePostgresAgent;
 use crate::{Authenticated, ClientError};
 
+pub(super) mod command;
+
 /// Requests START for an explicitly registered factory on one node incarnation.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
