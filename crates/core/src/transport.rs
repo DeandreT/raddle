@@ -56,6 +56,30 @@ pub trait Transport: Send + Sync {
             .map_err(|_| TransportError::Rejected)
     }
 
+    /// Checks whether the configured destination accepts the independently
+    /// established tenant. This check performs no I/O or reservation.
+    fn preflight_publish(
+        &self,
+        _destination: &str,
+        _tenant: Option<&str>,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    /// Publishes using the tenant from trusted ingress or durable custody.
+    /// `None` means no trusted tenant was supplied.
+    fn publish_scoped(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+        envelope: &Envelope,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        async move {
+            self.preflight_publish(destination, tenant)?;
+            self.publish(destination, envelope).await
+        }
+    }
+
     /// Publishes to an application-configured endpoint alias, never an untrusted URI.
     fn publish(
         &self,

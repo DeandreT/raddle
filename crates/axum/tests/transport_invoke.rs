@@ -1,0 +1,396 @@
+//! Loopback native inline invocation and optional PostgreSQL commit proof.
+#![cfg(feature = "transport-client")]
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode, header};
+use raddle::RuntimeBuilder;
+use raddle::grouping::{Dispatch, GroupId};
+use raddle::wire::{Envelope, WireMessage};
+use raddle_axum::transport::{
+    INVOKE_CONTENT_TYPE, INVOKE_PATH, InvokeClient, InvokeEndpoint, InvokeError, InvokeIngress,
+};
+use raddle_axum::{ApiError, Authenticated, Permission, Principal};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+const WAIT: Duration = Duration::from_secs(8);
+
+#[derive(Deserialize, Serialize)]
+struct Command(String);
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Reply(String);
+
+#[derive(Debug, thiserror::Error)]
+#[error("private handler diagnostic")]
+struct Refusal;
+
+impl raddle::Request for Command {
+    type Reply = Reply;
+    type Error = Refusal;
+}
+
+impl WireMessage for Command {
+    const NAME: &'static str = "fixture.http-invoke";
+    const VERSION: u32 = 1;
+}
+
+impl WireMessage for Reply {
+    const NAME: &'static str = "fixture.http-reply";
+    const VERSION: u32 = 1;
+}
+
+fn authenticate(headers: &HeaderMap) -> Result<Principal, ApiError> {
+    assert!(headers.get("raddle-tenant").is_none());
+    match headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("Bearer operations") => {
+            Principal::try_new("tenant-one", "operator", [Permission::Invoke])
+        }
+        Some("Bearer guest") => Principal::try_new("tenant-two", "guest", [Permission::Invoke]),
+        _ => Err(ApiError::unauthorized()),
+    }
+}
+
+async fn serve(router: Router) -> (String, oneshot::Sender<()>, JoinHandle<std::io::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
+    (origin, stop, server)
+}
+
+fn client(origin: &str, bearer: &str, timeout: Duration) -> InvokeClient {
+    InvokeClient::new(
+        [(
+            "orders".into(),
+            InvokeEndpoint::new(origin, bearer, "tenant-one").unwrap(),
+        )],
+        timeout,
+    )
+    .unwrap()
+}
+
+fn envelope(value: &str) -> Envelope {
+    Envelope::encode(&Command(value.into()))
+        .unwrap()
+        .with_header("tenant".into(), "untrusted".into())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn inline_socket_uses_verified_identity_and_reports_refusal_failure_and_deadline() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(move |request: Authenticated<Command>| {
+            let counted = Arc::clone(&counted);
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let (principal, Command(value)) = request.into_parts();
+                match value.as_str() {
+                    "refused" => Err(Refusal),
+                    "park" => std::future::pending().await,
+                    _ => Ok(Reply(format!(
+                        "{}/{}/{value}",
+                        principal.tenant(),
+                        principal.subject()
+                    ))),
+                }
+            }
+        })
+        .unwrap();
+    let mut ingress = InvokeIngress::new(authenticate)
+        .with_limits(2, Duration::from_millis(500))
+        .unwrap();
+    ingress
+        .request::<Command>(runtime.build(), |principal| {
+            principal.subject() == "operator"
+        })
+        .unwrap();
+    let (origin, stop, server) = serve(ingress.build().unwrap()).await;
+    let sender = client(&origin, "operations", WAIT);
+    let request = envelope("ok");
+    let grouped = envelope("must-not-run")
+        .with_dispatch(Dispatch::resolved(Some(GroupId::new("orders")), None))
+        .unwrap();
+    assert_eq!(
+        sender
+            .invoke::<Reply>("orders", "tenant-one", &grouped)
+            .await
+            .unwrap_err(),
+        InvokeError::Invalid
+    );
+    let refusal = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap()
+        .post(format!("{origin}{INVOKE_PATH}"))
+        .bearer_auth("operations")
+        .header(header::CONTENT_TYPE, INVOKE_CONTENT_TYPE)
+        .header("raddle-reply-contract", Reply::NAME)
+        .body(grouped.to_vec().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refusal.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        sender
+            .invoke::<Reply>("orders", "tenant-two", &request)
+            .await
+            .unwrap_err(),
+        InvokeError::Invalid
+    );
+    assert_eq!(
+        client(&origin, "guest", WAIT)
+            .invoke::<Reply>("orders", "tenant-one", &request)
+            .await
+            .unwrap_err(),
+        InvokeError::Refused
+    );
+    assert_eq!(
+        sender
+            .invoke::<Command>("orders", "tenant-one", &request)
+            .await
+            .err(),
+        Some(InvokeError::Refused)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        sender
+            .invoke::<Reply>("orders", "tenant-one", &request)
+            .await
+            .unwrap()
+            .0,
+        "tenant-one/operator/ok"
+    );
+    assert_eq!(
+        sender
+            .invoke::<Reply>("orders", "tenant-one", &envelope("refused"))
+            .await
+            .unwrap_err(),
+        InvokeError::Handler
+    );
+    assert_eq!(
+        sender
+            .invoke::<Reply>("orders", "tenant-one", &envelope("park"))
+            .await
+            .unwrap_err(),
+        InvokeError::Deadline
+    );
+    assert_eq!(
+        sender
+            .invoke::<Reply>("orders", "tenant-one", &request)
+            .await
+            .unwrap()
+            .0,
+        "tenant-one/operator/ok"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    stop.send(()).unwrap();
+    tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(feature = "transport-messaging")]
+mod scoped {
+    use super::*;
+    use raddle_axum::transport::{BatchEndpoint, TransportClient};
+    use raddle_host::Host;
+    use raddle_messaging::effects::{Effect, HandlerOutput};
+    use raddle_messaging::scoped::{LocalOnlyFlush, ScopedHandler};
+    use raddle_messaging::{
+        BoxFuture, BusBuilder, LocalQueue, MessageContext, QueueMode, QueueSettings, TrustedOrigin,
+    };
+    use raddle_postgres::{Scope, Store};
+    use sqlx::PgPool;
+    use tokio::sync::Notify;
+
+    #[derive(Deserialize, Serialize)]
+    struct Notice;
+
+    impl WireMessage for Notice {
+        const NAME: &'static str = "fixture.http-invoke-notice";
+        const VERSION: u32 = 1;
+    }
+
+    struct Handler {
+        staged: Arc<Notify>,
+        proceed: Arc<Notify>,
+    }
+
+    impl ScopedHandler<Command> for Handler {
+        type Resources = ();
+        type Reply = Reply;
+        type Error = Refusal;
+
+        fn create<'a>(
+            &'a self,
+            _: &'a mut Scope<'static>,
+            _: &'a MessageContext,
+        ) -> BoxFuture<'a, Result<(), Refusal>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn handle<'a>(
+            &'a self,
+            message: &'a Command,
+            _: &'a mut (),
+            scope: &'a mut Scope<'static>,
+            context: &'a MessageContext,
+        ) -> BoxFuture<'a, Result<HandlerOutput<Reply, ()>, Refusal>> {
+            Box::pin(async move {
+                assert_eq!(
+                    (context.origin().tenant(), context.origin().source()),
+                    ("tenant-one", "operator")
+                );
+                let id = context.envelope().id();
+                sqlx::query("INSERT INTO fixture_http_invocations VALUES ($1, $2)")
+                    .bind(id)
+                    .bind(&message.0)
+                    .execute(scope.connection())
+                    .await
+                    .unwrap();
+                if message.0 == "settle" {
+                    self.staged.notify_one();
+                    self.proceed.notified().await;
+                }
+                let mut output = HandlerOutput::reply(Reply(id.to_string()));
+                output
+                    .effects
+                    .push(Effect::Outgoing(context.returned(&Notice, true).unwrap()))
+                    .unwrap();
+                Ok(output)
+            })
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    #[ignore = "requires DATABASE_URL for a disposable local PostgreSQL cluster"]
+    async fn bus_inline_reply_follows_postgres_commit_and_cascades(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        store.migrate().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE fixture_http_invocations (id uuid PRIMARY KEY, value text NOT NULL);
+             CREATE FUNCTION fixture_http_commit_refusal() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'private commit diagnostic'; END;
+             $$;
+             CREATE CONSTRAINT TRIGGER fixture_http_commit_refusal AFTER INSERT ON fixture_http_invocations
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.value = 'commit-fails')
+             EXECUTE FUNCTION fixture_http_commit_refusal();"
+        ).execute(&pool).await.unwrap();
+        let staged = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let (queue, runner) = LocalQueue::new(QueueSettings {
+            mode: QueueMode::Buffered,
+            capacity: 4,
+            parallelism: 1,
+        })
+        .unwrap();
+        let mut host = Host::new(WAIT).unwrap();
+        runner.attach(&mut host, "http-invoke").unwrap();
+        let host_handle = host.handle();
+        let host_task = tokio::spawn(host.run());
+        let mut receiver = BusBuilder::new(RuntimeBuilder::default().build());
+        receiver.local("inline", queue.clone()).unwrap();
+        receiver.execution_queue(queue).unwrap();
+        receiver.durable("notices", store.clone()).unwrap();
+        receiver.route::<Notice>("notices").unwrap();
+        let registration = receiver
+            .scoped(
+                "inline",
+                Arc::new(Handler {
+                    staged: Arc::clone(&staged),
+                    proceed: Arc::clone(&proceed),
+                }),
+                store,
+                Arc::new(LocalOnlyFlush),
+            )
+            .unwrap();
+        let mut ingress = InvokeIngress::new(authenticate);
+        ingress
+            .scoped(receiver.build(), registration, |principal| {
+                principal.subject() == "operator"
+            })
+            .unwrap();
+        let (origin, stop, server) = serve(ingress.build().unwrap()).await;
+        let invoker = client(&origin, "operations", WAIT);
+        let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
+        let transport = TransportClient::new(
+            [(
+                "orders".into(),
+                BatchEndpoint::new(&origin, "orders", "operations", "tenant-one").unwrap(),
+            )],
+            WAIT,
+        )
+        .unwrap();
+        sender.remote("orders", transport).unwrap();
+        sender.route::<Command>("orders").unwrap();
+        sender.remote_invoker(Arc::new(invoker.clone()), true);
+        let sender = sender.build();
+        let input = envelope("settle");
+        let expected = input.id();
+        let context = MessageContext::new(
+            TrustedOrigin::authenticated("tenant-one", "different-caller", None).unwrap(),
+            input,
+            chrono::Utc::now(),
+        );
+        let mut pending =
+            Box::pin(sender.invoke_context(Command("settle".into()), context, Default::default()));
+        tokio::select! {
+            ready = tokio::time::timeout(WAIT, staged.notified()) => ready.unwrap(),
+            result = &mut pending => panic!("replied before commit: {result:?}"),
+        }
+        let counts = || {
+            sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (SELECT count(*) FROM fixture_http_invocations),
+                    (SELECT count(*) FROM raddle_jobs WHERE destination = 'notices' AND tenant = 'tenant-one')"
+        ).fetch_one(&pool)
+        };
+        assert_eq!(counts().await.unwrap(), (0, 0));
+        proceed.notify_one();
+        assert_eq!(pending.await.unwrap().0, expected.to_string());
+        assert_eq!(counts().await.unwrap(), (1, 1));
+        assert_eq!(
+            invoker
+                .invoke::<Reply>("orders", "tenant-one", &envelope("commit-fails"))
+                .await
+                .unwrap_err(),
+            InvokeError::Uncertain
+        );
+        assert_eq!(counts().await.unwrap(), (1, 1));
+        stop.send(()).unwrap();
+        tokio::time::timeout(WAIT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        host_handle.shutdown();
+        tokio::time::timeout(WAIT, host_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        pool.close().await;
+    }
+}

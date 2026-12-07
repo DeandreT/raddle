@@ -215,7 +215,8 @@ impl<T: Transport> OutboxWorker<T> {
         };
         match tokio::time::timeout(
             self.timeout,
-            self.transport.publish(claim.destination(), &envelope),
+            self.transport
+                .publish_scoped(claim.destination(), Some(claim.tenant()), &envelope),
         )
         .await
         {
