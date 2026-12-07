@@ -84,6 +84,7 @@ impl BusBuilder {
         self.validate_routing(&resolver)?;
         self.propagate_group_key = config.propagates_group_key();
         self.resolver = resolver;
+        self.freeze_endpoint_policies();
         Ok(MessageBus::from_builder(self))
     }
     pub(crate) fn routing_preview(&self, config: &RoutingConfig) -> Result<Resolver, BusError> {
@@ -534,6 +535,32 @@ impl MessageBus {
     }
 
     async fn admit_dispatch(
+        &self,
+        destination: &str,
+        context: MessageContext,
+        buffered_parent: Option<&LocalQueue>,
+        original: Option<&Envelope>,
+        path: &[(String, u32)],
+        route_plan: Option<&[u8; 32]>,
+    ) -> Result<(), BusError> {
+        let admission = self.dispatch_endpoint(
+            destination,
+            context,
+            buffered_parent,
+            original,
+            path,
+            route_plan,
+        );
+        if let Some(deadline) = self.0.endpoint_configuration[destination].deadline {
+            tokio::time::timeout(deadline.0, admission)
+                .await
+                .map_err(|_| BusError::EndpointTimedOut)?
+        } else {
+            admission.await
+        }
+    }
+
+    async fn dispatch_endpoint(
         &self,
         destination: &str,
         context: MessageContext,

@@ -54,6 +54,9 @@ pub enum BusError {
     /// An opt-in outgoing circuit is paused; no publish was attempted.
     #[error("volatile send circuit is paused")]
     SendingPaused,
+    /// An opted-in endpoint deadline expired; remote acceptance may be uncertain.
+    #[error("message endpoint deadline expired")]
+    EndpointTimedOut,
     /// Invalid/duplicate/unsupported configuration; no partial registration is applied.
     #[error("invalid message bus configuration: {0}")]
     Invalid(&'static str),
@@ -213,6 +216,9 @@ pub struct BusBuilder {
     runtime: Runtime,
     mode: BusMode,
     pub(crate) endpoints: BTreeMap<String, Endpoint>,
+    pub(crate) endpoint_configuration:
+        BTreeMap<String, crate::endpoint_policy::EndpointConfiguration>,
+    pub(crate) endpoint_policies: Vec<crate::endpoint_policy::Policy>,
     pub(crate) routes: BTreeMap<Key, Vec<String>>,
     resolver: crate::routing::Resolver,
     pub(crate) routed_receivers: BTreeMap<Key, BTreeSet<String>>,
@@ -247,6 +253,8 @@ impl BusBuilder {
             runtime,
             mode: BusMode::Managed,
             endpoints: BTreeMap::new(),
+            endpoint_configuration: BTreeMap::new(),
+            endpoint_policies: Vec::new(),
             routes: BTreeMap::new(),
             resolver: crate::routing::Resolver::default(),
             routed_receivers: BTreeMap::new(),
@@ -337,6 +345,8 @@ impl BusBuilder {
             (_, endpoint) => endpoint,
         };
         self.endpoints.insert(name.to_owned(), endpoint);
+        self.endpoint_configuration
+            .insert(name.to_owned(), Default::default());
         Ok(())
     }
     /// Adds an inline/buffered named local queue. Attach its runner to the host separately.
@@ -722,6 +732,7 @@ impl BusBuilder {
     /// Freezes registrations. This opens no connections and starts no tasks.
     pub fn build(mut self) -> MessageBus {
         self.resolver = crate::routing::Resolver::legacy(&self.routes);
+        self.freeze_endpoint_policies();
         MessageBus::from_builder(self)
     }
 }
@@ -1066,7 +1077,7 @@ fn key<M: WireMessage>() -> Result<Key, BusError> {
         .map_err(|_| BusError::Invalid("invalid contract"))?;
     Ok((M::NAME.to_owned(), M::VERSION))
 }
-fn validate_timeout(timeout: Duration) -> Result<(), BusError> {
+pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), BusError> {
     if timeout < Duration::from_millis(1) || timeout > Duration::from_secs(3600) {
         return Err(BusError::Invalid("deadline outside 1ms..=1h"));
     }
