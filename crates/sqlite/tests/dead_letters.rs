@@ -10,18 +10,30 @@ use raddle::{
 };
 use raddle_sqlite::{
     Delivery, DeliveryKind, Error, FailureDisposition, Store,
-    dead_letters::{Collection, Filter, RangeTime},
+    dead_letters::{Collection, Diagnostic, Filter, GroupBy, RangeTime, TextMatch},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection, migrate::Migrate, sqlite::SqliteConnectOptions};
 use uuid::Uuid;
 
+const DIAGNOSTICS_MIGRATION: i64 = 202612060012;
+const MIGRATION_HISTORY: &str =
+    "SELECT version,checksum,success FROM _sqlx_migrations ORDER BY version";
+
 #[derive(Serialize, Deserialize)]
 struct Order(u32);
 
 impl WireMessage for Order {
     const NAME: &'static str = "dead-letter.order";
+    const VERSION: u32 = 1;
+}
+
+#[derive(Serialize, Deserialize)]
+struct Returned;
+
+impl WireMessage for Returned {
+    const NAME: &'static str = "dead-letter.returned";
     const VERSION: u32 = 1;
 }
 
@@ -56,6 +68,231 @@ async fn stage_delivery(
         .unwrap()[0];
     scope.commit(now).await.unwrap();
     id
+}
+
+#[tokio::test]
+async fn diagnostic_groups_are_stable_and_literal_filters_share_batch_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fingerprints.db");
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+    connection.ensure_migrations_table().await.unwrap();
+    let migrations = sqlx::migrate!();
+    for migration in migrations
+        .iter()
+        .filter(|migration| migration.version != DIAGNOSTICS_MIGRATION)
+    {
+        connection.apply(migration).await.unwrap();
+    }
+    connection.close().await.unwrap();
+
+    let now = Utc::now();
+    let old_store = Store::open(&path).await.unwrap();
+    let original_legacy = original(now, true);
+    let legacy = stage(&old_store, "north", &original_legacy, now).await;
+    let mut scope = old_store.begin().await.unwrap();
+    // Settle the existing row using the predecessor layout, before diagnostic
+    // columns exist. The checked migration must preserve its original bytes.
+    sqlx::query(
+        "UPDATE raddle_jobs SET status='dead', last_error='rejected-or-exhausted', failed_at=?
+         WHERE id=? AND tenant='north'",
+    )
+    .bind(now.timestamp_millis())
+    .bind(legacy.to_string())
+    .execute(scope.connection())
+    .await
+    .unwrap();
+    let before: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(MIGRATION_HISTORY)
+        .fetch_all(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    old_store.close().await;
+
+    let store = Store::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let mut scope = store.begin().await.unwrap();
+    let after: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(MIGRATION_HISTORY)
+        .fetch_all(scope.connection())
+        .await
+        .unwrap();
+    let added = migrations
+        .iter()
+        .find(|migration| migration.version == DIAGNOSTICS_MIGRATION)
+        .unwrap();
+    assert_eq!(after[..before.len()], before);
+    assert_eq!(
+        after[before.len()..],
+        [(DIAGNOSTICS_MIGRATION, added.checksum.to_vec(), true)]
+    );
+    let retained: Vec<u8> =
+        sqlx::query_scalar("SELECT envelope FROM raddle_jobs WHERE id=? AND tenant='north'")
+            .bind(legacy.to_string())
+            .fetch_one(scope.connection())
+            .await
+            .unwrap();
+    assert_eq!(retained, original_legacy.to_vec().unwrap());
+    scope.rollback().await.unwrap();
+
+    let a = stage(&store, "north", &original(now, true), now).await;
+    let b = stage(&store, "north", &original(now, true), now).await;
+    let neighbor = stage(&store, "south", &original(now, true), now).await;
+    let changed = Envelope::encode(&Returned).unwrap();
+    let alternate = stage_delivery(
+        &store,
+        "north",
+        &changed,
+        Delivery::new(DeliveryKind::Local, "returns", now),
+        now,
+    )
+    .await;
+    let category = SubscriptionName::try_new("invalid-operation").unwrap();
+    let payment = SubscriptionName::try_new("charge-card").unwrap();
+    let returns = SubscriptionName::try_new("accept-return").unwrap();
+    let diagnostic_a = Diagnostic {
+        category: &category,
+        site: &payment,
+        message: Some("card 10%"),
+    };
+    let diagnostic_b = Diagnostic {
+        message: Some("card 10% / retry"),
+        ..diagnostic_a
+    };
+    let diagnostic_c = Diagnostic {
+        site: &returns,
+        ..diagnostic_a
+    };
+    let fingerprint = diagnostic_a.fingerprint();
+    assert_eq!(fingerprint, diagnostic_b.fingerprint());
+    assert_ne!(fingerprint, diagnostic_c.fingerprint());
+    let claims = store
+        .claim(DeliveryKind::Local, 8, Duration::from_secs(15), now)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 4);
+    for claim in &claims {
+        let id = claim.id().unwrap();
+        let description = match id {
+            id if id == a || id == neighbor => &diagnostic_a,
+            id if id == b => &diagnostic_b,
+            _ => {
+                assert_eq!(id, alternate);
+                &diagnostic_c
+            }
+        };
+        store
+            .fail_with_diagnostic(claim, FailureDisposition::Reject, description, now)
+            .await
+            .unwrap();
+    }
+    store.close().await;
+    let store = Store::open(&path).await.unwrap();
+    let defaults = Filter::default();
+    let groups = store
+        .group_dead_letters("north", &defaults, Collection::Active, GroupBy::Failure, 8)
+        .await
+        .unwrap();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].count, 2);
+    assert!(groups.iter().any(
+        |group| group.key.as_deref() == Some("code:rejected-or-exhausted") && group.count == 1
+    ));
+    for (grouping, first, second) in [
+        (GroupBy::Contract, Order::NAME, Returned::NAME),
+        (GroupBy::Destination, "orders", "returns"),
+    ] {
+        let summary = store
+            .group_dead_letters("north", &defaults, Collection::Active, grouping, 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            (summary[0].key.as_deref(), summary[0].count),
+            (Some(first), 3)
+        );
+        assert_eq!(
+            (summary[1].key.as_deref(), summary[1].count),
+            (Some(second), 1)
+        );
+    }
+    let exact = Filter {
+        fingerprint: Some(fingerprint),
+        message: Some(TextMatch::Exact("card 10%")),
+        ..defaults
+    };
+    let page = store
+        .search_dead_letters("north", &exact, Collection::Active, None, 8, now)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.records[0].delivery, a);
+    assert_eq!(
+        page.records[0].diagnostic_site.as_deref(),
+        Some("charge-card")
+    );
+    assert_eq!(page.records[0].fingerprint, Some(fingerprint));
+    let contains = Filter {
+        message: Some(TextMatch::Contains("card 10%")),
+        ..exact
+    };
+    let page = store
+        .search_dead_letters("north", &contains, Collection::Active, None, 1, now)
+        .await
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(
+        store
+            .replay_dead_letters("north", &exact, "ops", "retry one", now, 8)
+            .await
+            .unwrap(),
+        1
+    );
+    let claim = store
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            8,
+            Duration::from_secs(15),
+            now,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(claim.id().unwrap(), a);
+    store
+        .fail(&claim, FailureDisposition::Reject, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .discard_dead_letters("north", &contains, Collection::Active, 8)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store.inspect("north", b).await.unwrap().is_none());
+    assert_eq!(
+        store
+            .dead_letter_replay_history("north", a, 4)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    for (tenant, id) in [
+        ("north", a),
+        ("south", neighbor),
+        ("north", legacy),
+        ("north", alternate),
+    ] {
+        assert_eq!(
+            store.inspect(tenant, id).await.unwrap().unwrap().status,
+            "dead"
+        );
+    }
+    store.close().await;
 }
 
 #[tokio::test]
@@ -284,7 +521,8 @@ async fn filtered_totals_archive_and_restore_preserve_exact_tenant_and_legacy_ti
     let migrations = sqlx::migrate!();
     let initial = migrations.iter().next().unwrap();
     const DEAD_LETTERS: i64 = 202612060006;
-    let history_sql = "SELECT version,checksum,success FROM _sqlx_migrations ORDER BY version";
+    let installed_before_dead_letters =
+        |version| !matches!(version, DEAD_LETTERS | DIAGNOSTICS_MIGRATION);
     legacy.ensure_migrations_table().await.unwrap();
     legacy.apply(initial).await.unwrap();
 
@@ -327,11 +565,11 @@ async fn filtered_totals_archive_and_restore_preserve_exact_tenant_and_legacy_ti
     for migration in migrations
         .iter()
         .skip(1)
-        .filter(|migration| migration.version != DEAD_LETTERS)
+        .filter(|migration| installed_before_dead_letters(migration.version))
     {
         legacy.apply(migration).await.unwrap();
     }
-    let before: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(history_sql)
+    let before: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(MIGRATION_HISTORY)
         .fetch_all(&mut legacy)
         .await
         .unwrap();
@@ -343,7 +581,7 @@ async fn filtered_totals_archive_and_restore_preserve_exact_tenant_and_legacy_ti
         before,
         expected
             .iter()
-            .filter(|(version, _, _)| *version != DEAD_LETTERS)
+            .filter(|(version, _, _)| installed_before_dead_letters(*version))
             .cloned()
             .collect::<Vec<_>>()
     );
@@ -531,7 +769,7 @@ async fn filtered_totals_archive_and_restore_preserve_exact_tenant_and_legacy_ti
         oldest.to_vec().unwrap()
     );
     let mut scope = store.begin().await.unwrap();
-    let after: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(history_sql)
+    let after: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(MIGRATION_HISTORY)
         .fetch_all(scope.connection())
         .await
         .unwrap();

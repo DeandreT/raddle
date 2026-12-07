@@ -87,7 +87,8 @@ impl Store {
             return Err(Error::Capacity);
         }
         let mut update = QueryBuilder::new(
-            "UPDATE raddle_jobs SET status='ready',attempts=0,last_error=NULL,failed_at=NULL,available_at=",
+            "UPDATE raddle_jobs SET status='ready',attempts=0,last_error=NULL,failed_at=NULL,
+                diagnostic_category=NULL,diagnostic_site=NULL,diagnostic_message=NULL,failure_fingerprint=NULL,available_at=",
         );
         update.push_bind(now).push(" WHERE id");
         bind_ids(&mut update, &ids);
