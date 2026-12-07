@@ -127,8 +127,11 @@ pub struct EndpointContract {
     pub method: HttpMethod,
     /// Absolute route, optionally ending in `{id?}` or `{*rest}`.
     pub path: String,
-    /// Stable route name and operation identity. Must be unique within an API.
+    /// Stable route name and default source for operation identity. Unique within an API.
     pub name: String,
+    /// Optional OpenAPI operation ID. When one registration expands to several
+    /// paths, the override gets a stable suffix for each concrete path.
+    pub operation_id: Option<String>,
     /// Prefix precedence settings.
     pub prefixes: RoutePrefixes,
     /// Exactly one selected body reader.
@@ -216,6 +219,7 @@ impl EndpointContract {
             method,
             path: path.into(),
             name: name.into(),
+            operation_id: None,
             prefixes: RoutePrefixes::default(),
             body: BodyMode::None,
             parameters: Vec::new(),
@@ -309,6 +313,13 @@ impl EndpointContract {
             || self.responses.is_empty()
         {
             return Err(Problem::invalid("endpoint name or responses"));
+        }
+        if self.operation_id.as_ref().is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        }) {
+            return Err(Problem::invalid("operation ID"));
         }
         if self.responses.contains(&ResponseKind::Started) && self.response_metadata.is_empty() {
             return Err(Problem::invalid("started response metadata"));

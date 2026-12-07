@@ -77,6 +77,11 @@ no forwarding. Diagnostics do not inspect dynamic effects or assert delivery.
   `RoutePrefixes` selects endpoint > most-specific namespace > global without
   stacking. The stable route name is the default operation identity;
   `EndpointContract::link` percent-encodes values and omits missing optional segments.
+  Use `Api::native_link` to link by an exact name from the mounted registry.
+  `EndpointContract::operation_id` can override the OpenAPI ID independently
+  of the route name. It remains literal for a single mounted path; expanding
+  registrations append a stable path suffix. Collisions across operations are
+  rejected before either routes or metadata change.
   OpenAPI uses a standard `{rest}` placeholder for a catch-all, retaining the actual
   `{*rest}` template and catch-all semantics in native extensions.
   Concrete optional/version path expansions have distinct stable operation IDs.
@@ -86,6 +91,10 @@ no forwarding. Diagnostics do not inspect dynamic effects or assert delivery.
   references, so another route's root cannot replace a nested definition.
   Definition references retain their full subschema-pointer suffix; only the
   definition-name token is decoded and its component name re-escaped.
+- `NativeApiBuilder::endpoint_if` lets an application select among its explicitly
+  prepared candidates before mounting. Excluded candidates do not appear in
+  the router, named links or OpenAPI, and do not affect its runtime's independent
+  message-handling registrations.
 - `Parameters::path<T>` / `required_path<T>` use `FromStr`, including handwritten
   strong IDs. Exact argument-name casing matters. Malformed native route values
   default to 404; `RouteParseFailure::BadRequest` explicitly selects 400.
