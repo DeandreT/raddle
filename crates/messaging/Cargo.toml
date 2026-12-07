@@ -13,6 +13,7 @@ default = []
 crypto-ingress = ["dep:raddle-crypto"]
 serialization-ingress = ["dep:raddle-serialization"]
 serialization-rpc = ["dep:raddle-serialization"]
+testkit = []
 
 [dependencies]
 raddle-policies = { path = "../policies", version = "0.1.0" }

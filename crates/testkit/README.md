@@ -9,6 +9,11 @@ confirmation after acceptance. Exhausting a script rejects subsequent sends;
 it never silently makes them successful. The shared custody contract checks
 deduplication, tenant separation, and immutable-content conflicts.
 
+With `scripted-requests`, pass a `ScriptedTransport` to
+`BusBuilder::stub_remote_publications` to keep direct publications at every
+configured bus alias in-process. Use `ScriptedRequests` independently for
+request/reply. The fixture still owns its listeners and durable senders.
+
 With the `event-model` feature, `event_model::reconcile` checks a Rust
 specification manifest against declared slices and their expected specification
 IDs. Use the returned issues to fail a test or serialize diagnostics for tooling.

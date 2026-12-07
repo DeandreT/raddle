@@ -205,6 +205,8 @@ pub struct BusBuilder {
     pub(crate) routed_receivers: BTreeMap<Key, BTreeSet<String>>,
     handlers: BTreeMap<(String, Key), Handler>,
     remote: Option<Arc<dyn RemoteInvoker>>,
+    #[cfg(feature = "testkit")]
+    publication_stub: Option<Arc<dyn Publisher>>,
     response_routes: BTreeMap<(String, String), String>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
@@ -237,6 +239,8 @@ impl BusBuilder {
             routed_receivers: BTreeMap::new(),
             handlers: BTreeMap::new(),
             remote: None,
+            #[cfg(feature = "testkit")]
+            publication_stub: None,
             response_routes: BTreeMap::new(),
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
@@ -309,6 +313,11 @@ impl BusBuilder {
         if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
             return Err(BusError::Invalid("duplicate endpoint or capacity exceeded"));
         }
+        #[cfg(feature = "testkit")]
+        let endpoint = match (&self.publication_stub, endpoint) {
+            (Some(stub), Endpoint::Remote(_)) => Endpoint::Remote(Arc::clone(stub)),
+            (_, endpoint) => endpoint,
+        };
         self.endpoints.insert(name.to_owned(), endpoint);
         Ok(())
     }
@@ -413,6 +422,21 @@ impl BusBuilder {
             ))),
         )
     }
+    /// Replaces direct bus publications for all current and future remote
+    /// aliases. Routing plans and local handlers still apply. Remote requests
+    /// use their own invoker, and the fixture owns its listeners and outbox senders.
+    /// Already-created adapters may have connected during their construction.
+    #[cfg(feature = "testkit")]
+    pub fn stub_remote_publications(&mut self, replacement: impl Transport + 'static) {
+        let stub: Arc<dyn Publisher> = Arc::new(TypedPublisher(replacement));
+        for endpoint in self.endpoints.values_mut() {
+            if let Endpoint::Remote(publisher) = endpoint {
+                *publisher = Arc::clone(&stub);
+            }
+        }
+        self.publication_stub = Some(stub);
+    }
+
     /// Sets the public remote invocation adapter and global remote fallback switch.
     /// A mediator-only builder never installs the adapter. Plain serverless
     /// permits adapters that can complete without a reply listener.
