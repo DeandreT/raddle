@@ -1,0 +1,30 @@
+[package]
+name = "raddle-cosmos"
+description = "Partition-scoped Cosmos DB message, document and saga custody"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+base64 = "0.22"
+chrono.workspace = true
+hmac = "0.12"
+httpdate = "1"
+raddle.workspace = true
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
+
+[lints]
+workspace = true
