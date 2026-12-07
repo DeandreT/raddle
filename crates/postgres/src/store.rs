@@ -9,7 +9,11 @@ use crate::{
     RetryPolicy, Scope,
 };
 
-const CLAIM_SCOPE: &str = "j.kind=$1 AND j.grouping_domain IS NULL
+const OUTBOX_KINDS: &[&str] = &[
+    DeliveryKind::Remote.as_str(),
+    DeliveryKind::SameStoreQueue.as_str(),
+];
+const CLAIM_SCOPE: &str = "j.kind=ANY($1) AND j.grouping_domain IS NULL
     AND ($3::text[] IS NULL OR j.destination=ANY($3))
     AND ($5::text IS NULL OR j.tenant=$5) AND ($6::uuid[] IS NULL OR j.id=ANY($6))";
 const READY_OR_STALE: &str = "(j.status='ready' OR (j.status='active' AND j.lease_until <= $2))";
@@ -117,9 +121,16 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(kind, None, limit, lease, now, ClaimMode::Ordinary)
-            .await
-            .map(|(claims, _)| claims)
+        self.claim_inner(
+            &[kind.as_str()],
+            None,
+            limit,
+            lease,
+            now,
+            ClaimMode::Ordinary,
+        )
+        .await
+        .map(|(claims, _)| claims)
     }
 
     /// Claims only one named endpoint. Other queues' leases and retry state are
@@ -135,7 +146,7 @@ impl Store {
         raddle::SubscriptionName::try_new(destination)
             .map_err(|_| Error::Invalid("invalid destination alias"))?;
         self.claim_inner(
-            kind,
+            &[kind.as_str()],
             Some(&[destination]),
             limit,
             lease,
@@ -154,7 +165,7 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
         self.claim_inner(
-            DeliveryKind::Local,
+            &[DeliveryKind::Local.as_str()],
             Some(destinations),
             limit,
             lease,
@@ -182,7 +193,7 @@ impl Store {
             return Ok(Vec::new());
         }
         self.claim_inner(
-            DeliveryKind::Remote,
+            &[DeliveryKind::Remote.as_str()],
             Some(&[destination]),
             jobs.len() as u32,
             lease,
@@ -201,7 +212,7 @@ impl Store {
         cutoff: DateTime<Utc>,
     ) -> Result<(Vec<Claim>, u64), Error> {
         self.claim_inner(
-            DeliveryKind::Remote,
+            OUTBOX_KINDS,
             None,
             limit,
             lease,
@@ -220,12 +231,18 @@ impl Store {
     ) -> Result<bool, Error> {
         // Read eligibility without locks. A skipped row can still have work;
         // examining it here grants no claim or authority to send.
+        let single = [kind.as_str()];
+        let kinds = if kind == DeliveryKind::Remote {
+            OUTBOX_KINDS
+        } else {
+            single.as_slice()
+        };
         Ok(sqlx::query_scalar(&format!(
             "SELECT EXISTS(
                  SELECT 1 FROM raddle_jobs j
                  WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND ({TERMINAL} OR ({ELIGIBLE})))",
         ))
-        .bind(kind.as_str())
+        .bind(kinds)
         .bind(cutoff)
         .bind(destinations)
         .bind(now)
@@ -235,19 +252,42 @@ impl Store {
         .await?)
     }
 
+    pub(crate) async fn claim_outbox(
+        &self,
+        destination: Option<&str>,
+        limit: u32,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Claim>, Error> {
+        let destinations = destination.map(|name| [name]);
+        if let Some(name) = destination {
+            raddle::SubscriptionName::try_new(name)
+                .map_err(|_| Error::Invalid("invalid destination alias"))?;
+        }
+        self.claim_inner(
+            OUTBOX_KINDS,
+            destinations.as_ref().map(|names| names.as_slice()),
+            limit,
+            lease,
+            now,
+            ClaimMode::Ordinary,
+        )
+        .await
+        .map(|(claims, _)| claims)
+    }
+
     async fn claim_inner(
         &self,
-        kind: DeliveryKind,
+        kinds: &[&str],
         destinations: Option<&[&str]>,
         limit: u32,
         lease: Duration,
         now: DateTime<Utc>,
         mode: ClaimMode<'_>,
     ) -> Result<(Vec<Claim>, u64), Error> {
-        if matches!(
-            kind,
-            DeliveryKind::ExclusiveInbox | DeliveryKind::LeaderPinnedInbox
-        ) {
+        if kinds.contains(&DeliveryKind::ExclusiveInbox.as_str())
+            || kinds.contains(&DeliveryKind::LeaderPinnedInbox.as_str())
+        {
             return Err(Error::Invalid("exclusive inbox requires a listener"));
         }
         if !(1..=256).contains(&limit)
@@ -281,7 +321,7 @@ impl Store {
                 last_error=CASE WHEN j.expires_at <= $4 THEN 'expired' ELSE 'attempts-exhausted' END,
                 owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id",
         ))
-        .bind(kind.as_str())
+        .bind(kinds)
         .bind(cutoff)
         .bind(destinations)
         .bind(now)
@@ -293,7 +333,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?
         .rows_affected();
-        let order = if kind == DeliveryKind::Remote && jobs.is_none() {
+        let order = if kinds.contains(&DeliveryKind::Remote.as_str()) && jobs.is_none() {
             // A failed send becomes eligible at its retry time; an abandoned
             // active claim becomes eligible when its last lease actually ends.
             "GREATEST(j.available_at,j.lease_until),j.sequence"
@@ -309,14 +349,19 @@ impl Store {
             UPDATE raddle_jobs j
             SET status='active', owner=$8, lease_until=$9, generation=generation+1, attempts=attempts+1
             FROM candidates c WHERE j.id=c.id
-            RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts"),
+            RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.kind,j.attempts,j.max_attempts"),
         )
-        .bind(kind.as_str()).bind(cutoff).bind(destinations).bind(now)
+        .bind(kinds).bind(cutoff).bind(destinations).bind(now)
         .bind(tenant).bind(jobs).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(until)
         .fetch_all(&mut *transaction).await?;
         let claims = rows
             .iter()
-            .map(|row| Claim::from_row(row, None, None))
+            .map(|row| {
+                let mut claim = Claim::from_row(row, None, None)?;
+                claim.same_store_queue =
+                    row.try_get::<&str, _>("kind")? == DeliveryKind::SameStoreQueue.as_str();
+                Ok(claim)
+            })
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
         transaction.commit().await?;
         Ok((claims, expired))
@@ -403,10 +448,15 @@ impl Store {
     /// Returns an interrupted outbox claim without recording a send outcome.
     /// Only the current, unexpired owner can undo its own claim increment.
     pub(crate) async fn release_interrupted_send(&self, claim: &Claim) -> Result<(), Error> {
+        let kind = if claim.same_store_queue {
+            DeliveryKind::SameStoreQueue
+        } else {
+            DeliveryKind::Remote
+        };
         let changed = sqlx::query(
             "WITH owned AS MATERIALIZED (
                 SELECT id,lease_until FROM raddle_jobs
-                WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND kind='remote'
+                WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND kind=$4
                 FOR UPDATE
              )
              UPDATE raddle_jobs j SET status='ready',attempts=j.attempts-1,owner=NULL,lease_until=NULL
@@ -415,6 +465,7 @@ impl Store {
         .bind(claim.id)
         .bind(claim.owner)
         .bind(claim.generation)
+        .bind(kind.as_str())
         .execute(&self.pool)
         .await?;
         if changed.rows_affected() == 1 {
