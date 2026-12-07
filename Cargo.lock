@@ -4865,12 +4865,14 @@ dependencies = [
 name = "raddle-testkit"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "chrono",
  "raddle",
  "raddle-host",
  "raddle-messaging",
  "raddle-postgres",
  "raddle-tcp",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

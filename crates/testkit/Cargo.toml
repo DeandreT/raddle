@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 event-model = ["dep:serde", "dep:tempfile"]
+event-model-monitor = ["event-model", "dep:reqwest"]
 scenarios = ["dep:tokio"]
 scripted-requests = ["dep:raddle-messaging", "raddle-messaging/testkit"]
 
@@ -19,11 +20,13 @@ raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 serde = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
 tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 raddle-host.workspace = true
 raddle-postgres.workspace = true
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
