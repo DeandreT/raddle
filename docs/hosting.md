@@ -107,5 +107,6 @@ leave a partially declared plan: AMQP declarations are not transactional, and
 raddle does not silently delete or roll back entities. Use application-owned
 names and reconcile deliberately. Publisher and receiver creation never declares
 topology implicitly. Mandatory publication still rejects unroutable messages.
-This API manages RabbitMQ broker entities only; it never provisions Azure,
-Service Bus, or other cloud resources.
+This API manages RabbitMQ broker entities only. Service Bus startup can
+separately call the [opt-in Atom topology API](servicebus.md#explicit-startup-topology)
+before opening AMQP data connections or reporting readiness.
