@@ -14,12 +14,14 @@ pubsub-push = ["dep:base64"]
 signalr = ["axum/ws", "dep:thiserror", "futures-util/sink"]
 signalr-client = ["signalr", "dep:reqwest", "dep:tokio-tungstenite"]
 transport-client = ["dep:reqwest", "reqwest/json", "dep:thiserror"]
+transport-cloudevents = ["dep:raddle-serialization"]
 transport-messaging = ["dep:raddle-messaging"]
 
 [dependencies]
 raddle.workspace = true
 raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 raddle-postgres.workspace = true
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"], optional = true }
 axum = { workspace = true, features = ["http2"] }
 base64 = { version = "0.22", optional = true }

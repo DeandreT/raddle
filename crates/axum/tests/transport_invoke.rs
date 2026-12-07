@@ -212,6 +212,140 @@ async fn inline_socket_uses_verified_identity_and_reports_refusal_failure_and_de
         .unwrap();
 }
 
+#[cfg(feature = "transport-cloudevents")]
+#[tokio::test]
+async fn structured_http_request_requires_explicit_mapping_and_keeps_the_native_reply() {
+    use std::collections::BTreeMap;
+
+    use raddle_axum::transport::CLOUD_EVENT_CONTENT_TYPE;
+    use raddle_serialization::cloudevents::{Aliases, EventMetadata, Mapper, NativeIdentity};
+    use raddle_serialization::{EndpointCodecs, Error, Limits, Registry};
+
+    let mapping = || {
+        let mut codecs = Registry::default();
+        codecs.json::<Command>().unwrap();
+        let codecs = EndpointCodecs::new(Arc::new(codecs), Limits::default()).unwrap();
+        let mut aliases = Aliases::default();
+        aliases.register::<Command>("urn:test:submit:v1").unwrap();
+        Mapper::new(Arc::new(codecs), aliases, Limits::default(), |event| {
+            if event.source != "/fixture/orders" {
+                return Err(Error::Projection);
+            }
+            Ok(NativeIdentity {
+                id: event.id.parse().map_err(|_| Error::Projection)?,
+                created_at: event.time.ok_or(Error::Projection)?,
+            })
+        })
+        .unwrap()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(move |request: Authenticated<Command>| {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let (principal, Command(value)) = request.into_parts();
+                Ok(Reply(format!("{}/{value}", principal.tenant())))
+            }
+        })
+        .unwrap();
+    let runtime = runtime.build();
+    let mut ingress = InvokeIngress::new(authenticate).with_cloud_events(mapping());
+    ingress
+        .request::<Command>(runtime.clone(), |principal| {
+            principal.subject() == "operator"
+        })
+        .unwrap();
+    let (origin, stop, server) = serve(ingress.build().unwrap()).await;
+    let sender = client(&origin, "operations", WAIT);
+    let request = Envelope::encode(&Command("through-ce".into())).unwrap();
+    let external = EventMetadata {
+        id: request.id().to_string(),
+        source: "/fixture/orders".into(),
+        event_type: "urn:test:submit:v1".into(),
+        time: Some(request.created_at()),
+        subject: None,
+        dataschema: None,
+        extensions: BTreeMap::new(),
+    };
+    let mapper = mapping();
+    let response = sender
+        .invoke_cloud_event::<Reply>("orders", "tenant-one", &request, &mapper, &external)
+        .await
+        .unwrap();
+    assert_eq!(response.0, "tenant-one/through-ce");
+    assert_eq!(
+        client(&origin, "guest", WAIT)
+            .invoke_cloud_event::<Reply>("orders", "tenant-one", &request, &mapper, &external)
+            .await
+            .unwrap_err(),
+        InvokeError::Refused
+    );
+    let with_header = request
+        .clone()
+        .with_header("custom".into(), "keep".into())
+        .unwrap();
+    assert_eq!(
+        sender
+            .invoke_cloud_event::<Reply>("orders", "tenant-one", &with_header, &mapper, &external)
+            .await
+            .unwrap_err(),
+        InvokeError::Invalid
+    );
+    let mut forged: serde_json::Value =
+        serde_json::from_slice(&mapper.encode_structured(&request, &external).unwrap()).unwrap();
+    forged["tenant"] = serde_json::json!("tenant-two");
+    let refused = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(WAIT)
+        .build()
+        .unwrap()
+        .post(format!("{origin}{INVOKE_PATH}"))
+        .bearer_auth("operations")
+        .header("content-type", CLOUD_EVENT_CONTENT_TYPE)
+        .header("raddle-reply-contract", Reply::NAME)
+        .body(serde_json::to_vec(&forged).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 400);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sender
+            .invoke::<Reply>("orders", "tenant-one", &request)
+            .await
+            .unwrap()
+            .0,
+        "tenant-one/through-ce"
+    );
+    stop.send(()).unwrap();
+    tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let mut native_only = InvokeIngress::new(authenticate);
+    native_only.request::<Command>(runtime, |_| true).unwrap();
+    let (origin, stop, server) = serve(native_only.build().unwrap()).await;
+    assert_eq!(
+        client(&origin, "operations", WAIT)
+            .invoke_cloud_event::<Reply>("orders", "tenant-one", &request, &mapper, &external)
+            .await
+            .unwrap_err(),
+        InvokeError::Refused
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    stop.send(()).unwrap();
+    tokio::time::timeout(WAIT, server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[cfg(feature = "transport-messaging")]
 mod scoped {
     use super::*;
