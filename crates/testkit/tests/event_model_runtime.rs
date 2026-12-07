@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use raddle::wire::WireMessage;
 use raddle::{Event, Request, RuntimeBuilder, SubscriptionName};
+use raddle_testkit::event_model::Slice;
 use raddle_testkit::event_model::runtime::{
     Contract, Declared, Disagreement, Error, Registered, Role, describe,
 };
+use raddle_testkit::event_model::scaffold::{Declaration, Shape, Status, Trigger, write_missing};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -212,6 +214,50 @@ async fn registered_request_roles_join_exact_slices_and_report_module_disagreeme
         describe(&declared, &actual, Some("other")).unwrap()[0].disagreement,
         Some(Disagreement::Unregistered)
     );
+
+    // Scaffold from the whole prepared application. A disagreement is still an
+    // implemented slice; filtering it out by declared module could duplicate it.
+    let model = describe(&declared, &actual, None).unwrap();
+    let implemented: Vec<_> = model
+        .iter()
+        .filter(|report| report.registered.is_some())
+        .map(|report| report.slice)
+        .collect();
+    let slices = declared.each_ref().map(|declaration| Slice {
+        id: declaration.slice,
+        specifications: &[],
+    });
+    let declarations = [
+        Declaration {
+            slice: &slices[0],
+            shape: Shape::Command(Some(Trigger::Message)),
+        },
+        Declaration {
+            slice: &slices[1],
+            shape: Shape::Query(Some(Trigger::Http)),
+        },
+        Declaration {
+            slice: &slices[2],
+            shape: Shape::Command(Some(Trigger::Message)),
+        },
+    ];
+    let output = tempfile::tempdir().unwrap();
+    let notices = write_missing(output.path(), &declarations, &implemented).unwrap();
+    assert_eq!(notices[0].slice, "orders.find");
+    assert_eq!(notices[0].status, Status::Implemented);
+    assert_eq!(notices[1].slice, "orders.missing");
+    assert_eq!(
+        notices[1].status,
+        Status::Written {
+            file: "slice-orders.missing.rs".to_owned(),
+        }
+    );
+    assert_eq!(notices[2].slice, "orders.request");
+    assert_eq!(notices[2].status, Status::Implemented);
+    assert_eq!(std::fs::read_dir(output.path()).unwrap().count(), 1);
+    let stub = std::fs::read_to_string(output.path().join("slice-orders.missing.rs")).unwrap();
+    assert!(stub.contains("Err(Unimplemented)"));
+    assert!(!runtime.has_request::<Unregistered>());
 
     let duplicate = [
         Registered::query::<Read>(&runtime, "orders.find", "ordering")
