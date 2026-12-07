@@ -366,7 +366,7 @@ impl<'connection> Scope<'connection> {
             // Compare canonical custody only after that lock, so a concurrent
             // nonce/key retry cannot race the first insert with another receipt time.
             let lookup = if received {
-                "SELECT id,fingerprint,envelope,expires_at,partition_key,max_attempts,grouping_domain,grouping_slot,grouping_group FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
+                "SELECT id,fingerprint,COALESCE(admitted_envelope,envelope) AS envelope,expires_at,partition_key,max_attempts,grouping_domain,grouping_slot,grouping_group FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
             } else {
                 "SELECT id,fingerprint FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
             };

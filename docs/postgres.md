@@ -87,6 +87,13 @@ actor, and reason and retains an audit record; already expired work is not repla
 Candidate selection independently excludes exhausted work, even if a locked row
 was skipped by the preceding dead-letter sweep and unlocks before selection.
 
+An authorized operator can use `Store::edit_and_replay_dead_letter` to correct
+the JSON body of one readable, ungrouped local dead letter, including a recovered
+broker original. The body, requeue, and replay audit commit together. The job
+keeps its tenant, destination, and wire metadata. Worker dispatch sees the
+corrected body; duplicate admission still compares against the original message.
+The ordinary handler validates the corrected body on dispatch.
+
 An optional partition key serializes unfinished visible work for that tenant,
 destination, and delivery kind. It does not establish a global ordering between
 uncommitted producers. Dead-lettering releases the key; replaying an older dead
