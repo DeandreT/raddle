@@ -425,6 +425,7 @@ async fn dispatch(
                     "local" => DeliveryKind::Local,
                     "remote" => DeliveryKind::Remote,
                     "exclusive-inbox" => DeliveryKind::ExclusiveInbox,
+                    "same-store-queue" => DeliveryKind::SameStoreQueue,
                     _ => return Err(Error::Invalid("invalid recurring delivery kind")),
                 };
                 Ok(Delivery {
