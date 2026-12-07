@@ -686,6 +686,105 @@ impl Cluster {
         self.change_lease(lease, true).await
     }
 
+    /// Verifies that the exact source and leader still own their leases and
+    /// the destination is a live serving member with the required role.
+    pub async fn validate_relocation(
+        &self,
+        leadership: &Lease,
+        source: &Lease,
+        destination: &Node,
+    ) -> Result<(), ClusterError> {
+        self.relocate(leadership, source, destination, false)
+            .await?;
+        Ok(())
+    }
+
+    /// Replaces an exact live lease with its successor in one transaction.
+    /// The caller must have joined the source task before calling this method.
+    /// Holds, expired authority and newer generations take precedence.
+    pub async fn transfer_joined_agent(
+        &self,
+        leadership: &Lease,
+        source: &Lease,
+        destination: &Node,
+    ) -> Result<Lease, ClusterError> {
+        let epoch = self
+            .relocate(leadership, source, destination, true)
+            .await?
+            .ok_or(ClusterError::StaleLease)?;
+        Ok(Lease {
+            namespace: source.namespace.clone(),
+            agent: source.agent.clone(),
+            owner: destination.instance,
+            epoch,
+        })
+    }
+
+    async fn relocate(
+        &self,
+        leadership: &Lease,
+        source: &Lease,
+        destination: &Node,
+        transfer: bool,
+    ) -> Result<Option<i64>, ClusterError> {
+        self.lease_namespace(leadership)?;
+        self.lease_namespace(source)?;
+        self.node_namespace(destination)?;
+        if leadership.agent != LEADER_AGENT
+            || !self.has_application_agent(&source.agent)
+            || source.owner == destination.instance
+            || destination.mode != MemberMode::Serving
+        {
+            return Err(ClusterError::Invalid("invalid ordinary agent relocation"));
+        }
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            self.lock(&mut tx, false).await?;
+            let (eligible, epoch): (bool, Option<i64>) = sqlx::query_as(
+                "WITH matched AS MATERIALIZED (
+                    SELECT a.name FROM raddle_cluster_agents a
+                    JOIN raddle_cluster_members src ON src.namespace=a.namespace AND src.instance=a.owner
+                    JOIN raddle_cluster_members dst ON dst.namespace=a.namespace AND dst.instance=$7
+                    WHERE a.namespace=$1 AND a.name=$2 AND a.owner=$3 AND a.epoch=$4
+                        AND NOT a.paused AND a.lease_until>clock_timestamp()
+                        AND src.expires_at>clock_timestamp()
+                        AND dst.expires_at>clock_timestamp() AND NOT dst.warmup
+                        AND a.required_role=ANY(dst.roles)
+                        AND EXISTS (
+                            SELECT 1 FROM raddle_cluster_agents leader
+                            JOIN raddle_cluster_members m ON m.namespace=leader.namespace AND m.instance=leader.owner
+                            WHERE leader.namespace=a.namespace AND leader.name='_leader'
+                                AND leader.owner=$5 AND leader.epoch=$6
+                                AND leader.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()
+                        )
+                 ), moved AS (
+                    UPDATE raddle_cluster_agents SET owner=$7,epoch=epoch+1,
+                        lease_until=clock_timestamp()+$8::bigint*interval '1 millisecond'
+                    WHERE namespace=$1 AND name IN (SELECT name FROM matched) AND $9
+                    RETURNING epoch
+                 ) SELECT EXISTS(SELECT 1 FROM matched), (SELECT epoch FROM moved)",
+            )
+            .bind(&source.namespace)
+            .bind(&source.agent)
+            .bind(source.owner)
+            .bind(source.epoch)
+            .bind(leadership.owner)
+            .bind(leadership.epoch)
+            .bind(destination.instance)
+            .bind(milliseconds(self.options.lease_ttl, 7_200_000)?)
+            .bind(transfer)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !eligible {
+                return Err(ClusterError::StaleLease);
+            }
+            tx.commit().await?;
+            Ok(epoch)
+        })
+        .await
+    }
+
     async fn change_lease(&self, lease: &Lease, release: bool) -> Result<(), ClusterError> {
         self.lease_namespace(lease)?;
         self.bounded(async {

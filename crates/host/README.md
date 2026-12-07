@@ -155,6 +155,14 @@ vacancy in with `prefer_projection_store`. The evaluator counts live leases for
 that store, including a factory that has not reported ready. A preferred owner
 still needs an eligible START route. Use a stable application-wide store key.
 
+Opt a durability agent into live moves with `relocate_for_projection_store`.
+Equal affinity leaves the current owner in place. The evaluator reserves an
+eligible destination's START route, validates leadership and the current
+assignment, then waits for the source Host to join. Only a confirmed join can
+transfer the assignment to a new epoch. If the join times out, the source
+keeps its assignment and the destination is never queued. Factories are
+single-use; register a fresh route when the application needs another move.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
