@@ -79,6 +79,7 @@ impl BusBuilder {
         caller: &TrustedOrigin,
         endpoint: &str,
     ) -> Result<(), BusError> {
+        self.require_messaging()?;
         if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Remote(_))) {
             return Err(BusError::Invalid(
                 "response needs a configured remote route",
@@ -144,6 +145,7 @@ impl MessageBus {
         message: &M,
         reply_to: &str,
     ) -> Result<Uuid, BusError> {
+        self.0.require_messaging()?;
         let (contract, version) = key::<R>()?;
         let envelope = Envelope::encode(message)?
             .with_header(REQUIRED_RESPONSE.into(), format!("{contract}:{version}"))?;
