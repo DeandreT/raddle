@@ -56,3 +56,24 @@ PostgreSQL singleton lease rather than Wolverine's leader-driven placement.
 
 [exclusive-agent]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/ExclusiveListenerFamily.cs#L14-L41
 [exclusive-poll]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/exclusive-node-processing.md#inbox-recovery-ownership
+
+## Pausing a locally hosted PostgreSQL agent
+
+After acquiring a named PostgreSQL agent lease, register its service with
+`Host::postgres_agent`. The service receives the lease for
+`Scope::enforce_agent`; it should observe `ServiceContext::cancelled` and finish
+its own cleanup before returning. The application manages membership,
+renewals, and subsequent acquisitions.
+
+`Host::postgres_agent` returns the local `PostgresAgentHandle` for that one
+registration. The caller must hold that handle (or a clone) and supply current
+leadership to `pause`. It persists the hold for that assignment epoch before
+signaling cooperative stop. Success means the host joined a successful task
+exit. A lease error gives no stop confirmation; confirmation timeout or task
+failure leaves the hold persisted. The handle cannot forward a request to
+another process or acknowledge work detached from the service task.
+
+Resume only after the prior task has stopped. `Cluster::resume_agent` permits
+an eligible node to acquire the named agent at a higher epoch. Running it
+requires a fresh service registration for that lease; the old handle neither
+restarts the previous task nor controls the new one.
