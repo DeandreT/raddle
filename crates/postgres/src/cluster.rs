@@ -365,6 +365,35 @@ impl Cluster {
     /// its assignment is live. Each acquisition increments its retained epoch.
     /// A dead member cannot acquire even a currently unassigned agent.
     pub async fn acquire(&self, node: &Node, agent: &str) -> Result<Option<Lease>, ClusterError> {
+        self.acquire_agent(node, agent, None).await
+    }
+
+    /// Acquires an ordinary agent for the named destination under current
+    /// leadership. The leadership check and acquisition share the namespace
+    /// lock; a delayed command cannot claim after the leader loses its lease.
+    /// A live assignment or operator hold still blocks acquisition.
+    pub async fn acquire_for_start(
+        &self,
+        leadership: &Lease,
+        destination: &Node,
+        agent: &str,
+    ) -> Result<Option<Lease>, ClusterError> {
+        self.lease_namespace(leadership)?;
+        if leadership.agent != LEADER_AGENT || agent == LEADER_AGENT {
+            return Err(ClusterError::Invalid(
+                "leadership and an ordinary agent required",
+            ));
+        }
+        self.acquire_agent(destination, agent, Some(leadership))
+            .await
+    }
+
+    async fn acquire_agent(
+        &self,
+        node: &Node,
+        agent: &str,
+        leadership: Option<&Lease>,
+    ) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
         let role = self
             .options
@@ -377,8 +406,34 @@ impl Cluster {
             self.lock(&mut tx, false).await?;
             let roles = self.live_member(&mut tx, node.instance).await?;
             if !roles.contains(role) { return Err(ClusterError::Invalid("member lacks agent role")); }
-            let epoch: Option<i64> = sqlx::query_scalar("UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond' WHERE namespace=$1 AND name=$2 AND NOT paused AND EXISTS(SELECT 1 FROM raddle_cluster_members applicant WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp()) AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=a.owner AND m.expires_at>clock_timestamp())) RETURNING epoch")
-                .bind(&node.namespace).bind(agent).bind(node.instance).bind(milliseconds(self.options.lease_ttl, 7_200_000)?).fetch_optional(&mut *tx).await?;
+            // Gate the write at PostgreSQL's clock, not an earlier observation
+            // of the issuing leader. Keep a no-op distinct from a stale command.
+            let (authorized, epoch): (bool, Option<i64>) = sqlx::query_as(
+                "WITH authorized AS MATERIALIZED (
+                     SELECT $5::uuid IS NULL OR EXISTS (
+                         SELECT 1 FROM raddle_cluster_agents leader
+                         JOIN raddle_cluster_members m ON m.namespace=leader.namespace AND m.instance=leader.owner
+                         WHERE leader.namespace=$1 AND leader.name='_leader' AND leader.owner=$5
+                           AND leader.epoch=$6 AND leader.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()
+                     ) AS live
+                 ), acquired AS (
+                     UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,
+                         lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond'
+                     WHERE namespace=$1 AND name=$2 AND NOT paused AND (SELECT live FROM authorized)
+                       AND EXISTS (SELECT 1 FROM raddle_cluster_members applicant
+                           WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp())
+                       AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS (
+                           SELECT 1 FROM raddle_cluster_members m
+                           WHERE m.namespace=a.namespace AND m.instance=a.owner AND m.expires_at>clock_timestamp()
+                       ))
+                     RETURNING epoch
+                 ) SELECT live, (SELECT epoch FROM acquired) FROM authorized",
+            )
+            .bind(&node.namespace).bind(agent).bind(node.instance)
+            .bind(milliseconds(self.options.lease_ttl, 7_200_000)?)
+            .bind(leadership.map(Lease::owner)).bind(leadership.map(Lease::epoch))
+            .fetch_one(&mut *tx).await?;
+            if !authorized { return Err(ClusterError::StaleLease); }
             tx.commit().await?;
             Ok(epoch.map(|epoch| Lease { namespace: node.namespace.clone(), agent: agent.into(), owner: node.instance, epoch }))
         }).await
