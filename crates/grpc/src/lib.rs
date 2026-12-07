@@ -11,6 +11,8 @@ mod json;
 #[cfg(feature = "messaging")]
 mod logical;
 pub mod peer;
+#[cfg(feature = "postgres-agent")]
+pub mod postgres_agent;
 mod principal;
 mod registry;
 mod rich_status;

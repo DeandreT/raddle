@@ -11,12 +11,14 @@ readme = "README.md"
 [features]
 default = []
 messaging = ["dep:chrono", "dep:raddle-messaging", "dep:raddle-postgres", "dep:sqlx"]
+postgres-agent = ["dep:raddle-host", "dep:raddle-postgres"]
 
 [dependencies]
 bytes = "1"
 chrono = { workspace = true, optional = true }
 futures-util.workspace = true
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true, features = ["postgres-agent-remote"] }
 raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 raddle-postgres = { workspace = true, optional = true }
 serde.workspace = true
