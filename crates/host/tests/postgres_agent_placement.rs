@@ -8,7 +8,8 @@ use raddle_host::{Host, HostHandle, PostgresAgentPlacement, PostgresAgentStart, 
 use raddle_postgres::{
     Scope,
     cluster::{
-        AgentSpec, Assignment, Cluster, ClusterError, ClusterOptions, LEADER_AGENT, Lease, Node,
+        AgentSpec, Assignment, Cluster, ClusterError, ClusterOptions, LEADER_AGENT, Lease, Member,
+        MemberMode, Node, NodeEventKind,
     },
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -26,6 +27,206 @@ async fn successor_evaluator_places_unfinished_named_work_after_incumbent_host_s
     tokio::time::timeout(Duration::from_secs(60), qualify(pool))
         .await
         .unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn warmup_member_heartbeats_but_serving_member_gets_ordinary_vacancy(pool: PgPool) {
+    tokio::time::timeout(Duration::from_secs(60), qualify_warmup(pool))
+        .await
+        .unwrap();
+}
+
+async fn qualify_warmup(pool: PgPool) {
+    const WARMUP_MIGRATION: i64 = 20261204010000;
+    const NAMESPACE: &str = "warmup";
+    let migrations = sqlx::migrate!("../postgres/migrations");
+    let mut prior = sqlx::migrate!("../postgres/migrations");
+    prior.migrations = std::borrow::Cow::Owned(
+        migrations
+            .iter()
+            .filter(|migration| migration.version != WARMUP_MIGRATION)
+            .cloned()
+            .collect(),
+    );
+    prior.run(&pool).await.unwrap();
+    let predecessors: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = ClusterOptions::new(
+        NAMESPACE,
+        &["leader", "worker"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new("ordinary", "worker").unwrap(),
+            AgentSpec::new("steady", "worker").unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
+    .unwrap();
+    let serving = FixtureNode::new(&pool, &options, "serving-worker", &["worker"]).await;
+    let steady = serving
+        .cluster
+        .acquire(&serving.node, "steady")
+        .await
+        .unwrap()
+        .unwrap();
+    let healthy = assignment(&serving.cluster, "steady").await;
+    migrations.run(&pool).await.unwrap();
+    let installed: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let (incoming, preserved): (Vec<_>, Vec<_>) = installed
+        .into_iter()
+        .partition(|(version, _)| *version == WARMUP_MIGRATION);
+    assert_eq!(preserved, predecessors);
+    assert_eq!(incoming.len(), 1);
+    println!(
+        "applied only warm-up migration {WARMUP_MIGRATION} after {} current predecessors",
+        predecessors.len()
+    );
+    assert_same_placement(&healthy, &assignment(&serving.cluster, "steady").await);
+    assert_eq!(
+        live_member(&serving.cluster, &serving.node).await.mode,
+        MemberMode::Serving
+    );
+    let mut scope = Scope::enroll(serving.pool.begin().await.unwrap());
+    scope
+        .enforce_agent(&serving.cluster, &steady)
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+
+    let leader = FixtureNode::new(&pool, &options, "leader", &["leader"]).await;
+    let warming = FixtureNode::with_mode(
+        &pool,
+        &options,
+        "warming",
+        &["leader", "worker"],
+        MemberMode::Warmup,
+    )
+    .await;
+    let registrations = leader.cluster.recent_node_events(16).await.unwrap();
+    for node in [&serving.node, &leader.node, &warming.node] {
+        assert!(
+            registrations
+                .iter()
+                .any(|event| event.instance == node.instance()
+                    && event.kind == NodeEventKind::Registered)
+        );
+    }
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut serving_host = Host::new(WAIT).unwrap();
+    let mut warming_host = Host::new(WAIT).unwrap();
+    let warmup_route = warming.startable(&mut warming_host, "ordinary", None, &started);
+    let serving_route = serving.startable(&mut serving_host, "ordinary", None, &started);
+    let serving_host = serving.spawn(serving_host);
+    let warming_host = warming.spawn(warming_host);
+    let mut evaluator = PostgresAgentPlacement::new(
+        leader.cluster.clone(),
+        leader.node.clone(),
+        vec![warmup_route, serving_route],
+    );
+    let mut warming_pass =
+        PostgresAgentPlacement::new(warming.cluster.clone(), warming.node.clone(), vec![]);
+    let mut worker_pass =
+        PostgresAgentPlacement::new(serving.cluster.clone(), serving.node.clone(), vec![]);
+
+    let before = live_member(&leader.cluster, &warming.node).await;
+    assert_eq!(before.mode, MemberMode::Warmup);
+    assert_eq!(before.roles, ["leader", "worker"]);
+    assert!(!warming_pass.tick().await.unwrap().leader);
+    assert!(
+        live_member(&leader.cluster, &warming.node)
+            .await
+            .heartbeat_at
+            > before.heartbeat_at
+    );
+    assert!(!worker_pass.tick().await.unwrap().leader);
+    assert!(
+        assignment(&leader.cluster, LEADER_AGENT)
+            .await
+            .owner
+            .is_none()
+    );
+    assert!(matches!(
+        warming.cluster.acquire_leadership(&warming.node).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    assert!(matches!(
+        serving.cluster.acquire_leadership(&serving.node).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    assert!(matches!(
+        warming.cluster.acquire(&warming.node, "ordinary").await,
+        Err(ClusterError::Invalid(_))
+    ));
+
+    let pass = evaluator.tick().await.unwrap();
+    assert!(pass.leader && pass.unconfirmed.is_empty());
+    assert_eq!(pass.queued, 1);
+    let started = starts.recv().await.unwrap();
+    assert_eq!(
+        (started.agent(), started.owner(), started.epoch()),
+        ("ordinary", serving.node.instance(), 1)
+    );
+    assert_eq!(state(&serving_host.0, "ordinary"), ServiceState::Ready);
+    assert_eq!(state(&warming_host.0, "ordinary"), ServiceState::Starting);
+    assert_eq!(evaluator.tick().await.unwrap().queued, 0);
+    assert!(starts.try_recv().is_err());
+    assert_same_placement(&healthy, &assignment(&leader.cluster, "steady").await);
+    let effects: Vec<(String, i64, Uuid)> =
+        sqlx::query_as("SELECT agent,epoch,owner FROM effects ORDER BY agent,epoch")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(effects, [("ordinary".into(), 1, serving.node.instance())]);
+    println!(
+        "retained pre-migration lease and registration events; warming member heartbeated but serving worker committed the fenced vacancy"
+    );
+
+    stop(serving_host).await;
+    let denied = sqlx::query(
+        "UPDATE raddle_cluster_agents SET owner=$1,epoch=epoch+1,lease_until=clock_timestamp()+interval '1 minute'
+         WHERE namespace=$2 AND name='ordinary' AND owner IS NULL",
+    ).bind(warming.node.instance()).bind(NAMESPACE).execute(&pool).await.unwrap_err();
+    assert_eq!(
+        denied.as_database_error().unwrap().code().as_deref(),
+        Some("23514")
+    );
+    assert!(
+        assignment(&leader.cluster, "ordinary")
+            .await
+            .owner
+            .is_none()
+    );
+    stop(warming_host).await;
+    leader.cluster.leave(&leader.node).await.unwrap();
+    assert!(leader.cluster.members(1024).await.unwrap().is_empty());
+    println!(
+        "historical SQL claim of the vacant job refused with 23514; both registered Hosts joined"
+    );
+}
+
+async fn live_member(cluster: &Cluster, node: &Node) -> Member {
+    cluster
+        .members(1024)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|member| member.instance == node.instance())
+        .unwrap()
 }
 
 async fn qualify(pool: PgPool) {
@@ -209,6 +410,16 @@ struct FixtureNode {
 
 impl FixtureNode {
     async fn new(pool: &PgPool, options: &ClusterOptions, label: &str, roles: &[&str]) -> Self {
+        Self::with_mode(pool, options, label, roles, MemberMode::Serving).await
+    }
+
+    async fn with_mode(
+        pool: &PgPool,
+        options: &ClusterOptions,
+        label: &str,
+        roles: &[&str],
+        mode: MemberMode,
+    ) -> Self {
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with((*pool.connect_options()).clone())
@@ -217,7 +428,11 @@ impl FixtureNode {
         let cluster = Cluster::connect(pool.clone(), options.clone())
             .await
             .unwrap();
-        let node = cluster.register(label, roles).await.unwrap();
+        let node = match mode {
+            MemberMode::Serving => cluster.register(label, roles).await,
+            MemberMode::Warmup => cluster.register_with_mode(label, roles, mode).await,
+        }
+        .unwrap();
         Self {
             pool,
             cluster,
