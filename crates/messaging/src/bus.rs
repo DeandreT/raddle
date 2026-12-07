@@ -270,6 +270,7 @@ pub struct BusBuilder {
     grouped_durable: BTreeMap<String, (raddle_postgres::grouping::Grouping, BTreeSet<Key>)>,
     propagate_group_key: bool,
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
+    tracking_ignores: Vec<crate::tracking::ActivityFilter>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -306,6 +307,7 @@ impl BusBuilder {
             grouped_durable: BTreeMap::new(),
             propagate_group_key: false,
             endpoint_timeouts: BTreeMap::new(),
+            tracking_ignores: Vec::new(),
         }
     }
 
@@ -673,14 +675,18 @@ impl BusBuilder {
             return Err(BusError::Invalid("duplicate handler"));
         }
         let handler = Arc::new(handler);
+        let endpoint: Arc<str> = Arc::from(endpoint);
         let execute: HandlerFn = Arc::new(move |context, deadline, pending| {
             let handler = Arc::clone(&handler);
+            let endpoint = Arc::clone(&endpoint);
             Box::pin(async move {
                 let message = context
                     .envelope()
                     .decode::<M>()
                     .map_err(|_| QueueError::Handler)?;
-                let observation = context.bus().and_then(|bus| bus.1.received(&context));
+                let observation = context
+                    .bus()
+                    .and_then(|bus| bus.1.received(&endpoint, &context));
                 let cancellation = context.cancellation().clone();
                 let execution = async {
                     tokio::select! {
@@ -719,6 +725,18 @@ impl BusBuilder {
             },
         );
         Ok(())
+    }
+
+    /// Excludes matching decoded handler observations from test sessions by default. The
+    /// predicate receives the local endpoint alias and original message context.
+    /// It is evaluated only during tracking and never changes routing or handler
+    /// execution. Sessions can opt in to this bus's ignored traffic.
+    pub fn ignore_tracking(
+        &mut self,
+        predicate: impl Fn(&str, &MessageContext) -> bool + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.tracking_ignores.push(Arc::new(predicate));
+        self
     }
     /// Registers a scoped transactional handler on a buffered endpoint. Routed
     /// messages automatically execute phases and returned work; the typed handle
@@ -815,8 +833,9 @@ impl std::fmt::Debug for MessageBus {
 }
 
 impl MessageBus {
-    fn from_builder(builder: BusBuilder) -> Self {
-        Self(Arc::new(builder), Arc::default())
+    fn from_builder(mut builder: BusBuilder) -> Self {
+        let tracker = ActivityTracker::new(std::mem::take(&mut builder.tracking_ignores));
+        Self(Arc::new(builder), Arc::new(tracker))
     }
 
     /// Starts a test session for ordinary local handlers registered with
@@ -824,7 +843,16 @@ impl MessageBus {
     /// dropping it stops recording without stopping the bus. Use
     /// [`crate::tracking::TrackedSession::also_track`] to enroll another bus.
     pub fn track_activity(&self) -> Result<crate::tracking::TrackedSession, BusError> {
-        self.1.start()
+        self.track_activity_with(crate::tracking::TrackingOptions::default())
+    }
+
+    /// Starts tracking with explicit options that apply to all buses enrolled
+    /// in the session. Each bus supplies its own default ignore predicates.
+    pub fn track_activity_with(
+        &self,
+        options: crate::tracking::TrackingOptions,
+    ) -> Result<crate::tracking::TrackedSession, BusError> {
+        self.1.start(options)
     }
 
     pub(crate) fn activity_tracker(&self) -> &Arc<ActivityTracker> {

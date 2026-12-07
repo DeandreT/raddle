@@ -11,7 +11,7 @@ use raddle::RuntimeBuilder;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
-use raddle_messaging::tracking::{ActivityKind, ExecuteError, WaitError};
+use raddle_messaging::tracking::{ActivityKind, ExecuteError, TrackingOptions, WaitError};
 use raddle_messaging::{
     BusBuilder, BusError, LocalQueue, MessageBus, MessageContext, QueueError, QueueMode,
     QueueSettings, TrustedOrigin,
@@ -20,6 +20,7 @@ use raddle_tcp::{Consumer, Delivery, Endpoint, Limits, Peer, Publisher, Receiver
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 const BUDGET: Duration = Duration::from_secs(5);
 
@@ -855,4 +856,125 @@ async fn execute_and_wait_observes_pending_deliveries_at_an_enrolled_bus() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_filters_use_endpoint_type_and_context_without_skipping_handlers() {
+    let bus = inline_child_bus();
+    let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    let mut recipient = BusBuilder::new(RuntimeBuilder::default().build());
+    recipient.local("quiet", inline.clone()).unwrap();
+    recipient.local("child", inline).unwrap();
+    recipient.route::<Child>("child").unwrap();
+    recipient.route::<EarlierChild>("child").unwrap();
+    recipient.ignore_tracking(|endpoint, _| endpoint == "quiet");
+    recipient
+        .handle("quiet", |_: Child, _| async { Ok(()) })
+        .unwrap();
+    recipient
+        .handle("child", |child: Child, _| async move {
+            if child.0 == 0 {
+                Err(QueueError::Handler)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    recipient
+        .handle("child", |_: EarlierChild, _| async { Ok(()) })
+        .unwrap();
+    let recipient = recipient.build();
+    let ignored_conversation = Uuid::new_v4();
+    let options = || {
+        TrackingOptions::default()
+            .ignore_message::<EarlierChild>()
+            .ignore(move |_, context| {
+                context.origin().tenant() == "noise"
+                    || context.envelope().correlation_id() == Some(ignored_conversation)
+            })
+    };
+    let mut session = bus.track_activity_with(options()).unwrap();
+    session.also_track(&recipient).unwrap();
+
+    recipient
+        .send_to("quiet", &Child(1), origin("tenant"))
+        .await
+        .unwrap();
+    recipient
+        .send(&EarlierChild(1), origin("tenant"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        recipient.send(&Child(0), origin("noise")).await,
+        Err(BusError::Queue(QueueError::Handler))
+    ));
+    let ignored = Envelope::encode(&Child(1))
+        .unwrap()
+        .correlated(ignored_conversation, ignored_conversation)
+        .unwrap();
+    recipient
+        .dispatch(
+            MessageContext::new(origin("tenant"), ignored, Utc::now()),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(session.history().records.is_empty());
+    assert!(matches!(
+        session
+            .wait_for_message_at::<Child>(&recipient, Duration::from_millis(10))
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    recipient.send(&Child(1), origin("tenant")).await.unwrap();
+    assert_eq!(
+        session
+            .wait_for_message_at::<Child>(&recipient, BUDGET)
+            .await
+            .unwrap()
+            .kind,
+        ActivityKind::Succeeded
+    );
+    assert_eq!(session.history().records.len(), 2);
+    drop(session);
+
+    let mut session = bus
+        .track_activity_with(options().include_bus_ignored())
+        .unwrap();
+    session.also_track(&recipient).unwrap();
+    recipient
+        .send_to("quiet", &Child(1), origin("noise"))
+        .await
+        .unwrap();
+    recipient
+        .send(&EarlierChild(1), origin("tenant"))
+        .await
+        .unwrap();
+    assert!(session.history().records.is_empty());
+    recipient
+        .send_to("quiet", &Child(1), origin("tenant"))
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .wait_for_message_at::<Child>(&recipient, BUDGET)
+            .await
+            .unwrap()
+            .kind,
+        ActivityKind::Succeeded
+    );
+    assert_eq!(session.history().records.len(), 2);
+
+    let completion = session
+        .execute_and_wait(BUDGET, async {
+            assert!(matches!(
+                recipient.send(&Child(0), origin("noise")).await,
+                Err(BusError::Queue(QueueError::Handler))
+            ));
+            Ok::<(), BusError>(())
+        })
+        .await;
+    assert!(matches!(completion, Err(ExecuteError::DeliveryFailed)));
+    assert_eq!(session.history().records.len(), 3);
+    assert_eq!(session.history().records[2].kind, ActivityKind::Dispatched);
 }
