@@ -468,6 +468,164 @@ async fn populated_upgrade_keeps_history_and_retires_only_a_confirmed_current_ep
 }
 
 #[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn populated_archive_upgrade_keeps_history_and_retires_one_confirmed_archive(pool: PgPool) {
+    const ARCHIVE: i64 = 20261203075000;
+    let expected = populated_predecessor(&pool, ARCHIVE).await;
+    assert!(
+        expected
+            .iter()
+            .any(|(version, _)| *version == 20261203070000)
+    );
+    let store = Store::new(pool.clone());
+    let envelope = Envelope::encode(&Message(12)).unwrap();
+    let target = stage_dead_letter(&store, "tenant", "target", &envelope).await;
+    let later = stage_dead_letter(&store, "tenant", "later", &envelope).await;
+    let neighbor = stage_dead_letter(&store, "other", "neighbor", &envelope).await;
+
+    type ArchiveCustody = (
+        String,
+        Option<chrono::DateTime<Utc>>,
+        Vec<u8>,
+        Vec<u8>,
+        Option<Vec<u8>>,
+    );
+    let custody = |id| {
+        sqlx::query_as::<_, ArchiveCustody>(
+            "SELECT status,archived_at,envelope,fingerprint,admitted_envelope
+             FROM raddle_jobs WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+    };
+
+    assert_eq!(
+        json_command(&pool, &["setup", "--confirm-setup"])["schema"],
+        "ready"
+    );
+    assert_eq!(installed_migrations(&pool).await, expected);
+    let original = custody(target).await.unwrap();
+    let neighbor_before = custody(neighbor).await.unwrap();
+    assert!(original.1.is_none() && neighbor_before.1.is_none());
+    assert_eq!(original.2, envelope.to_vec().unwrap());
+    let target_id = target.to_string();
+    let history = json_command(&pool, &["failures", "tenant", &target_id]);
+    assert_eq!(history["items"].as_array().unwrap().len(), 1);
+    let stale = store
+        .summarize_dead_letters(
+            "tenant",
+            &DeadLetterSelection {
+                destination: Some("target"),
+                ..DeadLetterSelection::default()
+            },
+        )
+        .await
+        .unwrap();
+    let archive = [
+        "archive",
+        "tenant",
+        "invalid-order",
+        "operator",
+        "hold",
+        "--confirm-archive",
+    ];
+    assert_eq!(cli(&pool, &archive[..5]).status.code(), Some(2));
+    assert_eq!(custody(target).await.unwrap(), original);
+    assert_eq!(json_command(&pool, &archive)["result"]["changed"], 2);
+    assert_eq!(store.statistics("tenant").await.unwrap().dead, 0);
+    assert_eq!(
+        json_command(&pool, &["archived-summary", "tenant"])["matched"],
+        2
+    );
+    assert_eq!(
+        json_command(&pool, &["archived-summary", "other"])["matched"],
+        0
+    );
+    assert!(
+        !store
+            .replay_dead_letter_bounded("tenant", target, "operator", "retry", Utc::now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .edit_and_replay_dead_letter(
+                "tenant",
+                target,
+                serde_json::json!(13),
+                "operator",
+                "correct",
+                Utc::now(),
+            )
+            .await
+            .unwrap()
+    );
+
+    let restore = [
+        "restore",
+        "tenant",
+        "invalid-order",
+        "operator",
+        "retry",
+        "--confirm-restore",
+    ];
+    assert_eq!(cli(&pool, &restore[..5]).status.code(), Some(2));
+    assert_eq!(json_command(&pool, &restore)["result"]["changed"], 2);
+    assert_eq!(custody(target).await.unwrap(), original);
+    let replayed = stale
+        .apply(
+            "tenant",
+            DeadLetterAction::Replay,
+            "operator",
+            "stale",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((replayed.changed, replayed.unchanged), (0, 1));
+    assert_eq!(json_command(&pool, &archive)["result"]["changed"], 2);
+    let archived_at = custody(target).await.unwrap().1.unwrap();
+    let cutoff = archived_at.to_rfc3339();
+    let future = (archived_at + chrono::TimeDelta::minutes(1)).to_rfc3339();
+    let expire = |before| {
+        [
+            "expire-archives",
+            "tenant",
+            before,
+            "1",
+            "operator",
+            "retire",
+            "--confirm-expire-archives",
+        ]
+    };
+    assert_eq!(cli(&pool, &expire(&future)[..6]).status.code(), Some(2));
+    assert_eq!(json_command(&pool, &expire(&cutoff))["expired"], 0);
+    assert_eq!(json_command(&pool, &expire(&future))["expired"], 1);
+    assert_eq!(
+        custody(target).await.unwrap(),
+        ("discarded".into(), None, original.2, original.3, original.4)
+    );
+    assert!(custody(later).await.unwrap().1.is_some());
+    assert_eq!(custody(neighbor).await.unwrap(), neighbor_before);
+    assert_eq!(
+        json_command(&pool, &["failures", "tenant", &target_id]),
+        history
+    );
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM raddle_dead_letter_archive_audit WHERE job_id=$1 ORDER BY id",
+    )
+    .bind(target)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(actions, ["archive", "restore", "archive", "expire"]);
+    eprintln!(
+        "archive upgrade preserved {} installed SQLx checksums and failure history; added only {ARCHIVE}",
+        expected.len() - 1
+    );
+}
+
+#[sqlx::test(migrations = false)]
 #[ignore = "requires a fresh disposable PostgreSQL database"]
 async fn rebuild_migrates_legacy_storage_then_clears_it_and_workers_resume(pool: PgPool) {
     sqlx::raw_sql(

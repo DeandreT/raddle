@@ -304,7 +304,7 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         // Fetch only sequence for the lookahead; do not allocate another payload.
-        let rows = sqlx::query("SELECT id,message_id,sequence,destination,envelope FROM raddle_jobs WHERE tenant=$1 AND status='dead' AND sequence>$2 AND ($3::text IS NULL OR destination=$3) AND ($4::text IS NULL OR last_error=$4) ORDER BY sequence LIMIT $5")
+        let rows = sqlx::query("SELECT id,message_id,sequence,destination,envelope FROM raddle_jobs WHERE tenant=$1 AND status='dead' AND archived_at IS NULL AND sequence>$2 AND ($3::text IS NULL OR destination=$3) AND ($4::text IS NULL OR last_error=$4) ORDER BY sequence LIMIT $5")
             .bind(tenant).bind(query.after).bind(&query.destination).bind(&query.error_code)
             .bind(i64::from(query.limit)).fetch_all(&mut *transaction).await?;
         let mut items = Vec::with_capacity(rows.len());
@@ -335,7 +335,7 @@ impl Store {
                 });
             }
         }
-        let more: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_jobs WHERE tenant=$1 AND status='dead' AND sequence>$2 AND ($3::text IS NULL OR destination=$3) AND ($4::text IS NULL OR last_error=$4))")
+        let more: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_jobs WHERE tenant=$1 AND status='dead' AND archived_at IS NULL AND sequence>$2 AND ($3::text IS NULL OR destination=$3) AND ($4::text IS NULL OR last_error=$4))")
             .bind(tenant).bind(after).bind(&query.destination).bind(&query.error_code)
             .fetch_one(&mut *transaction).await?;
         transaction.commit().await?;
@@ -346,7 +346,8 @@ impl Store {
         })
     }
 
-    /// Atomically retires one dead delivery and retains an explicit discard audit.
+    /// Atomically retires one dead delivery, including archived work, and retains
+    /// an explicit discard audit.
     ///
     /// Discard is not successful business completion. Original identity, envelope,
     /// fingerprint, generation and any recovery metadata remain unchanged. This
@@ -393,7 +394,7 @@ pub(crate) async fn discard_locked(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
-    let changed = sqlx::query("UPDATE raddle_jobs SET status='discarded',owner=NULL,lease_until=NULL WHERE tenant=$1 AND id=$2 AND status='dead'")
+    let changed = sqlx::query("UPDATE raddle_jobs SET status='discarded',archived_at=NULL,owner=NULL,lease_until=NULL WHERE tenant=$1 AND id=$2 AND status='dead'")
         .bind(tenant).bind(id).execute(&mut *transaction).await?;
     if changed.rows_affected() != 1 {
         return Ok(false);

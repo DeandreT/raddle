@@ -32,6 +32,23 @@ counts current dead letters by destination, contract, and classifier within one
 bounded page. Pass `next_after` to the same command to continue; neither command
 outputs payloads.
 
+## Archive and retire dead letters
+
+```sh
+raddle-admin archived-summary <trusted-tenant> [after]
+raddle-admin archive <trusted-tenant> <classifier> <actor> '<reason>' --confirm-archive [after]
+raddle-admin restore <trusted-tenant> <classifier> <actor> '<reason>' --confirm-restore [after]
+raddle-admin expire-archives <trusted-tenant> <before-rfc3339> <limit> <actor> '<reason>' --confirm-expire-archives
+```
+
+Archive and restore act on one bounded candidate page. The classifier is an
+exact filter; use the returned `next_after` to continue. Archived jobs are
+hidden from ordinary dead-letter summaries and cannot replay until restored.
+Expiration uses an exclusive archive-time cutoff and a limit from one through
+ten. It leaves a terminal tombstone with the original identity, retained
+envelope, history, and audit. Check current custody before retrying an action
+whose commit outcome is uncertain.
+
 ## Rebuild one PostgreSQL envelope store
 
 Stop producers, workers, and maintenance tasks for the selected store first.

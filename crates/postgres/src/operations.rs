@@ -14,7 +14,7 @@ pub struct QueueStatistics {
     pub ready: i64,
     /// Claimed deliveries, including those whose lease needs recovery.
     pub active: i64,
-    /// Quarantined deliveries awaiting explicit operator action.
+    /// Quarantined, unarchived deliveries awaiting explicit operator action.
     pub dead: i64,
     /// Completed deduplication tombstones.
     pub completed: i64,
@@ -77,6 +77,7 @@ impl Store {
             "TRUNCATE TABLE ONLY {schema}.raddle_jobs,
                 ONLY {schema}.raddle_replay_audit, ONLY {schema}.raddle_discard_audit,
                 ONLY {schema}.raddle_dead_letter_history,
+                ONLY {schema}.raddle_dead_letter_archive_audit,
                 ONLY {schema}.raddle_batches, ONLY {schema}.raddle_batch_members,
                 ONLY {schema}.raddle_batch_commit_guards, ONLY {schema}.raddle_batch_commit_recovery,
                 ONLY {schema}.raddle_grouping_receipts,
@@ -141,7 +142,7 @@ impl Store {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *transaction)
             .await?;
-        let row = sqlx::query("SELECT count(*) FILTER(WHERE status='ready') AS ready,count(*) FILTER(WHERE status='active') AS active,count(*) FILTER(WHERE status='dead') AS dead,count(*) FILTER(WHERE status='completed') AS completed,count(*) FILTER(WHERE status='ready' AND available_at<=clock_timestamp() AND (expires_at IS NULL OR expires_at>clock_timestamp())) AS due FROM raddle_jobs WHERE tenant=$1")
+        let row = sqlx::query("SELECT count(*) FILTER(WHERE status='ready') AS ready,count(*) FILTER(WHERE status='active') AS active,count(*) FILTER(WHERE status='dead' AND archived_at IS NULL) AS dead,count(*) FILTER(WHERE status='completed') AS completed,count(*) FILTER(WHERE status='ready' AND available_at<=clock_timestamp() AND (expires_at IS NULL OR expires_at>clock_timestamp())) AS due FROM raddle_jobs WHERE tenant=$1")
             .bind(tenant).fetch_one(&mut *transaction).await?;
         let view = QueueStatistics {
             ready: row.try_get("ready")?,
