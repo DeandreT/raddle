@@ -16,7 +16,7 @@ use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, Truste
 mod hosted_publish;
 mod response;
 mod routed;
-pub use routed::ReceivingEndpoint;
+pub use routed::{InlineIngress, ReceivingEndpoint};
 mod streaming;
 pub use response::{MissingResponse, ReturnedMessages};
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};

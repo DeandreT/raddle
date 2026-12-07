@@ -6,7 +6,7 @@ use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
 
-use super::{BusBuilder, BusError, Endpoint, MessageBus, key};
+use super::{BusBuilder, BusError, CancelOnDrop, Endpoint, MessageBus, key};
 use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
@@ -36,6 +36,42 @@ impl ReceivingEndpoint {
         self.bus
             .admit(&self.destination, context, None, None, &[], None)
             .await
+    }
+}
+
+/// An application-owned binding to one inline endpoint and a trusted origin.
+pub struct InlineIngress {
+    endpoint: ReceivingEndpoint,
+}
+
+impl InlineIngress {
+    /// Runs the registered handler through the inline endpoint.
+    ///
+    /// Cancellation stops admission or drops in-flight execution without
+    /// undoing effects already performed. Dropping the dispatch future also
+    /// signals the handler context.
+    pub async fn dispatch(
+        &self,
+        envelope: Envelope,
+        cancellation: &Cancellation,
+    ) -> Result<(), BusError> {
+        envelope.require_legacy_dispatch()?;
+        let ReceivingEndpoint {
+            bus,
+            destination,
+            origin,
+        } = &self.endpoint;
+        let context = MessageContext::new(origin.clone(), envelope, Utc::now())
+            .with_cancellation(cancellation.child())
+            .with_bus(bus.clone());
+        let mut guard = CancelOnDrop(Some(context.cancellation().clone()));
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(QueueError::Cancelled.into()),
+            result = bus.admit_dispatch(destination, context, None, None, &[], None) => result,
+        };
+        guard.0 = None;
+        result
     }
 }
 
@@ -189,6 +225,26 @@ impl MessageBus {
         )
         .await
     }
+    /// Binds a caller to one configured inline endpoint before reading messages.
+    ///
+    /// Envelope metadata and publication routes cannot select the bound endpoint
+    /// or trusted origin.
+    pub fn bind_inline_ingress(
+        &self,
+        destination: &str,
+        origin: TrustedOrigin,
+    ) -> Result<InlineIngress, BusError> {
+        if !matches!(self.0.endpoints.get(destination), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline)
+        {
+            return Err(BusError::Invalid(
+                "ingress binding requires an inline endpoint",
+            ));
+        }
+        Ok(InlineIngress {
+            endpoint: self.receiving_endpoint(destination, origin)?,
+        })
+    }
+
     /// Binds an authenticated transport to an existing local, policy or durable
     /// endpoint. A remote publication endpoint is never an ingress destination.
     pub fn receiving_endpoint(
@@ -449,16 +505,32 @@ impl MessageBus {
         path: &[(String, u32)],
         route_plan: Option<&[u8; 32]>,
     ) -> Result<(), BusError> {
+        self.admit_dispatch(
+            destination,
+            context.with_cancellation(Cancellation::new()),
+            buffered_parent,
+            original,
+            path,
+            route_plan,
+        )
+        .await
+    }
+
+    async fn admit_dispatch(
+        &self,
+        destination: &str,
+        context: MessageContext,
+        buffered_parent: Option<&LocalQueue>,
+        original: Option<&Envelope>,
+        path: &[(String, u32)],
+        route_plan: Option<&[u8; 32]>,
+    ) -> Result<(), BusError> {
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
         );
         match &self.0.endpoints[destination] {
-            Endpoint::Policy(queue) => {
-                queue
-                    .submit(context.with_cancellation(Cancellation::new()))
-                    .await?
-            }
+            Endpoint::Policy(queue) => queue.submit(context).await?,
             Endpoint::Local(queue) => {
                 let handler = Arc::clone(
                     self.0
@@ -466,7 +538,6 @@ impl MessageBus {
                         .get(&(destination.into(), key.clone()))
                         .ok_or(BusError::Invalid("local route has no handler"))?,
                 );
-                let context = context.with_cancellation(Cancellation::new());
                 let timeout = self
                     .0
                     .endpoint_timeouts
