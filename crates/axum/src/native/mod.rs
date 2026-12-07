@@ -7,6 +7,7 @@
 mod binding;
 mod cache;
 mod contract;
+mod diagnostics;
 mod endpoint;
 mod input;
 mod problem;
@@ -19,6 +20,7 @@ mod version;
 pub use binding::{BindingPolicy, Parameter, ParameterSource, Parameters, RouteParseFailure};
 pub use cache::{CacheEligibility, OutputCache, OutputCachePolicy, ResponseCache};
 pub use contract::{BodyMode, EndpointContract, HttpMethod, MultipartLimits, RoutePrefixes};
+pub use diagnostics::{HttpEndpointDescriptor, HttpReplayCapability};
 pub use endpoint::{
     Endpoint, EndpointContext, EndpointEffect, EndpointOutput, EndpointRegistration, ReplayMode,
     ReplayPolicy, ReplayScope,
