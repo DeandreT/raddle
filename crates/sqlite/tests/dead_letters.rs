@@ -62,6 +62,8 @@ async fn filtered_totals_archive_and_restore_preserve_exact_tenant_and_legacy_ti
     let mut legacy = SqliteConnection::connect_with(&options).await.unwrap();
     let migrations = sqlx::migrate!();
     let initial = migrations.iter().next().unwrap();
+    const DEAD_LETTERS: i64 = 202612060006;
+    let history_sql = "SELECT version,checksum,success FROM _sqlx_migrations ORDER BY version";
     legacy.ensure_migrations_table().await.unwrap();
     legacy.apply(initial).await.unwrap();
 
@@ -99,11 +101,31 @@ async fn filtered_totals_archive_and_restore_preserve_exact_tenant_and_legacy_ti
     .execute(&mut legacy)
     .await
     .unwrap();
-    let scheduling = migrations
+    // The predecessor also has event migrations, including one with a later ID.
+    // Install all of its history while retaining the row seeded in the old layout.
+    for migration in migrations
         .iter()
-        .find(|migration| migration.version == 202612060001)
+        .skip(1)
+        .filter(|migration| migration.version != DEAD_LETTERS)
+    {
+        legacy.apply(migration).await.unwrap();
+    }
+    let before: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(history_sql)
+        .fetch_all(&mut legacy)
+        .await
         .unwrap();
-    legacy.apply(scheduling).await.unwrap();
+    let expected: Vec<_> = migrations
+        .iter()
+        .map(|migration| (migration.version, migration.checksum.to_vec(), true))
+        .collect();
+    assert_eq!(
+        before,
+        expected
+            .iter()
+            .filter(|(version, _, _)| *version != DEAD_LETTERS)
+            .cloned()
+            .collect::<Vec<_>>()
+    );
     legacy.close().await.unwrap();
 
     let old = Store::open(&path).await.unwrap();
@@ -287,15 +309,11 @@ async fn filtered_totals_archive_and_restore_preserve_exact_tenant_and_legacy_ti
         oldest.to_vec().unwrap()
     );
     let mut scope = store.begin().await.unwrap();
-    for applied in [initial, scheduling] {
-        let checksum: Vec<u8> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version=?")
-                .bind(applied.version)
-                .fetch_one(scope.connection())
-                .await
-                .unwrap();
-        assert_eq!(checksum, applied.checksum.as_ref());
-    }
+    let after: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(history_sql)
+        .fetch_all(scope.connection())
+        .await
+        .unwrap();
+    assert_eq!(after, expected);
     scope.rollback().await.unwrap();
     for (tenant, id) in bookings {
         let schedule = store
