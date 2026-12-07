@@ -83,10 +83,30 @@ closed or full queue returns an error. Replies never spill over to a
 broadcast or a replacement connection.
 
 `Hub::publish` still broadcasts to the configured audience.
-Caller replies and broadcasts use separate queues, with no ordering guarantee
-between the two.
-Group membership, user addressing, negotiation v0, fallback transport and
+Targeted messages and broadcasts use separate queues, with no ordering
+guarantee between the two.
+User addressing, negotiation v0, fallback transport and
 reconnect replay are outside this profile.
+
+### Publish to a group
+
+A handler reached through `router_with_ingress` can call
+`signalr::add_caller_to_group(&context, group)` or
+`signalr::remove_caller_from_group(&context, group)`. The application chooses
+the case-sensitive group name and authorizes the switch using its trusted
+origin or other server-side policy. No hub method or envelope field changes
+membership by itself. Membership is for the current connection on this hub
+instance and its clones; disconnect removes it, and reconnect starts without
+groups. A connection can join up to 16 groups.
+
+An application route or handler can call `hub.publish_to_group(group, &envelope)`
+to send the same `ReceiveMessage` publication only to the connected members of
+that group. The result counts queues that accepted it and members skipped
+because their queue was full or closed. A group without members sends to no one.
+Group publications share each socket's bounded queue with caller replies.
+Leaving a group does not retract an already queued frame. Queue acceptance is
+volatile and does not confirm receipt or handling; there is no cross-host
+membership or delivery.
 
 ### Publish through a remote hub
 

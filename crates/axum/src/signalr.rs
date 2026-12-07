@@ -33,6 +33,10 @@ use raddle_messaging::MessageBus;
 mod caller;
 #[cfg(feature = "transport-messaging")]
 pub use caller::{ReplyError, respond_to_caller};
+#[cfg(feature = "transport-messaging")]
+mod group;
+#[cfg(feature = "transport-messaging")]
+pub use group::{GroupError, GroupPublication, add_caller_to_group, remove_caller_from_group};
 
 const SEPARATOR: char = '\u{1e}';
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,6 +74,8 @@ pub struct Hub {
     publication_operation: Arc<str>,
     frames: broadcast::Sender<Utf8Bytes>,
     slots: Arc<Semaphore>,
+    #[cfg(feature = "transport-messaging")]
+    groups: group::Groups,
 }
 
 #[derive(Clone)]
@@ -88,6 +94,8 @@ impl Hub {
             publication_operation: DEFAULT_PUBLICATION_OPERATION.into(),
             frames: broadcast::channel(16).0,
             slots: Arc::new(Semaphore::new(64)),
+            #[cfg(feature = "transport-messaging")]
+            groups: group::Groups::default(),
         })
     }
 
@@ -237,7 +245,8 @@ async fn upgrade(
                 socket,
                 hub.frames,
                 #[cfg(feature = "transport-messaging")]
-                receiver.map(|receiver| (receiver, hub.source, hub.publication_operation)),
+                receiver
+                    .map(|receiver| (receiver, hub.source, hub.publication_operation, hub.groups)),
             )
             .await;
         })
@@ -256,6 +265,7 @@ async fn serve(
         ingress::Receiver,
         Arc<str>,
         Arc<str>,
+        group::Groups,
     )>,
 ) {
     let Ok(Some(Ok(Message::Text(first)))) = timeout(IO_TIMEOUT, socket.recv()).await else {
@@ -287,12 +297,12 @@ async fn serve(
     }
 
     #[cfg(feature = "transport-messaging")]
-    let (receiver, mut replies) = match ingress {
-        Some((receiver, source, operation)) => {
-            let (caller, replies) = caller::Caller::channel(source, operation);
-            (Some((receiver, caller)), Some(replies))
+    let (receiver, mut replies, _membership) = match ingress {
+        Some((receiver, source, operation, groups)) => {
+            let (caller, replies, membership) = caller::Caller::channel(source, operation, &groups);
+            (Some((receiver, caller)), Some(replies), Some(membership))
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     #[cfg(not(feature = "transport-messaging"))]
     let mut replies = None;
