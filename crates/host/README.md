@@ -13,6 +13,18 @@ shutdown. Service code must yield and must not detach its own work.
 See [application hosting](https://github.com/DeandreT/raddle/blob/main/docs/hosting.md) and the
 [PostgreSQL example](examples/postgres_host.rs). MIT licensed.
 
+## Runtime modes
+
+`Host::new` defaults to `RuntimeMode::Balanced`. Use `Host::with_mode` to
+choose another policy. `Solo` admits managed messaging without cluster
+services. `MediatorOnly` and both serverless modes refuse managed messaging
+and cluster services. Application services registered through `Host::service`
+can run in any mode.
+
+`HostHandle::run_durability_pass` is available in `ServerlessWithOutbox`.
+It runs the explicitly supplied PostgreSQL stores within one shared time
+budget without starting a listener or background worker.
+
 ## Application modules
 
 `ApplicationBuilder` configures a `RuntimeBuilder` and `Host` together. An
@@ -31,7 +43,7 @@ namespace, and register an eligible `Node` for each host. Use the same database,
 schema and namespace for all hosts of the endpoint. Register ordinary typed
 handlers on a PostgreSQL `Worker`, bind it with `into_exclusive_inbox(tenant,
 destination).coordinated(cluster, node)`, and register
-`postgres_exclusive_inbox` with `Host::service`. Stage this work as
+`postgres_exclusive_inbox` with `Host::cluster_service` in Balanced mode. Stage this work as
 `DeliveryKind::ExclusiveInbox`. The host polls and renews from PostgreSQL's
 clock. It reports standby as not ready and holds the endpoint assignment
 between polls. The tenant limits inbox custody; ownership uses the transport

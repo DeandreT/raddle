@@ -42,6 +42,9 @@ pub async fn postgres_external_table(
     listener: &Listener,
     mut context: ServiceContext,
 ) -> Result<(), ServiceFailure> {
+    if !context.mode().starts_messaging_services() {
+        return Err(ServiceFailure::Permanent);
+    }
     loop {
         if *context.shutdown().borrow() {
             return Ok(());
