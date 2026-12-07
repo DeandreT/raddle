@@ -14,6 +14,10 @@ With `scripted-requests`, pass a `ScriptedTransport` to
 configured bus alias in-process. Use `ScriptedRequests` independently for
 request/reply. The fixture still owns its listeners and durable senders.
 
+Use `BusBuilder::remote_with` if a publication adapter opens a connection
+during setup. It validates the alias before connecting and skips the factory
+when a publication stub is installed.
+
 With the `event-model` feature, `event_model::reconcile` checks a Rust
 specification manifest against declared slices and their expected specification
 IDs. Use the returned issues to fail a test or serialize diagnostics for tooling.

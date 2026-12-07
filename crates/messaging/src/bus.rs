@@ -291,6 +291,15 @@ impl BusBuilder {
         Ok(())
     }
 
+    fn validate_endpoint(&self, name: &str) -> Result<(), BusError> {
+        raddle::SubscriptionName::try_new(name)
+            .map_err(|_| BusError::Invalid("invalid endpoint name"))?;
+        if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
+            return Err(BusError::Invalid("duplicate endpoint or capacity exceeded"));
+        }
+        Ok(())
+    }
+
     fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
         self.require_messaging()?;
         if let Endpoint::Local(queue) = &endpoint
@@ -308,11 +317,7 @@ impl BusBuilder {
                 }
             }
         }
-        raddle::SubscriptionName::try_new(name)
-            .map_err(|_| BusError::Invalid("invalid endpoint name"))?;
-        if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
-            return Err(BusError::Invalid("duplicate endpoint or capacity exceeded"));
-        }
+        self.validate_endpoint(name)?;
         #[cfg(feature = "testkit")]
         let endpoint = match (&self.publication_stub, endpoint) {
             (Some(stub), Endpoint::Remote(_)) => Endpoint::Remote(Arc::clone(stub)),
@@ -401,6 +406,25 @@ impl BusBuilder {
     ) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
     }
+
+    /// Opens and registers a direct publication adapter during bus setup.
+    /// Disabled messaging and invalid aliases are rejected before opening the adapter. An active
+    /// testkit publication stub is installed without calling `connect`.
+    pub async fn remote_with<T, F, Fut>(&mut self, name: &str, connect: F) -> Result<(), BusError>
+    where
+        T: Transport + 'static,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, TransportError>>,
+    {
+        self.require_messaging()?;
+        self.validate_endpoint(name)?;
+        #[cfg(feature = "testkit")]
+        if let Some(stub) = &self.publication_stub {
+            return self.endpoint(name, Endpoint::Remote(Arc::clone(stub)));
+        }
+        self.remote(name, connect().await?)
+    }
+
     /// Adds a volatile remote Send/Publish route observing the supplied Host.
     /// Shutdown interrupts unconfirmed sends without sampling the circuit.
     /// There is no automatic retry. An optional dedicated sending circuit
@@ -425,7 +449,7 @@ impl BusBuilder {
     /// Replaces direct bus publications for all current and future remote
     /// aliases. Routing plans and local handlers still apply. Remote requests
     /// use their own invoker, and the fixture owns its listeners and outbox senders.
-    /// Already-created adapters may have connected during their construction.
+    /// Use [`Self::remote_with`] to skip the connection factory during setup.
     #[cfg(feature = "testkit")]
     pub fn stub_remote_publications(&mut self, replacement: impl Transport + 'static) {
         let stub: Arc<dyn Publisher> = Arc::new(TypedPublisher(replacement));
