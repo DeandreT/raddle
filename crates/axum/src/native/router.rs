@@ -333,14 +333,53 @@ impl NativeApiBuilder {
     #[must_use]
     pub fn specification_for_version(&self, version: Option<&str>) -> Option<Value> {
         let paths = self.version_paths.get(&version.map(str::to_owned))?;
-        let paths = Value::Object(paths.clone());
-        let schemas = crate::specification::referenced_components(&paths, &self.schemas);
-        Some(native_specification(
-            paths,
-            Value::Object(schemas),
-            self.cookie_auth,
-            version.unwrap_or("unversioned"),
+        Some(self.application_specification(paths.clone(), version.unwrap_or("unversioned")))
+    }
+
+    pub(super) fn offline_document_names(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once("all".into()).chain(self.version_paths.keys().map(
+            |version| match version {
+                Some(version) => format!("version:{version}"),
+                None => "unversioned".into(),
+            },
         ))
+    }
+
+    pub(super) fn offline_specification(
+        &self,
+        document: &str,
+        route: Option<&str>,
+    ) -> std::io::Result<Value> {
+        let (paths, version) = match document {
+            "all" => (Some(&self.paths), "1.0.0"),
+            "unversioned" => (self.version_paths.get(&None), "unversioned"),
+            name => match name.strip_prefix("version:") {
+                Some(version) => (self.version_paths.get(&Some(version.into())), version),
+                None => (None, name),
+            },
+        };
+        let mut paths = paths
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "unknown OpenAPI document")
+            })?
+            .clone();
+        if let Some(route) = route {
+            let route = route.to_lowercase();
+            paths.retain(|path, _| path.to_lowercase().contains(&route));
+            if paths.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no OpenAPI paths match the route filter",
+                ));
+            }
+        }
+        Ok(self.application_specification(paths, version))
+    }
+
+    fn application_specification(&self, paths: Map<String, Value>, version: &str) -> Value {
+        let paths = Value::Object(paths);
+        let schemas = crate::specification::referenced_components(&paths, &self.schemas);
+        native_specification(paths, Value::Object(schemas), self.cookie_auth, version)
     }
 
     /// Produces routes and an offline OpenAPI 3.1 document without binding sockets
