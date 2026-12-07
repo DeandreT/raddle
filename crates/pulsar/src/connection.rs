@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pulsar::consumer::{ConsumerBuilder, ConsumerOptions};
-use pulsar::{Producer, Pulsar, SubType, TokioExecutor};
+use pulsar::{Producer, Pulsar, SubType, TokioExecutor, producer::Message};
 use raddle::SubscriptionName;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
@@ -127,6 +127,22 @@ impl Connection {
             .await
     }
 
+    /// Opens a named, durable Shared subscription on one persistent topic.
+    ///
+    /// Use this mode to receive broker-delayed messages when delayed delivery
+    /// is enabled on the broker. It still acknowledges deliveries individually.
+    pub async fn receiver_shared(
+        &self,
+        topic: &Topic,
+        subscription: &str,
+        position: InitialPosition,
+    ) -> Result<Receiver, Error> {
+        let consumer = self
+            .consumer(subscription, position, SubType::Shared)?
+            .with_topic(topic.as_str());
+        open_receiver(consumer).await
+    }
+
     /// Opens one named, exclusive listener over an explicit list of persistent
     /// topics. Supply the full membership list; duplicate paths are folded.
     ///
@@ -143,7 +159,9 @@ impl Connection {
             return Err(Error::Invalid("expected 1 to 32 explicit topic paths"));
         }
         let paths: BTreeSet<_> = topics.iter().map(Topic::as_str).collect();
-        let consumer = self.consumer(subscription, position)?.with_topics(paths);
+        let consumer = self
+            .consumer(subscription, position, SubType::Exclusive)?
+            .with_topics(paths);
         open_receiver(consumer).await
     }
 
@@ -176,7 +194,7 @@ impl Connection {
         ))
         .map_err(invalid)?;
         let consumer = self
-            .consumer(subscription, position)?
+            .consumer(subscription, position, SubType::Exclusive)?
             .with_lookup_namespace(namespace)
             .with_topic_regex(pattern);
         open_receiver(consumer).await
@@ -186,6 +204,7 @@ impl Connection {
         &self,
         subscription: &str,
         position: InitialPosition,
+        subscription_type: SubType,
     ) -> Result<ConsumerBuilder<TokioExecutor>, Error> {
         let subscription = SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription name"))?;
@@ -201,7 +220,7 @@ impl Connection {
             .0
             .consumer()
             .with_subscription(subscription.as_str())
-            .with_subscription_type(SubType::Exclusive)
+            .with_subscription_type(subscription_type)
             .with_batch_size(16)
             .with_options(options))
     }
@@ -243,6 +262,50 @@ pub struct Publisher {
 
 impl Transport for Publisher {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        self.send(destination, envelope, None).await
+    }
+}
+
+impl Publisher {
+    /// Publishes now with a broker delivery timestamp on the configured topic.
+    ///
+    /// Pulsar honors this timestamp for Shared and Key_Shared subscriptions
+    /// with delayed delivery enabled, subject to broker clock and tick settings.
+    /// Success confirms broker acceptance, not delivery or consumer ACK.
+    /// An unconfirmed send is transient and may already have been accepted.
+    pub async fn publish_at(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        deliver_at: SystemTime,
+    ) -> Result<(), TransportError> {
+        let since_epoch = deliver_at
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| TransportError::Rejected)?;
+        let millis = i64::try_from(since_epoch.as_nanos().div_ceil(1_000_000))
+            .map_err(|_| TransportError::Rejected)?;
+        self.send(destination, envelope, Some(millis)).await
+    }
+
+    /// Like [`Self::publish_at`], with a delay measured from the caller's clock.
+    pub async fn publish_after(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        delay: Duration,
+    ) -> Result<(), TransportError> {
+        let deliver_at = SystemTime::now()
+            .checked_add(delay)
+            .ok_or(TransportError::Rejected)?;
+        self.publish_at(destination, envelope, deliver_at).await
+    }
+
+    async fn send(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        deliver_at_time: Option<i64>,
+    ) -> Result<(), TransportError> {
         if destination != self.alias.as_str() {
             return Err(TransportError::Rejected);
         }
@@ -250,8 +313,18 @@ impl Transport for Publisher {
         if bytes.len() > raddle::wire::EnvelopeLimits::default().max_bytes {
             return Err(TransportError::Rejected);
         }
+        let message = Message {
+            payload: bytes,
+            deliver_at_time,
+            ..Default::default()
+        };
         let send = async {
-            let pending = self.producer.lock().await.send_non_blocking(bytes).await?;
+            let pending = self
+                .producer
+                .lock()
+                .await
+                .send_non_blocking(message)
+                .await?;
             pending.await.map(|_| ())
         };
         timeout(OPERATION_TIMEOUT, send)
@@ -259,9 +332,7 @@ impl Transport for Publisher {
             .map_err(|_| TransportError::Transient)?
             .map_err(|_| TransportError::Transient)
     }
-}
 
-impl Publisher {
     /// Closes the producer after in-flight callers have joined.
     pub async fn close(self) -> Result<(), Error> {
         let mut producer = self.producer.into_inner();

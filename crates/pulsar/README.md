@@ -23,6 +23,14 @@ periodic discovery of new topics. Initial position applies when a discovered
 topic first gets that named subscription. With `Latest`, a new topic's
 messages published before the client attaches can be skipped.
 
+`Publisher::publish_at` and `Publisher::publish_after` send the same canonical
+envelope as ordinary publishing, with a separate Pulsar delivery timestamp.
+Use `Connection::receiver_shared` with broker delayed delivery enabled.
+Pulsar scheduling is supported by Shared and Key_Shared subscriptions;
+an exclusive receiver does not wait for the timestamp. Delivery precision
+depends on the broker's tick and strict-delivery settings. A send receipt
+confirms broker acceptance even when dispatch is still pending.
+
 Call `HeldMessage::complete` after committing custody or effects. It queues an
 individual ACK in the Rust client; it does not wait for a broker ACK receipt.
 If an ACK is lost before reaching the broker, a later receiver may see the
