@@ -1,7 +1,8 @@
-//! Tracked handler outcomes through the normal bus and managed local queues.
+//! Tracked handler outcomes through the normal bus, including native loopback routing.
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,11 +12,13 @@ use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
 use raddle_messaging::tracking::{ActivityKind, WaitError};
 use raddle_messaging::{
-    BusBuilder, BusError, LocalQueue, MessageContext, QueueError, QueueMode, QueueSettings,
-    TrustedOrigin,
+    BusBuilder, BusError, LocalQueue, MessageBus, MessageContext, QueueError, QueueMode,
+    QueueSettings, TrustedOrigin,
 };
+use raddle_tcp::{Consumer, Delivery, Endpoint, Limits, Peer, Publisher, Receiver};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 const BUDGET: Duration = Duration::from_secs(5);
 
@@ -211,4 +214,245 @@ async fn failure_matches_only_on_the_selected_bus_and_history_is_session_local()
     drop(session);
     let next = bus.track_activity().unwrap();
     assert!(next.history().records.is_empty());
+}
+
+fn inline_child_bus() -> MessageBus {
+    let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("child", inline).unwrap();
+    builder.route::<Child>("child").unwrap();
+    builder
+        .handle("child", |_: Child, _| async { Ok(()) })
+        .unwrap();
+    builder.build()
+}
+
+struct LoopbackIngress(MessageBus);
+
+impl Consumer for LoopbackIngress {
+    async fn accept(&self, _: Peer, envelope: Envelope) -> Delivery {
+        let context = MessageContext::new(origin("configured-peer"), envelope, Utc::now());
+        match self.0.dispatch(context, true).await {
+            Ok(()) => Delivery::Accepted,
+            Err(_) => Delivery::Retry,
+        }
+    }
+}
+
+#[tokio::test]
+async fn enrolled_runtime_waits_for_the_original_terminal_outcome_over_tcp() {
+    let (buffered, runner) = LocalQueue::new(queue(QueueMode::Buffered)).unwrap();
+    buffered.pause().unwrap();
+    let mut host = Host::new(BUDGET).unwrap();
+    runner.attach(&mut host, "recipient").unwrap();
+    let shutdown = host.handle();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut recipient = BusBuilder::new(RuntimeBuilder::default().build());
+    let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    recipient.local("earlier", inline).unwrap();
+    recipient.route::<EarlierChild>("earlier").unwrap();
+    recipient
+        .handle("earlier", |_: EarlierChild, _| async { Ok(()) })
+        .unwrap();
+    recipient.local("child", buffered.clone()).unwrap();
+    recipient.route::<Child>("child").unwrap();
+    recipient
+        .handle("child", {
+            let (entered, release) = (entered.clone(), release.clone());
+            move |child: Child, _| {
+                let (entered, release) = (entered.clone(), release.clone());
+                async move {
+                    assert_eq!(child.0, 42);
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let recipient = recipient.build();
+
+    let listener = Receiver::bind((Ipv4Addr::LOCALHOST, 0).into(), Limits::default())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let publisher = Publisher::try_new(
+        BTreeMap::from([(
+            "recipient".into(),
+            Endpoint::try_new(address.ip().to_string(), address.port()).unwrap(),
+        )]),
+        Limits::default(),
+    )
+    .unwrap();
+    let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
+    let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
+    sender.local("child", inline).unwrap();
+    sender
+        .handle("child", |_: Child, _| async { Ok(()) })
+        .unwrap();
+    sender.remote("recipient", publisher).unwrap();
+    sender.route::<Child>("child").unwrap();
+    sender.route::<Child>("recipient").unwrap();
+    let sender = sender.build();
+    let disjoint = inline_child_bus();
+
+    let mut session = sender.track_activity().unwrap();
+    let busy = recipient.track_activity().unwrap();
+    assert!(session.also_track(&recipient).is_err());
+    assert!(matches!(
+        session
+            .wait_for_message_at::<Child>(&recipient, Duration::ZERO)
+            .await,
+        Err(WaitError::BusNotTracked)
+    ));
+    drop(busy);
+    session.also_track(&recipient).unwrap();
+    session.also_track(&recipient.clone()).unwrap();
+    assert!(recipient.track_activity().is_err());
+
+    let stop = CancellationToken::new();
+    let socket_task =
+        tokio::spawn(listener.run(Arc::new(LoopbackIngress(recipient.clone())), stop.clone()));
+    let host_task = tokio::spawn(host.run());
+
+    let separate = disjoint.track_activity().unwrap();
+    disjoint.send(&Child(99), origin("disjoint")).await.unwrap();
+    let unrelated = separate
+        .wait_for_message::<Child>(Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(unrelated.was_observed_at(&disjoint));
+    assert_eq!(unrelated.kind, ActivityKind::Succeeded);
+    recipient
+        .send(&EarlierChild(41), origin("recipient"))
+        .await
+        .unwrap();
+    let earlier = session
+        .wait_for_message_at::<EarlierChild>(&recipient, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(earlier.kind, ActivityKind::Succeeded);
+    assert!(matches!(
+        session
+            .wait_for_message::<EarlierChild>(Duration::ZERO)
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    assert!(matches!(
+        session
+            .wait_for_message_at::<Child>(&disjoint, Duration::ZERO)
+            .await,
+        Err(WaitError::BusNotTracked)
+    ));
+
+    // Confirmed TCP publication returns on admission even while B's queue is paused.
+    sender.publish(&Child(42), origin("sender")).await.unwrap();
+    let queue = buffered.snapshot();
+    assert!(queue.paused);
+    assert_eq!(queue.buffered, 1);
+    assert_eq!(queue.active, 0);
+    let original = session
+        .wait_for_message::<Child>(Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(original.was_observed_at(&sender));
+    assert_eq!(original.kind, ActivityKind::Succeeded);
+    let admitted = session.history();
+    assert_eq!(admitted.records.len(), 4);
+    assert!(!admitted.records.iter().any(|event| {
+        event.message_id == original.message_id && event.was_observed_at(&recipient)
+    }));
+    assert!(matches!(
+        session
+            .wait_for_message_at::<Child>(&recipient, Duration::ZERO)
+            .await,
+        Err(WaitError::TimedOut {
+            contract: Child::NAME,
+            version: Child::VERSION,
+        })
+    ));
+
+    buffered.resume();
+    tokio::time::timeout(BUDGET, entered.notified())
+        .await
+        .unwrap();
+    let received = session.history().records.pop().unwrap();
+    assert!(received.was_observed_at(&recipient));
+    assert_eq!(received.message_id, original.message_id);
+    assert_eq!(received.kind, ActivityKind::Received);
+    assert!(matches!(
+        session
+            .wait_for_message_at::<Child>(&recipient, Duration::from_millis(25))
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    release.notify_one();
+    let completed = session
+        .wait_for_message_at::<Child>(&recipient, BUDGET)
+        .await
+        .unwrap();
+    assert!(completed.was_observed_at(&recipient));
+    assert!(!completed.was_observed_at(&sender));
+    assert_eq!(completed.message_id, original.message_id);
+    assert_eq!(completed.contract, Child::NAME);
+    assert_eq!(completed.version, Child::VERSION);
+    assert_eq!(completed.kind, ActivityKind::Succeeded);
+
+    drop(session);
+    for bus in [&sender, &recipient] {
+        let next = bus.track_activity().unwrap();
+        assert!(next.history().records.is_empty());
+    }
+    stop.cancel();
+    shutdown.shutdown();
+    tokio::time::timeout(BUDGET, async {
+        socket_task.await.unwrap().unwrap();
+        host_task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    println!(
+        "B admitted, received, then handled original {} ({} v{}, {:?}); listener and queue joined",
+        completed.message_id, completed.contract, completed.version, completed.kind
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn enrolled_buses_share_one_bounded_history_without_losing_recorded_matches() {
+    let primary = inline_child_bus();
+    let other = inline_child_bus();
+    let mut session = primary.track_activity().unwrap();
+    session.also_track(&other).unwrap();
+
+    for i in 0..256 {
+        primary.send(&Child(i), origin("primary")).await.unwrap();
+        other.send(&Child(i), origin("other")).await.unwrap();
+    }
+    let full = session.history();
+    assert_eq!(full.records.len(), 1024);
+    assert!(!full.truncated);
+    assert!(matches!(
+        session
+            .wait_for_message::<EarlierChild>(Duration::ZERO)
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
+    primary.send(&Child(256), origin("primary")).await.unwrap();
+    let overflowed = session.history();
+    assert_eq!(overflowed.records, full.records);
+    assert!(overflowed.truncated);
+    assert!(matches!(
+        session
+            .wait_for_message::<EarlierChild>(Duration::ZERO)
+            .await,
+        Err(WaitError::HistoryFull)
+    ));
+    assert!(
+        session
+            .wait_for_message_at::<Child>(&other, Duration::ZERO)
+            .await
+            .unwrap()
+            .was_observed_at(&other)
+    );
 }
