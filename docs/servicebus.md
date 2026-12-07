@@ -62,6 +62,26 @@ the grant. Use one receiver per concurrent session. `with_session_renewal`
 renews a held session while an operation is in flight, within a configured
 time window. Callers still own ordering, settlement and shutdown.
 
+For pinned session handlers, run one application receive loop with a registered
+inline message handler for each configured session. The loop opens its
+configured queue or subscription with `Connection::receiver(source, Some(session), 0)` and checks
+the broker's session grant before processing. Pass the received envelope through
+the application's registered inline route with a configured `TrustedOrigin`.
+Await dispatch and then `Receiver::complete` before receiving the next delivery
+in that session. Other session services can progress independently. The sender's
+`session-id` selects a broker session; envelope headers do not choose the
+receiver's configured tenant or local route.
+
+The loops can be driven concurrently from the application task. This is
+application-owned wiring for the ordered, pinned behavior described in
+[Wolverine's session listener configuration][asb-sessions]. Configure the source
+as session-required on the broker before startup. Successful publication,
+handler execution and broker settlement are separate observations; the pattern
+does not promise exactly-once effects. Set renewal according to the broker's
+session and delivery lease rules.
+
+[asb-sessions]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/azureservicebus/session-identifiers.md#pinning-a-listener-to-specific-session-identifiers
+
 ## Native acknowledgments
 
 `Connection::native_ack_receiver` opens an ordinary queue or subscription for
