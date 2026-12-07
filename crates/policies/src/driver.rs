@@ -95,6 +95,11 @@ impl PolicyExecutor {
         Self { policies }
     }
 
+    /// The same configured selector used during execution, without running rules.
+    pub fn policies(&self) -> &PolicySet {
+        &self.policies
+    }
+
     /// Executes the selected policy. A closed stop channel is also shutdown.
     /// Cancellation interrupts cooldown and retains custody without a failure.
     pub async fn failed<D: PolicyExecutorDriver>(

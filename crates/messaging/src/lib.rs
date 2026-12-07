@@ -4,6 +4,7 @@
 //! returned effects. This crate opts into managed application behavior explicitly.
 
 mod bus;
+pub use bus::diagnostics;
 #[cfg(feature = "serialization-rpc")]
 mod codec_rpc;
 pub mod composition;

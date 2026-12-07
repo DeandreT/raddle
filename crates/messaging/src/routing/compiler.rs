@@ -128,6 +128,7 @@ struct Plan {
 pub(crate) struct Resolver {
     grouping: super::grouping::GroupingPlans,
     plans: BTreeMap<Key, Plan>,
+    roles: BTreeMap<Key, super::MessageRole>,
     pub targets: BTreeMap<Key, BTreeSet<String>>,
 }
 impl Resolver {
@@ -244,7 +245,16 @@ impl Resolver {
         for key in config.messages.keys() {
             compiler.plan(key)?;
         }
+        compiler.resolver.roles = config
+            .messages
+            .iter()
+            .map(|(key, message)| (key.clone(), message.role()))
+            .collect();
         Ok(compiler.resolver)
+    }
+
+    pub fn declared_role(&self, key: &Key) -> Option<super::MessageRole> {
+        self.roles.get(key).copied()
     }
     pub fn routes(&self, key: &Key) -> &[Route] {
         self.plans.get(key).map_or(&[], |plan| &plan.routes)
