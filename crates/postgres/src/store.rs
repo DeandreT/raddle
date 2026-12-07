@@ -85,6 +85,8 @@ impl Store {
     /// Claims bounded due work, fencing every takeover with a new generation.
     ///
     /// For a partition key, only its earliest unfinished visible job is eligible.
+    /// Remote jobs are prioritized by when they became eligible, so a requeued
+    /// failure does not jump ahead of older due work in another partition.
     /// Database sequence order is not an ordering guarantee between uncommitted producers.
     /// Leases must be between one millisecond and two hours; timestamp overflow is rejected.
     pub async fn claim(
@@ -202,8 +204,15 @@ impl Store {
         )
         .bind(kind.as_str()).bind(now).bind(destinations).bind(tenant).bind(jobs)
         .execute(&mut *transaction).await?;
+        let order = if kind == DeliveryKind::Remote && receipt.is_none() {
+            // A failed send is eligible at its retry time; an abandoned
+            // active claim is eligible when its last lease actually ends.
+            "GREATEST(j.available_at,j.lease_until),j.sequence"
+        } else {
+            "j.sequence"
+        };
         let rows = sqlx::query(
-            "WITH candidates AS (
+            &format!("WITH candidates AS (
                 SELECT j.id FROM raddle_jobs j
                 WHERE j.kind=$1 AND j.grouping_domain IS NULL
                     AND ($6::text[] IS NULL OR j.destination=ANY($6))
@@ -217,12 +226,12 @@ impl Store {
                             AND previous.destination=j.destination AND previous.partition_key=j.partition_key
                             AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')
                     )
-                ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED
+                ORDER BY {order} LIMIT $3 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,
                 generation=generation+1,attempts=attempts+1
              FROM candidates c WHERE j.id=c.id
-             RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts",
+             RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts"),
         )
         .bind(kind.as_str()).bind(now).bind(i64::from(limit)).bind(Uuid::new_v4())
         .bind(until).bind(destinations).bind(tenant).bind(jobs)
