@@ -63,6 +63,14 @@ impl HeldMessage<'_> {
         ReplayMessageId::from_broker(self.message.message_id())
     }
 
+    pub(crate) fn subscription(&self) -> &str {
+        self.consumer.subscription()
+    }
+
+    pub(crate) fn publish_time_millis(&self) -> u64 {
+        self.message.metadata().publish_time
+    }
+
     /// Native key string as stored on the message. External producers may send
     /// encoded byte keys; this string is not application authority.
     pub fn partition_key(&self) -> Option<&str> {
