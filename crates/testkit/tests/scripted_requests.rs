@@ -5,9 +5,11 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
+use raddle::pipeline::Pipeline;
 use raddle::transport::TransportError;
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Request, RuntimeBuilder};
@@ -53,6 +55,42 @@ fn configured(requests: &ScriptedRequests, transport: &ScriptedTransport) -> Mes
     builder.route::<Answer>("audit").unwrap();
     builder.remote_invoker(Arc::new(requests.clone()), true);
     builder.build()
+}
+
+#[tokio::test]
+async fn a_designated_local_handler_stub_keeps_the_registered_middleware() {
+    let original_calls = Arc::new(AtomicUsize::new(0));
+    let caller = TrustedOrigin::authenticated("test", "caller", None).unwrap();
+    for stubbed in [false, true] {
+        let calls = Arc::clone(&original_calls);
+        let pipeline = Pipeline::new(move |query: Query<3>, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            async move { Ok(Answer(query.0 * 2)) }
+        })
+        .layer_fn(|message, context, next| {
+            Box::pin(async move {
+                let answer: Answer = next.run(message, context).await?;
+                Ok(Answer(answer.0 + 1))
+            })
+        })
+        .validate(|query, _| async move { Ok(Query(query.0 + 1)) });
+        let pipeline = if stubbed {
+            pipeline.replace_handler(|query, _| async move { Ok(Answer(query.0 * 3)) })
+        } else {
+            pipeline
+        };
+        let mut runtime = RuntimeBuilder::default();
+        runtime.handle_pipeline(pipeline).unwrap();
+        runtime
+            .handle(|_: Query<4>| async { Ok(Answer(99)) })
+            .unwrap();
+        let bus = BusBuilder::new(runtime.build()).build();
+        let result = bus.invoke(Query::<3>(4), caller.clone()).await.unwrap();
+        assert_eq!(result, if stubbed { Answer(16) } else { Answer(11) });
+        let sibling = bus.invoke(Query::<4>(4), caller.clone()).await.unwrap();
+        assert_eq!(sibling, Answer(99));
+    }
+    assert_eq!(original_calls.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
