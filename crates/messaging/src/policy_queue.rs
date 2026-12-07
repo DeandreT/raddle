@@ -12,7 +12,7 @@ use raddle::wire::WireMessage;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceFailure};
 use raddle_policies::{
     Direction, DriverError, InMemoryEndpoint, MemoryDelivery, PolicyError, ReplaySafety,
-    UnknownMessageHandler,
+    ScopedQuotas, UnknownMessageHandler,
 };
 use raddle_postgres::Store;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -50,12 +50,19 @@ pub struct PolicyQueue {
     capacity: Arc<Semaphore>,
     state: Arc<StdMutex<Vec<MemoryDelivery>>>,
     identities: SharedIdentities,
+    quotas: Option<Arc<ScopedQuotas>>,
     pub(crate) diagnostics: Arc<crate::diagnostics::PolicyQueueDescription>,
 }
 impl PolicyQueue {
     /// Explicit configured name; bus aliases must match it.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub(crate) fn limits(&self, contract: &str) -> bool {
+        self.quotas
+            .as_ref()
+            .is_some_and(|quotas| quotas.select(&self.name, contract).is_some())
     }
     /// Nonblocking bounded memory custody. A full retained-identity budget is an
     /// explicit refusal rather than an indefinitely waiting hidden backlog.
@@ -141,6 +148,7 @@ impl PolicyQueueBuilder {
         raddle::SubscriptionName::try_new(name).map_err(|_| DriverError::Invalid)?;
         if !(1..=65536).contains(&capacity)
             || !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&timeout)
+            || policies.shared_rate_limits.is_some()
         {
             return Err(DriverError::Invalid);
         }
@@ -255,8 +263,8 @@ impl PolicyQueueBuilder {
         if let Some(circuit) = self.policies.admission.get_mut().circuit.take() {
             endpoint = endpoint.with_circuit(circuit)?;
         }
-        if let Some(quotas) = self.policies.quotas {
-            endpoint = endpoint.with_quotas(quotas);
+        if let Some(quotas) = &self.policies.quotas {
+            endpoint = endpoint.with_quotas(Arc::clone(quotas));
         }
         let (sender, receiver) = mpsc::channel(self.capacity);
         let state = Arc::new(StdMutex::new(Vec::new()));
@@ -274,6 +282,7 @@ impl PolicyQueueBuilder {
             capacity: Arc::new(Semaphore::new(self.capacity)),
             state: Arc::clone(&state),
             identities: Arc::clone(&identities),
+            quotas: self.policies.quotas,
             diagnostics,
         };
         let runner = PolicyQueueRunner {

@@ -22,6 +22,7 @@ mod queue;
 mod request_reply;
 pub mod routing;
 pub mod scoped;
+mod shared_rate_limits;
 mod start_audit;
 pub mod tracking;
 
@@ -42,6 +43,7 @@ pub use policy::EndpointPolicies;
 pub use policy_queue::{PolicyQueue, PolicyQueueBuilder, PolicyQueueRunner, PolicyTimeout};
 pub use queue::{LocalQueue, QueueError, QueueMode, QueueRunner, QueueSettings, QueueSnapshot};
 pub use request_reply::{RemoteResponder, ReplyHubInvoker};
+pub use shared_rate_limits::SharedRateLimits;
 pub use start_audit::MessageStartAudit;
 
 /// Boxed only at a reusable asynchronous extension boundary, never through `Any`.
