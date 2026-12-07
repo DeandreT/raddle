@@ -8,7 +8,7 @@ use tokio::time::timeout;
 use crate::Error;
 use crate::connection::OPERATION_TIMEOUT;
 
-/// Exclusive receiver retaining the broker's durable named subscription.
+/// Exclusive receiver retaining the broker's named subscription on each topic.
 pub struct Receiver(pub(crate) Consumer<Vec<u8>, TokioExecutor>);
 
 impl Receiver {
@@ -41,6 +41,11 @@ pub struct HeldMessage<'a> {
 }
 
 impl HeldMessage<'_> {
+    /// Topic supplied by the Pulsar client for this delivery, not an envelope header.
+    pub fn topic(&self) -> &str {
+        &self.message.topic
+    }
+
     /// Decodes the canonical envelope using Raddle's default wire bounds.
     pub fn decode(&self) -> Result<Envelope, WireError> {
         Envelope::from_slice(&self.message.payload.data, Default::default())
