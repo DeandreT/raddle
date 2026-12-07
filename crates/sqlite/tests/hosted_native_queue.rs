@@ -162,3 +162,114 @@ async fn normal_host_discovers_new_tenant_and_polls_only_the_configured_queue() 
         first.id()
     );
 }
+
+#[tokio::test]
+async fn failing_tenant_admission_does_not_stop_its_hosted_queue_peers() {
+    let directory = tempfile::tempdir().unwrap();
+    let master = directory.path().join("master.db");
+    let registry = Registry::open(&master).await.unwrap();
+    let listener = Registry::open(&master).await.unwrap();
+    let queue = Queue::new("main", "orders").unwrap();
+    let configured = std::slice::from_ref(&queue);
+    let unavailable = registry
+        .register("a-blocked", directory.path().join("blocked.db"), configured)
+        .await
+        .unwrap();
+    let healthy = registry
+        .register("z-healthy", directory.path().join("healthy.db"), configured)
+        .await
+        .unwrap();
+    let mut scope = unavailable.store().begin().await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_admission BEFORE INSERT ON raddle_jobs
+         BEGIN SELECT RAISE(ABORT, 'tenant admission unavailable'); END",
+    )
+    .execute(scope.connection())
+    .await
+    .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+
+    let blocked = Envelope::encode(&Order(1)).unwrap();
+    unavailable.send(&queue, &blocked).await.unwrap();
+    healthy
+        .send(&queue, &Envelope::encode(&Order(2)).unwrap())
+        .await
+        .unwrap();
+    let (processed, mut effects) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = HostedReceiver::new(listener, queue, "orders", "inbound")
+        .unwrap()
+        .polling(Duration::from_millis(10), 4)
+        .unwrap();
+    let mut host = Host::new(WAIT).unwrap();
+    receiver
+        .register(
+            &mut host,
+            "sqlite-orders",
+            RestartPolicy::NEVER,
+            move |tenant, destination| {
+                let mut worker = Worker::try_new(tenant.store().clone(), WAIT)?;
+                let processed = processed.clone();
+                worker.handle::<Order, _>(
+                    destination,
+                    Codecs::default(),
+                    move |order, scope| {
+                        let processed = processed.clone();
+                        Box::pin(async move {
+                            processed
+                                .send((scope.tenant().unwrap().to_owned(), order.0))
+                                .map_err(|_| FailureDisposition::Reject)
+                        })
+                    },
+                )?;
+                Ok(worker)
+            },
+        )
+        .unwrap();
+    let handle = host.handle();
+    let task = tokio::spawn(host.run());
+    assert_eq!(received(&mut effects).await, ("z-healthy".into(), 2));
+    assert!(handle.snapshot().running);
+    assert!(!handle.snapshot().ready);
+    assert_eq!(
+        unavailable
+            .store()
+            .custody_counts("a-blocked")
+            .await
+            .unwrap()
+            .handled,
+        0
+    );
+
+    let mut scope = unavailable.store().begin().await.unwrap();
+    sqlx::query("DROP TRIGGER refuse_admission")
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+    assert_eq!(received(&mut effects).await, ("a-blocked".into(), 1));
+    assert_eq!(handle.snapshot().services[0].attempt, 1);
+    handle.shutdown();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unavailable
+            .store()
+            .custody_counts("a-blocked")
+            .await
+            .unwrap()
+            .handled,
+        1
+    );
+    assert_eq!(
+        healthy
+            .store()
+            .custody_counts("z-healthy")
+            .await
+            .unwrap()
+            .handled,
+        1
+    );
+}
