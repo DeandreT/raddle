@@ -11,9 +11,11 @@ readme = "README.md"
 [features]
 event-model = ["dep:serde"]
 scenarios = ["dep:tokio"]
+scripted-requests = ["dep:raddle-messaging"]
 
 [dependencies]
 raddle.workspace = true
+raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true

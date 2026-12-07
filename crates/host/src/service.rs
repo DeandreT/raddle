@@ -106,12 +106,18 @@ pub struct Status {
 
 /// A fresh context per attempt. Old contexts cannot mark a new attempt ready.
 pub struct ServiceContext {
+    pub(crate) mode: crate::RuntimeMode,
     pub(crate) shutdown: watch::Receiver<bool>,
     pub(crate) status: watch::Sender<Status>,
     pub(crate) attempt: u8,
 }
 
 impl ServiceContext {
+    /// The host's immutable messaging policy, also available to manual adapters.
+    pub fn mode(&self) -> crate::RuntimeMode {
+        self.mode
+    }
+
     /// Reports actual application/dependency readiness, or withdraws it.
     /// Reports after this attempt exits or shutdown starts are ignored.
     pub fn set_ready(&self, ready: bool) {
