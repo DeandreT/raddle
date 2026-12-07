@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease};
 use tokio::sync::watch;
+#[cfg(feature = "postgres-agent-remote")]
+use uuid::Uuid;
 
 use crate::host::ServiceControl;
 use crate::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
@@ -33,6 +35,12 @@ pub struct PostgresAgentHandle {
 }
 
 impl PostgresAgentHandle {
+    /// The issued lease captured by this named local registration.
+    #[cfg(feature = "postgres-agent-remote")]
+    pub fn lease(&self) -> &Lease {
+        &self.lease
+    }
+
     /// Persists the hold for this lease's epoch, requests cooperative stop, and
     /// confirms success only after the local host joins a successful task exit.
     /// The deadline applies to confirmation after persistence. An unconfirmed
@@ -46,6 +54,33 @@ impl PostgresAgentHandle {
         self.cluster
             .pause_agent_if_owned(leadership, &self.lease)
             .await?;
+        self.stop_and_join(confirmation_timeout).await
+    }
+
+    /// Persists the hold for this registration under an authenticated leader,
+    /// then confirms the joined stop only while the same generation is held.
+    /// The adapter must verify the caller and that the request names this lease.
+    #[cfg(feature = "postgres-agent-remote")]
+    pub async fn pause_from(
+        &self,
+        authenticated_leader: Uuid,
+        leader_epoch: i64,
+        confirmation_timeout: Duration,
+    ) -> Result<(), PostgresAgentStopError> {
+        self.cluster
+            .pause_agent_if_owned_from(authenticated_leader, leader_epoch, &self.lease)
+            .await?;
+        self.stop_and_join(confirmation_timeout).await?;
+        if self.cluster.paused_agent_epoch(self.lease.agent()).await? != Some(self.lease.epoch()) {
+            return Err(ClusterError::StaleLease.into());
+        }
+        Ok(())
+    }
+
+    async fn stop_and_join(
+        &self,
+        confirmation_timeout: Duration,
+    ) -> Result<(), PostgresAgentStopError> {
         self.stop.send_replace(true);
         let mut joined = self.joined.clone();
         tokio::time::timeout(confirmation_timeout, async {

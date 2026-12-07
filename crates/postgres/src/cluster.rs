@@ -198,6 +198,10 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// Cluster namespace in which this lease was issued.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
     /// The named singleton, including `_leader` for leadership.
     pub fn agent(&self) -> &str {
         &self.agent
@@ -409,6 +413,23 @@ impl Cluster {
             .await
     }
 
+    /// Persists a hold for the issued owner lease after checking the leader
+    /// in the same transaction. The caller must authenticate the member.
+    pub async fn pause_agent_if_owned_from(
+        &self,
+        authenticated_leader: Uuid,
+        leader_epoch: i64,
+        owner: &Lease,
+    ) -> Result<(), ClusterError> {
+        let leadership = Lease {
+            namespace: self.options.namespace.clone(),
+            agent: LEADER_AGENT.into(),
+            owner: authenticated_leader,
+            epoch: leader_epoch,
+        };
+        self.pause_agent_if_owned(&leadership, owner).await
+    }
+
     /// Permits future acquisition of a paused agent. Requires the current
     /// leadership lease. Neither restores the revoked lease nor starts a task.
     pub async fn resume_agent(&self, leadership: &Lease, agent: &str) -> Result<(), ClusterError> {
@@ -431,6 +452,26 @@ impl Cluster {
             .await?;
             tx.commit().await?;
             Ok(paused)
+        })
+        .await
+    }
+
+    /// Reads the retained epoch of a held agent, if the hold still exists.
+    pub async fn paused_agent_epoch(&self, agent: &str) -> Result<Option<i64>, ClusterError> {
+        self.pausable_agent(agent)?;
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            let epoch = sqlx::query_scalar(
+                "SELECT epoch FROM raddle_cluster_agents
+                 WHERE namespace=$1 AND name=$2 AND paused",
+            )
+            .bind(&self.options.namespace)
+            .bind(agent)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(epoch)
         })
         .await
     }
