@@ -266,6 +266,15 @@ its outstanding scopes, release individual live leases if desired, then call
 all fencing epochs. Unexpected process exit relies on database rollback plus
 membership/lease expiry; it never requires a whole-cluster stop.
 
+## Broadcast after a scoped commit
+
+A transactional `raddle-messaging` handler can prepare a broadcast envelope
+in its scoped resources and call `raddle_grpc::postgres_agent::PostgresNodeInbox::broadcast`
+from `ScopedHandler::after_commit`. The hook runs after the root transaction
+and confirmed outbox flush succeed. Fanout is volatile: a post-commit error
+leaves the root committed, and the root transaction does not replay the
+broadcast.
+
 ## Disposable-database checks
 
 The opt-in `raddle-postgres` integration test target `cluster` uses SQLx-created

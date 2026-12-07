@@ -29,6 +29,10 @@ const WAIT: Duration = Duration::from_secs(15);
 const NAMESPACE: &str = "broadcast";
 const PERMISSION: &str = "node.broadcast";
 
+#[cfg(feature = "messaging")]
+#[path = "postgres_node_broadcast/after_commit.rs"]
+mod after_commit;
+
 #[derive(Serialize, Deserialize)]
 struct Ping;
 impl WireMessage for Ping {
