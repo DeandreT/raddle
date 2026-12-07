@@ -95,7 +95,23 @@ A confirmed copy and its offset settlement are returned separately. Repeating
 the handoff on the same held receipt and same alias retries only settlement.
 After an uncertain publish or a process restart between copy and commit, the copy
 can appear twice; the original offset is never advanced based on an unconfirmed
-copy. This entry point does not schedule retry tiers or provision the topics.
+copy. Failure routes do not provision topics.
+
+For fixed-delay retry topics, use `RetryPlan` on the application's default
+cluster. Provision the derived retry topics and the configured terminal DLQ,
+then poll the source and each tier independently. A matching local exception
+copies the record before completing the source; a different exception leaves
+the usual application policy in charge. A tier retains fetched records until
+their persisted due time and continues to service Kafka group membership.
+Keep retry-topic write authority within this application. Each tier steps the
+attempt counter and carries the original coordinates and first-failure time
+forward. With two tiers, the third failure is terminal.
+
+These delays are consumer-side floors, not broker scheduling. Later source work
+can advance, and retries do not promise original ordering. Keep polling while
+work is waiting; no hidden consumer or timer runs in the background. Tiered
+retry on a tenant cluster is refused. Its ordinary native DLQ can still use the
+confirmed failure-copy API on that same cluster.
 
 Canceled polling/commit waits retain their task and result in the receiver; a
 successor call joins them before advancing. Dropping an uncompleted `Received`

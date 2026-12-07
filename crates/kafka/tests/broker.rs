@@ -28,6 +28,8 @@ mod replay;
 #[cfg(feature = "replay")]
 #[path = "broker/replay_topic.rs"]
 mod replay_topic;
+#[path = "broker/retry_tiers.rs"]
+mod retry_tiers;
 #[path = "broker/transactions.rs"]
 mod transactions;
 
