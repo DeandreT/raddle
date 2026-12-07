@@ -137,6 +137,7 @@ pub struct MessageContext {
     now: DateTime<Utc>,
     cancellation: Cancellation,
     bus: Option<crate::MessageBus>,
+    local_data: Option<Arc<dyn Any + Send + Sync>>,
     return_data: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -150,6 +151,7 @@ impl MessageContext {
             now,
             cancellation: Cancellation::new(),
             bus: None,
+            local_data: None,
             return_data: None,
         }
     }
@@ -177,6 +179,17 @@ impl MessageContext {
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
         self
+    }
+    /// Attaches process-local ingress data to this execution, replacing any
+    /// prior attachment. It travels with clones of this context, never in the
+    /// envelope or in a child created with [`Self::outgoing`].
+    pub fn with_local_data<T: Send + Sync + 'static>(mut self, data: T) -> Self {
+        self.local_data = Some(Arc::new(data));
+        self
+    }
+    /// Gets the typed local attachment supplied by ingress, if present.
+    pub fn local_data<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.local_data.as_ref()?.downcast_ref()
     }
 
     /// Attaches application- or adapter-supplied routing data for this dispatch

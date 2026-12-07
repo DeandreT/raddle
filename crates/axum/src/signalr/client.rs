@@ -370,7 +370,7 @@ impl Client {
             return false;
         }
         match message["arguments"].as_array().map(Vec::as_slice) {
-            Some([Value::String(payload)]) => receiver.dispatch(payload).await,
+            Some([Value::String(payload)]) => receiver.dispatch(payload, None).await,
             _ => false,
         }
     }

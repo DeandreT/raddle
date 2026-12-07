@@ -14,7 +14,7 @@ use futures_util::SinkExt;
 use raddle::wire::Envelope;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::time::{self, timeout};
 
 #[cfg(feature = "signalr-client")]
@@ -28,6 +28,11 @@ use axum::Extension;
 use raddle::wire::WireMessage;
 #[cfg(feature = "transport-messaging")]
 use raddle_messaging::MessageBus;
+
+#[cfg(feature = "transport-messaging")]
+mod caller;
+#[cfg(feature = "transport-messaging")]
+pub use caller::{ReplyError, respond_to_caller};
 
 const SEPARATOR: char = '\u{1e}';
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -132,18 +137,29 @@ impl Hub {
     /// acknowledgment nor durable custody: lagging subscribers are disconnected.
     /// The native contract name is used as the CloudEvents type alias.
     pub fn publish(&self, envelope: &Envelope) -> Result<usize, Error> {
-        let mut frame = json!({
-            "type": 1,
-            "target": self.publication_operation.as_ref(),
-            "arguments": [event_json(&self.source, envelope)?],
-        })
-        .to_string();
-        frame.push(SEPARATOR);
-        if frame.len() > MAX_FRAME_BYTES {
-            return Err(Error::FrameTooLarge);
-        }
-        Ok(self.frames.send(frame.into()).unwrap_or(0))
+        Ok(self
+            .frames
+            .send(publication(
+                &self.source,
+                &self.publication_operation,
+                envelope,
+            )?)
+            .unwrap_or(0))
     }
+}
+
+fn publication(source: &str, operation: &str, envelope: &Envelope) -> Result<Utf8Bytes, Error> {
+    let mut frame = json!({
+        "type": 1,
+        "target": operation,
+        "arguments": [event_json(source, envelope)?],
+    })
+    .to_string();
+    frame.push(SEPARATOR);
+    if frame.len() > MAX_FRAME_BYTES {
+        return Err(Error::FrameTooLarge);
+    }
+    Ok(frame.into())
 }
 
 fn publication_operation(name: &str) -> Result<Arc<str>, Error> {
@@ -221,7 +237,7 @@ async fn upgrade(
                 socket,
                 hub.frames,
                 #[cfg(feature = "transport-messaging")]
-                receiver,
+                receiver.map(|receiver| (receiver, hub.source, hub.publication_operation)),
             )
             .await;
         })
@@ -236,7 +252,11 @@ struct Handshake<'a> {
 async fn serve(
     mut socket: WebSocket,
     frames: broadcast::Sender<Utf8Bytes>,
-    #[cfg(feature = "transport-messaging")] receiver: Option<ingress::Receiver>,
+    #[cfg(feature = "transport-messaging")] ingress: Option<(
+        ingress::Receiver,
+        Arc<str>,
+        Arc<str>,
+    )>,
 ) {
     let Ok(Some(Ok(Message::Text(first)))) = timeout(IO_TIMEOUT, socket.recv()).await else {
         return;
@@ -266,6 +286,16 @@ async fn serve(
         return;
     }
 
+    #[cfg(feature = "transport-messaging")]
+    let (receiver, mut replies) = match ingress {
+        Some((receiver, source, operation)) => {
+            let (caller, replies) = caller::Caller::channel(source, operation);
+            (Some((receiver, caller)), Some(replies))
+        }
+        None => (None, None),
+    };
+    #[cfg(not(feature = "transport-messaging"))]
+    let mut replies = None;
     let mut ping = time::interval_at(time::Instant::now() + KEEP_ALIVE, KEEP_ALIVE);
     ping.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
@@ -295,6 +325,10 @@ async fn serve(
                 Ok(frame) => frame,
                 Err(_) => break,
             },
+            reply = next_reply(&mut replies), if replies.is_some() => match reply {
+                Some(frame) => frame,
+                None => break,
+            },
             _ = ping.tick() => "{\"type\":6}\x1e".into(),
         };
         if !send(&mut socket, Message::Text(frame)).await {
@@ -304,10 +338,14 @@ async fn serve(
     }
 }
 
+async fn next_reply(replies: &mut Option<mpsc::Receiver<Utf8Bytes>>) -> Option<Utf8Bytes> {
+    replies.as_mut()?.recv().await
+}
+
 async fn client_text(
     text: &str,
     #[cfg(feature = "transport-messaging")] socket: &mut WebSocket,
-    #[cfg(feature = "transport-messaging")] receiver: Option<&ingress::Receiver>,
+    #[cfg(feature = "transport-messaging")] receiver: Option<&(ingress::Receiver, caller::Caller)>,
 ) -> bool {
     let Some(records) = text.strip_suffix(SEPARATOR) else {
         return false;
@@ -320,10 +358,10 @@ async fn client_text(
             Some(6) => {}
             #[cfg(feature = "transport-messaging")]
             Some(1) => {
-                let Some(receiver) = receiver else {
+                let Some((receiver, caller)) = receiver else {
                     return false;
                 };
-                let Ok(completion) = receiver.receive(&message).await else {
+                let Ok(completion) = receiver.receive(&message, caller).await else {
                     return false;
                 };
                 if let Some(completion) = completion
