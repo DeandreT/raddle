@@ -25,6 +25,8 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "net", "process", "time"] }
 tempfile = "3"
 azservicebus = { version = "0.25.1", default-features = false, features = ["rustls", "unsecured"] }
+fe2o3-amqp-types = "0.14"
+serde_amqp = "0.14"
 url = "2.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sw-server = { package = "server", git = "https://github.com/DeandreT/switchyard", rev = "c7556195c1ac9cec62167e78950cf93717e95ef4" }

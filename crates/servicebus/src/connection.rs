@@ -8,10 +8,12 @@ use azservicebus::{
 };
 use azure_core::credentials::TokenCredential;
 use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::Error;
 use crate::publisher::Publisher;
-use crate::receiver::{Receiver, Source};
+use crate::receiver::{Receiver, SessionSelection, Source};
+use crate::rules::RuleManager;
 
 pub(crate) type SharedClient = Arc<Mutex<Option<ServiceBusClient<BasicRetryPolicy>>>>;
 
@@ -145,6 +147,7 @@ impl Connection {
         Ok(Publisher {
             senders,
             _connection: Arc::clone(&self.client),
+            owner: Uuid::new_v4(),
         })
     }
 
@@ -155,7 +158,41 @@ impl Connection {
         session: Option<&str>,
         prefetch: u32,
     ) -> Result<Receiver, Error> {
-        Box::pin(Receiver::open(self, source, session, prefetch)).await
+        Box::pin(Receiver::open(
+            self,
+            source,
+            session.map(SessionSelection::Named),
+            prefetch,
+        ))
+        .await
+    }
+
+    /// Acquires the next available session on a configured queue or subscription.
+    ///
+    /// The broker selects and exclusively locks the session. Inspect the grant
+    /// with [`Receiver::session_id`]. Dead-letter sources cannot acquire sessions.
+    pub async fn next_session_receiver(
+        &self,
+        source: Source,
+        prefetch: u32,
+    ) -> Result<Receiver, Error> {
+        Box::pin(Receiver::open(
+            self,
+            source,
+            Some(SessionSelection::Next),
+            prefetch,
+        ))
+        .await
+    }
+
+    /// Opens rule management for an existing subscription; neither the parent
+    /// topic nor the subscription is created or removed by these operations.
+    pub async fn subscription_rules(
+        &self,
+        topic: &str,
+        subscription: &str,
+    ) -> Result<RuleManager, Error> {
+        Box::pin(RuleManager::open(self, topic, subscription)).await
     }
 
     /// Closes the shared connection. Dispose receivers/publishers first to settle gracefully.

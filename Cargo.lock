@@ -4776,6 +4776,7 @@ version = "0.1.0"
 dependencies = [
  "azservicebus",
  "azure_core",
+ "futures-util",
  "jiff 0.2.32",
  "raddle",
  "reqwest",

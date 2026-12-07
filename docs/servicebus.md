@@ -3,8 +3,9 @@
 `raddle-servicebus` uses the AMQP 1.0 client in `azservicebus`. It supports
 authenticated TLS or secure WebSockets, named outgoing endpoint aliases,
 peek-lock queues and subscriptions, explicit message settlement and renewal,
-and named session receivers with session renewal. AMQP connections use existing
-entities. An application can separately opt into [startup topology](#explicit-startup-topology).
+and named or next-available session receivers with session renewal. AMQP
+connections use existing queues, topics, and subscriptions. An application can
+separately opt into [startup topology](#explicit-startup-topology).
 
 Create a connection using a connection string supplied through an approved
 secret mechanism, or an Azure token credential such as managed identity. Never
@@ -31,11 +32,99 @@ payloads remain available for normal AMQP acknowledgment or recovery.
 The conservative 240 KiB envelope limit leaves space for Standard-tier AMQP
 framing. Sessions use the validated `session-id` envelope header.
 
+Use `Publisher::schedule_at` or `schedule_after` to hand a future delivery
+to Service Bus on an existing queue or topic route. These methods send an
+AMQP management request immediately and return a handle only when the broker
+confirms a sequence number. No Raddle timer or scheduled database row is
+involved. The scheduled delivery survives publisher shutdown, although
+`cancel_scheduled` requires the publisher that issued the handle. A failed or
+cancelled call can leave work at the broker. Scheduling does not automatically
+resubmit after a lost response; reuse the original message identity if you
+choose to retry. Only a configured broker duplicate-detection window
+can suppress a duplicate.
+
 Receiving does not imply acknowledgment. A `HeldMessage` remains bound to its
 receiver until a successful complete, abandon or dead-letter operation. Decode
 errors retain the lock so poison messages can be deliberately dead-lettered.
 Commit database custody before calling `complete`; if commit or completion is
 uncertain, retain the stable message identity and rely on inbox deduplication.
+`dead_letter_with_diagnostics` records the failure class and description as
+broker properties alongside the standard exception, time and source metadata.
+Read them from `HeldMessage::dead_letter_metadata` even when the envelope does
+not decode. The broker must support property updates on held deliveries; use
+`dead_letter` for reason-only settlement on older brokers. Keep credentials
+and payloads out of diagnostic fields.
+
+Use `Connection::receiver` with a session ID for a fixed session, or
+`Connection::next_session_receiver` to let the broker choose the next available
+session on a queue or subscription. Read `Receiver::session_id` to identify
+the grant. Use one receiver per concurrent session. `with_session_renewal`
+renews a held session while an operation is in flight, within a configured
+time window. Callers still own ordering, settlement and shutdown.
+
+## Native acknowledgments
+
+`Connection::native_ack_receiver` opens an ordinary queue or subscription for
+bounded parallel handling. The mode cannot select sessions or dead-letter
+subqueues. Use a source configured without required sessions; named and
+next-available session receivers use the separate ordered processing APIs.
+
+Drive `NativeAckReceiver::process_batch` with a stop future and a handler that
+returns an `AckDisposition`. Return `Complete` after business effects or inbox
+custody commit. The driver takes one bounded batch at a time. It defaults to
+holding twice the number of active lanes and uses no SDK prefetch, so waiting
+receipts are protected by the same renewal loop as executing receipts. Callbacks
+share the task that drives renewal and settlement, so they must yield during
+long operations. Set
+`lock_duration` to match the deployed entity; the driver also uses each
+broker-supplied lock deadline to account for time already spent on the lease.
+At the renewal limit, a live lease can still finish.
+
+The report preserves per-delivery results. A refused or unconfirmed renewal
+stops only that receipt's callback; invalid envelopes remain unsettled. A stop
+drops pending callbacks and attempts link retirement within `operation_timeout`.
+An interrupted broker settlement stays unconfirmed and is not retried by this
+driver. Treat the resulting work as at-least-once and keep handlers
+cancellation-safe and duplicate-safe. Keep driving successive batches until stop,
+or close the receiver explicitly.
+
+### Scheduled retries
+
+Enable `Connection::native_ack_queue_with_scheduled_retry` for an ordinary
+queue, then return `AckDisposition::RetryAfter` from `process_batch` with a
+positive delay. The receiver schedules the same envelope back to its configured
+queue, with its logical ID and headers unchanged. Every explicit retry uses a
+fresh broker `MessageId`: a duplicate-detection hit can return success without
+storing a delivery, so reusing the original ID could silently suppress a retry.
+
+[Wolverine 6.62.0's native-ack listener](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Azure/Wolverine.AzureServiceBus/Internal/BatchedAzureServiceBusListener.cs#L167-L190)
+completes the original before republishing the retry. Raddle requires confirmation
+of the schedule before attempting completion. `RetryScheduleUnconfirmed`
+leaves the original unsettled, including after a refusal or a lost schedule
+response. If the schedule is known but the original's completion is uncertain,
+`RetryCompletionUnconfirmed` includes the confirmed retry's broker sequence
+number. The driver neither reschedules nor cancels automatically in either
+case. The two operations are not atomic; both deliveries can survive, so use
+the Raddle envelope ID for idempotent business processing and enforce any retry
+budget in the handler's policy. This opt-in only changes the ordinary-queue
+native-ack path; buffered and durable inbox retries keep their own due times.
+
+## Recovering native dead letters
+
+Open `Connection::dead_letter_recovery` on a queue or subscription dead-letter
+subqueue. `recover_one` passes one held delivery to an application-owned durable
+sink and completes it at Service Bus only after the sink confirms its commit.
+The callback can inspect broker diagnostics and the original single-section AMQP
+data body even when envelope decoding fails. Use the configured source and
+validated message identity for deduplication; native properties are untrusted.
+
+If the sink fails or times out, the driver leaves the original unsettled.
+If the sink commits but broker completion cannot be confirmed, retry the
+handoff on redelivery using the same sink identity. The driver sends one
+completion attempt and does not renew the recovery lease. Keep each commit
+within the live lease and make the sink safe to call again after cancellation.
+
+## Settlement and receive bounds
 
 Settlement uses Service Bus management request/reply with the delivery's lock
 token and associated receiver link (and session ID when applicable). Success
@@ -155,6 +244,15 @@ does not expose the Atom network endpoint. This API does not create namespaces
 or provision identities.
 
 [atom]: https://github.com/DeandreT/switchyard/blob/f1a8860023b24601558a90977af373cd6e7345a4/docs/atom-entity-administration.md
+
+## Subscription rules
+
+`Connection::subscription_rules` opens the management link to an existing
+subscription. It can create or remove an explicitly named rule and list a
+bounded page of rules. Filter and action types use Service Bus's native AMQP
+contract; broker support and permissions are required. Removing `$Default`
+is explicit. None of these operations creates, deletes, or reconciles the
+topic or subscription itself.
 
 ## Emulator and conformance
 
