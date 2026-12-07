@@ -86,7 +86,7 @@ pub fn remove_caller_from_group(context: &MessageContext, group: &str) -> Result
     })
 }
 
-fn validate_name(group: &str) -> Result<(), GroupError> {
+pub(super) fn validate_name(group: &str) -> Result<(), GroupError> {
     if group.is_empty() || group.len() > 128 || group.chars().any(char::is_control) {
         return Err(GroupError::InvalidName);
     }
@@ -124,7 +124,14 @@ impl Groups {
         }
     }
 
-    fn publish(&self, group: &str, frame: &Utf8Bytes) -> GroupPublication {
+    pub(super) fn contains(&self, id: Uuid) -> bool {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&id)
+    }
+
+    pub(super) fn publish(&self, group: &str, frame: &Utf8Bytes) -> GroupPublication {
         let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         let mut result = GroupPublication::default();
         for member in members
@@ -170,6 +177,10 @@ pub(super) struct Membership {
 }
 
 impl Membership {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+
     fn change(
         &self,
         change: impl FnOnce(&mut HashSet<String>) -> Result<(), GroupError>,
