@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use raddle::SubscriptionName;
 use serde::Serialize;
 
+pub mod scaffold;
+
 /// A model slice and the exact specification IDs it requires.
 #[derive(Debug, Serialize)]
 pub struct Slice<'a> {
