@@ -331,6 +331,206 @@ async fn an_existing_terminal_recipient_row_is_replayable_after_upgrade() {
 
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn a_filtered_native_page_replays_only_its_previewed_episodes() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct UnregisteredOrder(u32);
+
+    impl raddle::wire::WireMessage for UnregisteredOrder {
+        const NAME: &'static str = "fixture.mysql-unregistered-order";
+        const VERSION: u32 = 1;
+    }
+
+    let pool = database().await;
+    let mut legacy = sqlx::migrate!();
+    legacy
+        .migrations
+        .to_mut()
+        .retain(|migration| migration.version < 202612030007);
+    legacy.run(&pool).await.unwrap();
+    let store = Store::new(pool.clone());
+    create_effects(&pool).await;
+    let queue = store.native_queue("tenant-a", "orders").unwrap();
+    let first = misleading(Uuid::from_u128(1), 31);
+    let second = misleading(Uuid::from_u128(3), 37);
+    let beyond_page = misleading(Uuid::from_u128(4), 41);
+    let different_code =
+        Envelope::with_identity(Uuid::from_u128(2), Utc::now(), &UnregisteredOrder(43)).unwrap();
+
+    for (tenant, destination, envelope) in [
+        ("tenant-a", "orders", &first),
+        ("tenant-a", "orders", &second),
+        ("tenant-a", "orders", &beyond_page),
+        ("tenant-b", "orders", &first),
+        ("tenant-a", "returns", &first),
+    ] {
+        let recipient = store.native_queue(tenant, destination).unwrap();
+        recipient.provision().await.unwrap();
+        let id = send(&store, tenant, destination, envelope.clone()).await;
+        assert_eq!(recipient.admit_once().await.unwrap(), Some(id));
+        let reject = worker(&recipient, tenant, destination, envelope.clone(), true);
+        assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+        assert_eq!(quantity(&pool, tenant, destination, id).await, None);
+    }
+    let id = send(&store, "tenant-a", "orders", different_code.clone()).await;
+    assert_eq!(queue.admit_once().await.unwrap(), Some(id));
+    let rejecting = worker(&queue, "tenant-a", "orders", first.clone(), true);
+    assert_eq!(
+        rejecting.run_once().await.unwrap(),
+        Outcome::DeadLettered(id)
+    );
+    assert_eq!(
+        queue.dead_letter(id).await.unwrap().unwrap().code(),
+        "unregistered-contract"
+    );
+
+    store.migrate().await.unwrap();
+    let page = queue
+        .dead_letters_by_code("handler-rejected", None, 2)
+        .await
+        .unwrap();
+    let episodes: Vec<_> = page
+        .items()
+        .iter()
+        .map(|failure| (failure.id(), failure.episode(), failure.code()))
+        .collect();
+    assert_eq!(
+        episodes,
+        [
+            (first.id(), 1, "handler-rejected"),
+            (second.id(), 1, "handler-rejected")
+        ]
+    );
+    assert_eq!(page.next_after(), Some(second.id()));
+    let next = queue
+        .dead_letters_by_code("handler-rejected", page.next_after(), 2)
+        .await
+        .unwrap();
+    assert_eq!(next.items().len(), 1);
+    assert_eq!(next.items()[0].id(), beyond_page.id());
+    assert_eq!(next.next_after(), None);
+    let no_match = queue
+        .dead_letters_by_code("HANDLER-REJECTED", None, 2)
+        .await
+        .unwrap();
+    assert!(no_match.items().is_empty());
+    assert!(
+        no_match
+            .replay("operator", "empty page")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let audit_count = || {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM raddle_mysql_native_replay_audit")
+            .fetch_one(&pool)
+    };
+    let check_dead = async |id| {
+        assert_eq!(
+            queue.delivery_state(id).await.unwrap(),
+            Some(State::DeadLettered)
+        );
+    };
+    check_dead(first.id()).await;
+    check_dead(second.id()).await;
+    assert_eq!(audit_count().await.unwrap(), 0);
+
+    // Allow the first audit, then fail the second to exercise whole-page rollback.
+    sqlx::query(
+        "CREATE TRIGGER refuse_second_native_audit BEFORE INSERT ON raddle_mysql_native_replay_audit
+         FOR EACH ROW BEGIN
+             IF NEW.envelope_id = X'00000000000000000000000000000003' THEN
+                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture refuses second replay audit';
+             END IF;
+         END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let replay = || page.replay("operator", "corrected handler");
+    let Err(Error::Database(sqlx::Error::Database(refusal))) = replay().await else {
+        panic!("refusing the second audit must roll back the page");
+    };
+    assert_eq!(refusal.code().as_deref(), Some("45000"));
+    assert_eq!(audit_count().await.unwrap(), 0);
+    check_dead(first.id()).await;
+    check_dead(second.id()).await;
+    sqlx::query("DROP TRIGGER refuse_second_native_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(replay().await.unwrap(), [first.id(), second.id()]);
+    assert!(replay().await.unwrap().is_empty());
+    assert_eq!(queue.admit_once().await.unwrap(), None);
+    for (envelope, expected) in [(&first, 31), (&second, 37)] {
+        let id = envelope.id();
+        assert_eq!(queue.delivery_state(id).await.unwrap(), Some(State::Ready));
+        assert!(queue.dead_letter(id).await.unwrap().is_none());
+        let handler = worker(&queue, "tenant-a", "orders", envelope.clone(), false);
+        assert_eq!(handler.run_once().await.unwrap(), Outcome::Completed(id));
+        assert_eq!(
+            quantity(&pool, "tenant-a", "orders", id).await,
+            Some(expected)
+        );
+    }
+    assert_eq!(rejecting.run_once().await.unwrap(), Outcome::Idle);
+
+    for (tenant, destination, envelope) in [
+        ("tenant-a", "orders", &different_code),
+        ("tenant-a", "orders", &beyond_page),
+        ("tenant-b", "orders", &first),
+        ("tenant-a", "returns", &first),
+    ] {
+        let recipient = store.native_queue(tenant, destination).unwrap();
+        let id = envelope.id();
+        assert_eq!(
+            recipient.delivery_state(id).await.unwrap(),
+            Some(State::DeadLettered)
+        );
+        assert_eq!(
+            recipient
+                .received(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .to_vec()
+                .unwrap(),
+            envelope.to_vec().unwrap()
+        );
+        assert_eq!(quantity(&pool, tenant, destination, id).await, None);
+    }
+
+    type Audit = (Uuid, u64, chrono::NaiveDateTime);
+    let audit: Vec<Audit> = sqlx::query_as(
+        "SELECT envelope_id,failure_episode,failed_at FROM raddle_mysql_native_replay_audit
+         WHERE tenant=? AND destination=? AND actor=? AND reason=? ORDER BY envelope_id",
+    )
+    .bind(b"tenant-a".as_slice())
+    .bind(b"orders".as_slice())
+    .bind(b"operator".as_slice())
+    .bind(b"corrected handler".as_slice())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let expected: Vec<_> = page
+        .items()
+        .iter()
+        .map(|failure| {
+            (
+                failure.id(),
+                failure.episode(),
+                failure.failed_at().naive_utc(),
+            )
+        })
+        .collect();
+    assert_eq!(audit, expected);
+    assert_eq!(audit_count().await.unwrap(), 2);
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn replay_returns_selected_native_dead_letter_to_its_configured_handler() {
     let pool = database().await;
     let store = Store::new(pool.clone());
