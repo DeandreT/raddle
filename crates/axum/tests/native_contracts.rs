@@ -730,6 +730,115 @@ async fn optional_json_transport_presence_over_chunked_http1_and_real_http2() {
 }
 
 #[tokio::test]
+async fn offline_version_documents_separate_variants_and_neutral_routes() {
+    let versioning = |mapped: Vec<String>, readers, neutral| Versioning {
+        supported: vec![ApiVersion::new("1"), ApiVersion::new("2")],
+        mapped,
+        readers,
+        default: None,
+        neutral,
+    };
+    let mut runtime = RuntimeBuilder::default();
+    let mut one = contract(HttpMethod::Post, "/variants", "one", true);
+    one.versioning = Some(versioning(
+        vec!["1".into()],
+        vec![VersionReader::Header("x-version".into())],
+        false,
+    ));
+    let one = EndpointRegistration::prepare(&mut runtime, one, Probe::<60>::new(true)).unwrap();
+    let mut two = contract(HttpMethod::Post, "/variants", "two", true);
+    two.versioning = Some(versioning(
+        vec!["2".into()],
+        vec![VersionReader::Header("x-version".into())],
+        false,
+    ));
+    let two = EndpointRegistration::prepare(&mut runtime, two, Probe::<61>::new(true)).unwrap();
+    let mut expanded = contract(HttpMethod::Get, "/v/{version}/expanded", "expanded", false);
+    expanded.versioning = Some(versioning(
+        Vec::new(),
+        vec![VersionReader::UrlSegment],
+        false,
+    ));
+    let expanded =
+        EndpointRegistration::prepare(&mut runtime, expanded, Probe::<62>::new(false)).unwrap();
+    let mut neutral = contract(HttpMethod::Get, "/neutral", "neutral", false);
+    neutral.versioning = Some(versioning(
+        Vec::new(),
+        vec![VersionReader::Header("x-version".into())],
+        true,
+    ));
+    let neutral =
+        EndpointRegistration::prepare(&mut runtime, neutral, Probe::<63>::new(false)).unwrap();
+    let plain = EndpointRegistration::prepare(
+        &mut runtime,
+        contract(HttpMethod::Get, "/plain", "plain", false),
+        Probe::<64>::new(false),
+    )
+    .unwrap();
+
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder
+        .endpoint(two)
+        .unwrap()
+        .endpoint(one)
+        .unwrap()
+        .endpoint(expanded)
+        .unwrap()
+        .endpoint(neutral)
+        .unwrap()
+        .endpoint(plain)
+        .unwrap();
+    assert!(builder.specification_for_version(Some("3")).is_none());
+    for (version, name, omitted, sibling) in [("1", "one", "two", "2"), ("2", "two", "one", "1")] {
+        let document = builder.specification_for_version(Some(version)).unwrap();
+        assert_eq!(document["info"]["version"], version);
+        assert!(document["paths"][format!("/v/{version}/expanded")]["get"].is_object());
+        assert!(document["paths"][format!("/v/{sibling}/expanded")].is_null());
+        assert!(document["paths"]["/neutral"].is_null());
+        assert!(document["paths"]["/plain"].is_null());
+        let operation = &document["paths"]["/variants"]["post"];
+        assert_eq!(operation["x-route-name"], name);
+        assert_eq!(operation["x-api-versions"], json!([version]));
+        let selector = operation["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|parameter| parameter["name"] == "x-version")
+            .unwrap();
+        assert_eq!(selector["schema"]["enum"], json!([version]));
+        let schemas = &document["components"]["schemas"];
+        assert!(schemas["Problem"].is_object());
+        assert!(schemas[format!("Body_{name}")].is_object());
+        assert!(schemas[format!("Body_{omitted}")].is_null());
+    }
+    let neutral_doc = builder.specification_for_version(None).unwrap();
+    let operation = &neutral_doc["paths"]["/neutral"]["get"];
+    assert_eq!(operation["x-api-version-neutral"], true);
+    assert!(operation["responses"]["200"]["headers"]["api-supported-versions"].is_null());
+    assert!(neutral_doc["paths"]["/plain"]["get"].is_object());
+    assert!(neutral_doc["paths"]["/variants"].is_null());
+
+    let api = builder.build();
+    assert!(api.specification()["paths"]["/v/1/expanded"]["get"].is_object());
+    assert!(api.specification()["paths"]["/v/2/expanded"]["get"].is_object());
+    let (url, task) = serve(&api).await;
+    let response = reqwest::Client::new()
+        .get(format!("{url}/neutral"))
+        .bearer_auth("allowed")
+        .header("x-version", "unsupported")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    for name in ["api-supported-versions", "sunset", "deprecation", "link"] {
+        assert!(!response.headers().contains_key(name), "{name}");
+    }
+    assert!(response.json::<Value>().await.unwrap()["api_version"].is_null());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
 async fn version_expansion_header_query_media_metadata_and_headers_on_validation() {
     let mut runtime = RuntimeBuilder::default();
     let mut config = contract(HttpMethod::Get, "/v/{version}/items", "versioned", false);

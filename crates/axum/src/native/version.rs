@@ -145,6 +145,9 @@ impl Versioning {
         selected: Option<&str>,
         response: &mut Response,
     ) -> Result<(), Problem> {
+        if self.neutral {
+            return Ok(());
+        }
         response.headers_mut().insert(
             "api-supported-versions",
             HeaderValue::try_from(self.values().join(", ")).map_err(|_| Problem::internal())?,

@@ -152,8 +152,12 @@ selectors must agree. URL `{version}` expands into literal routes. Sunset,
 Deprecation, Link and supported-version headers are applied to native pipeline
 responses, including binding/validation failures after successful version selection.
 Failures in structural matching and application host exception middleware are not
-promised those headers. Metadata uses native names and `x-api-versions`; it does not
-claim an Asp.Versioning package integration or a complete per-version document CLI.
+promised those headers. Neutral endpoints do not emit version headers.
+`NativeApiBuilder::specification_for_version` can generate an offline document for
+one selected version, or a separate neutral/unversioned document with `None`.
+Each document contains only the selected operations and their reachable schemas;
+the served `/openapi.json` remains the aggregate. This is a native API, independent
+of Asp.Versioning and Swagger integrations.
 
 ## Caching, limits and sessions
 
@@ -260,7 +264,7 @@ this durable contract reference.
 | HTTP-23 | Verified principal available to handler/effects | Partial: automatic user/correlation/event/outbox/trace relay remains |
 | HTTP-24–28 | Safe ProblemDetails, async validation sentinel, typed map_error and ordered native lifecycle hooks | Partial: merged filtered catch hierarchy, all backend concurrency races, reusable validator adapters, request replacement policies remain |
 | HTTP-29–30 | Explicit Rust dependencies/context/same transaction and ordered resource writers | Partial: keyed/request/isolated scope composition, clock/binding policy extension systems and .NET APIs remain |
-| HTTP-31–34 | Offline schema generation, QUERY extension, typed metadata, native version selectors/expansion/headers; `native_contracts` | Partial: custom inference/provider conventions, filtered command/per-version documents and actual Asp.Versioning bridge remain |
+| HTTP-31–34 | Offline schema generation, QUERY extension, typed metadata, native version selectors/expansion/headers and per-version documents; `native_contracts` | Partial: custom inference/provider conventions, filtered CLI and actual Asp.Versioning bridge remain |
 | HTTP-35 | Explicit started Axum response/stream pass-through | Partial: full SSE/event/flush/slow-client/cancellation qualification remains |
 | HTTP-36–38 | Separate response headers, bounded output cache/tag eviction/auth-before-hit, four finite rate algorithms; `native_policies` | Closed named native policy subset; host middleware identity, queues/fairness/distributed storage remain partial |
 | HTTP-39–40 | Secure principal scoping, no path-derived membership grant | Partial/missing: tenant resolution strategies and refusal-only global logical dedup are separate future contracts |
