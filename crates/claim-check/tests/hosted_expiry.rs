@@ -234,3 +234,144 @@ async fn host_resumes_the_jetstream_scan_between_bounded_ticks() {
     );
     context.delete_object_store(&bucket).await.unwrap();
 }
+
+#[cfg(feature = "nats")]
+#[tokio::test]
+#[ignore = "requires an isolated loopback JetStream fixture"]
+async fn reopened_jetstream_claims_honor_existing_bucket_age_and_native_metadata() {
+    use async_nats::jetstream::{self, object_store::Config, stream::StorageType};
+    use base64::{Engine, engine::general_purpose::URL_SAFE};
+    use futures_util::StreamExt;
+    use raddle_claim_check::Nats;
+    use sha2::{Digest, Sha256};
+
+    let endpoint = url::Url::parse(&std::env::var("RADDLE_CLAIM_NATS_URL").unwrap()).unwrap();
+    assert_eq!(
+        (endpoint.scheme(), endpoint.host_str()),
+        ("nats", Some("127.0.0.1"))
+    );
+    let timeout = Duration::from_secs(8);
+    let connect = || async {
+        let client = tokio::time::timeout(timeout, async_nats::connect(endpoint.as_str()))
+            .await
+            .unwrap()
+            .unwrap();
+        jetstream::new(client)
+    };
+    let provisioner = connect().await;
+    let bucket = format!("claim_age_{}", Uuid::new_v4().simple());
+    let actual_age = Duration::from_secs(600);
+    provisioner
+        .create_object_store(Config {
+            bucket: bucket.clone(),
+            storage: StorageType::File,
+            max_age: actual_age,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+    let authority = Authority::new(Uuid::new_v4(), [5; 32], 4096).unwrap();
+    let tenant = Tenant::new("replay-owner").unwrap();
+    let first_context = connect().await;
+    let store = Nats::open(&first_context, &bucket, authority.clone(), timeout)
+        .await
+        .unwrap();
+    let now = Utc::now();
+    let protected = Put {
+        id: Uuid::new_v4(),
+        bytes: b"\0native-object-metadata\xff",
+        content_type: "application/octet-stream",
+        retain_until: now + TimeDelta::minutes(5),
+    };
+    let declined = Put {
+        id: Uuid::new_v4(),
+        retain_until: now + TimeDelta::minutes(20),
+        ..protected
+    };
+    assert!(matches!(
+        store.put(&tenant, declined).await,
+        Err(Error::Rejected)
+    ));
+    let live = store.put(&tenant, protected).await.unwrap();
+    let expired = store
+        .put(
+            &tenant,
+            Put {
+                id: Uuid::new_v4(),
+                bytes: b"old and eligible",
+                retain_until: now - TimeDelta::seconds(1),
+                ..protected
+            },
+        )
+        .await
+        .unwrap();
+    drop(store);
+    drop(first_context);
+
+    let context = connect().await;
+    let reopened = Nats::open(&context, &bucket, authority, timeout)
+        .await
+        .unwrap();
+    let stream = context.get_stream(format!("OBJ_{bucket}")).await.unwrap();
+    assert_eq!(stream.cached_info().config.max_age, actual_age);
+    let native = context.get_object_store(&bucket).await.unwrap();
+    let mut listing = native.list().await.unwrap();
+    let digest = format!(
+        "SHA-256={}",
+        URL_SAFE.encode(Sha256::digest(protected.bytes))
+    );
+    let mut native_names = Vec::new();
+    while let Some(record) = listing.next().await {
+        let record = record.unwrap();
+        assert!(!record.deleted);
+        assert_eq!(
+            record
+                .metadata
+                .get("raddle-content-type")
+                .map(String::as_str),
+            Some(protected.content_type)
+        );
+        if record.digest.as_deref() == Some(digest.as_str()) {
+            assert_eq!(record.size, protected.bytes.len());
+            assert_eq!(record.chunks, 1);
+            native_names.push(record.name);
+        }
+    }
+    assert_eq!(native_names.len(), 1);
+    assert_eq!(reopened.put(&tenant, protected).await.unwrap(), live);
+    assert_eq!(
+        reopened.load(&tenant, &live).await.unwrap().bytes,
+        protected.bytes
+    );
+    assert!(matches!(
+        reopened.put(&tenant, declined).await,
+        Err(Error::Rejected)
+    ));
+    let mut cursor = reopened.sweep(&tenant, Utc::now()).await.unwrap();
+    let mut removed = 0;
+    let mut complete = false;
+    for _ in 0..8 {
+        let step = cursor.step(1, 1).await.unwrap();
+        assert!(step.scanned <= 1 && step.removed <= 1);
+        removed += step.removed;
+        if step.complete {
+            complete = true;
+            break;
+        }
+    }
+    assert!(complete);
+    assert_eq!(removed, 1);
+    assert!(matches!(
+        reopened.load(&tenant, &expired).await,
+        Err(Error::Expired)
+    ));
+    assert_eq!(
+        reopened.load(&tenant, &live).await.unwrap().bytes,
+        protected.bytes
+    );
+    assert!(!native.info(&native_names[0]).await.unwrap().deleted);
+    println!(
+        "JetStream claim-check: external bucket maxAge, native MIME/digest, reopened identity, bounded sweep and protected replay token"
+    );
+    context.delete_object_store(&bucket).await.unwrap();
+}
