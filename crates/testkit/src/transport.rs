@@ -28,6 +28,30 @@ pub struct Receipt {
     pub destination: String,
 }
 
+/// Metadata observed automatically by a scripted transport at its accepted boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Observation {
+    /// Original message and configured destination.
+    pub receipt: Receipt,
+    /// Correlation carried by the envelope, if supplied.
+    pub correlation_id: Option<Uuid>,
+    /// Causing message carried by the envelope, if supplied.
+    pub causation_id: Option<Uuid>,
+}
+
+impl Observation {
+    pub(crate) fn accepted(destination: &str, envelope: &Envelope) -> Self {
+        Self {
+            receipt: Receipt {
+                message_id: envelope.id(),
+                destination: destination.to_owned(),
+            },
+            correlation_id: envelope.correlation_id(),
+            causation_id: envelope.causation_id(),
+        }
+    }
+}
+
 /// Invalid script bounds or poisoned test state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("invalid or unavailable transport script")]
@@ -35,7 +59,7 @@ pub struct ScriptError;
 
 struct State {
     outcomes: VecDeque<SendOutcome>,
-    receipts: Vec<Receipt>,
+    observations: Vec<Observation>,
 }
 
 /// A bounded, cloneable transport script shared by workers in a test.
@@ -54,13 +78,28 @@ impl ScriptedTransport {
         Ok(Self {
             state: Arc::new(Mutex::new(State {
                 outcomes,
-                receipts: Vec::new(),
+                observations: Vec::new(),
             })),
         })
     }
     /// Inspects accepted identities without retaining message bodies or headers.
     pub fn receipts(&self) -> Result<Vec<Receipt>, ScriptError> {
-        Ok(self.state.lock().map_err(|_| ScriptError)?.receipts.clone())
+        let state = self.state.lock().map_err(|_| ScriptError)?;
+        Ok(state
+            .observations
+            .iter()
+            .map(|item| item.receipt.clone())
+            .collect())
+    }
+
+    /// Inspects accepted publication lineage without collecting message bodies or headers.
+    pub fn observations(&self) -> Result<Vec<Observation>, ScriptError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| ScriptError)?
+            .observations
+            .clone())
     }
 }
 
@@ -76,10 +115,9 @@ impl Transport for ScriptedTransport {
             outcome,
             SendOutcome::Accept | SendOutcome::FailAfterAcceptance
         ) {
-            state.receipts.push(Receipt {
-                message_id: envelope.id(),
-                destination: destination.to_owned(),
-            });
+            state
+                .observations
+                .push(Observation::accepted(destination, envelope));
         }
         match outcome {
             SendOutcome::Accept => Ok(()),
