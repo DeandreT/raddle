@@ -74,3 +74,29 @@ Dead-letter metadata searches support tenant-scoped paging, exact filters and
 counts by native failure code. Archive and restore operate on bounded batches
 without moving or rewriting the original envelope. Restore leaves the delivery
 dead; it can then be replayed through the ordinary audited API.
+
+## Native queue transport
+
+`native_queue::Queue` addresses a queue by **file, table prefix and queue
+name**. The `main` prefix is the default. Changing a prefix selects different
+tables; it does not move messages or change the envelope tables.
+
+Provision each queue in its file. `send` and `schedule` write transport
+custody, `publisher` plugs into `OutboxWorker`, and `poll_into` transfers due
+messages into the receiver's inbox using one SQLite writer transaction.
+`poll_buffered` instead removes work before giving it to the caller. Poll
+each configured queue independently on a bounded interval. Timestamps and
+rowids order ties within a queue; there is no global ordering across queues
+or files.
+
+`native_queue::Registry` keeps a master mapping to separate files. Register
+the configured tenants at startup and register new authorized tenants at
+runtime. Registration publishes the mapping after migrating the tenant's
+inbox/outbox and provisioning its configured queues. A receiving application
+can page `tenants_after` and `resolve` the keys to maintain one set of polls
+per file. `Tenant::poll_into` supplies the trusted tenant key. Message headers
+cannot choose a file.
+
+`Queue::purge` removes that queue's ready and scheduled rows. The envelope
+store's `clear_tenant_custody` has a separate scope and leaves those
+transport tables alone.
