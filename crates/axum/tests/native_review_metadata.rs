@@ -4,14 +4,18 @@
 use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Request};
 use raddle::RuntimeBuilder;
 use raddle_axum::native::{
-    ApiVersion, Endpoint, EndpointContext, EndpointContract, EndpointOutput, EndpointRegistration,
-    EndpointResponse, HttpMethod, NativeApiBuilder, Parameter, ParameterSource, Problem,
-    RequestInput, VersionReader, Versioning,
+    ApiVersion, BodyMode, Endpoint, EndpointContext, EndpointContract, EndpointOutput,
+    EndpointRegistration, EndpointResponse, HttpMethod, NativeApiBuilder, Parameter,
+    ParameterSource, Problem, ReplayMode, ReplayPolicy, ReplayScope, RequestInput, VersionReader,
+    Versioning,
 };
 use raddle_axum::{Api, ApiError, Permission, Principal};
 use schemars::JsonSchema;
@@ -68,6 +72,131 @@ async fn get(api: &Api, path: &str) -> Value {
             .unwrap(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn endpoint_descriptors_use_mounted_variants_without_verifying_or_connecting() {
+    let database = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pg = sqlx::postgres::PgConnectOptions::new()
+        .host("127.0.0.1")
+        .port(database.local_addr().unwrap().port())
+        .password("fixture-password-not-in-descriptor");
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(pg);
+    let mut runtime = RuntimeBuilder::default();
+    let mut reads = EndpointContract::new(HttpMethod::Get, "/{version}/items/{id?}", "read");
+    reads.prefixes.endpoint = Some("/edge".into());
+    reads.parameters = vec![Parameter::typed::<u32>("id", ParameterSource::Path, false)];
+    reads.versioning = Some(Versioning {
+        supported: vec![ApiVersion::new("1.0"), ApiVersion::new("2.0")],
+        mapped: vec![],
+        readers: vec![VersionReader::UrlSegment],
+        default: Some("1.0".into()),
+        neutral: false,
+    });
+    let reads =
+        EndpointRegistration::prepare(&mut runtime, reads, Typed::<Flat>(PhantomData)).unwrap();
+    let mut writes = EndpointContract::new(HttpMethod::Post, "/orders", "write");
+    writes.body = BodyMode::Json {
+        optional: false,
+        max_bytes: 1024,
+    };
+    writes.replay = Some(ReplayPolicy {
+        store: raddle_postgres::Store::new(pool.clone()),
+        scope: ReplayScope {
+            tenant: true,
+            user: false,
+            endpoint: true,
+        },
+        mode: ReplayMode::SameTransaction,
+        required: true,
+        ttl: Duration::from_secs(60),
+    });
+    let writes =
+        EndpointRegistration::prepare(&mut runtime, writes, Typed::<Nested>(PhantomData)).unwrap();
+    let duplicate = EndpointRegistration::prepare(
+        &mut runtime,
+        EndpointContract::new(HttpMethod::Get, "/not-mounted", "read"),
+        Typed::<Meta>(PhantomData),
+    )
+    .unwrap();
+    let verifications = Arc::new(AtomicUsize::new(0));
+    let counter = verifications.clone();
+    let mut builder = NativeApiBuilder::new(runtime.build(), move |headers: &HeaderMap| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        auth(headers)
+    });
+    builder.endpoint(reads).unwrap().endpoint(writes).unwrap();
+    assert!(builder.endpoint(duplicate).is_err());
+
+    let manifest: Vec<_> = builder.endpoint_descriptors().collect();
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(manifest, builder.endpoint_descriptors().collect::<Vec<_>>());
+    assert_eq!(manifest.len(), 5);
+    assert_eq!(
+        manifest
+            .iter()
+            .filter(|entry| entry.name == "read")
+            .map(|entry| (entry.route.as_str(), entry.version.as_deref().unwrap()))
+            .collect::<Vec<_>>(),
+        [
+            ("/edge/1.0/items", "1.0"),
+            ("/edge/1.0/items/{id}", "1.0"),
+            ("/edge/2.0/items", "2.0"),
+            ("/edge/2.0/items/{id}", "2.0"),
+        ]
+    );
+    assert_eq!(json[0]["declared_route"], "/{version}/items/{id?}");
+    assert_eq!(json[0]["method"], "GET");
+    assert_eq!(json[0]["resource"], "Flat");
+    assert!(json[0]["replay"].is_null());
+    assert_eq!(json[4]["body_reader"], "json");
+    assert_eq!(json[4]["requires_invoke_permission"], true);
+    assert_eq!(json[4]["resource"], "Nested");
+    assert_eq!(json[4]["replay"], "same_transaction");
+    assert!(!json.to_string().contains("fixture-password"));
+    let api = builder.build();
+    assert_eq!(verifications.load(Ordering::Relaxed), 0);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, api.router())
+            .with_graceful_shutdown(async {
+                let _ = shutdown.await;
+            })
+            .await
+            .unwrap();
+    });
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("{base}/edge/1.0/items/7"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap(), json!({"label":""}));
+    assert_eq!(verifications.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        client
+            .get(format!("{base}/not-mounted"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), database.accept())
+            .await
+            .is_err()
+    );
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    pool.close().await;
 }
 
 #[tokio::test]
