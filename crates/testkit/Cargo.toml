@@ -23,13 +23,14 @@ serde = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
+raddle-host.workspace = true
 raddle-postgres.workspace = true
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "test-util", "net", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "net", "time"] }
 
 [lints]
 workspace = true
