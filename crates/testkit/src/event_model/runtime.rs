@@ -1,5 +1,8 @@
 //! Compare declared slices with the actual native runtime registry.
 
+#[cfg(feature = "event-model-http")]
+pub mod http;
+
 use std::collections::{BTreeMap, btree_map::Entry};
 
 use raddle::routing::{RoutingError, WireMessageType};

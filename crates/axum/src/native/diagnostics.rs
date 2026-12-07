@@ -67,6 +67,21 @@ impl HttpForwarding {
         }
     }
 
+    /// Stable name and exact version of the forwarded wire contract.
+    pub fn contract(&self) -> (&'static str, u32) {
+        (self.contract, self.version)
+    }
+
+    /// Operation explicitly declared by the mounted endpoint.
+    pub fn mode(&self) -> HttpForwardingMode {
+        self.mode
+    }
+
+    /// Phase in which the mounted endpoint declares this operation.
+    pub fn phase(&self) -> HttpForwardingPhase {
+        self.phase
+    }
+
     pub(crate) fn validate(&self, has_transaction: bool) -> Result<(), Problem> {
         if self.version == 0 || self.contract.parse::<SubscriptionName>().is_err() {
             return Err(Problem::invalid("forwarding contract"));

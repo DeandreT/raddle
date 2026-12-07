@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 event-model = ["dep:serde", "dep:tempfile"]
+event-model-http = ["event-model", "dep:raddle-axum"]
 event-model-monitor = ["event-model", "dep:reqwest"]
 scenarios = ["dep:tokio"]
 scripted-requests = ["dep:raddle-messaging", "raddle-messaging/testkit"]
@@ -20,6 +21,7 @@ required-features = ["event-model-monitor"]
 
 [dependencies]
 raddle.workspace = true
+raddle-axum = { path = "../axum", version = "0.1.0", optional = true }
 raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 chrono.workspace = true
 uuid.workspace = true
@@ -34,6 +36,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 raddle-host.workspace = true
 raddle-postgres.workspace = true
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite"] }
