@@ -2,7 +2,8 @@
 
 AMQP 1.0 Service Bus transport for raddle: authenticated TLS or secure WebSockets,
 configured publishers, bounded peek-lock receivers, explicit settlement and lock
-renewal, and named sessions. Applications supply existing queues and subscriptions.
+renewal, and named sessions. AMQP uses existing entities. Applications can
+explicitly opt into [startup topology over Atom HTTPS](https://github.com/DeandreT/raddle/blob/main/docs/servicebus.md#explicit-startup-topology).
 
 Commit durable custody before completing an incoming delivery. Publisher success
 means broker acceptance, not business completion. Retries must retain stable
