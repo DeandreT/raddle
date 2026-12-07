@@ -2,10 +2,14 @@
 
 mod client;
 mod custody;
+#[cfg(feature = "host")]
+mod hosted;
 mod leases;
 
 pub use client::{Batch, Credentials, Item, Key, Partition, Store};
 pub use custody::{Delivery, DuePage, Identity, Lane, SagaPlacement, Settlement, State, Tenant};
+#[cfg(feature = "host")]
+pub use hosted::{HandlerFuture, ScheduleHandle, ScheduledQueue};
 pub use leases::Lease;
 
 /// Redacted storage outcome.

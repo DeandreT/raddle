@@ -4420,6 +4420,7 @@ dependencies = [
  "hmac 0.12.1",
  "httpdate",
  "raddle",
+ "raddle-host",
  "reqwest",
  "serde",
  "serde_json",
