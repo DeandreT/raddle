@@ -42,6 +42,14 @@ impl Connection {
         ) {
             return Err(Error::Invalid("recovery requires a dead-letter subqueue"));
         }
+        self.open_recovery(source, operation_timeout).await
+    }
+
+    pub(crate) async fn open_recovery(
+        &self,
+        source: Source,
+        operation_timeout: Duration,
+    ) -> Result<DeadLetterRecovery, Error> {
         if !(Duration::from_millis(1)..=Duration::from_secs(30)).contains(&operation_timeout) {
             return Err(Error::Invalid("invalid recovery operation timeout"));
         }

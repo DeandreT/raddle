@@ -16,7 +16,7 @@ fe2o3-amqp-cbs = { path = "../vendor/fe2o3-amqp-cbs" }
 
 [dependencies]
 raddle = { path = "../crates/core" }
-raddle-servicebus = { path = "../crates/servicebus", features = ["atom-topology", "emulator"] }
+raddle-servicebus = { path = "../crates/servicebus", features = ["atom-topology", "emulator", "postgres-recovery"] }
 raddle-postgres = { path = "../crates/postgres" }
 chrono = "0.4.45"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }

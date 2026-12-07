@@ -2400,6 +2400,8 @@ dependencies = [
  "futures-util",
  "jiff 0.2.32",
  "raddle",
+ "raddle-host",
+ "raddle-postgres",
  "reqwest",
  "roxmltree",
  "thiserror 2.0.21",
