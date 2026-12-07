@@ -33,6 +33,144 @@ impl WireMessage for AffinityEvent {
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn overloaded_owner_sheds_one_joined_agent_per_pass_only_to_a_ready_destination(
+    pool: PgPool,
+) {
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let agents = ["first", "second"];
+    let options = ClusterOptions::new(
+        "capacity-shedding",
+        &["leader", "worker"],
+        agents
+            .into_iter()
+            .map(|name| AgentSpec::new(name, "worker").unwrap())
+            .chain([AgentSpec::leader("leader").unwrap()])
+            .collect(),
+    )
+    .unwrap()
+    .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
+    .unwrap();
+    let source = FixtureNode::new(&pool, &options, "source", &["leader", "worker"]).await;
+    let target = FixtureNode::new(&pool, &options, "target", &["worker"]).await;
+    let mut source_host = Host::new(WAIT).unwrap();
+    source_host
+        .cluster_service(
+            "member-lifetime",
+            raddle_host::RestartPolicy::NEVER,
+            |mut context| async move {
+                context.cancelled().await;
+                Ok(())
+            },
+        )
+        .unwrap();
+    let mut target_host = Host::new(WAIT).unwrap();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut routes = Vec::new();
+    for agent in agents {
+        routes.push(source.startable(&mut source_host, agent, None, &started));
+        routes.push(target.startable(&mut target_host, agent, None, &started));
+    }
+    let source_host = source.spawn(source_host);
+    let target_host = target.spawn(target_host);
+    let source_id = source.node.instance();
+    let target_id = target.node.instance();
+    let loads = Arc::new(Mutex::new(BTreeMap::from([(source_id, 10)])));
+    let mut evaluator =
+        PostgresAgentPlacement::new(source.cluster.clone(), source.node.clone(), routes);
+    assert!(evaluator.shed_overloaded(1, WAIT).is_err());
+    evaluator
+        .monitor_capacity(50, 80, {
+            let loads = loads.clone();
+            move |node| loads.lock().unwrap().get(&node.instance()).copied()
+        })
+        .unwrap();
+    assert!(evaluator.shed_overloaded(0, WAIT).is_err());
+    evaluator.shed_overloaded(1, WAIT).unwrap();
+    assert_eq!(evaluator.tick().await.unwrap().queued, 2);
+    let mut originals = BTreeMap::new();
+    for _ in agents {
+        let lease = tokio::time::timeout(WAIT, starts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((lease.owner(), lease.epoch()), (source_id, 1));
+        originals.insert(lease.agent().to_owned(), lease);
+    }
+
+    loads.lock().unwrap().insert(source_id, 90);
+    assert_eq!(evaluator.tick().await.unwrap().shed, 0);
+    loads.lock().unwrap().insert(target_id, 65);
+    assert_eq!(evaluator.tick().await.unwrap().shed, 0);
+    for agent in agents {
+        assert_eq!(state(&source_host.0, agent), ServiceState::Ready);
+    }
+    assert!(starts.try_recv().is_err());
+
+    loads.lock().unwrap().insert(target_id, 50);
+    let first_pass = evaluator.tick().await.unwrap();
+    assert_eq!(
+        (first_pass.queued, first_pass.relocated, first_pass.shed),
+        (1, 1, 1)
+    );
+    let first = tokio::time::timeout(WAIT, starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((first.owner(), first.epoch()), (target_id, 2));
+    assert_eq!(state(&source_host.0, first.agent()), ServiceState::Stopped);
+    let other = agents
+        .into_iter()
+        .find(|agent| *agent != first.agent())
+        .unwrap();
+    assert_eq!(state(&source_host.0, other), ServiceState::Ready);
+    assert!(starts.try_recv().is_err());
+
+    loads.lock().unwrap().insert(source_id, 65);
+    assert_eq!(evaluator.tick().await.unwrap().shed, 0);
+    assert_eq!(state(&source_host.0, other), ServiceState::Ready);
+    loads.lock().unwrap().insert(source_id, 80);
+    let next_pass = evaluator.tick().await.unwrap();
+    assert_eq!(
+        (next_pass.queued, next_pass.relocated, next_pass.shed),
+        (1, 1, 1)
+    );
+    let second = tokio::time::timeout(WAIT, starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (second.agent(), second.owner(), second.epoch()),
+        (other, target_id, 2)
+    );
+    assert_eq!(state(&source_host.0, other), ServiceState::Stopped);
+    for original in originals.values() {
+        assert!(matches!(
+            source.cluster.renew(original).await,
+            Err(ClusterError::StaleLease)
+        ));
+    }
+    let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM effects")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(effects, 4);
+    stop(source_host).await;
+    stop(target_host).await;
+    assert!(source.cluster.members(1024).await.unwrap().is_empty());
+    println!(
+        "capacity shed one joined agent per pass; no move without headroom, and both source fences became stale"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn monitored_capacity_distinguishes_missing_role_and_load_and_reopens_only_below_resume(
     pool: PgPool,
 ) {

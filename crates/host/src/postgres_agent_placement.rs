@@ -17,6 +17,8 @@ pub struct PostgresAgentPlacementPass {
     pub queued: usize,
     /// Queued starts whose previous owner joined before transfer.
     pub relocated: usize,
+    /// Joined transfers prompted by a monitored overload.
+    pub shed: usize,
     /// Start errors by agent. Reobserve their assignments on the next pass.
     pub unconfirmed: Vec<(String, ClusterError)>,
     /// Moves that did not establish a confirmed joined transfer and enqueue.
@@ -44,26 +46,46 @@ struct CapacityAdmission {
     block_at: u32,
     monitor: Box<LoadMonitor>,
     blocked: BTreeSet<String>,
+    shedding: Option<CapacityShedding>,
+}
+
+#[derive(Clone, Copy)]
+struct CapacityShedding {
+    per_owner: usize,
+    confirm: Duration,
+}
+
+#[derive(Clone, Copy)]
+struct CapacityReading {
+    accepts: bool,
+    overloaded: bool,
+    ready_for_shedding: bool,
 }
 
 impl CapacityAdmission {
-    fn accepts(&mut self, member: &Node) -> Option<bool> {
+    fn observe(&mut self, member: &Node) -> Option<CapacityReading> {
         let load = (self.monitor)(member)?;
         let key = member.instance().to_string();
-        if load >= self.block_at {
+        let overloaded = load >= self.block_at;
+        let ready_for_shedding = load <= self.resume_at;
+        if overloaded {
             self.blocked.insert(key.clone());
-        } else if load <= self.resume_at {
+        } else if ready_for_shedding {
             self.blocked.remove(&key);
         }
-        Some(!self.blocked.contains(&key))
+        Some(CapacityReading {
+            accepts: !self.blocked.contains(&key),
+            overloaded,
+            ready_for_shedding,
+        })
     }
 }
 
 /// Places ordinary PostgreSQL factories through explicitly registered routes.
 ///
 /// The application calls [`Self::tick`] on its own schedule. Live assignments,
-/// including unready factories, stay in place unless explicitly opted into
-/// a joined relocation to strictly stronger store affinity.
+/// including unready factories, stay in place unless opted into joined store
+/// affinity relocation or monitored overload shedding.
 pub struct PostgresAgentPlacement {
     cluster: Cluster,
     member: Node,
@@ -183,7 +205,8 @@ impl PostgresAgentPlacement {
     /// reaches `resume_at`; a missing measurement refuses new work.
     ///
     /// This filters new START destinations, including relocation destinations.
-    /// A measurement never revokes a live assignment.
+    /// Live assignments move only through an explicitly configured joined
+    /// relocation. Replacing the monitor resets admission and shedding settings.
     pub fn monitor_capacity(
         &mut self,
         resume_at: u32,
@@ -200,6 +223,34 @@ impl PostgresAgentPlacement {
             block_at,
             monitor: Box::new(monitor),
             blocked: BTreeSet::new(),
+            shedding: None,
+        });
+        Ok(())
+    }
+
+    /// Enables bounded joined transfers from overloaded owners. At most
+    /// `per_owner` assignments per source are attempted in one evaluation.
+    /// Only a different eligible START route with a measured load at or
+    /// below the resume threshold can receive the work.
+    pub fn shed_overloaded(
+        &mut self,
+        per_owner: usize,
+        confirmation_timeout: Duration,
+    ) -> Result<(), HostError> {
+        let Some(capacity) = &mut self.capacity else {
+            return Err(HostError::Invalid("shedding requires monitored capacity"));
+        };
+        if !(1..=256).contains(&per_owner)
+            || !(Duration::from_millis(1)..=Duration::from_secs(3600))
+                .contains(&confirmation_timeout)
+        {
+            return Err(HostError::Invalid(
+                "shedding requires a bounded batch and join",
+            ));
+        }
+        capacity.shedding = Some(CapacityShedding {
+            per_owner,
+            confirm: confirmation_timeout,
         });
         Ok(())
     }
@@ -274,7 +325,7 @@ impl PostgresAgentPlacement {
                 if members.contains_key(&member.instance()) {
                     admission
                         .entry(member.instance())
-                        .or_insert_with(|| capacity.accepts(member));
+                        .or_insert_with(|| capacity.observe(member));
                 }
             }
         }
@@ -301,11 +352,21 @@ impl PostgresAgentPlacement {
             leader: true,
             ..Default::default()
         };
+        let shedding = self
+            .capacity
+            .as_ref()
+            .and_then(|capacity| capacity.shedding);
+        let mut attempted_shedding = BTreeMap::<_, usize>::new();
         for row in assignments.iter().filter(|row| row.agent != LEADER_AGENT) {
             let Some(routes) = self.routes.get(&row.agent) else {
                 continue;
             };
-            if row.live && !self.relocation.contains_key(&row.agent) {
+            let shed = shedding.filter(|_| {
+                row.owner
+                    .and_then(|owner| admission.get(&owner).copied().flatten())
+                    .is_some_and(|reading| reading.overloaded)
+            });
+            if row.live && shed.is_none() && !self.relocation.contains_key(&row.agent) {
                 continue;
             }
             if self.cluster.is_agent_paused(&row.agent).await? {
@@ -355,7 +416,9 @@ impl PostgresAgentPlacement {
                 } else {
                     UnplacedAgent::MissingMonitor
                 };
-                eligible.retain(|(instance, _)| admission[instance] == Some(true));
+                eligible.retain(|(instance, _)| {
+                    admission[instance].is_some_and(|reading| reading.accepts)
+                });
                 if eligible.is_empty() {
                     if !row.live {
                         pass.unplaced.push((row.agent.clone(), unavailable));
@@ -364,29 +427,47 @@ impl PostgresAgentPlacement {
                 }
             }
             if row.live {
-                let (Some(owner), Some(confirm), Some(counts)) = (
-                    row.owner,
-                    self.relocation.get(&row.agent),
-                    self.durability_stores
-                        .get(&row.agent)
-                        .and_then(|store| projection_counts.get(store.as_str())),
-                ) else {
+                let Some(owner) = row.owner else {
                     continue;
                 };
-                let source_count = counts.get(&owner).copied().unwrap_or_default();
-                eligible.retain(|(instance, _)| {
-                    counts.get(instance).copied().unwrap_or_default() > source_count
-                });
+                let confirm = if let Some(shed) = shed {
+                    if attempted_shedding.get(&owner).copied().unwrap_or_default() == shed.per_owner
+                    {
+                        continue;
+                    }
+                    eligible.retain(|(instance, _)| {
+                        *instance != owner
+                            && admission[instance].is_some_and(|reading| reading.ready_for_shedding)
+                    });
+                    eligible.sort_by_key(|(instance, _)| {
+                        load.get(instance).copied().unwrap_or_default()
+                    });
+                    shed.confirm
+                } else {
+                    let (Some(confirm), Some(counts)) = (
+                        self.relocation.get(&row.agent),
+                        self.durability_stores
+                            .get(&row.agent)
+                            .and_then(|store| projection_counts.get(store.as_str())),
+                    ) else {
+                        continue;
+                    };
+                    let source_count = counts.get(&owner).copied().unwrap_or_default();
+                    eligible.retain(|(instance, _)| {
+                        counts.get(instance).copied().unwrap_or_default() > source_count
+                    });
+                    eligible.sort_by_key(|(instance, _)| {
+                        (
+                            Reverse(counts[instance]),
+                            members[instance].registered_at,
+                            *instance,
+                        )
+                    });
+                    *confirm
+                };
                 if eligible.is_empty() {
                     continue;
                 }
-                eligible.sort_by_key(|(instance, _)| {
-                    (
-                        Reverse(counts[instance]),
-                        members[instance].registered_at,
-                        *instance,
-                    )
-                });
                 let matches_source = |handle: &PostgresAgentHandle| {
                     handle.lease.agent() == row.agent
                         && handle.lease.owner() == owner
@@ -406,11 +487,11 @@ impl PostgresAgentPlacement {
                 let Some(source) = source else {
                     continue;
                 };
+                if shed.is_some() {
+                    *attempted_shedding.entry(owner).or_default() += 1;
+                }
                 for (instance, route) in eligible {
-                    match route
-                        .receive_relocation(leadership, &source, *confirm)
-                        .await
-                    {
+                    match route.receive_relocation(leadership, &source, confirm).await {
                         Ok(true) => {
                             if let Some(load) = load.get_mut(&owner) {
                                 *load -= 1;
@@ -418,6 +499,7 @@ impl PostgresAgentPlacement {
                             *load.entry(instance).or_default() += 1;
                             pass.queued += 1;
                             pass.relocated += 1;
+                            pass.shed += usize::from(shed.is_some());
                             break;
                         }
                         Ok(false) => {}

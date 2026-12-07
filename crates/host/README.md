@@ -169,6 +169,11 @@ resume threshold. A missing reading is ineligible. The pass reports whether a
 vacancy lacks a capable member, measurements, or available capacity. The load
 gate does not revoke existing assignments.
 
+Use `shed_overloaded` to opt into bounded joined transfers as well. An
+overloaded owner keeps its work unless another eligible route reports load at
+or below the resume threshold. The per-owner limit applies on each pass, and a
+successor starts only after the previous factory has joined.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs
