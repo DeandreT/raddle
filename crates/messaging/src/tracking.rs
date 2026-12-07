@@ -60,9 +60,9 @@ pub enum ActivityKind {
     Dispatched,
     /// The decoded message reached the registered handler pipeline.
     Received,
-    /// The handler finished successfully.
+    /// The local handler finished successfully or the PostgreSQL scope committed.
     Succeeded,
-    /// The handler failed, panicked, or exceeded its execution deadline.
+    /// The local handler failed or an explicit PostgreSQL rejection was persisted.
     Failed,
     /// The handler pipeline returned an explicit cancellation.
     Cancelled,
@@ -103,6 +103,9 @@ pub struct Activity {
     pub kind: ActivityKind,
     /// Envelope identity.
     pub message_id: Uuid,
+    /// Delivery identity for an ordinary PostgreSQL handler. Deliveries in a
+    /// fanout share a message ID but have distinct delivery IDs.
+    pub delivery_id: Option<Uuid>,
     /// The stable wire contract.
     pub contract: String,
     /// The exact wire version.
@@ -152,7 +155,8 @@ pub enum WaitError {
     BusNotTracked,
 }
 
-/// One bounded history of ordinary local deliveries across enrolled buses.
+/// One bounded history of local deliveries and ordinary PostgreSQL handlers
+/// across enrolled buses.
 ///
 /// The session records decoded executions after a bus is enrolled and also
 /// records dispatch during an action-scoped wait. It retains the first 1024
@@ -340,6 +344,7 @@ impl ActivityTracker {
         &self,
         endpoint: &str,
         context: &MessageContext,
+        delivery_id: Option<Uuid>,
     ) -> Option<ObservedHandler> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let options = &session.options;
@@ -351,7 +356,8 @@ impl ActivityTracker {
         {
             return None;
         }
-        let activity = Activity::new(ActivityKind::Received, context.envelope(), self.id);
+        let mut activity = Activity::new(ActivityKind::Received, context.envelope(), self.id);
+        activity.delivery_id = delivery_id;
         session.record(activity.clone());
         Some(ObservedHandler {
             session: Arc::downgrade(&session),
@@ -383,6 +389,7 @@ impl Activity {
         Self {
             kind,
             message_id: envelope.id(),
+            delivery_id: None,
             contract: envelope.contract().into(),
             version: envelope.version(),
             correlation_id: envelope.correlation_id(),
@@ -432,13 +439,17 @@ pub(crate) struct ObservedHandler {
 }
 
 impl ObservedHandler {
-    pub(crate) fn finished(mut self, result: Result<(), QueueError>) {
+    pub(crate) fn finished(self, result: Result<(), QueueError>) {
+        self.outcome(match result {
+            Ok(()) => ActivityKind::Succeeded,
+            Err(QueueError::Cancelled) => ActivityKind::Cancelled,
+            Err(_) => ActivityKind::Failed,
+        });
+    }
+
+    pub(crate) fn outcome(mut self, kind: ActivityKind) {
         if let Some(session) = self.session.upgrade() {
-            self.activity.kind = match result {
-                Ok(()) => ActivityKind::Succeeded,
-                Err(QueueError::Cancelled) => ActivityKind::Cancelled,
-                Err(_) => ActivityKind::Failed,
-            };
+            self.activity.kind = kind;
             session.record(self.activity);
         }
     }

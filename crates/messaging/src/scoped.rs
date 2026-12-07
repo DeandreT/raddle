@@ -233,13 +233,14 @@ pub(crate) async fn run<M, H>(
     context: MessageContext,
     deadline: Instant,
     flush: Arc<dyn Flush>,
+    on_decoded: impl FnOnce(&MessageContext),
 ) -> Result<Committed<H::Reply>, Failure<H::Error>>
 where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
     let strict = scope.is_grouped_execution();
-    run_inner::<M, H>(handler, scope, context, deadline, flush, strict).await
+    run_inner::<M, H>(handler, scope, context, deadline, flush, strict, on_decoded).await
 }
 
 // Policy retries must never hide a rollback failure as an ordinary domain error.
@@ -254,7 +255,7 @@ where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    run_inner::<M, H>(handler, scope, context, deadline, flush, true).await
+    run_inner::<M, H>(handler, scope, context, deadline, flush, true, |_| ()).await
 }
 
 async fn run_inner<M, H>(
@@ -264,6 +265,7 @@ async fn run_inner<M, H>(
     deadline: Instant,
     flush: Arc<dyn Flush>,
     strict_rollback: bool,
+    on_decoded: impl FnOnce(&MessageContext),
 ) -> Result<Committed<H::Reply>, Failure<H::Error>>
 where
     M: WireMessage,
@@ -273,6 +275,8 @@ where
         context.envelope().require_legacy_dispatch()?;
     }
     let message = context.envelope().decode::<M>()?;
+    // A rejected wire body never enters the typed handler pipeline.
+    on_decoded(&context);
     let mut scope = scope;
     let mut resources = match bounded(deadline, &context, async {
         handler
