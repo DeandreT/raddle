@@ -28,7 +28,7 @@ pub struct ReplayMessageId {
 }
 
 impl ReplayMessageId {
-    fn from_broker(id: &MessageIdData) -> Self {
+    pub(crate) fn from_broker(id: &MessageIdData) -> Self {
         Self {
             ledger_id: id.ledger_id,
             entry_id: id.entry_id,
