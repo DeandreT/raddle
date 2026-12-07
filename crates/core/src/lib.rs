@@ -44,6 +44,7 @@ mod runtime;
 pub mod sequencing;
 mod subscription_name;
 pub mod transport;
+pub mod validation;
 pub mod wire;
 
 pub use builder::RuntimeBuilder;
