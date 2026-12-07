@@ -8,11 +8,13 @@ use tokio::sync::Semaphore;
 #[cfg(feature = "execution-metrics")]
 use crate::execution_metrics::ExecutionMetrics;
 use crate::handler::{self, ErasedRequest, Subscriber};
+use crate::handler_policy::{HandlerInvocation, HandlerPolicies};
 use crate::{Event, ExecutionContext, ExecutionError, PublishReport, Request, SubscriptionOutcome};
 
 struct Registry {
     requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
     events: HashMap<TypeId, Vec<Subscriber>>,
+    policies: HandlerPolicies,
     admission: Semaphore,
     #[cfg(feature = "execution-metrics")]
     execution_metrics: Option<ExecutionMetrics>,
@@ -35,6 +37,7 @@ impl Runtime {
     pub(crate) fn new(
         requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
         events: HashMap<TypeId, Vec<Subscriber>>,
+        policies: HandlerPolicies,
         concurrency: usize,
         #[cfg(feature = "execution-metrics")] execution_metrics: Option<ExecutionMetrics>,
     ) -> Self {
@@ -42,6 +45,7 @@ impl Runtime {
             registry: Arc::new(Registry {
                 requests,
                 events,
+                policies,
                 admission: Semaphore::new(concurrency),
                 #[cfg(feature = "execution-metrics")]
                 execution_metrics,
@@ -97,8 +101,18 @@ impl Runtime {
             .execution_metrics
             .as_ref()
             .map(|metrics| (metrics, std::time::Instant::now()));
-        let result = handler
-            .call(Box::new(message), context)
+        let result = self
+            .registry
+            .policies
+            .run(
+                TypeId::of::<M>(),
+                HandlerInvocation {
+                    message: any::type_name::<M>(),
+                    subscription: None,
+                },
+                context,
+                handler.call(Box::new(message), context),
+            )
             .instrument(tracing::debug_span!(
                 "raddle.invoke",
                 message = any::type_name::<M>()
@@ -150,9 +164,18 @@ impl Runtime {
             pending.push(async move {
                 let result = match self.registry.admission.acquire().await {
                     Ok(_permit) => {
-                        let result = subscriber
-                            .handler
-                            .call(event, context)
+                        let result = self
+                            .registry
+                            .policies
+                            .run(
+                                TypeId::of::<E>(),
+                                HandlerInvocation {
+                                    message: any::type_name::<E>(),
+                                    subscription: Some(&subscriber.name),
+                                },
+                                context,
+                                subscriber.handler.call(event, context),
+                            )
                             .instrument(tracing::debug_span!(
                                 "raddle.publish",
                                 message = any::type_name::<E>(),

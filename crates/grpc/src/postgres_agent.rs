@@ -80,7 +80,7 @@ impl PostgresPauseEndpoint {
     /// [`crate::GrpcBuilder::request`] and a dedicated permission. The
     /// authenticator must bind each principal's subject to its member UUID.
     pub fn register_pause(self, runtime: &mut RuntimeBuilder) -> Result<(), RegistrationError> {
-        runtime.handle(move |request: Authenticated<PausePostgresAgent>| {
+        runtime.handle_system(move |request: Authenticated<PausePostgresAgent>| {
             let target = request.message();
             let leader = request.principal().subject().parse::<Uuid>();
             let route = self

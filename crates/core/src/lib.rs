@@ -35,6 +35,7 @@ mod execution_metrics;
 mod family;
 pub mod grouping;
 mod handler;
+pub mod handler_policy;
 mod message;
 pub mod pipeline;
 mod publication;

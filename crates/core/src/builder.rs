@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 #[cfg(feature = "execution-metrics")]
 use crate::execution_metrics::ExecutionMetrics;
 use crate::handler::{ErasedRequest, Subscriber, TypedEvent, TypedRequest};
+use crate::handler_policy::{HandlerPolicies, HandlerPolicy, PolicyFamily, PolicyScope};
 use crate::pipeline::Pipeline;
 use crate::{
     ConfigurationError, Event, EventDelivery, EventFamily, ExecutionContext,
@@ -23,6 +24,7 @@ pub struct RuntimeBuilder {
     requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
     events: HashMap<TypeId, Vec<Subscriber>>,
     subscriptions: HashSet<SubscriptionName>,
+    policies: HandlerPolicies,
     concurrency: usize,
     #[cfg(feature = "execution-metrics")]
     execution_metrics: Option<ExecutionMetrics>,
@@ -43,6 +45,7 @@ impl RuntimeBuilder {
             requests: HashMap::new(),
             events: HashMap::new(),
             subscriptions: HashSet::new(),
+            policies: HandlerPolicies::default(),
             concurrency,
             #[cfg(feature = "execution-metrics")]
             execution_metrics: None,
@@ -137,6 +140,64 @@ impl RuntimeBuilder {
         Ok(self)
     }
 
+    /// Registers a system request that bypasses application policies.
+    /// It still uses typed dispatch and the shared admission limit.
+    pub fn handle_system<M, F, Fut>(&mut self, handler: F) -> Result<&mut Self, RegistrationError>
+    where
+        M: Request,
+        F: Fn(M) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<M::Reply, M::Error>> + Send + 'static,
+    {
+        self.handle(handler)?;
+        self.policies.system_requests.insert(TypeId::of::<M>());
+        Ok(self)
+    }
+
+    /// Adds a policy around every application handler.
+    pub fn global_policy(
+        &mut self,
+        name: SubscriptionName,
+        policy: impl HandlerPolicy + 'static,
+    ) -> Result<&mut Self, RegistrationError> {
+        self.policies.register(name, PolicyScope::Global, policy)?;
+        Ok(self)
+    }
+
+    /// Adds a policy around the declared application message family.
+    pub fn family_policy(
+        &mut self,
+        name: SubscriptionName,
+        family: PolicyFamily,
+        policy: impl HandlerPolicy + 'static,
+    ) -> Result<&mut Self, RegistrationError> {
+        self.policies
+            .register(name, PolicyScope::Family(family), policy)?;
+        Ok(self)
+    }
+
+    /// Adds a policy to this exact application request handler.
+    pub fn request_policy<M: Request>(
+        &mut self,
+        name: SubscriptionName,
+        policy: impl HandlerPolicy + 'static,
+    ) -> Result<&mut Self, RegistrationError> {
+        self.policies
+            .register(name, PolicyScope::Request(TypeId::of::<M>()), policy)?;
+        Ok(self)
+    }
+
+    /// Adds a policy to one named application event subscriber.
+    pub fn subscriber_policy(
+        &mut self,
+        name: SubscriptionName,
+        subscriber: SubscriptionName,
+        policy: impl HandlerPolicy + 'static,
+    ) -> Result<&mut Self, RegistrationError> {
+        self.policies
+            .register(name, PolicyScope::Subscriber(subscriber), policy)?;
+        Ok(self)
+    }
+
     /// Registers an independent event subscriber with a runtime-wide unique name.
     ///
     /// Registration order determines report order, not execution order. Handlers
@@ -179,6 +240,22 @@ impl RuntimeBuilder {
                     marker: PhantomData,
                 }),
             });
+        Ok(self)
+    }
+
+    /// Registers a system subscriber outside the application policy chain.
+    pub fn subscribe_system<E, F, Fut>(
+        &mut self,
+        name: SubscriptionName,
+        handler: F,
+    ) -> Result<&mut Self, RegistrationError>
+    where
+        E: Event,
+        F: Fn(EventDelivery<E>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), E::Error>> + Send + 'static,
+    {
+        self.subscribe(name.clone(), handler)?;
+        self.policies.system_subscribers.insert(name);
         Ok(self)
     }
 
@@ -270,6 +347,7 @@ impl RuntimeBuilder {
         Runtime::new(
             self.requests,
             self.events,
+            self.policies.freeze(),
             self.concurrency,
             #[cfg(feature = "execution-metrics")]
             self.execution_metrics,
@@ -283,6 +361,7 @@ impl Default for RuntimeBuilder {
             requests: HashMap::new(),
             events: HashMap::new(),
             subscriptions: HashSet::new(),
+            policies: HandlerPolicies::default(),
             concurrency: 64,
             #[cfg(feature = "execution-metrics")]
             execution_metrics: None,

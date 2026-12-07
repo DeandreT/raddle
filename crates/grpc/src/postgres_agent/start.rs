@@ -72,7 +72,7 @@ impl PostgresStartEndpoint {
     /// authenticator must bind the tenant and subject to the registered
     /// namespace and node UUID; the wire body never supplies the issuer.
     pub fn register_start(self, runtime: &mut RuntimeBuilder) -> Result<(), RegistrationError> {
-        runtime.handle(move |request: Authenticated<StartPostgresAgent>| {
+        runtime.handle_system(move |request: Authenticated<StartPostgresAgent>| {
             let target = request.message();
             let leader = request.principal().subject().parse::<Uuid>();
             let allowed = request.principal().tenant() == self.namespace
