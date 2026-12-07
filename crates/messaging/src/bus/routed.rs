@@ -4,11 +4,70 @@ use std::sync::Arc;
 use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
+use sha2::{Digest, Sha256};
 
 use super::{BusBuilder, BusError, CancelOnDrop, Endpoint, MessageBus, key};
-use crate::effects::Outgoing;
+use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
+
+/// A trusted ingress bound to one registered receiving endpoint.
+#[derive(Clone)]
+pub struct ReceivingEndpoint {
+    bus: MessageBus,
+    destination: String,
+    origin: TrustedOrigin,
+}
+
+impl ReceivingEndpoint {
+    /// Admits an existing envelope through the endpoint's normal handling or
+    /// custody path. Admission to a buffered or durable endpoint is not handler
+    /// completion. The envelope is preserved and publication routes are bypassed.
+    pub async fn dispatch(&self, envelope: Envelope) -> Result<(), BusError> {
+        envelope.require_legacy_dispatch()?;
+        let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
+            .with_bus(self.bus.clone());
+        self.bus
+            .admit(&self.destination, context, None, None, &[], None)
+            .await
+    }
+}
+
+/// An application-owned binding to one inline endpoint and a trusted origin.
+pub struct InlineIngress {
+    endpoint: ReceivingEndpoint,
+}
+
+impl InlineIngress {
+    /// Runs the registered handler through the inline endpoint.
+    ///
+    /// Cancellation stops admission or drops in-flight execution without
+    /// undoing effects already performed. Dropping the dispatch future also
+    /// signals the handler context.
+    pub async fn dispatch(
+        &self,
+        envelope: Envelope,
+        cancellation: &Cancellation,
+    ) -> Result<(), BusError> {
+        envelope.require_legacy_dispatch()?;
+        let ReceivingEndpoint {
+            bus,
+            destination,
+            origin,
+        } = &self.endpoint;
+        let context = MessageContext::new(origin.clone(), envelope, Utc::now())
+            .with_cancellation(cancellation.child())
+            .with_bus(bus.clone());
+        let mut guard = CancelOnDrop(Some(context.cancellation().clone()));
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(QueueError::Cancelled.into()),
+            result = bus.admit_dispatch(destination, context, None, None, &[], None) => result,
+        };
+        guard.0 = None;
+        result
+    }
+}
 
 impl BusBuilder {
     /// Freezes declared layered publication plans and explanations. No I/O or
@@ -17,10 +76,30 @@ impl BusBuilder {
     pub fn build_routed(mut self, config: RoutingConfig) -> Result<MessageBus, BusError> {
         let resolver = self.routing_preview(&config)?;
         self.validate_routing(&resolver)?;
+        self.propagate_group_key = config.propagates_group_key();
         self.resolver = resolver;
         Ok(MessageBus(Arc::new(self)))
     }
     pub(crate) fn routing_preview(&self, config: &RoutingConfig) -> Result<Resolver, BusError> {
+        if config.propagates_group_key() && self.grouped_durable.is_empty() {
+            return Err(RoutingError::Invalid(
+                "group-to-key propagation requires prepared returned custody",
+            )
+            .into());
+        }
+        // Actual ownership tightens grouping validation without rewriting the
+        // declaration metadata observed by existing routing-source callbacks.
+        let handled = self
+            .handlers
+            .keys()
+            .map(|(_, key)| key.clone())
+            .chain(self.selected_durable.values().cloned())
+            .chain(
+                self.grouped_durable
+                    .values()
+                    .flat_map(|(_, keys)| keys.iter().cloned()),
+            )
+            .collect();
         for target in config.locals.values().flatten() {
             if matches!(self.endpoints.get(target), Some(Endpoint::Remote(_))) {
                 return Err(RoutingError::Invalid(
@@ -33,11 +112,24 @@ impl BusBuilder {
             config,
             &self.routes,
             &self.endpoints.keys().cloned().collect(),
+            &handled,
         )?)
     }
     pub(crate) fn validate_routing(&self, resolver: &Resolver) -> Result<(), BusError> {
         for (key, targets) in &resolver.targets {
             for target in targets {
+                if resolver.grouping_active(key) && !self.is_partitioned(target) {
+                    return Err(BusError::Invalid(
+                        "native grouping requires partitioned buffered receivers",
+                    ));
+                }
+                if let Some((_, contracts)) = self.grouped_durable.get(target)
+                    && !contracts.contains(key)
+                {
+                    return Err(BusError::Invalid(
+                        "grouped durable target has no matching receiver",
+                    ));
+                }
                 if matches!(self.endpoints.get(target), Some(Endpoint::Local(_)))
                     && !self.handlers.contains_key(&(target.clone(), key.clone()))
                 {
@@ -55,63 +147,115 @@ impl BusBuilder {
         }
         Ok(())
     }
-}
 
-/// An application-owned binding to one inline endpoint and a trusted origin.
-pub struct InlineIngress {
-    bus: MessageBus,
-    endpoint: String,
-    queue: LocalQueue,
-    origin: TrustedOrigin,
-}
-
-impl InlineIngress {
-    /// Runs the registered handler for this envelope's contract and version.
-    ///
-    /// Awaits normal inline completion. Cancellation stops waiting for admission
-    /// or drops in-flight execution; it does not undo effects already performed.
-    /// Dropping this future also stops its inline job and signals its context.
-    pub async fn dispatch(
-        &self,
-        envelope: Envelope,
-        cancellation: &Cancellation,
-    ) -> Result<(), BusError> {
-        let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
-            .with_cancellation(cancellation.child())
-            .with_bus(self.bus.clone());
-        let mut guard = CancelOnDrop(Some(context.cancellation().clone()));
-        let result = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(QueueError::Cancelled.into()),
-            result = self.bus.submit_local(&self.endpoint, &self.queue, context) => result,
-        };
-        guard.0 = None;
-        result
+    fn is_partitioned(&self, target: &str) -> bool {
+        self.grouped_durable.contains_key(target)
+            || matches!(self.endpoints.get(target), Some(Endpoint::Local(queue)) if queue.is_partitioned())
     }
 }
 
 impl MessageBus {
-    /// Binds ingress to one configured inline endpoint before messages are read.
+    pub(super) fn require_unpartitioned_execution(
+        &self,
+        envelope: &Envelope,
+    ) -> Result<(), BusError> {
+        envelope.require_legacy_dispatch()?;
+        let key = (envelope.contract().to_owned(), envelope.version());
+        let partitioned_handler = self.0.handlers.keys().any(|(endpoint, handled)| {
+            handled == &key
+                && matches!(&self.0.endpoints[endpoint], Endpoint::Local(queue) if queue.is_partitioned())
+        });
+        if partitioned_handler
+            || self.0.resolver.grouping_active(&key)
+            || self
+                .0
+                .resolver
+                .routes(&key)
+                .iter()
+                .any(|route| self.0.is_partitioned(&route.destination))
+        {
+            return Err(BusError::Invalid(
+                "grouped contracts require buffered Send/Publish execution",
+            ));
+        }
+        Ok(())
+    }
+    /// Sends with explicit logical group/transport-key overrides to enrolled
+    /// buffered or PostgreSQL receivers.
+    pub async fn send_with_options<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        options: raddle::grouping::DispatchOptions,
+    ) -> Result<(), BusError> {
+        self.dispatch(
+            MessageContext::new(
+                origin,
+                with_options(Envelope::encode(message)?, options)?,
+                Utc::now(),
+            ),
+            true,
+        )
+        .await
+    }
+    /// Publishes through the same compiled resolver with explicit overrides.
+    pub async fn publish_with_options<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        options: raddle::grouping::DispatchOptions,
+    ) -> Result<(), BusError> {
+        self.dispatch(
+            MessageContext::new(
+                origin,
+                with_options(Envelope::encode(message)?, options)?,
+                Utc::now(),
+            ),
+            false,
+        )
+        .await
+    }
+    /// Binds a caller to one configured inline endpoint before reading messages.
     ///
-    /// Dispatch uses the registered handlers on that endpoint. Publication
-    /// routes and envelope headers cannot select the destination or origin.
+    /// Envelope metadata and publication routes cannot select the bound endpoint
+    /// or trusted origin.
     pub fn bind_inline_ingress(
         &self,
-        endpoint: &str,
+        destination: &str,
         origin: TrustedOrigin,
     ) -> Result<InlineIngress, BusError> {
-        let queue = match self.0.endpoints.get(endpoint) {
-            Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline => queue,
-            _ => {
-                return Err(BusError::Invalid(
-                    "ingress binding requires an inline endpoint",
-                ));
-            }
-        };
+        if !matches!(self.0.endpoints.get(destination), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline)
+        {
+            return Err(BusError::Invalid(
+                "ingress binding requires an inline endpoint",
+            ));
+        }
         Ok(InlineIngress {
+            endpoint: self.receiving_endpoint(destination, origin)?,
+        })
+    }
+
+    /// Binds an authenticated transport to an existing local, policy or durable
+    /// endpoint. A remote publication endpoint is never an ingress destination.
+    pub fn receiving_endpoint(
+        &self,
+        destination: &str,
+        origin: TrustedOrigin,
+    ) -> Result<ReceivingEndpoint, BusError> {
+        if self.0.is_partitioned(destination) {
+            return Err(BusError::Invalid(
+                "grouped ingress requires a resolved publication route",
+            ));
+        }
+        if !matches!(
+            self.0.endpoints.get(destination),
+            Some(Endpoint::Local(_) | Endpoint::Policy(_) | Endpoint::Durable(_))
+        ) {
+            return Err(BusError::Invalid("not a receiving endpoint"));
+        }
+        Ok(ReceivingEndpoint {
             bus: self.clone(),
-            endpoint: endpoint.to_owned(),
-            queue: queue.clone(),
+            destination: destination.to_owned(),
             origin,
         })
     }
@@ -121,6 +265,23 @@ impl MessageBus {
     pub fn explain<M: WireMessage>(&self) -> Result<RoutingExplanation, BusError> {
         Ok(self.0.resolver.explain(&key::<M>()?))
     }
+
+    /// Finds a registered plan by its full contract and version. An unknown
+    /// key is distinct from a registered contract with no destinations.
+    /// No short-name, case normalization, or version fallback is performed.
+    pub fn explain_contract(&self, contract: &str, version: u32) -> Option<&RoutingExplanation> {
+        raddle::SubscriptionName::try_new(contract).ok()?;
+        self.0
+            .resolver
+            .explain_registered(&(contract.to_owned(), version))
+    }
+
+    /// All frozen plans in contract/version order, including publish-only
+    /// declarations. Reading or serializing these plans does not call route
+    /// sources, materialize handlers, or access stores and transports.
+    pub fn routing_plans(&self) -> impl Iterator<Item = &RoutingExplanation> {
+        self.0.resolver.explanations()
+    }
     /// Explicit configured destination, bypassing publication selectors and
     /// projections. Confirmation means this endpoint's normal custody guarantee.
     pub async fn send_to<M: WireMessage>(
@@ -129,70 +290,300 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.send_to_with_options(endpoint, message, origin, Default::default())
+            .await
+    }
+    /// Explicit configured destination with native dispatch overrides.
+    pub async fn send_to_with_options<M: WireMessage>(
+        &self,
+        endpoint: &str,
+        message: &M,
+        origin: TrustedOrigin,
+        options: raddle::grouping::DispatchOptions,
+    ) -> Result<(), BusError> {
         if !self.0.endpoints.contains_key(endpoint) {
             return Err(BusError::Invalid("unknown endpoint"));
         }
-        let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
+        let context = MessageContext::new(
+            origin,
+            with_options(Envelope::encode(message)?, options)?,
+            Utc::now(),
+        );
         let route = Route::direct(endpoint.into(), key::<M>()?, "direct");
-        self.dispatch_routes(context, &[route], true).await
+        self.dispatch_routes(context, &[route], true, None).await
     }
     pub(super) async fn dispatch_routes(
         &self,
         context: MessageContext,
         routes: &[Route],
         required: bool,
+        buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
+        if context
+            .envelope()
+            .headers()
+            .contains_key(super::response::REQUIRED_RESPONSE)
+        {
+            let [route] = routes else {
+                return Err(BusError::Ambiguous);
+            };
+            if !route.path.is_empty()
+                || !matches!(self.0.endpoints.get(&route.destination), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline)
+            {
+                return Err(BusError::Invalid(
+                    "a required response needs one direct inline handler",
+                ));
+            }
+        }
         let context = context.with_bus(self.clone());
-        let mut prepared = BTreeMap::new();
-        let mut failure = None;
+        let mut authority: Option<&raddle_postgres::Store> = None;
         for route in routes {
-            let result = prepared
-                .entry(route.path_key())
+            if self.0.grouped_durable.contains_key(&route.destination)
+                && let Endpoint::Durable(store) = &self.0.endpoints[&route.destination]
+            {
+                if authority.is_some_and(|first| !first.shares_pool(store)) {
+                    return Err(BusError::Invalid(
+                        "a grouped publication must share one PostgreSQL receipt store",
+                    ));
+                }
+                authority = Some(store);
+            }
+        }
+        let route_plan = if authority.is_some() {
+            Some(route_plan(routes)?)
+        } else {
+            None
+        };
+        let mut prepared = BTreeMap::new();
+        let mut admissions = Vec::new();
+        // Resolve and capability-check every branch before admitting any. A later
+        // unsupported profile must not leave an earlier buffer acknowledging it.
+        let mut grouped_paths = BTreeMap::new();
+        for route in routes {
+            let grouped = self.0.is_partitioned(&route.destination);
+            *grouped_paths.entry(route.path_key()).or_insert(false) |= grouped;
+        }
+        let mut failure = None;
+        let mut skip = Vec::with_capacity(routes.len());
+        for route in routes {
+            let path = route.path_key();
+            let mut skip_branch = false;
+            if self.0.grouped_durable.contains_key(&route.destination)
+                && let Endpoint::Durable(store) = &self.0.endpoints[&route.destination]
+            {
+                skip_branch = store
+                    .grouped_receipt(
+                        context.origin().source(),
+                        context.origin().tenant(),
+                        context.envelope(),
+                        &route.destination,
+                        &path,
+                        route_plan
+                            .as_ref()
+                            .ok_or(BusError::Invalid("grouped route plan missing"))?,
+                    )
+                    .await?
+                    .is_some();
+            }
+            skip.push((path, skip_branch));
+        }
+        for (route, (path, skip_branch)) in routes.iter().zip(skip) {
+            if skip_branch {
+                continue;
+            }
+            let grouped = grouped_paths[&path];
+            let envelope = prepared
+                .entry(path.clone())
                 .or_insert_with(|| {
-                    route.prepare(context.envelope(), context.origin(), &self.0.propagated)
+                    let envelope =
+                        route.prepare(context.envelope(), context.origin(), &self.0.propagated)?;
+                    self.0
+                        .resolver
+                        .prepare_group(&envelope, context.origin(), grouped)
                 })
                 .clone();
-            let result = match result {
+            if let Ok(envelope) = &envelope {
+                self.check_dispatch_destination(&route.destination, envelope)?;
+            }
+            admissions.push((route, path, envelope));
+        }
+        // A concurrent first admission can install a conflicting plan after
+        // preflight. Let grouped custody recheck under its tenant lock before
+        // any independent non-grouped sibling can accept the root.
+        admissions
+            .sort_by_key(|(route, _, _)| !self.0.grouped_durable.contains_key(&route.destination));
+        for (route, path, envelope) in admissions {
+            let result = match envelope {
                 Ok(envelope) => {
-                    self.admit(&route.destination, context.clone().with_envelope(envelope))
-                        .await
+                    self.admit(
+                        &route.destination,
+                        context.clone().with_envelope(envelope),
+                        buffered_parent,
+                        Some(context.envelope()),
+                        &path,
+                        route_plan.as_ref(),
+                    )
+                    .await
                 }
                 Err(error) => Err(BusError::Routing(error)),
             };
-            if let Err(error) = result
-                && failure.is_none()
-            {
-                failure = Some(error);
+            if let Err(error) = result {
+                if matches!(
+                    error,
+                    BusError::Storage(raddle_postgres::Error::IdentityConflict)
+                ) && self.0.grouped_durable.contains_key(&route.destination)
+                {
+                    return Err(error);
+                }
+                failure.get_or_insert(error);
             }
         }
         failure.map_or(Ok(()), Err)
     }
-    async fn admit(&self, destination: &str, context: MessageContext) -> Result<(), BusError> {
+    fn check_dispatch_destination(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), BusError> {
+        if envelope.dispatch().is_some() && !self.0.is_partitioned(destination) {
+            return Err(BusError::Invalid(
+                "native dispatch unsupported by destination",
+            ));
+        }
+        Ok(())
+    }
+    async fn admit(
+        &self,
+        destination: &str,
+        context: MessageContext,
+        buffered_parent: Option<&LocalQueue>,
+        original: Option<&Envelope>,
+        path: &[(String, u32)],
+        route_plan: Option<&[u8; 32]>,
+    ) -> Result<(), BusError> {
+        self.admit_dispatch(
+            destination,
+            context.with_cancellation(Cancellation::new()),
+            buffered_parent,
+            original,
+            path,
+            route_plan,
+        )
+        .await
+    }
+
+    async fn admit_dispatch(
+        &self,
+        destination: &str,
+        context: MessageContext,
+        buffered_parent: Option<&LocalQueue>,
+        original: Option<&Envelope>,
+        path: &[(String, u32)],
+        route_plan: Option<&[u8; 32]>,
+    ) -> Result<(), BusError> {
+        self.check_dispatch_destination(destination, context.envelope())?;
+        let key = (
+            context.envelope().contract().to_owned(),
+            context.envelope().version(),
+        );
         match &self.0.endpoints[destination] {
-            Endpoint::Policy(queue) => {
-                queue
-                    .submit(context.with_cancellation(Cancellation::new()))
-                    .await?
-            }
+            Endpoint::Policy(queue) => queue.submit(context).await?,
             Endpoint::Local(queue) => {
-                self.submit_local(
-                    destination,
-                    queue,
-                    context.with_cancellation(Cancellation::new()),
-                )
-                .await?;
+                let handler = Arc::clone(
+                    self.0
+                        .handlers
+                        .get(&(destination.into(), key.clone()))
+                        .ok_or(BusError::Invalid("local route has no handler"))?,
+                );
+                let timeout = self
+                    .0
+                    .endpoint_timeouts
+                    .get(&(destination.into(), key.clone()))
+                    .copied()
+                    .or_else(|| self.0.timeouts.get(&key).copied())
+                    .unwrap_or(self.0.timeout);
+                if queue.is_partitioned() {
+                    let envelope = context.envelope().clone();
+                    let tenant = context.origin().tenant().to_owned();
+                    let exempt = self.0.resolver.exempt(&envelope);
+                    queue
+                        .submit_envelope(&envelope, &tenant, exempt, async move {
+                            handler(context, tokio::time::Instant::now() + timeout).await?;
+                            Ok(())
+                        })
+                        .await?;
+                    return Ok(());
+                }
+                let deadline = tokio::time::Instant::now() + timeout;
+                if queue.mode() == QueueMode::Buffered {
+                    let bus = self.clone();
+                    let worker = queue.clone();
+                    let job = async move {
+                        let returned = handler(context.clone(), deadline).await?;
+                        context
+                            .complete_returns(&bus, returned, None, deadline, Some(&worker))
+                            .await
+                            .map_err(|error| match error {
+                                BusError::Queue(error) => error,
+                                _ => QueueError::Handler,
+                            })
+                    };
+                    if buffered_parent.is_some_and(|parent| parent.shares_buffer(queue)) {
+                        queue.try_submit_continuation(job)?;
+                    } else {
+                        queue.submit(job).await?;
+                    }
+                    return Ok(());
+                }
+                let required = context.required_response(self)?;
+                let returned = queue
+                    .submit_inline(handler(context.clone(), deadline))
+                    .await?;
+                // The inline permit is released before admitting any child.
+                context
+                    .complete_returns(self, returned, required, deadline, buffered_parent)
+                    .await?;
             }
             Endpoint::Durable(store) => {
+                let delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
+                if let Some((grouping, contracts)) = self.0.grouped_durable.get(destination) {
+                    let original =
+                        original.ok_or(BusError::Invalid("grouped route root missing"))?;
+                    if !contracts.contains(&key) {
+                        return Err(BusError::Invalid(
+                            "grouped durable target has no matching receiver",
+                        ));
+                    }
+                    let envelope = context.envelope();
+                    let prepared = grouping.prepare(
+                        context.origin().tenant(),
+                        envelope,
+                        &delivery,
+                        self.0.resolver.exempt(envelope),
+                    )?;
+                    let mut scope = store.begin().await?;
+                    scope
+                        .stage_grouped_branch(
+                            context.origin().source(),
+                            original,
+                            path,
+                            route_plan,
+                            prepared,
+                        )
+                        .await?;
+                    scope.commit(Utc::now()).await?;
+                    return Ok(());
+                }
                 let mut scope = store.begin().await?;
                 scope
                     .stage_received(
                         context.origin().source(),
                         context.origin().tenant(),
                         context.envelope(),
-                        &[Delivery::new(DeliveryKind::Local, destination, Utc::now())],
+                        &[delivery],
                     )
                     .await?;
                 scope.commit(Utc::now()).await?;
@@ -203,38 +594,6 @@ impl MessageBus {
         }
         Ok(())
     }
-
-    async fn submit_local(
-        &self,
-        destination: &str,
-        queue: &LocalQueue,
-        context: MessageContext,
-    ) -> Result<(), BusError> {
-        let key = (
-            context.envelope().contract().to_owned(),
-            context.envelope().version(),
-        );
-        let handler_key = (destination.to_owned(), key);
-        let handler = Arc::clone(
-            self.0
-                .handlers
-                .get(&handler_key)
-                .ok_or(BusError::Invalid("local route has no handler"))?,
-        );
-        let timeout = self
-            .0
-            .endpoint_timeouts
-            .get(&handler_key)
-            .or_else(|| self.0.timeouts.get(&handler_key.1))
-            .copied()
-            .unwrap_or(self.0.timeout);
-        let deadline = tokio::time::Instant::now() + timeout;
-        queue
-            .submit(async move { handler(context, deadline).await })
-            .await?;
-        Ok(())
-    }
-
     /// Resolves all payload branches once, before transaction staging. Any
     /// volatile destination or failed projection rejects the whole returned unit.
     pub fn intents<M: WireMessage>(
@@ -246,14 +605,91 @@ impl MessageBus {
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         self.envelope_intents(envelope, context, required)
     }
+
+    /// Resolves returned branches for enrolled local PostgreSQL subscriptions.
+    /// The effect refuses a different store at execution; it never publishes
+    /// before the parent commits.
+    pub fn grouped_intents<M: WireMessage>(
+        &self,
+        message: &M,
+        context: &MessageContext,
+        mut options: raddle::grouping::DispatchOptions,
+        required: bool,
+    ) -> Result<Vec<PreparedOutgoing>, BusError> {
+        if self.0.propagate_group_key && options.partition_key.is_none() {
+            options.partition_key = context
+                .envelope()
+                .dispatch()
+                .and_then(|dispatch| dispatch.group())
+                .map(|group| group.as_str().to_owned());
+        }
+        let original = Arc::new(context.outgoing(
+            with_options(Envelope::encode(message)?, options)?,
+            &self.0.propagated,
+        )?);
+        let routes = self.0.resolver.routes(&key::<M>()?);
+        if required && routes.is_empty() {
+            return Err(BusError::NoRoute);
+        }
+        let mut prepared = BTreeMap::new();
+        let mut intents = Vec::with_capacity(routes.len());
+        let route_plan = route_plan(routes)?;
+        for route in routes {
+            let (Some((grouping, contracts)), Endpoint::Durable(store)) = (
+                self.0.grouped_durable.get(&route.destination),
+                &self.0.endpoints[&route.destination],
+            ) else {
+                return Err(BusError::NonAtomicRoute);
+            };
+            let path = route.path_key();
+            let envelope = prepared
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let envelope =
+                        route.prepare(&original, context.origin(), &self.0.propagated)?;
+                    self.0
+                        .resolver
+                        .prepare_group(&envelope, context.origin(), true)
+                })
+                .clone()?;
+            if !contracts.contains(&(envelope.contract().to_owned(), envelope.version())) {
+                return Err(BusError::Invalid(
+                    "grouped durable target has no matching receiver",
+                ));
+            }
+            let exempt = self.0.resolver.exempt(&envelope);
+            intents.push(PreparedOutgoing {
+                store: store.clone(),
+                grouping: grouping.clone(),
+                delivery: Delivery::new(DeliveryKind::Local, &route.destination, context.now()),
+                original: Arc::clone(&original),
+                final_envelope: envelope,
+                path,
+                route_plan,
+                exempt,
+            });
+        }
+        Ok(intents)
+    }
     pub(super) fn envelope_intents(
         &self,
         envelope: Envelope,
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
+        envelope.require_legacy_dispatch()?;
+        context.envelope().require_legacy_dispatch()?;
         let key = (envelope.contract().to_owned(), envelope.version());
         let routes = self.0.resolver.routes(&key);
+        if self.0.resolver.grouping_active(&key)
+            || routes
+                .iter()
+                .any(|route| self.0.is_partitioned(&route.destination))
+        {
+            return Err(BusError::Invalid(
+                "native grouping returned intents require future prepared custody",
+            ));
+        }
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
@@ -270,6 +706,11 @@ impl MessageBus {
                 *index
             } else {
                 let output = route.prepare(&envelope, context.origin(), &self.0.propagated)?;
+                let output = self
+                    .0
+                    .resolver
+                    .prepare_group(&output, context.origin(), false)?;
+                output.require_legacy_dispatch()?;
                 let index = outputs.len();
                 outputs.push(Outgoing {
                     envelope: output,
@@ -284,4 +725,23 @@ impl MessageBus {
         }
         Ok(outputs)
     }
+}
+
+fn route_plan(routes: &[Route]) -> Result<[u8; 32], raddle::wire::WireError> {
+    let inventory: Vec<_> = routes
+        .iter()
+        .map(|route| (&route.destination, route.path_key()))
+        .collect();
+    let bytes = serde_json::to_vec(&inventory)?;
+    Ok(Sha256::digest(bytes).into())
+}
+
+fn with_options(
+    envelope: Envelope,
+    options: raddle::grouping::DispatchOptions,
+) -> Result<Envelope, raddle::wire::WireError> {
+    if options.group.is_none() && options.partition_key.is_none() {
+        return Ok(envelope);
+    }
+    envelope.with_dispatch(raddle::grouping::Dispatch::explicit(options))
 }

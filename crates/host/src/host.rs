@@ -39,6 +39,20 @@ struct Service {
     factory: Factory,
     policy: RestartPolicy,
     status: watch::Sender<Status>,
+    control: Option<ServiceControl>,
+}
+
+pub(crate) struct ServiceControl {
+    pub(crate) stop: watch::Sender<bool>,
+    pub(crate) joined: watch::Sender<Option<Result<(), ServiceFailure>>>,
+}
+
+impl Service {
+    fn joined(&self, result: Result<(), ServiceFailure>) {
+        if let Some(control) = &self.control {
+            control.joined.send_replace(Some(result));
+        }
+    }
 }
 
 /// Readiness is true only while running and every service explicitly reports it.
@@ -64,6 +78,11 @@ impl HostHandle {
     /// Requests cooperative shutdown; callers must still await `Host::run`.
     pub fn shutdown(&self) {
         self.shutdown.send_replace(true);
+    }
+
+    /// Subscribes to cooperative shutdown for caller-polled operations.
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown.subscribe()
     }
 
     /// Samples service state; this is not a transactional cross-service snapshot.
@@ -122,6 +141,20 @@ impl Host {
         F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
     {
+        self.add_service(name, policy, factory, None)
+    }
+
+    pub(crate) fn add_service<F, Fut>(
+        &mut self,
+        name: &str,
+        policy: RestartPolicy,
+        factory: F,
+        control: Option<ServiceControl>,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
         raddle::SubscriptionName::try_new(name)
             .map_err(|_| HostError::Invalid("invalid service name"))?;
         if self.services.len() >= 256 {
@@ -142,6 +175,7 @@ impl Host {
             factory: Arc::new(move |context| Box::pin(factory(context))),
             policy,
             status,
+            control,
         });
         Ok(())
     }
@@ -197,6 +231,7 @@ impl Host {
                     let attempt = service.status.borrow().attempt;
                     let Err(reason) = outcome else {
                         service.status.send_modify(|s| s.state = ServiceState::Stopped);
+                        service.joined(Ok(()));
                         continue;
                     };
                     let retryable = reason == ServiceFailure::Transient
@@ -207,6 +242,7 @@ impl Host {
                         owners.insert(id, index);
                     } else {
                         service.status.send_modify(|s| s.state = ServiceState::Failed);
+                        service.joined(Err(reason));
                         failure = Some(HostError::ServiceFailed { name: service.status.borrow().name.clone(), failure: reason });
                         break;
                     }
@@ -216,6 +252,9 @@ impl Host {
         self.running.send_replace(false);
         self.shutdown.send_replace(true);
         for service in &self.services {
+            if let Some(control) = &service.control {
+                control.stop.send_replace(true);
+            }
             service.status.send_modify(|s| {
                 if !matches!(s.state, ServiceState::Stopped | ServiceState::Failed) {
                     s.state = ServiceState::Stopping;
@@ -242,15 +281,17 @@ impl Host {
                         }
                         Err(error) => (error.id(), Err(ServiceFailure::Panicked)),
                     };
-                    if let Some(index) = owners.remove(&id)
-                        && let Err(reason) = outcome {
+                    if let Some(index) = owners.remove(&id) {
                         let service = &self.services[index];
-                        service.status.send_modify(|s| s.state = ServiceState::Failed);
-                        if failure.is_none() {
-                            failure = Some(HostError::ServiceFailed {
-                                name: service.status.borrow().name.clone(), failure: reason,
-                            });
+                        if let Err(reason) = outcome {
+                            service.status.send_modify(|s| s.state = ServiceState::Failed);
+                            if failure.is_none() {
+                                failure = Some(HostError::ServiceFailed {
+                                    name: service.status.borrow().name.clone(), failure: reason,
+                                });
+                            }
                         }
+                        service.joined(outcome);
                     }
                 }
             }
@@ -281,7 +322,10 @@ fn spawn(
         };
     });
     let context = ServiceContext {
-        shutdown,
+        shutdown: service
+            .control
+            .as_ref()
+            .map_or(shutdown, |c| c.stop.subscribe()),
         status: service.status.clone(),
         attempt,
     };

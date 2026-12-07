@@ -70,14 +70,36 @@ successful samples that dilute failure ratios. Tripping clears observations.
 After cooldown one probe is admitted; success resets, failure pauses again,
 and cancellation releases the probe without sampling it.
 
-`Quota` implements bounded token buckets, aligned fixed windows, exact sliding
-windows and RAII concurrency permits. Clones share atomic in-process admission.
-`ScopedQuotas` uses endpoint configuration before message fallback, and never
-allocates per attacker-supplied header or endpoint. `with_quotas` checks before
-every actual execution, including inline retries and after cooldown, retains
-limited work and pauses/reschedules until the next known
-eligibility time. These are not a distributed store, timezone calendar policies,
-or a SQL Server provider.
+### In-process rate limits
+
+`Quota` implements bounded token buckets, fixed windows, exact sliding windows
+and RAII concurrency permits. Register a quota with `ScopedQuotas::endpoint`
+or `ScopedQuotas::message` and attach the registry with `with_quotas`. The
+configured endpoint rule takes precedence over the message contract fallback;
+the two rules are not combined. Incoming headers cannot create rules.
+
+Ordinary dispatch acquires **one permit per execution attempt**, including
+inline retries. If a time-based quota refuses admission, the endpoint retains
+the delivery without counting a handling attempt and defers it to the next
+known eligibility time. To share one allowance across independently configured
+buses in the same process, register clones of the same `Quota`. A separately
+constructed quota has its own counter, even if registered under the same
+string key.
+
+`Quota::new(QuotaKind::FixedWindow { .. })` keeps the elapsed-time default.
+`Quota::fixed_window_utc` opts into wall-clock windows aligned from
+`0001-01-01T00:00:00Z`, the origin used by [Wolverine V6.62.0's fixed-window buckets][wolverine-rate-buckets].
+`Quota::fixed_window_utc_with_clock` accepts an explicit wall clock. Endpoints
+translate the remaining wall time to their local scheduling clock. UTC alignment
+does not share counters between processes; there is no distributed or SQL
+Server-backed rate store or time-of-day override.
+
+`Quota::acquire_quantity` is a direct **elapsed fixed-window** counter operation.
+It accepts a positive `NonZeroU32` and returns `FixedWindowAcquisition` with the
+admission decision, total count (including denied quantities), and retry time
+on denial. It does not wait, schedule work, or change dispatch's unit cost.
+Use one explicit elapsed clock across clones of that counter, and do not mix it
+with endpoint-owned clock sampling. UTC quotas do not accept this weighted API.
 
 Concurrency admission is held only for the actual operation and released before
 recovery/cooldown, cancellation or future drop. A retry must acquire its own
@@ -85,6 +107,8 @@ permit, never a second permit while holding the previous one. Time quota refusal
 does not advance attempts or enter receive-circuit observations. A quota-denied
 half-open probe is released; interrupted probes remain explicitly recoverable
 without being treated as failed samples.
+
+[wolverine-rate-buckets]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/RateLimiting/IRateLimitStore.cs#L11-L21
 
 ## Terminal and unknown-message paths
 

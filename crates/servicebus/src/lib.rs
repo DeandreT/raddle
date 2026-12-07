@@ -7,6 +7,8 @@ mod connection;
 mod error;
 mod publisher;
 mod receiver;
+#[cfg(feature = "atom-topology")]
+pub mod topology;
 
 pub use connection::{Connection, NetworkTransport};
 pub use error::Error;

@@ -2,12 +2,14 @@
 #![allow(clippy::unwrap_used)]
 
 use std::io;
-use std::time::Duration;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use raddle::wire::{Envelope, WireMessage};
 use raddle_policies::{
-    AttemptCounters, ExceptionNode, FailureDisposition, FailureOrigin, Fault, FaultOptions, Quota,
-    QuotaAdmission, QuotaKind, ScopedQuotas, UnknownMessageOptions,
+    AttemptCounters, ExceptionNode, FailureDisposition, FailureOrigin, Fault, FaultOptions,
+    FixedWindowAcquisition, Quota, QuotaAdmission, QuotaKind, ScopedQuotas, UnknownMessageOptions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -215,6 +217,84 @@ fn bounded_time_quotas_have_exact_boundaries_and_independent_endpoint_state() {
         QuotaAdmission::Limited { .. }
     ));
     assert!(scoped.select("unconfigured", "unknown").is_none());
+}
+
+#[test]
+fn fixed_window_acquires_whole_quantities_counts_denials_and_reopens_at_boundary() {
+    let window = Duration::from_secs(60);
+    let quota = Quota::new(QuotaKind::FixedWindow { permits: 3, window }).unwrap();
+    let other = quota.clone();
+    let two = NonZeroU32::new(2).unwrap();
+    let now = Duration::from_secs(40);
+    let before_boundary = window - Duration::from_millis(1);
+    assert_eq!(
+        quota.acquire_quantity(now, two).unwrap(),
+        FixedWindowAcquisition {
+            allowed: true,
+            current_count: 2,
+            retry_at: None,
+        }
+    );
+    assert_eq!(
+        other.acquire_quantity(now, two).unwrap(),
+        FixedWindowAcquisition {
+            allowed: false,
+            current_count: 4,
+            retry_at: Some(window),
+        }
+    );
+    assert!(matches!(
+        quota.acquire(before_boundary).unwrap(),
+        QuotaAdmission::Limited { retry_at: Some(t) } if t == window
+    ));
+    assert_eq!(
+        quota.acquire_quantity(window, two).unwrap(),
+        FixedWindowAcquisition {
+            allowed: true,
+            current_count: 2,
+            retry_at: None,
+        }
+    );
+    assert!(granted(other.acquire(window).unwrap()));
+    assert_eq!(
+        quota.acquire_quantity(window, NonZeroU32::MIN).unwrap(),
+        FixedWindowAcquisition {
+            allowed: false,
+            current_count: 4,
+            retry_at: Some(window * 2),
+        }
+    );
+}
+
+#[test]
+fn utc_window_does_not_reopen_an_old_bucket_after_wall_clock_regression() {
+    let window = Duration::from_secs(60);
+    let start = UNIX_EPOCH + window;
+    let time = Arc::new(Mutex::new(start));
+    let sample = Arc::clone(&time);
+    let quota =
+        Quota::fixed_window_utc_with_clock(1, window, move || *sample.lock().unwrap()).unwrap();
+    let (admission, now) = quota.acquire_current().unwrap();
+    assert!(granted(admission));
+    assert!(quota.acquire(Duration::ZERO).is_err());
+    assert!(
+        quota
+            .acquire_quantity(Duration::ZERO, NonZeroU32::MIN)
+            .is_err()
+    );
+
+    *time.lock().unwrap() = start - Duration::from_secs(1);
+    assert!(matches!(
+        quota.acquire_current().unwrap().0,
+        QuotaAdmission::Limited { retry_at: Some(due) } if due == now
+    ));
+    *time.lock().unwrap() = start;
+    assert!(matches!(
+        quota.acquire_current().unwrap().0,
+        QuotaAdmission::Limited { retry_at: Some(due) } if due == now + window
+    ));
+    *time.lock().unwrap() = start + window;
+    assert!(granted(quota.acquire_current().unwrap().0));
 }
 
 #[test]

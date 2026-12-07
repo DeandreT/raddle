@@ -6,6 +6,7 @@ mod core;
 mod delivery;
 mod jetstream;
 mod push;
+mod routed_subject;
 
 pub use async_nats::jetstream::consumer::pull::Config as ConsumerConfig;
 pub use async_nats::jetstream::consumer::push::Config as PushConfig;
@@ -20,3 +21,4 @@ pub use jetstream::{
     JetStream, Provision, PublishOptions, Receipt, Receiver, ScheduleOptions, ScheduleResult,
 };
 pub use push::{PushDelivery, PushReceiver};
+pub use routed_subject::SubjectPublisher;

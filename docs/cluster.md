@@ -81,9 +81,9 @@ Membership and lease expiry use PostgreSQL `clock_timestamp()`, including after
 waiting for locks. No method accepts a caller wall clock for cluster validity.
 Heartbeat updates only an unexpired member; an expired incarnation must register
 again. A paused process cannot revive its old node or lease after the deadline.
-Either an expired lease or an expired/missing owning member makes an agent
-eligible for takeover. `expire_dead` is optional bounded housekeeping, not a
-prerequisite for recovery.
+Unless an agent is paused, either an expired lease or an expired/missing owning
+member makes it eligible for takeover. `expire_dead` is optional bounded
+housekeeping, not a prerequisite for recovery.
 
 Every acquisition increments a persisted `bigint` epoch. Release and graceful
 leave clear ownership without deleting the agent row or resetting its epoch.
@@ -96,6 +96,42 @@ even to its current owner: retain the lease handle and renew it instead.
 `acquire_leadership` acquires the reserved `_leader` named agent defined by
 `AgentSpec::leader`. This is database-backed singleton leadership, not a separate
 consensus election or a claim of availability without the database.
+
+## Node event history
+
+`Cluster::register` and `Cluster::leave` commit a `Registered` or `Departed`
+event with the membership change. `recent_node_events(limit)` returns up to
+1,024 events for this coordinator's namespace, newest insertion first.
+Each event carries the incarnation UUID, display label, transition, and
+PostgreSQL timestamp. The records remain after a membership row is removed.
+
+`Departed` means the application called `leave`; it does not attest that
+the process exited. Heartbeats and removal of expired membership do not
+write events. The migration does not infer history for existing members.
+During a rolling upgrade, older cluster clients still manage membership
+but do not write these records. Reads are bounded; this API does not prune
+retained history.
+
+## Pausing and resuming a named PostgreSQL agent lease
+
+Use `cluster.pause_agent(&leadership, "cleanup").await?` with the current
+leadership lease to pause one configured ordinary agent. The pause is persisted
+in the namespace and revokes the current lease without resetting its epoch.
+It survives departure, reconnect, and leadership succession. `_leader` cannot
+be paused. Other agents remain eligible under their usual rules.
+
+Pause uses the same namespace lock as `Scope::enforce_agent`. It returns
+successfully after transactions already holding that fence have finished and
+the hold is persisted. The revoked lease cannot fence new transactions, and
+eligible nodes receive `None` when they try to acquire the paused agent.
+Pause does not stop or await application tasks or external work. Apply the
+migrations before using the pause API; older workers that attempt to claim a
+paused row receive a PostgreSQL constraint error. Updated workers return `None`.
+
+Use `is_agent_paused` to inspect the persisted state, including after an
+ambiguous timeout. `cluster.resume_agent(&leadership, "cleanup").await?` removes
+the pause. Normal acquisition issues a new, higher epoch; resume does not start
+the agent or restore its previous lease.
 
 ## Transaction-held fences
 
