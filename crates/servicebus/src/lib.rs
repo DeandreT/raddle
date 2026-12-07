@@ -7,6 +7,8 @@ mod connection;
 mod dead_letter_recovery;
 mod error;
 mod native_ack;
+#[cfg(feature = "postgres-recovery")]
+mod postgres_recovery;
 mod publisher;
 mod receiver;
 pub mod rules;
@@ -20,6 +22,8 @@ pub use native_ack::{
     AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckOptions,
     NativeAckReceiver,
 };
+#[cfg(feature = "postgres-recovery")]
+pub use postgres_recovery::PostgresRecoveryBinding;
 pub use publisher::{Publisher, ScheduledMessage};
 pub use receiver::{
     DeadLetterDiagnostics, DeadLetterMetadata, HeldMessage, Receiver, SessionRenewal, Source,

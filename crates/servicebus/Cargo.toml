@@ -13,9 +13,12 @@ publish = false
 default = []
 emulator = ["azservicebus/unsecured"]
 atom-topology = ["dep:jiff", "dep:reqwest", "dep:roxmltree"]
+postgres-recovery = ["dep:raddle-host", "dep:raddle-postgres"]
 
 [dependencies]
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
+raddle-postgres = { workspace = true, optional = true }
 azservicebus.workspace = true
 azure_core.workspace = true
 futures-util.workspace = true

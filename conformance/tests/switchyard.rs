@@ -7,6 +7,8 @@ mod dead_letter_recovery;
 mod native_ack;
 #[path = "support/persistent_restart.rs"]
 mod persistent_restart;
+#[path = "support/postgres_dead_letter_recovery.rs"]
+mod postgres_dead_letter_recovery;
 #[path = "support/scheduled_retry.rs"]
 mod scheduled_retry;
 
