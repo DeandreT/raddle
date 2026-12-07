@@ -50,6 +50,7 @@ struct Service {
     policy: RestartPolicy,
     status: watch::Sender<Status>,
     control: Option<ServiceControl>,
+    external: bool,
 }
 
 pub(crate) struct ServiceControl {
@@ -70,7 +71,7 @@ impl Service {
 pub struct Snapshot {
     /// Whether run is active and has not begun shutdown.
     pub running: bool,
-    /// All configured services ready; false for an empty host.
+    /// All services admitted to startup are ready; false if there are none.
     pub ready: bool,
     /// Independent per-service samples, in registration order.
     pub services: Vec<Status>,
@@ -80,6 +81,7 @@ pub struct Snapshot {
 #[derive(Clone)]
 pub struct HostHandle {
     mode: RuntimeMode,
+    suppress_external: watch::Receiver<bool>,
     shutdown: watch::Sender<bool>,
     running: watch::Receiver<bool>,
     services: watch::Receiver<Vec<watch::Receiver<Status>>>,
@@ -89,6 +91,14 @@ impl HostHandle {
     /// The host's immutable messaging policy.
     pub fn mode(&self) -> RuntimeMode {
         self.mode
+    }
+
+    /// Whether explicitly registered external services are excluded from startup.
+    ///
+    /// A handle obtained during wiring observes later suppression. A lazy
+    /// transport binding can check this before opening its own resources.
+    pub fn external_startup_suppressed(&self) -> bool {
+        *self.suppress_external.borrow()
     }
 
     /// Requests cooperative shutdown; callers must still await `Host::run`.
@@ -125,6 +135,7 @@ impl HostHandle {
 pub struct Host {
     mode: RuntimeMode,
     services: Vec<Service>,
+    suppress_external: watch::Sender<bool>,
     grace: Duration,
     shutdown: watch::Sender<bool>,
     running: watch::Sender<bool>,
@@ -145,6 +156,7 @@ impl Host {
         Ok(Self {
             mode,
             services: Vec::new(),
+            suppress_external: watch::channel(false).0,
             grace,
             shutdown: watch::channel(false).0,
             running: watch::channel(false).0,
@@ -175,6 +187,42 @@ impl Host {
             });
         }
         self.service(name, policy, factory)
+    }
+
+    /// Registers a managed external service in a mode that starts messaging.
+    ///
+    /// Open transports and bind listeners inside the factory so suppression
+    /// can skip them entirely. Allowed services use normal Host supervision.
+    pub fn external_service<F, Fut>(
+        &mut self,
+        name: &str,
+        policy: RestartPolicy,
+        factory: F,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
+        if !self.mode.starts_messaging_services() {
+            return Err(HostError::ModeDisallows {
+                mode: self.mode,
+                service_kind: "external transport",
+            });
+        }
+        self.register_service(name, policy, factory, None, true)
+    }
+
+    /// Omits registered external factories from startup and readiness.
+    /// Ordinary application and local messaging services still run.
+    pub fn suppress_external_startup(&mut self) {
+        self.suppress_external.send_replace(true);
+        self.observers.send_replace(
+            self.services
+                .iter()
+                .filter(|service| !service.external)
+                .map(|service| service.status.subscribe())
+                .collect(),
+        );
     }
 
     /// Registers a service that requires distributed node or agent coordination.
@@ -223,6 +271,21 @@ impl Host {
         F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
     {
+        self.register_service(name, policy, factory, control, false)
+    }
+
+    fn register_service<F, Fut>(
+        &mut self,
+        name: &str,
+        policy: RestartPolicy,
+        factory: F,
+        control: Option<ServiceControl>,
+        external: bool,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
         raddle::SubscriptionName::try_new(name)
             .map_err(|_| HostError::Invalid("invalid service name"))?;
         if self.services.len() >= 256 {
@@ -237,13 +300,16 @@ impl Host {
             attempt: 0,
         };
         let status = watch::channel(status).0;
-        self.observers
-            .send_modify(|entries| entries.push(status.subscribe()));
+        if !external || !*self.suppress_external.borrow() {
+            self.observers
+                .send_modify(|entries| entries.push(status.subscribe()));
+        }
         self.services.push(Service {
             factory: Arc::new(move |context| Box::pin(factory(context))),
             policy,
             status,
             control,
+            external,
         });
         Ok(())
     }
@@ -252,6 +318,7 @@ impl Host {
     pub fn handle(&self) -> HostHandle {
         HostHandle {
             mode: self.mode,
+            suppress_external: self.suppress_external.subscribe(),
             shutdown: self.shutdown.clone(),
             running: self.running.subscribe(),
             services: self.observers.subscribe(),
@@ -265,7 +332,10 @@ impl Host {
     /// An empty host returns immediately. Dropping this future requests shutdown
     /// and aborts owned tasks, but cannot asynchronously join: await it for joined
     /// shutdown. Services must yield; blocking code can prevent even abort/join.
-    pub async fn run(self) -> Result<(), HostError> {
+    pub async fn run(mut self) -> Result<(), HostError> {
+        if *self.suppress_external.borrow() {
+            self.services.retain(|service| !service.external);
+        }
         let mut shutdown = self.shutdown.subscribe();
         let _guard = RunGuard {
             shutdown: self.shutdown.clone(),
