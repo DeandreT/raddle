@@ -6,10 +6,16 @@ use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
 
-use super::{BusBuilder, BusError, CancelOnDrop, Endpoint, MessageBus, key};
+use super::{BusBuilder, BusError, BusMode, CancelOnDrop, Endpoint, MessageBus, key};
 use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
+
+#[derive(Clone, Copy)]
+pub(super) enum RemoteDispatch {
+    Refuse,
+    ExplicitSend,
+}
 
 /// A trusted ingress bound to one registered receiving endpoint.
 #[derive(Clone)]
@@ -180,21 +186,24 @@ impl MessageBus {
         }
         Ok(())
     }
-    /// Sends with explicit logical group/transport-key overrides to enrolled
-    /// buffered or PostgreSQL receivers.
+    /// Sends with explicit logical group/transport-key overrides. Dispatch
+    /// requires enrolled buffered/PostgreSQL receivers or exact remote support.
     pub async fn send_with_options<M: WireMessage>(
         &self,
         message: &M,
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
-        self.dispatch(
+        self.0.require_messaging()?;
+        self.dispatch_context(
             MessageContext::new(
                 origin,
                 with_options(Envelope::encode(message)?, options)?,
                 Utc::now(),
             ),
             true,
+            RemoteDispatch::ExplicitSend,
+            None,
         )
         .await
     }
@@ -205,13 +214,16 @@ impl MessageBus {
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
-        self.dispatch(
+        self.0.require_messaging()?;
+        self.dispatch_context(
             MessageContext::new(
                 origin,
                 with_options(Envelope::encode(message)?, options)?,
                 Utc::now(),
             ),
             false,
+            RemoteDispatch::ExplicitSend,
+            None,
         )
         .await
     }
@@ -242,6 +254,7 @@ impl MessageBus {
         destination: &str,
         origin: TrustedOrigin,
     ) -> Result<ReceivingEndpoint, BusError> {
+        self.0.require_messaging()?;
         if self.0.is_partitioned(destination) {
             return Err(BusError::Invalid(
                 "grouped ingress requires a resolved publication route",
@@ -293,7 +306,7 @@ impl MessageBus {
         self.send_to_with_options(endpoint, message, origin, Default::default())
             .await
     }
-    /// Explicit configured destination with native dispatch overrides.
+    /// Explicit destination with native dispatch overrides, subject to admission checks.
     pub async fn send_to_with_options<M: WireMessage>(
         &self,
         endpoint: &str,
@@ -301,6 +314,7 @@ impl MessageBus {
         origin: TrustedOrigin,
         options: raddle::grouping::DispatchOptions,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         if !self.0.endpoints.contains_key(endpoint) {
             return Err(BusError::Invalid("unknown endpoint"));
         }
@@ -310,13 +324,36 @@ impl MessageBus {
             Utc::now(),
         );
         let route = Route::direct(endpoint.into(), key::<M>()?, "direct");
-        self.dispatch_routes(context, &[route], true, None).await
+        self.dispatch_routes(context, &[route], true, RemoteDispatch::ExplicitSend, None)
+            .await
     }
-    pub(super) async fn dispatch_routes(
+
+    pub(super) async fn dispatch_context(
+        &self,
+        context: MessageContext,
+        required: bool,
+        remote_dispatch: RemoteDispatch,
+        buffered_parent: Option<&LocalQueue>,
+    ) -> Result<(), BusError> {
+        let envelope = context.envelope();
+        let key = (envelope.contract().to_owned(), envelope.version());
+        self.0.resolver.check_grouping(&key)?;
+        self.dispatch_routes(
+            context,
+            self.0.resolver.routes(&key),
+            required,
+            remote_dispatch,
+            buffered_parent,
+        )
+        .await
+    }
+
+    async fn dispatch_routes(
         &self,
         context: MessageContext,
         routes: &[Route],
         required: bool,
+        remote_dispatch: RemoteDispatch,
         buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
         if required && routes.is_empty() {
@@ -338,6 +375,19 @@ impl MessageBus {
                 ));
             }
         }
+        // Plain serverless drops local targets before resolving grouped custody
+        // or consulting a PostgreSQL receipt store.
+        let remote_routes;
+        let routes = if self.0.mode == BusMode::Serverless {
+            remote_routes = routes
+                .iter()
+                .filter(|route| matches!(self.0.endpoints[&route.destination], Endpoint::Remote(_)))
+                .cloned()
+                .collect::<Vec<_>>();
+            remote_routes.as_slice()
+        } else {
+            routes
+        };
         let context = context.with_bus(self.clone());
         let mut authority: Option<&raddle_postgres::Store> = None;
         for route in routes {
@@ -406,7 +456,7 @@ impl MessageBus {
                 })
                 .clone();
             if let Ok(envelope) = &envelope {
-                self.check_dispatch_destination(&route.destination, envelope)?;
+                self.check_dispatch_destination(&route.destination, envelope, remote_dispatch)?;
             }
             admissions.push((route, path, envelope));
         }
@@ -447,13 +497,21 @@ impl MessageBus {
         &self,
         destination: &str,
         envelope: &Envelope,
+        remote_dispatch: RemoteDispatch,
     ) -> Result<(), BusError> {
-        if envelope.dispatch().is_some() && !self.0.is_partitioned(destination) {
-            return Err(BusError::Invalid(
-                "native dispatch unsupported by destination",
-            ));
+        if envelope.dispatch().is_none() || self.0.is_partitioned(destination) {
+            return Ok(());
         }
-        Ok(())
+        let unsupported = BusError::Invalid("native dispatch unsupported by destination");
+        if let (Endpoint::Remote(transport), RemoteDispatch::ExplicitSend) =
+            (&self.0.endpoints[destination], remote_dispatch)
+        {
+            transport
+                .preflight_dispatch(destination, envelope)
+                .map_err(|_| unsupported)
+        } else {
+            Err(unsupported)
+        }
     }
     async fn admit(
         &self,
@@ -484,7 +542,6 @@ impl MessageBus {
         path: &[(String, u32)],
         route_plan: Option<&[u8; 32]>,
     ) -> Result<(), BusError> {
-        self.check_dispatch_destination(destination, context.envelope())?;
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
@@ -602,6 +659,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
+        self.0.require_managed_durability()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         self.envelope_intents(envelope, context, required)
     }
@@ -616,6 +674,7 @@ impl MessageBus {
         mut options: raddle::grouping::DispatchOptions,
         required: bool,
     ) -> Result<Vec<PreparedOutgoing>, BusError> {
+        self.0.require_managed_durability()?;
         if self.0.propagate_group_key && options.partition_key.is_none() {
             options.partition_key = context
                 .envelope()

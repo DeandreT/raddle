@@ -34,6 +34,12 @@ pub enum BusError {
     /// A configured route cannot do request/reply or remote invocation is disabled.
     #[error("remote invocation is disabled or unavailable")]
     RemoteDisabled,
+    /// The application bus was configured for local typed invocation only.
+    #[error("messaging is disabled in mediator-only mode")]
+    MessagingDisabled,
+    /// Plain serverless messaging has neither background queues nor an outbox.
+    #[error("managed durability is disabled in plain serverless mode")]
+    ServerlessDurabilityDisabled,
     /// A remote peer reported handler failure (not a successful reply).
     #[error("remote handler failed")]
     RemoteFailure,
@@ -113,6 +119,12 @@ impl Default for InvokeOptions {
 /// late replies, authenticate responders, and return `RemoteFailure` for a negative
 /// acknowledgement. Dropping this future must release its response registration.
 pub trait RemoteInvoker: Send + Sync + 'static {
+    /// True only if the request receives its reply directly without a separate
+    /// listener, for example as part of one HTTP exchange.
+    fn replies_inline(&self) -> bool {
+        false
+    }
+
     /// Uses configured aliases only, never an inbound response URI as authority.
     fn request<'a>(
         &'a self,
@@ -123,6 +135,14 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 }
 
 pub(crate) trait Publisher: Send + Sync {
+    fn preflight_dispatch(
+        &self,
+        _destination: &str,
+        _envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Rejected)
+    }
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
@@ -131,6 +151,14 @@ pub(crate) trait Publisher: Send + Sync {
 }
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
+    fn preflight_dispatch(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.0.preflight_dispatch(destination, envelope)
+    }
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
@@ -170,12 +198,15 @@ pub struct ScopedRegistration<M, H> {
 #[derive(Clone)]
 pub struct BusBuilder {
     runtime: Runtime,
+    mode: BusMode,
     pub(crate) endpoints: BTreeMap<String, Endpoint>,
     pub(crate) routes: BTreeMap<Key, Vec<String>>,
     resolver: crate::routing::Resolver,
     pub(crate) routed_receivers: BTreeMap<Key, BTreeSet<String>>,
     handlers: BTreeMap<(String, Key), Handler>,
     remote: Option<Arc<dyn RemoteInvoker>>,
+    #[cfg(feature = "testkit")]
+    publication_stub: Option<Arc<dyn Publisher>>,
     response_routes: BTreeMap<(String, String), String>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
@@ -189,17 +220,27 @@ pub struct BusBuilder {
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BusMode {
+    Managed,
+    Mediator,
+    Serverless,
+}
+
 impl BusBuilder {
     /// Keeps the low-level runtime's registration/typed domain results unchanged.
     pub fn new(runtime: Runtime) -> Self {
         Self {
             runtime,
+            mode: BusMode::Managed,
             endpoints: BTreeMap::new(),
             routes: BTreeMap::new(),
             resolver: crate::routing::Resolver::default(),
             routed_receivers: BTreeMap::new(),
             handlers: BTreeMap::new(),
             remote: None,
+            #[cfg(feature = "testkit")]
+            publication_stub: None,
             response_routes: BTreeMap::new(),
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
@@ -213,7 +254,45 @@ impl BusBuilder {
             endpoint_timeouts: BTreeMap::new(),
         }
     }
+
+    /// Builds a local-only mediator. Typed invocation and local streams are
+    /// available; endpoints, managed queues and outgoing messages are not.
+    pub fn mediator_only(runtime: Runtime) -> Self {
+        Self {
+            mode: BusMode::Mediator,
+            allow_remote: false,
+            ..Self::new(runtime)
+        }
+    }
+
+    /// Builds a plain serverless bus. External sends complete inline, known
+    /// local publication targets are dropped, and broker reply listeners and
+    /// durable intents are unavailable. Typed local invocation still runs.
+    pub fn serverless(runtime: Runtime) -> Self {
+        Self {
+            mode: BusMode::Serverless,
+            allow_remote: false,
+            ..Self::new(runtime)
+        }
+    }
+
+    fn require_messaging(&self) -> Result<(), BusError> {
+        if self.mode == BusMode::Mediator {
+            return Err(BusError::MessagingDisabled);
+        }
+        Ok(())
+    }
+
+    fn require_managed_durability(&self) -> Result<(), BusError> {
+        self.require_messaging()?;
+        if self.mode == BusMode::Serverless {
+            return Err(BusError::ServerlessDurabilityDisabled);
+        }
+        Ok(())
+    }
+
     fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
+        self.require_messaging()?;
         if let Endpoint::Local(queue) = &endpoint
             && let Some(slots) = queue.slot_set()
         {
@@ -234,6 +313,11 @@ impl BusBuilder {
         if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
             return Err(BusError::Invalid("duplicate endpoint or capacity exceeded"));
         }
+        #[cfg(feature = "testkit")]
+        let endpoint = match (&self.publication_stub, endpoint) {
+            (Some(stub), Endpoint::Remote(_)) => Endpoint::Remote(Arc::clone(stub)),
+            (_, endpoint) => endpoint,
+        };
         self.endpoints.insert(name.to_owned(), endpoint);
         Ok(())
     }
@@ -338,10 +422,34 @@ impl BusBuilder {
             ))),
         )
     }
+    /// Replaces direct bus publications for all current and future remote
+    /// aliases. Routing plans and local handlers still apply. Remote requests
+    /// use their own invoker, and the fixture owns its listeners and outbox senders.
+    /// Already-created adapters may have connected during their construction.
+    #[cfg(feature = "testkit")]
+    pub fn stub_remote_publications(&mut self, replacement: impl Transport + 'static) {
+        let stub: Arc<dyn Publisher> = Arc::new(TypedPublisher(replacement));
+        for endpoint in self.endpoints.values_mut() {
+            if let Endpoint::Remote(publisher) = endpoint {
+                *publisher = Arc::clone(&stub);
+            }
+        }
+        self.publication_stub = Some(stub);
+    }
+
     /// Sets the public remote invocation adapter and global remote fallback switch.
+    /// A mediator-only builder never installs the adapter. Plain serverless
+    /// permits adapters that can complete without a reply listener.
     pub fn remote_invoker(&mut self, remote: Arc<dyn RemoteInvoker>, enabled: bool) {
-        self.remote = Some(remote);
-        self.allow_remote = enabled;
+        let supported = match self.mode {
+            BusMode::Managed => true,
+            BusMode::Mediator => false,
+            BusMode::Serverless => remote.replies_inline(),
+        };
+        if supported {
+            self.remote = Some(remote);
+        }
+        self.allow_remote = enabled && supported;
     }
     /// Sets a global deadline, validated before freezing configuration.
     pub fn timeout(&mut self, timeout: Duration) -> Result<(), BusError> {
@@ -533,6 +641,7 @@ impl BusBuilder {
 
     /// Designates a separate bounded host-owned admission queue for scoped Invoke.
     pub fn execution_queue(&mut self, queue: LocalQueue) -> Result<(), BusError> {
+        self.require_managed_durability()?;
         if queue.mode() != QueueMode::Buffered || queue.is_partitioned() {
             return Err(BusError::Invalid(
                 "scoped execution requires managed buffering",
@@ -674,6 +783,7 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         self.dispatch(context, true).await
     }
@@ -683,6 +793,7 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         self.dispatch(context, false).await
     }
@@ -704,15 +815,11 @@ impl MessageBus {
         require_route: bool,
         buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
-        let key = (
-            context.envelope().contract().to_owned(),
-            context.envelope().version(),
-        );
-        self.0.resolver.check_grouping(&key)?;
-        self.dispatch_routes(
+        self.0.require_messaging()?;
+        self.dispatch_context(
             context,
-            self.0.resolver.routes(&key),
             require_route,
+            routed::RemoteDispatch::Refuse,
             buffered_parent,
         )
         .await
@@ -726,6 +833,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Outgoing, BusError> {
+        self.0.require_managed_durability()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         let mut outgoing = self.envelope_intents(envelope.clone(), context, required)?;
         if outgoing.len() > 1 {

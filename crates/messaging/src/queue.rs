@@ -374,7 +374,7 @@ impl QueueRunner {
     /// receiver is forbidden rather than silently losing its accepted jobs.
     pub fn attach(self, host: &mut Host, name: &str) -> Result<(), HostError> {
         let runner = Arc::new(Mutex::new(Some(self)));
-        host.service(name, RestartPolicy::NEVER, move |context| {
+        host.messaging_service(name, RestartPolicy::NEVER, move |context| {
             let runner = Arc::clone(&runner);
             async move {
                 let runner = runner
@@ -390,6 +390,9 @@ impl QueueRunner {
     /// Runs until host shutdown, then closes admission and drains queued and
     /// active work, ignoring pause during drain. The host enforces its grace bound.
     pub async fn run(mut self, mut context: ServiceContext) -> Result<(), ServiceFailure> {
+        if !context.mode().starts_messaging_services() {
+            return Err(ServiceFailure::Permanent);
+        }
         let _running = Running(Arc::clone(&self.state));
         let mut paused = self.state.paused.subscribe();
         let mut active = FuturesUnordered::new();
