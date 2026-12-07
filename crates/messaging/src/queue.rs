@@ -499,10 +499,7 @@ async fn measured<R>(
 ) -> Result<R, QueueError> {
     state.active.fetch_add(1, Ordering::AcqRel);
     let _guard = Active(Arc::clone(&state));
-    let result = AssertUnwindSafe(job)
-        .catch_unwind()
-        .await
-        .unwrap_or(Err(QueueError::Handler));
+    let result = handler_result(job).await;
     match &result {
         Ok(_) => {
             state.completed.fetch_add(1, Ordering::Relaxed);
@@ -515,6 +512,15 @@ async fn measured<R>(
         }
     }
     result
+}
+
+pub(crate) async fn handler_result<R>(
+    job: impl Future<Output = Result<R, QueueError>>,
+) -> Result<R, QueueError> {
+    AssertUnwindSafe(job)
+        .catch_unwind()
+        .await
+        .unwrap_or(Err(QueueError::Handler))
 }
 
 #[cfg(test)]
