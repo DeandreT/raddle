@@ -549,12 +549,16 @@ impl MessageBus {
         match &self.0.endpoints[destination] {
             Endpoint::Policy(queue) => queue.submit(context).await?,
             Endpoint::Local(queue) => {
-                let handler = Arc::clone(
-                    self.0
-                        .handlers
-                        .get(&(destination.into(), key.clone()))
-                        .ok_or(BusError::Invalid("local route has no handler"))?,
-                );
+                let handler = self
+                    .0
+                    .handlers
+                    .get(&(destination.into(), key.clone()))
+                    .ok_or(BusError::Invalid("local route has no handler"))?;
+                let pending = handler
+                    .trackable
+                    .then(|| self.1.dispatched(context.envelope()))
+                    .flatten();
+                let execute = Arc::clone(&handler.execute);
                 let timeout = self
                     .0
                     .endpoint_timeouts
@@ -568,7 +572,12 @@ impl MessageBus {
                     let exempt = self.0.resolver.exempt(&envelope);
                     queue
                         .submit_envelope(&envelope, &tenant, exempt, async move {
-                            handler(context, tokio::time::Instant::now() + timeout).await?;
+                            let outcome =
+                                execute(context, tokio::time::Instant::now() + timeout, pending)
+                                    .await?;
+                            if let Some(pending) = outcome.pending {
+                                pending.finished(true);
+                            }
                             Ok(())
                         })
                         .await?;
@@ -579,14 +588,19 @@ impl MessageBus {
                     let bus = self.clone();
                     let worker = queue.clone();
                     let job = async move {
-                        let returned = handler(context.clone(), deadline).await?;
-                        context
-                            .complete_returns(&bus, returned, None, deadline, Some(&worker))
+                        let outcome = execute(context.clone(), deadline, pending).await?;
+                        let result = context
+                            .complete_returns(&bus, outcome.returned, None, deadline, Some(&worker))
                             .await
                             .map_err(|error| match error {
                                 BusError::Queue(error) => error,
                                 _ => QueueError::Handler,
-                            })
+                            });
+                        // The parent remains pending while its returned children enter the queue.
+                        if let Some(pending) = outcome.pending {
+                            pending.finished(result.is_ok());
+                        }
+                        result
                     };
                     if buffered_parent.is_some_and(|parent| parent.shares_buffer(queue)) {
                         queue.try_submit_continuation(job)?;
@@ -596,13 +610,17 @@ impl MessageBus {
                     return Ok(());
                 }
                 let required = context.required_response(self)?;
-                let returned = queue
-                    .submit_inline(handler(context.clone(), deadline))
+                let outcome = queue
+                    .submit_inline(execute(context.clone(), deadline, pending))
                     .await?;
                 // The inline permit is released before admitting any child.
-                context
-                    .complete_returns(self, returned, required, deadline, buffered_parent)
-                    .await?;
+                let result = context
+                    .complete_returns(self, outcome.returned, required, deadline, buffered_parent)
+                    .await;
+                if let Some(pending) = outcome.pending {
+                    pending.finished(result.is_ok());
+                }
+                result?;
             }
             Endpoint::Durable(store) => {
                 let delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
