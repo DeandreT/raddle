@@ -13,6 +13,9 @@ pub enum RuntimeMode {
     Serverless,
     /// Request-driven messaging with an explicitly triggered durability pass.
     ServerlessWithOutbox,
+    /// Participates only in explicitly assigned PostgreSQL versioned views.
+    /// Managed messaging, recurring services and leadership are disabled.
+    ProjectionWarmup,
 }
 
 impl RuntimeMode {

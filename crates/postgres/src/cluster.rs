@@ -16,6 +16,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::Scope;
+use crate::events::ProjectionVersion;
 
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
@@ -84,6 +85,7 @@ pub enum ClusterError {
 pub struct AgentSpec {
     name: String,
     role: String,
+    projection_view: bool,
 }
 
 impl AgentSpec {
@@ -113,11 +115,23 @@ impl AgentSpec {
         Self::build(LEADER_AGENT, required_role)
     }
 
+    /// Defines a versioned SQL view whose hosts advertise the exact view
+    /// version as their role. Only this type of agent can warm up.
+    pub fn projection_view(view: &ProjectionVersion) -> Self {
+        let capability = view.agent_capability();
+        Self {
+            name: capability.clone(),
+            role: capability,
+            projection_view: true,
+        }
+    }
+
     fn build(name: &str, role: &str) -> Result<Self, ClusterError> {
         identifier(role)?;
         Ok(Self {
             name: name.into(),
             role: role.into(),
+            projection_view: false,
         })
     }
 }
@@ -136,6 +150,7 @@ pub struct ClusterOptions {
     namespace: String,
     roles: BTreeSet<String>,
     agents: BTreeMap<String, String>,
+    projection_views: BTreeSet<String>,
     max_members: u32,
     member_ttl: Duration,
     lease_ttl: Duration,
@@ -163,7 +178,11 @@ impl ClusterOptions {
             }
         }
         let mut definitions = BTreeMap::new();
+        let mut projection_views = BTreeSet::new();
         for spec in agents {
+            if spec.projection_view {
+                projection_views.insert(spec.name.clone());
+            }
             if !allowed.contains(&spec.role) || definitions.insert(spec.name, spec.role).is_some() {
                 return Err(ClusterError::Invalid("unknown role or duplicate agent"));
             }
@@ -172,6 +191,7 @@ impl ClusterOptions {
             namespace: namespace.into(),
             roles: allowed,
             agents: definitions,
+            projection_views,
             max_members: 128,
             member_ttl: Duration::from_secs(60),
             lease_ttl: Duration::from_secs(15),
@@ -207,10 +227,14 @@ impl ClusterOptions {
     }
 
     fn configuration(&self) -> Value {
-        serde_json::json!({
+        let mut configuration = serde_json::json!({
             "roles": self.roles, "agents": self.agents, "max_members": self.max_members,
             "member_ms": self.member_ttl.as_millis(), "lease_ms": self.lease_ttl.as_millis(),
-        })
+        });
+        if !self.projection_views.is_empty() {
+            configuration["projection_views"] = serde_json::json!(self.projection_views);
+        }
+        configuration
     }
 }
 
@@ -356,6 +380,11 @@ impl Cluster {
     /// Whether this namespace defines the named ordinary agent.
     pub fn has_application_agent(&self, name: &str) -> bool {
         name != LEADER_AGENT && self.options.agents.contains_key(name)
+    }
+
+    /// Whether a named assignment was explicitly enrolled as a versioned view.
+    pub fn is_projection_view(&self, agent: &str) -> bool {
+        self.options.projection_views.contains(agent)
     }
 
     /// Initializes a namespace after the application's explicit migrations.
@@ -510,7 +539,8 @@ impl Cluster {
         leadership: Option<&Lease>,
     ) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
-        if node.mode == MemberMode::Warmup {
+        let warmup = node.mode == MemberMode::Warmup;
+        if warmup && (leadership.is_none() || !self.is_projection_view(agent)) {
             return Err(ClusterError::Invalid(
                 "warm-up member cannot acquire ordinary agents or leadership",
             ));
@@ -526,6 +556,21 @@ impl Cluster {
             self.lock(&mut tx, false).await?;
             let roles = self.live_member(&mut tx, node.instance).await?;
             if !roles.contains(role) { return Err(ClusterError::Invalid("member lacks agent role")); }
+            // Only the serving leader can start a version that no live serving
+            // member declares. The namespace lock serializes registration here.
+            let admitted = if warmup {
+                !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM raddle_cluster_members
+                       WHERE namespace=$1 AND NOT warmup AND $2=ANY(roles)
+                         AND expires_at>clock_timestamp())",
+                )
+                .bind(&node.namespace)
+                .bind(role)
+                .fetch_one(&mut *tx)
+                .await?
+            } else {
+                true
+            };
             // Gate the write at PostgreSQL's clock, not an earlier observation
             // of the issuing leader. Keep a no-op distinct from a stale command.
             let (authorized, epoch): (bool, Option<i64>) = sqlx::query_as(
@@ -539,7 +584,7 @@ impl Cluster {
                  ), acquired AS (
                      UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,
                          lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond'
-                     WHERE namespace=$1 AND name=$2 AND NOT paused AND (SELECT live FROM authorized)
+                      WHERE namespace=$1 AND name=$2 AND NOT paused AND $7 AND (SELECT live FROM authorized)
                        AND EXISTS (SELECT 1 FROM raddle_cluster_members applicant
                            WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp())
                        AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS (
@@ -552,6 +597,7 @@ impl Cluster {
             .bind(&node.namespace).bind(agent).bind(node.instance)
             .bind(milliseconds(self.options.lease_ttl, 7_200_000)?)
             .bind(leadership.map(Lease::owner)).bind(leadership.map(Lease::epoch))
+            .bind(admitted)
             .fetch_one(&mut *tx).await?;
             if !authorized { return Err(ClusterError::StaleLease); }
             tx.commit().await?;

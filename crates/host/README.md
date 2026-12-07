@@ -184,6 +184,18 @@ workers when comparing destinations. A measured but overloaded capable node
 remains a fallback for a vacant group. The lease fences database work only in
 its own database.
 
+For a projection-only rollout, register the member as `MemberMode::Warmup`
+and use `Host` in `RuntimeMode::ProjectionWarmup`. Register each view version
+with `AgentSpec::projection_view` and advertise its `agent_capability` only on
+hosts that run that version. The serving evaluator will queue a warm-up view
+only when no live serving member advertises it. Use the normal
+`postgres_startable_projection_view` route and the assigned view's fenced
+projection API, which advances the version's existing checkpoint without a
+messaging scope. Keep membership and the assignment renewed while the work is
+active. This mode admits no ordinary hosted messaging, recurring agents or
+leadership. Custom application services and direct SQL still follow the
+application's own rollout rules.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs

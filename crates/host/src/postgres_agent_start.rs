@@ -1,12 +1,14 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
-use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, Node};
+use raddle_postgres::Store;
+use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
+use raddle_postgres::events::{AssignedProjectionView, ProjectionVersion};
 use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::host::ServiceControl;
 use crate::{
-    Host, HostError, PostgresAgentHandle, PostgresAgentStopError, RestartPolicy, ServiceContext,
-    ServiceFailure,
+    Host, HostError, PostgresAgentHandle, PostgresAgentStopError, RestartPolicy, RuntimeMode,
+    ServiceContext, ServiceFailure,
 };
 
 /// An application-configured route to one named factory on one registered host.
@@ -149,6 +151,76 @@ impl Host {
                 service_kind: "cluster",
             });
         }
+        if destination.mode() == MemberMode::Warmup && cluster.is_projection_view(agent) {
+            return Err(HostError::Invalid(
+                "warm-up views require a projection-only factory",
+            ));
+        }
+        self.register_startable_postgres_agent(cluster, destination, agent, factory)
+    }
+
+    /// Registers the normal START mailbox for a versioned view. A warm-up
+    /// member must use a projection-only Host; a serving member uses Balanced.
+    pub fn postgres_startable_projection_view<F, Fut>(
+        &mut self,
+        cluster: Cluster,
+        destination: Node,
+        store: Store,
+        view: ProjectionVersion,
+        factory: F,
+    ) -> Result<PostgresAgentStart, HostError>
+    where
+        F: Fn(ServiceContext, AssignedProjectionView) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
+        let required_mode = match destination.mode() {
+            MemberMode::Serving => RuntimeMode::Balanced,
+            MemberMode::Warmup => RuntimeMode::ProjectionWarmup,
+        };
+        if self.mode() != required_mode {
+            return Err(HostError::ModeDisallows {
+                mode: self.mode(),
+                service_kind: "assigned SQL view",
+            });
+        }
+        let agent = view.agent_capability();
+        if !cluster.is_projection_view(&agent) {
+            return Err(HostError::Invalid(
+                "view version is not a configured cluster agent",
+            ));
+        }
+        let view_cluster = cluster.clone();
+        let factory = Arc::new(factory);
+        self.register_startable_postgres_agent(
+            cluster,
+            destination,
+            &agent,
+            move |context, lease| {
+                let assigned = store.clone().assigned_projection_view(
+                    view_cluster.clone(),
+                    lease,
+                    view.clone(),
+                );
+                let factory = factory.clone();
+                async move {
+                    let assigned = assigned.map_err(|_| ServiceFailure::Permanent)?;
+                    factory(context, assigned).await
+                }
+            },
+        )
+    }
+
+    fn register_startable_postgres_agent<F, Fut>(
+        &mut self,
+        cluster: Cluster,
+        destination: Node,
+        agent: &str,
+        factory: F,
+    ) -> Result<PostgresAgentStart, HostError>
+    where
+        F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
+    {
         let (start, request) = oneshot::channel::<Lease>();
         let request = Arc::new(Mutex::new(Some(request)));
         let factory = Arc::new(factory);

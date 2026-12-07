@@ -117,6 +117,12 @@ impl Host {
         F: Fn(ServiceContext, Lease) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
     {
+        if self.mode() == crate::RuntimeMode::ProjectionWarmup {
+            return Err(HostError::ModeDisallows {
+                mode: self.mode(),
+                service_kind: "ordinary cluster agent",
+            });
+        }
         if lease.agent() == LEADER_AGENT {
             return Err(HostError::Invalid("leadership is not an application agent"));
         }
