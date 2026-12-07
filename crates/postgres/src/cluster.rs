@@ -35,7 +35,7 @@ pub enum ClusterError {
     /// A node is expired, unknown, or belongs to another namespace.
     #[error("cluster member is not live")]
     DeadMember,
-    /// The lease is expired, released, or replaced by a newer epoch.
+    /// The lease is expired, revoked, or replaced by a newer epoch.
     #[error("stale cluster lease")]
     StaleLease,
     /// The caller-side operation deadline elapsed, including pool acquisition.
@@ -357,8 +357,8 @@ impl Cluster {
         }).await
     }
 
-    /// Acquires a configured singleton or returns `None` while another assignment
-    /// is live. Every successful acquisition increments its retained epoch.
+    /// Acquires a configured singleton or returns `None` while it is paused or
+    /// its assignment is live. Each acquisition increments its retained epoch.
     /// A dead member cannot acquire even a currently unassigned agent.
     pub async fn acquire(&self, node: &Node, agent: &str) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
@@ -373,7 +373,7 @@ impl Cluster {
             self.lock(&mut tx, false).await?;
             let roles = self.live_member(&mut tx, node.instance).await?;
             if !roles.contains(role) { return Err(ClusterError::Invalid("member lacks agent role")); }
-            let epoch: Option<i64> = sqlx::query_scalar("UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond' WHERE namespace=$1 AND name=$2 AND EXISTS(SELECT 1 FROM raddle_cluster_members applicant WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp()) AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=a.owner AND m.expires_at>clock_timestamp())) RETURNING epoch")
+            let epoch: Option<i64> = sqlx::query_scalar("UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond' WHERE namespace=$1 AND name=$2 AND NOT paused AND EXISTS(SELECT 1 FROM raddle_cluster_members applicant WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp()) AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=a.owner AND m.expires_at>clock_timestamp())) RETURNING epoch")
                 .bind(&node.namespace).bind(agent).bind(node.instance).bind(milliseconds(self.options.lease_ttl, 7_200_000)?).fetch_optional(&mut *tx).await?;
             tx.commit().await?;
             Ok(epoch.map(|epoch| Lease { namespace: node.namespace.clone(), agent: agent.into(), owner: node.instance, epoch }))
@@ -383,6 +383,121 @@ impl Cluster {
     /// Acquires the reserved named leadership agent, if configured and available.
     pub async fn acquire_leadership(&self, node: &Node) -> Result<Option<Lease>, ClusterError> {
         self.acquire(node, LEADER_AGENT).await
+    }
+
+    /// Persists a pause for a configured ordinary agent and revokes its lease,
+    /// retaining the epoch. Requires the current leadership lease in this namespace.
+    ///
+    /// The pause waits for already fenced transactions in the namespace to end.
+    /// On success, no new scope can use the revoked lease. Application tasks
+    /// and effects outside the database are not stopped by this operation.
+    pub async fn pause_agent(&self, leadership: &Lease, agent: &str) -> Result<(), ClusterError> {
+        self.set_agent_paused(leadership, agent, true, None).await
+    }
+
+    /// Pauses the agent only if this lease still owns its assignment. A retry
+    /// can reaffirm the pause while the same epoch remains paused. A lease for
+    /// an earlier epoch cannot pause a successor. Requires current leadership
+    /// in this namespace. This operation does not stop the owner's task.
+    pub async fn pause_agent_if_owned(
+        &self,
+        leadership: &Lease,
+        owner: &Lease,
+    ) -> Result<(), ClusterError> {
+        self.lease_namespace(owner)?;
+        self.set_agent_paused(leadership, &owner.agent, true, Some(owner))
+            .await
+    }
+
+    /// Permits future acquisition of a paused agent. Requires the current
+    /// leadership lease. Neither restores the revoked lease nor starts a task.
+    pub async fn resume_agent(&self, leadership: &Lease, agent: &str) -> Result<(), ClusterError> {
+        self.set_agent_paused(leadership, agent, false, None).await
+    }
+
+    /// Reads the persisted pause state of a configured ordinary agent.
+    /// This diagnostic snapshot does not confer ownership.
+    pub async fn is_agent_paused(&self, agent: &str) -> Result<bool, ClusterError> {
+        self.pausable_agent(agent)?;
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            let paused = sqlx::query_scalar(
+                "SELECT paused FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2",
+            )
+            .bind(&self.options.namespace)
+            .bind(agent)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(paused)
+        })
+        .await
+    }
+
+    async fn set_agent_paused(
+        &self,
+        leadership: &Lease,
+        agent: &str,
+        paused: bool,
+        expected: Option<&Lease>,
+    ) -> Result<(), ClusterError> {
+        self.pausable_agent(agent)?;
+        self.lease_namespace(leadership)?;
+        if leadership.agent != LEADER_AGENT {
+            return Err(ClusterError::Invalid("leadership lease required"));
+        }
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            self.deadlines(&mut tx).await?;
+            self.lock(&mut tx, false).await?;
+            let changed = sqlx::query(
+                "UPDATE raddle_cluster_agents a
+                 SET paused=$6, owner=CASE WHEN $6 THEN NULL ELSE a.owner END,
+                     lease_until=CASE WHEN $6 THEN NULL ELSE a.lease_until END
+                 WHERE a.namespace=$1 AND a.name=$5
+                   AND ($7::uuid IS NULL OR (a.epoch=$8 AND (a.paused OR (
+                     a.owner=$7 AND a.lease_until>clock_timestamp() AND EXISTS (
+                         SELECT 1 FROM raddle_cluster_members owner
+                         WHERE owner.namespace=a.namespace AND owner.instance=$7
+                             AND owner.expires_at>clock_timestamp()
+                     )
+                   ))))
+                   AND EXISTS (
+                     SELECT 1 FROM raddle_cluster_agents leader
+                     JOIN raddle_cluster_members m
+                         ON m.namespace=leader.namespace AND m.instance=leader.owner
+                     WHERE leader.namespace=a.namespace AND leader.name=$2
+                         AND leader.owner=$3 AND leader.epoch=$4
+                         AND leader.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()
+                 )",
+            )
+            .bind(&leadership.namespace)
+            .bind(LEADER_AGENT)
+            .bind(leadership.owner)
+            .bind(leadership.epoch)
+            .bind(agent)
+            .bind(paused)
+            .bind(expected.map(Lease::owner))
+            .bind(expected.map(Lease::epoch))
+            .execute(&mut *tx)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(ClusterError::StaleLease);
+            }
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
+    fn pausable_agent(&self, agent: &str) -> Result<(), ClusterError> {
+        if agent == LEADER_AGENT || !self.options.agents.contains_key(agent) {
+            return Err(ClusterError::Invalid(
+                "pause requires a configured ordinary agent",
+            ));
+        }
+        Ok(())
     }
 
     /// Renews a live assignment only when owner, epoch, membership and unexpired
@@ -438,7 +553,7 @@ impl Cluster {
     }
 
     /// Removes at most 1024 expired members. Agents become eligible immediately
-    /// when their member expires, even if this maintenance call is never made.
+    /// when their member expires, unless paused, even without this maintenance call.
     pub async fn expire_dead(&self, limit: u32) -> Result<u64, ClusterError> {
         page(limit, 1024)?;
         self.bounded(async {
