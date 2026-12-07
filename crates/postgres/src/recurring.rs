@@ -15,7 +15,7 @@ use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 mod control;
 mod cron;
 pub use control::ScheduleState;
-pub use cron::CronSchedule;
+pub use cron::{CronExecutionOptions, CronExecutionPath, CronSchedule};
 
 /// Tenant/source/name identity; no part is taken from message headers.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

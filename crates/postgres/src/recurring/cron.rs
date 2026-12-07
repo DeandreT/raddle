@@ -1,10 +1,43 @@
-use chrono::{DateTime, Datelike, LocalResult, TimeZone, Utc, Weekday};
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, LocalResult, TimeDelta, TimeZone, Utc, Weekday};
 use chrono_tz::{GapInfo, Tz};
 use croner::errors::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
 use croner::{Cron, YEAR_LOWER_LIMIT, YEAR_UPPER_LIMIT};
 
 use crate::Error;
+
+/// Where an application should run a recurring cron registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CronExecutionPath {
+    /// Use a timer at the requested cron instant.
+    Timer,
+    /// Use the ordinary durable scheduled-message path.
+    ScheduledMessages,
+}
+
+/// Configuration for resolving a cron registration's execution path.
+#[derive(Clone, Copy, Debug)]
+pub struct CronExecutionOptions {
+    /// Select a timer for cadences strictly below this gap. The default is
+    /// 15 minutes; zero still requires timers below the five-second floor.
+    pub timer_threshold: Duration,
+    /// Force a path rather than choosing by cadence.
+    pub override_path: Option<CronExecutionPath>,
+    /// Wait for an invocation before scheduling its successor; requires a timer.
+    pub skip_while_running: bool,
+}
+
+impl Default for CronExecutionOptions {
+    fn default() -> Self {
+        Self {
+            timer_threshold: Duration::from_secs(15 * 60),
+            override_path: None,
+            skip_while_running: false,
+        }
+    }
+}
 
 /// A parsed five-field or seconds-first six-field schedule in an IANA time zone.
 #[derive(Clone, Debug)]
@@ -96,6 +129,61 @@ impl CronSchedule {
     /// The configured IANA zone ID.
     pub fn timezone(&self) -> &str {
         self.zone.name()
+    }
+
+    /// Resolves the path at configuration time, without starting either runner.
+    /// The shortest gap over a fixed UTC week determines automatic selection,
+    /// so weekday-only and business-hour schedules agree across nodes.
+    pub fn execution_path(
+        &self,
+        options: CronExecutionOptions,
+    ) -> Result<CronExecutionPath, Error> {
+        use CronExecutionPath::{ScheduledMessages, Timer};
+        let force_scheduled = options.override_path == Some(ScheduledMessages);
+        if force_scheduled && options.skip_while_running {
+            return Err(Error::Invalid("SkipWhileRunning requires a cron timer"));
+        }
+        if options.override_path == Some(Timer) || options.skip_while_running {
+            return Ok(Timer);
+        }
+        let floor = Duration::from_secs(5);
+        let cutoff = if force_scheduled {
+            floor
+        } else {
+            options.timer_threshold.max(floor)
+        };
+        if self.has_gap_below(cutoff)? {
+            if force_scheduled {
+                return Err(Error::Invalid(
+                    "cron cadence is too fast for durable scheduling",
+                ));
+            }
+            return Ok(Timer);
+        }
+        Ok(ScheduledMessages)
+    }
+
+    fn has_gap_below(&self, cutoff: Duration) -> Result<bool, Error> {
+        // Midnight UTC on Saturday, 2000-01-01 covers every weekday once.
+        let anchor = DateTime::UNIX_EPOCH + TimeDelta::seconds(946_684_800);
+        let end = anchor + TimeDelta::days(7);
+        let Some(mut start) = self.next_after(anchor)? else {
+            return Ok(false);
+        };
+        while start < end {
+            let Some(next) = self.next_after(start)? else {
+                break;
+            };
+            let gap = next
+                .signed_duration_since(start)
+                .to_std()
+                .map_err(|_| Error::Invalid("invalid cron occurrence order"))?;
+            if gap < cutoff {
+                return Ok(true);
+            }
+            start = next;
+        }
+        Ok(false)
     }
 
     /// Returns the next UTC occurrence strictly after `after`, if one is
