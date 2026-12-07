@@ -1,6 +1,8 @@
 //! Routed documents, sagas and events against physically separate PostgreSQL databases.
 #![allow(clippy::unwrap_used)]
 
+#[path = "tenant_registry/explicit_publish.rs"]
+mod explicit_publish;
 #[path = "tenant_registry/registry_outage.rs"]
 mod registry_outage;
 #[path = "tenant_registry/routing_policy.rs"]
