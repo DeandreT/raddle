@@ -263,3 +263,8 @@ background scheduling. Wolverine's
 [Oracle queue sender](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/Transport/OracleQueueSender.cs)
 can atomically move an outbox row into a queue or scheduled table in the same
 database. That separate mode is outside this remote worker.
+`external_tables::Listener` polls an application-owned Oracle table using
+explicit source columns and a default contract or exact type aliases. It
+deletes a source row only with committed inbox admission. Malformed and
+unregistered inputs stay in the source; continue with the returned cursor.
+Registered handler failures use ordinary Oracle dead-letter replay.

@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 mod dead_letters;
+pub mod external_tables;
 pub mod inbox;
 pub mod native_queue;
 pub mod outbox;
