@@ -26,7 +26,7 @@ impl Caller {
         groups: &Groups,
     ) -> (Self, mpsc::Receiver<Utf8Bytes>, Registration) {
         let (replies, receiver) = mpsc::channel(TARGETED_CAPACITY);
-        let registration = groups.register(replies.clone());
+        let registration = groups.register(replies.clone(), operation.clone());
         let caller = Self {
             source,
             operation,

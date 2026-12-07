@@ -100,11 +100,16 @@ pub(super) struct Groups {
 
 struct Member {
     frames: mpsc::Sender<Utf8Bytes>,
+    operation: Arc<str>,
     groups: HashSet<String>,
 }
 
 impl Groups {
-    pub(super) fn register(&self, frames: mpsc::Sender<Utf8Bytes>) -> Registration {
+    pub(super) fn register(
+        &self,
+        frames: mpsc::Sender<Utf8Bytes>,
+        operation: Arc<str>,
+    ) -> Registration {
         let id = Uuid::new_v4();
         self.members
             .lock()
@@ -113,6 +118,7 @@ impl Groups {
                 id,
                 Member {
                     frames,
+                    operation,
                     groups: HashSet::new(),
                 },
             );
@@ -129,6 +135,17 @@ impl Groups {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains_key(&id)
+    }
+
+    pub(super) fn publication_target(
+        &self,
+        id: Uuid,
+    ) -> Option<(mpsc::WeakSender<Utf8Bytes>, Arc<str>)> {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .map(|member| (member.frames.downgrade(), member.operation.clone()))
     }
 
     pub(super) fn publish(&self, group: &str, frame: &Utf8Bytes) -> GroupPublication {
@@ -205,7 +222,7 @@ mod tests {
     fn dropping_socket_registration_removes_membership_even_with_a_retained_context() {
         let groups = Groups::default();
         let (frames, mut receiver) = mpsc::channel(1);
-        let socket = groups.register(frames);
+        let socket = groups.register(frames, "ReceiveMessage".into());
         let retained = socket.membership();
         assert_eq!(
             retained.change(|names| {
