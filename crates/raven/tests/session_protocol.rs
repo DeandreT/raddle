@@ -27,6 +27,10 @@ use serde_json::{Value, json};
 struct Database {
     revision: u64,
     documents: HashMap<String, Value>,
+    #[cfg(feature = "host")]
+    leases: HashMap<String, Value>,
+    #[cfg(feature = "host")]
+    control_polls: HashMap<uuid::Uuid, usize>,
 }
 
 type Fixture = Arc<Mutex<Database>>;
@@ -45,6 +49,10 @@ async fn read(
 
 async fn due(AxumState(db): AxumState<Fixture>, Json(body): Json<Value>) -> Json<Value> {
     let query = body["Query"].as_str().unwrap();
+    #[cfg(feature = "host")]
+    if query.starts_with("from RaddleControl ") {
+        return hosted::control_page(&db, &body);
+    }
     assert!(query.starts_with("from RaddleDeliveries"));
     assert!(query.contains("limit 0, $limit"));
     let args = &body["QueryParameters"];
@@ -124,6 +132,7 @@ impl WireMessage for Order {
 }
 
 async fn start_fixture() -> (
+    Fixture,
     std::net::SocketAddr,
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
@@ -132,8 +141,10 @@ async fn start_fixture() -> (
     let app = Router::new()
         .route("/databases/test/docs", get(read))
         .route("/databases/test/queries", post(due))
-        .route("/databases/test/bulk_docs", post(commit))
-        .with_state(db);
+        .route("/databases/test/bulk_docs", post(commit));
+    #[cfg(feature = "host")]
+    let app = hosted::control_routes(app);
+    let app = app.with_state(db.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -145,12 +156,12 @@ async fn start_fixture() -> (
             .await
             .unwrap();
     });
-    (address, stop, task)
+    (db, address, stop, task)
 }
 
 #[tokio::test]
 async fn independent_sessions_commit_business_and_custody_and_refuse_stale_sagas() {
-    let (address, stop, task) = start_fixture().await;
+    let (_, address, stop, task) = start_fixture().await;
     let connect = || {
         Store::new(
             &format!("http://{address}"),

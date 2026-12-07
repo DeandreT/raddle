@@ -1,10 +1,14 @@
 //! RavenDB single-database session writes, saga revisions and message custody.
 
 #[cfg(feature = "host")]
+mod control;
+#[cfg(feature = "host")]
 mod hosted;
 mod messages;
 mod session;
 
+#[cfg(feature = "host")]
+pub use control::{ControlNode, Leadership};
 #[cfg(feature = "host")]
 pub use hosted::{HandlerFuture, ScheduleHandle, ScheduledQueue};
 pub use messages::{Delivery, Identity, Lane, Settlement, State};
