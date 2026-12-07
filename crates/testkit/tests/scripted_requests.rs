@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use raddle::transport::TransportError;
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Request, RuntimeBuilder};
 use raddle_messaging::{
@@ -186,6 +187,60 @@ async fn all_remote_bus_publications_use_the_test_script_without_opening_a_socke
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(50), sentinel.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn publication_stubs_skip_the_actual_connection_factory_during_bus_setup() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connector = || async move {
+        let socket = tokio::net::TcpStream::connect(address)
+            .await
+            .map_err(|_| TransportError::Transient)?;
+        drop(socket);
+        Err::<ScriptedTransport, _>(TransportError::Rejected)
+    };
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    let invalid = builder.remote_with("/invalid", connector).await;
+    assert!(matches!(invalid, Err(BusError::Invalid(_))));
+    let mut mediator = BusBuilder::mediator_only(RuntimeBuilder::default().build());
+    assert!(matches!(
+        mediator.remote_with("remote", connector).await,
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+
+    // On the same normal setup path, the factory connects and reports its
+    // failure without registering a partially opened alias.
+    assert!(matches!(
+        builder.remote_with("remote", connector).await,
+        Err(BusError::Transport(TransportError::Rejected))
+    ));
+    let (control, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(control);
+
+    let replacement = ScriptedTransport::new([SendOutcome::Accept]).unwrap();
+    builder.stub_remote_publications(replacement.clone());
+    builder.remote_with("remote", connector).await.unwrap();
+    builder.route::<Answer>("remote").unwrap();
+    let bus = builder.build();
+    let origin = TrustedOrigin::authenticated("test", "caller", None).unwrap();
+    bus.send(&Answer(12), origin).await.unwrap();
+    let receipts = replacement.receipts().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].destination, "remote");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
             .is_err()
     );
