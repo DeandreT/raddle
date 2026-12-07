@@ -163,6 +163,12 @@ transfer the assignment to a new epoch. If the join times out, the source
 keeps its assignment and the destination is never queued. Factories are
 single-use; register a fresh route when the application needs another move.
 
+`monitor_capacity` adds a load gate to START selection. At the block threshold
+a destination stops accepting new assignments until its load reaches the lower
+resume threshold. A missing reading is ineligible. The pass reports whether a
+vacancy lacks a capable member, measurements, or available capacity. The load
+gate does not revoke existing assignments.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs

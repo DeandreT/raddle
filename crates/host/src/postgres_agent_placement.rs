@@ -1,4 +1,8 @@
-use std::{cmp::Reverse, collections::BTreeMap, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
 
@@ -17,6 +21,42 @@ pub struct PostgresAgentPlacementPass {
     pub unconfirmed: Vec<(String, ClusterError)>,
     /// Moves that did not establish a confirmed joined transfer and enqueue.
     pub relocation_unconfirmed: Vec<(String, PostgresAgentStopError)>,
+    /// Why a configured vacancy could not be placed under monitored admission.
+    pub unplaced: Vec<(String, UnplacedAgent)>,
+}
+
+/// Capacity disposition for a vacancy with configured routes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum UnplacedAgent {
+    /// No configured live serving destination has the required role.
+    NoCapableNode,
+    /// At least one eligible destination reported load, but none can admit.
+    AwaitingCapacity,
+    /// No eligible destination supplied a load measurement.
+    MissingMonitor,
+}
+
+type LoadMonitor = dyn Fn(&Node) -> Option<u32> + Send + Sync;
+
+struct CapacityAdmission {
+    resume_at: u32,
+    block_at: u32,
+    monitor: Box<LoadMonitor>,
+    blocked: BTreeSet<String>,
+}
+
+impl CapacityAdmission {
+    fn accepts(&mut self, member: &Node) -> Option<bool> {
+        let load = (self.monitor)(member)?;
+        let key = member.instance().to_string();
+        if load >= self.block_at {
+            self.blocked.insert(key.clone());
+        } else if load <= self.resume_at {
+            self.blocked.remove(&key);
+        }
+        Some(!self.blocked.contains(&key))
+    }
 }
 
 /// Places ordinary PostgreSQL factories through explicitly registered routes.
@@ -34,6 +74,7 @@ pub struct PostgresAgentPlacement {
     durability_stores: BTreeMap<String, String>,
     relocation: BTreeMap<String, Duration>,
     relocation_sources: Vec<PostgresAgentHandle>,
+    capacity: Option<CapacityAdmission>,
 }
 
 impl PostgresAgentPlacement {
@@ -54,6 +95,7 @@ impl PostgresAgentPlacement {
             durability_stores: BTreeMap::new(),
             relocation: BTreeMap::new(),
             relocation_sources: Vec::new(),
+            capacity: None,
         }
     }
 
@@ -136,6 +178,32 @@ impl PostgresAgentPlacement {
         Ok(())
     }
 
+    /// Requires a caller-supplied load observation for each considered
+    /// destination. At `block_at`, admission closes until a later measurement
+    /// reaches `resume_at`; a missing measurement refuses new work.
+    ///
+    /// This filters new START destinations, including relocation destinations.
+    /// A measurement never revokes a live assignment.
+    pub fn monitor_capacity(
+        &mut self,
+        resume_at: u32,
+        block_at: u32,
+        monitor: impl Fn(&Node) -> Option<u32> + Send + Sync + 'static,
+    ) -> Result<(), HostError> {
+        if resume_at >= block_at {
+            return Err(HostError::Invalid(
+                "capacity resume threshold must be below the block threshold",
+            ));
+        }
+        self.capacity = Some(CapacityAdmission {
+            resume_at,
+            block_at,
+            monitor: Box::new(monitor),
+            blocked: BTreeSet::new(),
+        });
+        Ok(())
+    }
+
     fn register_store(
         cluster: &Cluster,
         bindings: &mut BTreeMap<String, String>,
@@ -196,6 +264,20 @@ impl PostgresAgentPlacement {
         let Some(leadership) = &self.leadership else {
             return Ok(PostgresAgentPlacementPass::default());
         };
+
+        let mut admission = BTreeMap::new();
+        if let Some(capacity) = &mut self.capacity {
+            let registered: BTreeSet<_> = members.keys().map(ToString::to_string).collect();
+            capacity.blocked.retain(|key| registered.contains(key));
+            for route in self.routes.values().flatten() {
+                let (_, member) = route.placement_target();
+                if members.contains_key(&member.instance()) {
+                    admission
+                        .entry(member.instance())
+                        .or_insert_with(|| capacity.accepts(member));
+                }
+            }
+        }
 
         let assignments = self.cluster.assignments(256).await?;
         let mut load = BTreeMap::<_, usize>::new();
@@ -262,6 +344,25 @@ impl PostgresAgentPlacement {
                         .then_some((instance, route))
                 })
                 .collect();
+            if self.capacity.is_some() {
+                let unavailable = if eligible.is_empty() {
+                    UnplacedAgent::NoCapableNode
+                } else if eligible
+                    .iter()
+                    .any(|(instance, _)| admission[instance].is_some())
+                {
+                    UnplacedAgent::AwaitingCapacity
+                } else {
+                    UnplacedAgent::MissingMonitor
+                };
+                eligible.retain(|(instance, _)| admission[instance] == Some(true));
+                if eligible.is_empty() {
+                    if !row.live {
+                        pass.unplaced.push((row.agent.clone(), unavailable));
+                    }
+                    continue;
+                }
+            }
             if row.live {
                 let (Some(owner), Some(confirm), Some(counts)) = (
                     row.owner,

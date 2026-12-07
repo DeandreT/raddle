@@ -33,6 +33,108 @@ impl WireMessage for AffinityEvent {
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn monitored_capacity_distinguishes_missing_role_and_load_and_reopens_only_below_resume(
+    pool: PgPool,
+) {
+    use raddle_host::UnplacedAgent;
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = ClusterOptions::new(
+        "monitored-placement",
+        &["leader", "worker", "isolated"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new("isolated-agent", "isolated").unwrap(),
+            AgentSpec::new("maintenance", "worker").unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
+    .unwrap();
+    let first = FixtureNode::new(&pool, &options, "controller", &["leader", "worker"]).await;
+    let second = FixtureNode::new(&pool, &options, "standby", &["worker"]).await;
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut first_host = Host::new(WAIT).unwrap();
+    let mut second_host = Host::new(WAIT).unwrap();
+    let routes = vec![
+        first.startable(&mut first_host, "maintenance", None, &started),
+        second.startable(&mut second_host, "maintenance", None, &started),
+        first.startable(&mut first_host, "isolated-agent", None, &started),
+    ];
+    let first_host = first.spawn(first_host);
+    let second_host = second.spawn(second_host);
+    let loads = Arc::new(Mutex::new(BTreeMap::new()));
+    let mut evaluator =
+        PostgresAgentPlacement::new(first.cluster.clone(), first.node.clone(), routes);
+    assert!(evaluator.monitor_capacity(80, 80, |_| Some(0)).is_err());
+    evaluator
+        .monitor_capacity(50, 80, {
+            let loads = loads.clone();
+            move |member| loads.lock().unwrap().get(&member.instance()).copied()
+        })
+        .unwrap();
+
+    let missing = evaluator.tick().await.unwrap();
+    assert_eq!(missing.queued, 0);
+    assert_eq!(
+        missing.unplaced,
+        [
+            ("isolated-agent".into(), UnplacedAgent::NoCapableNode),
+            ("maintenance".into(), UnplacedAgent::MissingMonitor),
+        ]
+    );
+    for load in [90, 65] {
+        loads.lock().unwrap().insert(first.node.instance(), load);
+        let waiting = evaluator.tick().await.unwrap();
+        assert_eq!(waiting.queued, 0);
+        assert_eq!(
+            waiting.unplaced,
+            [
+                ("isolated-agent".into(), UnplacedAgent::NoCapableNode),
+                ("maintenance".into(), UnplacedAgent::AwaitingCapacity),
+            ]
+        );
+        assert!(starts.try_recv().is_err());
+    }
+    loads.lock().unwrap().insert(first.node.instance(), 50);
+    let placed = evaluator.tick().await.unwrap();
+    assert_eq!(placed.queued, 1);
+    assert_eq!(
+        placed.unplaced,
+        [("isolated-agent".into(), UnplacedAgent::NoCapableNode)]
+    );
+    let owned = tokio::time::timeout(WAIT, starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((owned.owner(), owned.epoch()), (first.node.instance(), 1));
+    assert_eq!(state(&first_host.0, "maintenance"), ServiceState::Ready);
+
+    loads.lock().unwrap().insert(first.node.instance(), 95);
+    assert_eq!(evaluator.tick().await.unwrap().queued, 0);
+    assert_eq!(state(&first_host.0, "maintenance"), ServiceState::Ready);
+    assert!(starts.try_recv().is_err());
+    let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM effects")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(committed, 1);
+    stop(first_host).await;
+    stop(second_host).await;
+    assert!(first.cluster.members(1024).await.unwrap().is_empty());
+    println!(
+        "missing capability and monitor refused safely; overloaded admission stayed closed in the hysteresis band and opened once at the resume threshold"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn stronger_store_affinity_waits_for_join_before_replacing_active_factory(pool: PgPool) {
     tokio::time::timeout(Duration::from_secs(60), qualify_joined_relocation(pool))
         .await
