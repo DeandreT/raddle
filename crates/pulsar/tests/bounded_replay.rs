@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use raddle::transport::Transport;
 use raddle::wire::{Envelope, WireMessage};
-use raddle_pulsar::{Connection, Error, InitialPosition, Receiver, ReplayMessageId, Topic};
+use raddle_pulsar::{
+    Connection, Error, InitialPosition, Receiver, ReplayBound, ReplayMessageId, ReplayRange, Topic,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::time::{sleep, timeout};
@@ -270,7 +272,7 @@ async fn replay_finishes_on_empty_and_without_a_later_message() {
 
 #[tokio::test]
 #[ignore = "requires a disposable loopback Pulsar broker and namespace with retention"]
-async fn replay_rejects_a_single_partition_topic() {
+async fn replay_rejects_explicit_bounds_on_a_single_partition_topic() {
     let (fixture, connection) = Fixture::new().await;
     fixture
         .admin
@@ -281,8 +283,16 @@ async fn replay_rejects_a_single_partition_topic() {
         .unwrap()
         .error_for_status()
         .unwrap();
+    let range = ReplayRange {
+        from: Some(ReplayBound::PublishTime(std::time::UNIX_EPOCH)),
+        to: None,
+    };
     assert!(matches!(
-        connection.replay(&fixture.topic).await,
+        connection.replay_range(&fixture.topic, range).await,
         Err(Error::Invalid(_))
     ));
+    let mut empty = connection.replay(&fixture.topic).await.unwrap();
+    assert!(empty.end_message_id().is_none());
+    assert!(empty.partition_end_message_ids().is_empty());
+    assert!(empty.read_next().await.unwrap().is_none());
 }

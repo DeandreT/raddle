@@ -115,18 +115,19 @@ impl Connection {
         })
     }
 
-    /// Snapshots the broker's last message ID and opens a one-shot replay from
-    /// the earliest retained message through that ID, inclusive.
+    /// Opens a one-shot replay from earliest retained through the broker's
+    /// last message ID, inclusive, for each physical stream of the topic.
     ///
-    /// Supports a single non-partitioned persistent topic. The reader has its
-    /// own non-durable cursor and does not use or reset a named subscription.
+    /// All partition snapshot IDs are captured before replay yields any
+    /// messages; they are independent broker observations. Each reader has its own
+    /// non-durable cursor and does not reset a named durable subscription.
     pub async fn replay(&self, topic: &Topic) -> Result<Replay, Error> {
         self.replay_range(topic, ReplayRange::default()).await
     }
 
-    /// Opens a non-durable replay on one non-partitioned persistent topic,
-    /// applying the requested bounds within the same broker snapshot as
-    /// [`Self::replay`]. A window with no matches returns no messages.
+    /// Applies the requested bounds within the same broker snapshot as
+    /// [`Self::replay`]. Explicit bounds require a non-partitioned topic.
+    /// A window with no matches returns no messages.
     pub async fn replay_range(&self, topic: &Topic, range: ReplayRange) -> Result<Replay, Error> {
         Replay::open(&self.0, topic, range).await
     }

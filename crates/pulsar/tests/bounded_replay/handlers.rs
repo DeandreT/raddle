@@ -14,6 +14,8 @@ use tokio::sync::Notify;
 use super::{Envelope, InitialPosition, Map, Transport, timeout};
 use super::{Event, Fixture, LIVE, WAIT, assert_position, expect_live};
 
+#[path = "handlers/partitions.rs"]
+mod partitions;
 #[path = "handlers/ranges.rs"]
 mod ranges;
 
