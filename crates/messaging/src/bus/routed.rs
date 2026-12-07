@@ -84,7 +84,7 @@ impl BusBuilder {
         self.validate_routing(&resolver)?;
         self.propagate_group_key = config.propagates_group_key();
         self.resolver = resolver;
-        Ok(MessageBus(Arc::new(self)))
+        Ok(MessageBus::from_builder(self))
     }
     pub(crate) fn routing_preview(&self, config: &RoutingConfig) -> Result<Resolver, BusError> {
         if config.propagates_group_key() && self.grouped_durable.is_empty() {

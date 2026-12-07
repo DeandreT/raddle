@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
+use crate::tracking::ActivityTracker;
 use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
 
 mod hosted_publish;
@@ -597,12 +598,24 @@ impl BusBuilder {
                         .envelope()
                         .decode::<M>()
                         .map_err(|_| QueueError::Handler)?;
+                    let observation = context
+                        .bus()
+                        .and_then(|bus| bus.1.received(&context));
                     let cancellation = context.cancellation().clone();
-                    tokio::select! {
-                        biased;
-                        () = cancellation.cancelled() => Err(QueueError::Cancelled),
-                        _ = tokio::time::sleep_until(deadline) => { cancellation.cancel(); Err(QueueError::Handler) },
-                        result = handler(message, context) => result,
+                    let execution = async {
+                        tokio::select! {
+                            biased;
+                            () = cancellation.cancelled() => Err(QueueError::Cancelled),
+                            _ = tokio::time::sleep_until(deadline) => { cancellation.cancel(); Err(QueueError::Handler) },
+                            result = handler(message, context) => result,
+                        }
+                    };
+                    if let Some(observation) = observation {
+                        let result = crate::queue::handler_result(execution).await;
+                        observation.finished(result.as_ref().map(|_| ()).map_err(|&error| error));
+                        result
+                    } else {
+                        execution.await
                     }
                 })
             }),
@@ -677,14 +690,14 @@ impl BusBuilder {
     /// Freezes registrations. This opens no connections and starts no tasks.
     pub fn build(mut self) -> MessageBus {
         self.resolver = crate::routing::Resolver::legacy(&self.routes);
-        MessageBus(Arc::new(self))
+        MessageBus::from_builder(self)
     }
 }
 
 /// Application bus. Configuration is immutable and all asynchronous local work is
 /// owned by explicit host-attached queues. No global singleton is introduced.
 #[derive(Clone)]
-pub struct MessageBus(Arc<BusBuilder>);
+pub struct MessageBus(Arc<BusBuilder>, Arc<ActivityTracker>);
 
 impl std::fmt::Debug for MessageBus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -697,6 +710,17 @@ impl std::fmt::Debug for MessageBus {
 }
 
 impl MessageBus {
+    fn from_builder(builder: BusBuilder) -> Self {
+        Self(Arc::new(builder), Arc::default())
+    }
+
+    /// Starts a test session for ordinary local handlers registered with
+    /// [`BusBuilder::handle`]. Bus clones share one active session, and
+    /// dropping it stops recording without stopping the bus.
+    pub fn track_activity(&self) -> Result<crate::tracking::TrackedSession, BusError> {
+        self.1.start()
+    }
+
     /// Local-first typed invocation. Remote serialization is opt-in through WireMessage.
     pub async fn invoke<M>(
         &self,
