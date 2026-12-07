@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
@@ -18,6 +19,38 @@ use crate::Scope;
 
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
+
+/// One PostgreSQL event-store database and compatible deployment partition.
+///
+/// The application supplies stable store and physical database identities
+/// (including the server if database names repeat). Tenant and individual
+/// projection or subscription names are not part of this key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DatabaseAgentGroup(String);
+
+impl DatabaseAgentGroup {
+    /// Builds a stable singleton identity for work that must run together.
+    /// Use the same partition on hosts that run the same set of workers.
+    pub fn new(store: &str, database: &str, partition: &str) -> Result<Self, ClusterError> {
+        let mut hash = Sha256::new();
+        for part in [store, database, partition] {
+            if part.is_empty() || part.len() > 256 || part.chars().any(char::is_control) {
+                return Err(ClusterError::Invalid(
+                    "invalid database agent group identity",
+                ));
+            }
+            hash.update((part.len() as u32).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        let key = format!("{:x}", hash.finalize());
+        Ok(Self(format!("db.{}", &key[..60])))
+    }
+
+    /// Name of the single lease used by the group's complete factory.
+    pub fn agent(&self) -> &str {
+        &self.0
+    }
+}
 
 /// A cluster operation failed. Database errors retain their SQLSTATE.
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +98,14 @@ impl AgentSpec {
     /// the cluster namespace. All hosts of that endpoint use the same spec.
     pub fn exclusive_inbox(destination: &str, required_role: &str) -> Result<Self, ClusterError> {
         Self::new(&exclusive_inbox_agent(destination)?, required_role)
+    }
+
+    /// Defines the one assignment for a complete database group.
+    pub fn database_group(
+        group: &DatabaseAgentGroup,
+        required_role: &str,
+    ) -> Result<Self, ClusterError> {
+        Self::build(group.agent(), required_role)
     }
 
     /// Defines the reserved leadership agent with an explicit eligible role.

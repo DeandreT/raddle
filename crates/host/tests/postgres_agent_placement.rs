@@ -24,6 +24,9 @@ use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(10);
 
+#[path = "postgres_agent_placement/database_groups.rs"]
+mod database_groups;
+
 #[derive(Deserialize, Serialize)]
 struct AffinityEvent;
 impl WireMessage for AffinityEvent {
