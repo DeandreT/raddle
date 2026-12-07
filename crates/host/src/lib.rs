@@ -9,6 +9,7 @@ mod host;
 mod mode;
 mod postgres;
 mod postgres_agent;
+mod postgres_agent_start;
 mod service;
 
 pub use application::{
@@ -24,6 +25,7 @@ pub use postgres::{
     HostDurabilityError, PollSettings, postgres_exclusive_inbox, postgres_outbox, postgres_worker,
 };
 pub use postgres_agent::{PostgresAgentHandle, PostgresAgentStopError};
+pub use postgres_agent_start::PostgresAgentStart;
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,
 };
