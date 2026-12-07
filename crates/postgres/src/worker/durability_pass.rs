@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{collections::BTreeSet, future::Future, pin::Pin, time::Duration};
 
 use chrono::{DateTime, Utc};
 use raddle::transport::Transport;
@@ -111,6 +111,88 @@ pub trait DurabilityExtension: Sync {
     fn run<'a>(&'a self, store: &'a Store, batch_size: u32) -> DurabilityStepFuture<'a>;
 }
 
+/// One explicitly named store in an application's durability pass.
+pub struct DurabilityStore<'a, T> {
+    /// Unique name used in the aggregate report.
+    pub name: &'a str,
+    /// A pass configured for this store's handlers and transport.
+    pub pass: &'a DurabilityPass<T>,
+    /// Optional retention configured for this store only.
+    pub retention: Option<PassRetention<'a>>,
+    /// Store-specific extensions.
+    pub extensions: &'a [&'a dyn DurabilityExtension],
+}
+
+/// One externally triggered pass across the application's configured stores.
+#[derive(Debug, Default)]
+pub struct DurabilityStoresReport<'a> {
+    /// The shared budget prevented completion of the entire pass.
+    pub timed_out: bool,
+    /// Input order. `None` means the deadline prevented touching this store.
+    pub stores: Vec<(&'a str, Option<DurabilityPassReport>)>,
+}
+
+impl DurabilityStoresReport<'_> {
+    /// A skipped, failed, incomplete or unattempted store may still have work.
+    pub fn has_more_work(&self) -> bool {
+        self.timed_out
+            || self.stores.iter().any(|(_, report)| {
+                report
+                    .as_ref()
+                    .is_none_or(DurabilityPassReport::has_more_work)
+            })
+    }
+}
+
+/// Runs registered PostgreSQL stores in order with one shared deadline.
+/// A busy or failed store does not prevent work on later stores. Validate the
+/// whole registration before claiming work from any store.
+pub async fn run_durability_stores<'a, T: Transport>(
+    stores: &[DurabilityStore<'a, T>],
+    batch_size: u32,
+    max_duration: Duration,
+) -> Result<DurabilityStoresReport<'a>, Error> {
+    let mut report = DurabilityStoresReport::default();
+    if stores.is_empty() {
+        return Ok(report);
+    }
+    let mut names = BTreeSet::new();
+    for store in stores {
+        if raddle::SubscriptionName::try_new(store.name).is_err() || !names.insert(store.name) {
+            return Err(Error::Invalid("invalid or duplicate durability store name"));
+        }
+        store.pass.validate(DurabilityPassOptions {
+            batch_size,
+            max_duration,
+            retention: store.retention,
+        })?;
+    }
+    let deadline = Instant::now() + max_duration;
+    for store in stores {
+        let result = if Instant::now() >= deadline {
+            report.timed_out = true;
+            None
+        } else {
+            let result = store
+                .pass
+                .run_until(
+                    DurabilityPassOptions {
+                        batch_size,
+                        max_duration,
+                        retention: store.retention,
+                    },
+                    store.extensions,
+                    deadline,
+                )
+                .await;
+            report.timed_out |= result.timed_out;
+            Some(result)
+        };
+        report.stores.push((store.name, result));
+    }
+    Ok(report)
+}
+
 /// An explicitly triggered pass over a single PostgreSQL message store.
 /// Use without ordinary pollers against the same work: only callers of this
 /// pass and the standalone outbox pass share its advisory lock.
@@ -144,28 +226,41 @@ impl<T: Transport> DurabilityPass<T> {
         options: DurabilityPassOptions<'_>,
         extensions: &[&dyn DurabilityExtension],
     ) -> Result<DurabilityPassReport, Error> {
+        self.validate(options)?;
+        let deadline = Instant::now() + options.max_duration;
+        Ok(self.run_until(options, extensions, deadline).await)
+    }
+
+    fn validate(&self, options: DurabilityPassOptions<'_>) -> Result<(), Error> {
         validate_pass_bounds(&self.store, options.batch_size, options.max_duration)?;
         if let Some(retention) = options.retention
             && (retention.tenant.is_empty() || retention.tenant.len() > 128)
         {
             return Err(Error::Invalid("invalid retention tenant"));
         }
+        Ok(())
+    }
 
-        let deadline = Instant::now() + options.max_duration;
+    async fn run_until(
+        &self,
+        options: DurabilityPassOptions<'_>,
+        extensions: &[&dyn DurabilityExtension],
+        deadline: Instant,
+    ) -> DurabilityPassReport {
         let mut report = DurabilityPassReport::default();
         let (mut guard, cutoff) = match try_pass_lock(&self.store, deadline).await {
             Ok(PassLock::Acquired(guard, cutoff)) => (guard, cutoff),
             Ok(PassLock::Skipped) => {
                 report.skipped = true;
-                return Ok(report);
+                return report;
             }
             Ok(PassLock::TimedOut) => {
                 report.timed_out = true;
-                return Ok(report);
+                return report;
             }
             Err(error) => {
                 report.lock_error = Some(error);
-                return Ok(report);
+                return report;
             }
         };
 
@@ -220,7 +315,7 @@ impl<T: Transport> DurabilityPass<T> {
             }
             Err(_) => report.timed_out = true,
         }
-        Ok(report)
+        report
     }
 
     async fn run_step(
