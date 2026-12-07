@@ -640,7 +640,7 @@ impl Store {
         // Never wait on a running execution while holding the admission lock.
         let edited = match mode {
             ReplayMode::Original(_) => {
-                let candidate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
+                let candidate: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>$3) FOR UPDATE SKIP LOCKED")
                     .bind(tenant).bind(id).bind(now).fetch_optional(&mut *transaction).await?;
                 if candidate.is_none() {
                     return Ok(false);
@@ -651,7 +651,7 @@ impl Store {
                 let candidate: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
                     "SELECT message_id,envelope FROM raddle_jobs \
                      WHERE tenant=$1 AND id=$2 AND kind='local' AND grouping_domain IS NULL \
-                       AND status='dead' AND (expires_at IS NULL OR expires_at>$3) \
+                       AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>$3) \
                      FOR UPDATE SKIP LOCKED",
                 )
                 .bind(tenant)
@@ -718,7 +718,7 @@ pub(crate) async fn replay_locked(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, Error> {
-    let result = sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=$3,attempts=0,last_error=NULL WHERE tenant=$1 AND id=$2 AND status='dead' AND (expires_at IS NULL OR expires_at > $3)")
+    let result = sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=$3,attempts=0,last_error=NULL WHERE tenant=$1 AND id=$2 AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at > $3)")
         .bind(tenant).bind(id).bind(now).execute(&mut *transaction).await?;
     if result.rows_affected() == 0 {
         return Ok(false);

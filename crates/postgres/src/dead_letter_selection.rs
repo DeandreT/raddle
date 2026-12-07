@@ -5,6 +5,7 @@ use serde::Serialize;
 use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
+use crate::dead_letter_archive::change_archive_locked;
 use crate::dead_letter_history::{classifier, valid_group};
 use crate::dead_letters::{bounded, discard_locked, readable_envelope};
 use crate::store::{lock_replay_quota, pending_count, replay_locked};
@@ -18,6 +19,28 @@ pub enum DeadLetterTime {
     Failure,
     /// Creation time in the validated retained envelope.
     Sent,
+}
+
+/// Archive visibility for a bounded dead-letter summary.
+#[derive(Clone, Copy, Default)]
+pub enum DeadLetterArchiveFilter {
+    /// Include only ordinary dead letters.
+    #[default]
+    Active,
+    /// Include only archived dead letters.
+    Archived,
+    /// Include both ordinary and archived dead letters.
+    Any,
+}
+
+impl DeadLetterArchiveFilter {
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::Active => " AND j.archived_at IS NULL",
+            Self::Archived => " AND j.archived_at IS NOT NULL",
+            Self::Any => "",
+        }
+    }
 }
 
 /// Filters for one bounded page of current dead letters. Filters intersect.
@@ -120,6 +143,8 @@ pub struct DeadLetterSummaryCount {
 #[derive(Serialize)]
 struct SelectedJob {
     id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived_at: Option<DateTime<Utc>>,
     #[serde(skip)]
     generation: i64,
     #[serde(skip)]
@@ -156,6 +181,10 @@ pub enum DeadLetterAction {
     Replay,
     /// Retire the job as an audited terminal tombstone.
     Discard,
+    /// Hide a dead letter from ordinary reads and replay while retaining custody.
+    Archive,
+    /// Make an archived dead letter visible again without replaying it.
+    Restore,
 }
 
 /// Result of applying one confirmed preview. On SQL or commit error, no count is asserted.
@@ -178,6 +207,19 @@ impl Store {
         tenant: &str,
         filter: &DeadLetterSelection<'_>,
     ) -> Result<DeadLetterSummaryPage, Error> {
+        self.summarize_dead_letters_in(tenant, filter, DeadLetterArchiveFilter::Active)
+            .await
+    }
+
+    /// Runs the same bounded summary with an explicit archive visibility filter.
+    /// Archived items are never replayable. Viewing them requires the same
+    /// independently authorized tenant as viewing the ordinary dead letters.
+    pub async fn summarize_dead_letters_in(
+        &self,
+        tenant: &str,
+        filter: &DeadLetterSelection<'_>,
+        archive: DeadLetterArchiveFilter,
+    ) -> Result<DeadLetterSummaryPage, Error> {
         filter.validate(tenant)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -187,9 +229,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         let mut candidates = QueryBuilder::<Postgres>::new(
-            "SELECT j.id,j.message_id,j.sequence,j.destination,j.envelope,j.generation,
+            "SELECT j.id,j.message_id,j.sequence,j.destination,j.envelope,j.generation,j.archived_at,
                     j.last_error,history.sequence AS episode,history.failed_at,history.failure_group AS recorded_group,
-                    ((j.expires_at IS NULL OR j.expires_at>statement_timestamp()) AND NOT EXISTS (
+                    (j.archived_at IS NULL AND (j.expires_at IS NULL OR j.expires_at>statement_timestamp()) AND NOT EXISTS (
                          SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id AND p.uncertain
                     )) AS replayable
              FROM raddle_jobs j LEFT JOIN LATERAL (
@@ -200,6 +242,7 @@ impl Store {
         );
         candidates
             .push_bind(tenant)
+            .push(archive.predicate())
             .push(" AND j.sequence>")
             .push_bind(filter.after);
         if let Some(destination) = filter.destination {
@@ -278,6 +321,7 @@ impl Store {
             if envelope.is_some() {
                 selected.push(SelectedJob {
                     id: row.try_get("id")?,
+                    archived_at: row.try_get("archived_at")?,
                     generation: row.try_get("generation")?,
                     episode: row.try_get("episode")?,
                 });
@@ -285,6 +329,7 @@ impl Store {
         }
         remaining
             .push_bind(tenant)
+            .push(archive.predicate())
             .push(" AND j.sequence>")
             .push_bind(last);
         if let Some(destination) = filter.destination {
@@ -331,6 +376,13 @@ impl DeadLetterSummaryPage {
         self.selected.iter().map(|target| target.id)
     }
 
+    /// Archive timestamps of the page's readable targets.
+    pub fn archived_jobs(&self) -> impl Iterator<Item = (Uuid, DateTime<Utc>)> + '_ {
+        self.selected
+            .iter()
+            .filter_map(|target| target.archived_at.map(|at| (target.id, at)))
+    }
+
     /// Applies one explicit action to this page's readable, unchanged episodes.
     ///
     /// The caller must authorize the action for `tenant` separately from viewing
@@ -363,7 +415,13 @@ impl DeadLetterSummaryPage {
         )
         .execute(&mut *tx)
         .await?;
-        let remaining = if action == DeadLetterAction::Replay {
+        let replaying = action == DeadLetterAction::Replay;
+        let archived = match action {
+            DeadLetterAction::Replay | DeadLetterAction::Archive => Some(false),
+            DeadLetterAction::Restore => Some(true),
+            DeadLetterAction::Discard => None,
+        };
+        let remaining = if replaying {
             let capacity = lock_replay_quota(&mut tx, tenant).await?;
             i64::from(capacity) - pending_count(&mut tx, tenant).await?
         } else {
@@ -372,14 +430,16 @@ impl DeadLetterSummaryPage {
         for target in &self.selected {
             let candidate: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM raddle_jobs WHERE tenant=$1 AND id=$2 AND status='dead'
-                 AND generation=$3 AND ($4::boolean OR expires_at IS NULL OR expires_at>$5)
+                 AND generation=$3 AND (NOT $4::boolean OR expires_at IS NULL OR expires_at>$5)
+                 AND ($6::boolean IS NULL OR $6=(archived_at IS NOT NULL))
                  FOR UPDATE SKIP LOCKED",
             )
             .bind(tenant)
             .bind(target.id)
             .bind(target.generation)
-            .bind(action == DeadLetterAction::Discard)
+            .bind(replaying)
             .bind(now)
+            .bind(archived)
             .fetch_optional(&mut *tx)
             .await?;
             if candidate.is_none() {
@@ -389,10 +449,10 @@ impl DeadLetterSummaryPage {
                 "SELECT (SELECT sequence FROM raddle_dead_letter_history
                          WHERE tenant=$1 AND job_id=$2 ORDER BY sequence DESC LIMIT 1)
                          IS NOT DISTINCT FROM $3
-                    AND ($4::boolean OR state.replayable)
+                    AND (NOT $4::boolean OR state.replayable)
                     AND ($5::boolean IS NULL OR $5 = state.replayable)
                  FROM (
-                     SELECT ((j.expires_at IS NULL OR j.expires_at>statement_timestamp())
+                     SELECT (j.archived_at IS NULL AND (j.expires_at IS NULL OR j.expires_at>statement_timestamp())
                          AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts
                                          WHERE job_id=j.id AND uncertain)) AS replayable
                      FROM raddle_jobs j WHERE j.tenant=$1 AND j.id=$2
@@ -401,7 +461,7 @@ impl DeadLetterSummaryPage {
             .bind(tenant)
             .bind(target.id)
             .bind(target.episode)
-            .bind(action == DeadLetterAction::Discard)
+            .bind(replaying)
             .bind(self.replayable)
             .fetch_one(&mut *tx)
             .await?;
@@ -417,6 +477,17 @@ impl DeadLetterSummaryPage {
                 }
                 DeadLetterAction::Discard => {
                     discard_locked(&mut tx, tenant, target.id, actor, reason, now).await?
+                }
+                DeadLetterAction::Archive | DeadLetterAction::Restore => {
+                    change_archive_locked(
+                        &mut tx,
+                        tenant,
+                        target.id,
+                        action == DeadLetterAction::Archive,
+                        actor,
+                        reason,
+                    )
+                    .await?
                 }
             };
             result.changed += u32::from(changed);
