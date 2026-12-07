@@ -302,46 +302,6 @@ impl Store {
         })
         .transpose()
     }
-    /// Requeues dead work with a retained operator audit, without reviving expired work.
-    pub async fn replay(
-        &self,
-        tenant: &str,
-        id: Uuid,
-        actor: &str,
-        reason: &str,
-        now: DateTime<Utc>,
-    ) -> Result<bool, Error> {
-        if actor.is_empty() || actor.len() > 128 || reason.is_empty() || reason.len() > 1024 {
-            return Err(Error::Invalid("invalid audit"));
-        }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let replayable: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM raddle_jobs WHERE tenant=? AND id=? AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>?))")
-            .bind(tenant).bind(id.to_string()).bind(now.timestamp_millis()).fetch_one(&mut *transaction).await?;
-        if !replayable {
-            return Ok(false);
-        }
-        let (pending, capacity): (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM raddle_jobs WHERE tenant=? AND status IN ('ready','active')),max_pending FROM raddle_quotas WHERE tenant=?")
-            .bind(tenant).bind(tenant).fetch_one(&mut *transaction).await?;
-        if pending >= capacity {
-            return Err(Error::Capacity);
-        }
-        let result=sqlx::query("UPDATE raddle_jobs SET status='ready',available_at=?,attempts=0,last_error=NULL,failed_at=NULL WHERE tenant=? AND id=? AND status='dead' AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>?)")
-            .bind(now.timestamp_millis()).bind(tenant).bind(id.to_string()).bind(now.timestamp_millis()).execute(&mut *transaction).await?;
-        if result.rows_affected() == 0 {
-            return Ok(false);
-        }
-        sqlx::query(
-            "INSERT INTO raddle_replay_audit(job_id,actor,reason,replayed_at) VALUES(?,?,?,?)",
-        )
-        .bind(id.to_string())
-        .bind(actor)
-        .bind(reason)
-        .bind(now.timestamp_millis())
-        .execute(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok(true)
-    }
     /// Removes a bounded tenant-scoped page of old completed tombstones without replay audits.
     pub async fn prune_completed(
         &self,

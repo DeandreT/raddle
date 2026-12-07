@@ -7,9 +7,12 @@ use uuid::Uuid;
 
 use crate::{Error, Store};
 
+mod operations;
+pub use operations::ReplayEntry;
+
 const ENVELOPE: &str =
     "CASE WHEN json_valid(CAST(envelope AS TEXT)) THEN CAST(envelope AS TEXT) ELSE NULL END";
-const FAILED_AT: &str = "COALESCE(failed_at, CAST(round(unixepoch(json_extract(CASE WHEN json_valid(CAST(envelope AS TEXT)) THEN CAST(envelope AS TEXT) ELSE NULL END, '$.created_at'),'subsec') * 1000) AS INTEGER))";
+const SENT_AT: &str = "CAST(round(unixepoch(json_extract(CASE WHEN json_valid(CAST(envelope AS TEXT)) THEN CAST(envelope AS TEXT) ELSE NULL END, '$.created_at'),'subsec') * 1000) AS INTEGER)";
 
 /// A bounded conjunction of exact filters on storage-native metadata.
 #[derive(Default)]
@@ -20,12 +23,28 @@ pub struct Filter<'a> {
     pub contract: Option<&'a SubscriptionName>,
     /// Match the native terminal failure code.
     pub failure_code: Option<&'a str>,
-    /// Include only failures at or after this UTC time.
+    /// Include only deliveries at or after this UTC time.
     pub from: Option<DateTime<Utc>>,
-    /// Include only failures strictly before this UTC time.
+    /// Include only deliveries strictly before this UTC time.
     pub until: Option<DateTime<Utc>>,
+    /// Which timestamp the range compares.
+    pub range: RangeTime,
     /// Match every exact header name/value pair.
     pub headers: &'a [(&'a str, &'a str)],
+    /// Match only these physical deliveries. An explicit empty batch matches none.
+    pub deliveries: Option<&'a [Uuid]>,
+    /// Match the replayable flag at the given time, without consulting quota.
+    pub replayable_at: Option<(bool, DateTime<Utc>)>,
+}
+
+/// The timestamp compared by a dead-letter filter.
+#[derive(Clone, Copy, Default)]
+pub enum RangeTime {
+    /// Time of terminal failure, falling back to original send time.
+    #[default]
+    Failure,
+    /// Original send time regardless of when the delivery failed.
+    Sent,
 }
 
 /// Select the active dead letters or the archive.
@@ -97,7 +116,7 @@ impl Store {
         let total: i64 = count.build_query_scalar().fetch_one(&mut *tx).await?;
         let mut rows = QueryBuilder::new("SELECT id,message_id,destination,last_error,sequence,");
         rows.push(format!(
-            "json_extract({ENVELOPE}, '$.contract') AS contract,{FAILED_AT} AS failure_time,"
+            "json_extract({ENVELOPE}, '$.contract') AS contract,COALESCE(failed_at,{SENT_AT}) AS failure_time,"
         ));
         rows.push("archived_at IS NULL AND (expires_at IS NULL OR expires_at>")
             .push_bind(now.timestamp_millis())
@@ -215,10 +234,8 @@ impl Store {
 }
 
 fn validate(tenant: &str, filter: &Filter<'_>, limit: u32) -> Result<(), Error> {
-    if tenant.trim().is_empty()
-        || tenant.len() > 128
-        || tenant.chars().any(char::is_control)
-        || !(1..=1000).contains(&limit)
+    validate_batch(tenant, limit)?;
+    if filter.deliveries.is_some_and(|ids| ids.len() > 1000)
         || filter.headers.len() > 16
         || filter
             .headers
@@ -228,6 +245,17 @@ fn validate(tenant: &str, filter: &Filter<'_>, limit: u32) -> Result<(), Error> 
             .failure_code
             .is_some_and(|code| code.is_empty() || code.len() > 128)
         || matches!((filter.from, filter.until), (Some(from),Some(until)) if from >= until)
+    {
+        return Err(Error::Invalid("invalid dead letter selection"));
+    }
+    Ok(())
+}
+
+fn validate_batch(tenant: &str, limit: u32) -> Result<(), Error> {
+    if tenant.trim().is_empty()
+        || tenant.len() > 128
+        || tenant.chars().any(char::is_control)
+        || !(1..=1000).contains(&limit)
     {
         return Err(Error::Invalid("invalid dead letter selection"));
     }
@@ -260,19 +288,38 @@ fn restrict<'a>(
     if let Some(code) = filter.failure_code {
         query.push(" AND last_error=").push_bind(code);
     }
-    if let Some(from) = filter.from {
-        query
-            .push(format!(" AND {FAILED_AT}>="))
-            .push_bind(from.timestamp_millis());
-    }
-    if let Some(until) = filter.until {
-        query
-            .push(format!(" AND {FAILED_AT}<"))
-            .push_bind(until.timestamp_millis());
+    for (operator, bound) in [(">=", filter.from), ("<", filter.until)] {
+        if let Some(bound) = bound {
+            query.push(" AND ");
+            match filter.range {
+                RangeTime::Failure => query.push("COALESCE(failed_at,").push(SENT_AT).push(")"),
+                RangeTime::Sent => query.push(SENT_AT),
+            };
+            query.push(operator).push_bind(bound.timestamp_millis());
+        }
     }
     for &(key, value) in filter.headers {
         query.push(format!(" AND EXISTS(SELECT 1 FROM json_each({ENVELOPE}, '$.headers') WHERE type='text' AND key="))
             .push_bind(key).push(" AND value=").push_bind(value).push(")");
+    }
+    if let Some(ids) = filter.deliveries {
+        if ids.is_empty() {
+            query.push(" AND 0");
+            return;
+        }
+        query.push(" AND id IN (");
+        let mut values = query.separated(",");
+        for id in ids {
+            values.push_bind(id.to_string());
+        }
+        values.push_unseparated(")");
+    }
+    if let Some((replayable, now)) = filter.replayable_at {
+        query
+            .push(" AND (archived_at IS NULL AND (expires_at IS NULL OR expires_at>")
+            .push_bind(now.timestamp_millis())
+            .push("))=")
+            .push_bind(replayable);
     }
 }
 
