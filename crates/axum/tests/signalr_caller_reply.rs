@@ -2,6 +2,7 @@
 #![cfg(all(feature = "signalr-client", feature = "transport-messaging"))]
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
