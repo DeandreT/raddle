@@ -11,6 +11,7 @@ mod postgres;
 mod postgres_agent;
 mod postgres_agent_placement;
 mod postgres_agent_start;
+mod recurring_timer;
 mod service;
 
 pub use application::{
