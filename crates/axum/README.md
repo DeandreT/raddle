@@ -160,11 +160,31 @@ public ingress for the initial request contract, not the continuation.
 
 The application must authorize the continuation and its selector before
 resolving it. Do not copy a selector from client bodies, envelope headers,
-or negotiation metadata. The server does not propagate selectors implicitly.
+or negotiation metadata. This serialized path requires explicit propagation.
 A selector resolves only on its original running hub while the connection
 is live. A stale or foreign selector returns `Closed`; there is no user
 lookup, reconnect binding or broadcast fallback. Serialization preserves
 the selection, not the socket or delivery guarantee.
+
+### Inherit the calling connection in local handler returns
+
+Mount the initial request contract with `Hub::router_with_returning_ingress`
+and supply the same host-verified origin as for `router_with_ingress`.
+Register each stage with `BusBuilder::handle_returning` and route its plain
+typed return as an ordinary bus publication. For the terminal contract,
+register a local queue and route, then call `hub.register_return_publication`
+with a policy returning `ReturnAudience::InheritedConnection`. The handlers
+and their payloads do not need a SignalR selector. The registered ingress
+captures the real caller once; the bus carries the selection only in local
+return context, including across a host-owned buffered queue.
+
+A registered policy may choose an explicit `ReturnAudience::Group`, which
+takes precedence over the inherited connection for that publication. An
+absent, closed or full inherited target fails the terminal handler without
+broadcasting. A buffered handler's failure is separate from ingress
+admission and the client's void method completion. The binding only works
+on the original live hub. It is not serialized, added to an envelope header,
+or available to durable/remote consumers or already-flushed outbox returns.
 
 ### Publish through a remote hub
 

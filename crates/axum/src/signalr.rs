@@ -46,6 +46,10 @@ pub use connection::{
 mod group;
 #[cfg(feature = "transport-messaging")]
 pub use group::{GroupError, GroupPublication, add_caller_to_group, remove_caller_from_group};
+#[cfg(feature = "transport-messaging")]
+mod returns;
+#[cfg(feature = "transport-messaging")]
+pub use returns::ReturnAudience;
 
 const SEPARATOR: char = '\u{1e}';
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -143,10 +147,25 @@ impl Hub {
     /// SignalR completion acknowledges method return, not delivery or handling.
     #[cfg(feature = "transport-messaging")]
     pub fn router_with_ingress<M: WireMessage>(&self, bus: MessageBus) -> Router {
+        self.ingress_router::<M>(bus, false)
+    }
+
+    /// Mounts trusted SignalR ingress and lets ordinary local handler returns
+    /// inherit the originating connection for a registered return publication.
+    /// Supply the same verified origin as for [`Self::router_with_ingress`].
+    /// The binding stays in this process and applies only to the original live hub.
+    #[cfg(feature = "transport-messaging")]
+    pub fn router_with_returning_ingress<M: WireMessage>(&self, bus: MessageBus) -> Router {
+        self.ingress_router::<M>(bus, true)
+    }
+
+    #[cfg(feature = "transport-messaging")]
+    fn ingress_router<M: WireMessage>(&self, bus: MessageBus, inherit_connection: bool) -> Router {
         self.router().route_layer(Extension(ingress::Registration {
             bus,
             contract: M::NAME,
             version: M::VERSION,
+            inherit_connection,
         }))
     }
 
