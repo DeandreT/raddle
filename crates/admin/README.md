@@ -10,18 +10,27 @@ raddle-admin check
 raddle-admin setup --confirm-setup
 raddle-admin stats <trusted-tenant>
 raddle-admin inspect <trusted-tenant> <job-uuid>
+raddle-admin failures <trusted-tenant> <job-uuid> [after]
+raddle-admin failure-summary <trusted-tenant> [after]
 raddle-admin replay <trusted-tenant> <job-uuid> <actor> '<reason>' --confirm-replay
 raddle-admin storage rebuild <database> <schema> [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild
 ```
 
-`check`, `setup`, `stats`, `inspect`, and `replay` use `DATABASE_URL`. `check`, `stats`, and `inspect`
-open server-enforced read-only connections. Replay requires confirmation, actor
+These commands except `storage rebuild` use `DATABASE_URL`. Diagnostics, including
+`failures` and `failure-summary`, open server-enforced read-only connections.
+Replay requires confirmation, actor
 and reason, uses the normal tenant-scoped replay rules, and records an audit row.
 `setup --confirm-setup` applies pending versioned PostgreSQL migrations to the
 configured database without clearing envelope or application data.
 Database permissions and the process operator remain the authorization boundary.
 Setup has a five-minute overall budget. Other commands have a 20-second budget.
 Pool acquisition is bounded to two seconds.
+
+`failures` pages retained terminal episodes for one job, including after replay or
+discard. Episodes are recorded only after the history migration. `failure-summary`
+counts current dead letters by destination, contract, and classifier within one
+bounded page. Pass `next_after` to the same command to continue; neither command
+outputs payloads.
 
 ## Rebuild one PostgreSQL envelope store
 

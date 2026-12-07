@@ -3,12 +3,14 @@
 use std::str::FromStr;
 use std::time::Duration;
 
-use raddle_postgres::{LogicalDeduplicationMode, Store};
+use raddle_postgres::{
+    DeadLetterHistoryQuery, DeadLetterSelection, LogicalDeduplicationMode, Store,
+};
 use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use url::Url;
 
-const USAGE: &str = "usage: raddle-admin check | setup --confirm-setup | stats TENANT | inspect TENANT JOB | replay TENANT JOB ACTOR REASON --confirm-replay | storage rebuild DATABASE SCHEMA [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild";
+const USAGE: &str = "usage: raddle-admin check | setup --confirm-setup | stats TENANT | inspect TENANT JOB | failures TENANT JOB [AFTER] | failure-summary TENANT [AFTER] | replay TENANT JOB ACTOR REASON --confirm-replay | storage rebuild DATABASE SCHEMA [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -16,6 +18,8 @@ enum Command {
     Setup,
     Stats(String),
     Inspect(String, uuid::Uuid),
+    Failures(String, uuid::Uuid, i64),
+    FailureSummary(String, i64),
     Replay {
         tenant: String,
         job: uuid::Uuid,
@@ -33,6 +37,17 @@ fn bounded(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
 }
 
+fn cursor(after: &[String]) -> Result<i64, &'static str> {
+    let after = after
+        .first()
+        .map_or(Ok(0), |value| value.parse())
+        .map_err(|_| USAGE)?;
+    if after < 0 {
+        return Err(USAGE);
+    }
+    Ok(after)
+}
+
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     match args {
         [command] if command == "check" => Ok(Command::Check),
@@ -45,6 +60,20 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         [command, tenant, job] if command == "inspect" && bounded(tenant, 128) => Ok(
             Command::Inspect(tenant.clone(), job.parse().map_err(|_| USAGE)?),
         ),
+        [command, tenant, job, after @ ..]
+            if command == "failures" && bounded(tenant, 128) && after.len() <= 1 =>
+        {
+            Ok(Command::Failures(
+                tenant.clone(),
+                job.parse().map_err(|_| USAGE)?,
+                cursor(after)?,
+            ))
+        }
+        [command, tenant, after @ ..]
+            if command == "failure-summary" && bounded(tenant, 128) && after.len() <= 1 =>
+        {
+            Ok(Command::FailureSummary(tenant.clone(), cursor(after)?))
+        }
         [command, tenant, job, actor, reason, confirm]
             if command == "replay"
                 && confirm == "--confirm-replay"
@@ -232,6 +261,34 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
                 serde_json::json!({"id":view.id,"message_id":view.message_id,"status":format!("{:?}",view.status).to_lowercase(),"attempts":view.attempts}),
             )
         }
+        Command::Failures(tenant, job, after) => serde_json::to_value(
+            store
+                .dead_letter_history(
+                    &tenant,
+                    &DeadLetterHistoryQuery {
+                        after,
+                        limit: 50,
+                        job_id: Some(job),
+                        failure_group: None,
+                    },
+                )
+                .await
+                .map_err(|_| "dead-letter history unavailable")?,
+        )
+        .map_err(|_| "response unavailable"),
+        Command::FailureSummary(tenant, after) => serde_json::to_value(
+            store
+                .summarize_dead_letters(
+                    &tenant,
+                    &DeadLetterSelection {
+                        after,
+                        ..DeadLetterSelection::default()
+                    },
+                )
+                .await
+                .map_err(|_| "dead-letter summary unavailable")?,
+        )
+        .map_err(|_| "response unavailable"),
         Command::Replay {
             tenant,
             job,
