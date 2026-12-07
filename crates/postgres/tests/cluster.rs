@@ -379,10 +379,12 @@ async fn named_agent_release_and_operator_pause(pool: PgPool) {
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn agent_pause_upgrade_preserves_leases_and_fails_closed_for_legacy_claims(pool: PgPool) {
     let mut initial = sqlx::migrate!();
+    // Start with the public schema, including newer migrations already
+    // installed there, and leave only the incoming pause migration unapplied.
     initial.migrations = std::borrow::Cow::Owned(
         initial
             .iter()
-            .filter(|migration| migration.version < 20261203210000)
+            .filter(|migration| migration.version != 20261203210000)
             .cloned()
             .collect(),
     );
