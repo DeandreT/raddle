@@ -41,11 +41,15 @@ With `handler-tail`, `Tail::listen` drives the reader through a configured
 `MessageBus::bind_inline_ingress` binding. A dispatch error exits the listener;
 there is no broker-backed retry.
 
-Use `Connection::replay` to read the retained history of one non-partitioned
-persistent topic. It creates a non-durable reader and captures the broker's
-last message ID when the replay opens. `Replay::read_next` yields messages
-through that ID, inclusive, and returns `None` when done or when the snapshot
-was empty. Messages published after the snapshot are outside the window.
+Use `Connection::replay` to read the retained history of one persistent
+topic. It creates a non-durable reader per physical stream and captures each
+broker last message ID before yielding any messages. `Replay::read_next`
+yields messages through each ID, inclusive, then returns `None`. Empty
+partitions do not delay the scan. Messages published beyond their partition's
+snapshot are outside the window. The snapshots are independent, and replay
+guarantees no ordering across partitions. Use `partition_end_message_ids`
+for a partitioned topic's snapshot positions; `end_message_id` remains the
+non-partitioned topic's position.
 The caller can decode and process replayed envelopes; the reader requires no
 application ACK and leaves every named durable subscription's cursor alone.
 
@@ -60,8 +64,9 @@ remain. The replay does not save progress or retry; a fresh invocation can
 repeat those effects.
 
 `Connection::replay_range` and `Connection::replay_handlers_in_range` accept
-one optional inclusive `ReplayBound` at each edge: a `ReplayMessageId` from
-the same topic or a `SystemTime` compared to Pulsar's stored publish time.
+one optional inclusive `ReplayBound` at each edge on a non-partitioned topic:
+a `ReplayMessageId` from the same topic or a `SystemTime` compared to Pulsar's
+stored publish time.
 The edges may use different kinds. Envelope UUIDs, creation times, event
 times and headers do not set the bounds. The reader still takes a broker
 snapshot and stops at its end or at the first message strictly past the
