@@ -96,3 +96,10 @@ resources to make them available to `Before` and the handler. Return decisions
 using `Effect::storage`; document writes share the scope and trusted tenant
 with the handler and its outgoing messages. Use `Upsert` explicitly when a
 document may not exist. Documents are limited to 1 MiB of serialized JSON.
+
+## Node-local broadcast
+
+`MessageBus::broadcast_local` delivers a typed event only on the current node.
+It uses the node's configured local routes or invokes typed runtime subscribers
+directly when those routes are absent. Plain serverless uses direct invocation;
+mediator-only mode refuses broadcasts.

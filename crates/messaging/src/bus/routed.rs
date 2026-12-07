@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
+use raddle::{Event, PublishReport};
 use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
 
@@ -310,6 +311,41 @@ impl MessageBus {
             ));
         }
         Ok(())
+    }
+
+    /// Broadcasts to receivers on this node without using remote routes.
+    /// Configured local routes keep their usual custody and dispatch policy.
+    /// Plain serverless and buses without local routes invoke typed subscribers.
+    /// Mediator-only buses refuse broadcasts.
+    pub async fn broadcast_local<M: Event + WireMessage>(
+        &self,
+        message: M,
+        origin: TrustedOrigin,
+    ) -> Result<LocalBroadcast<M::Error>, BusError> {
+        self.0.require_messaging()?;
+        let key = key::<M>()?;
+        if self.0.mode != BusMode::Serverless {
+            let local: Vec<_> = self
+                .0
+                .resolver
+                .routes(&key)
+                .iter()
+                .filter(|route| {
+                    !matches!(self.0.endpoints[&route.destination], Endpoint::Remote(_))
+                })
+                .cloned()
+                .collect();
+            if !local.is_empty() {
+                self.0.resolver.check_grouping(&key)?;
+                let context = MessageContext::new(origin, Envelope::encode(&message)?, Utc::now());
+                self.dispatch_routes(context, &local, true, RemoteDispatch::Refuse, None)
+                    .await?;
+                return Ok(LocalBroadcast::Admitted);
+            }
+        }
+        Ok(LocalBroadcast::Invoked(
+            self.0.runtime.publish(message).await,
+        ))
     }
 
     /// Frozen publication plan and exact legacy invocation view. This executes
@@ -918,4 +954,15 @@ fn with_options(
         return Ok(envelope);
     }
     envelope.with_dispatch(raddle::grouping::Dispatch::explicit(options))
+}
+
+/// The local outcome of a broadcast. Queued handlers still run under their
+/// endpoint's normal execution policy.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LocalBroadcast<E> {
+    /// The configured local endpoints accepted the event.
+    Admitted,
+    /// The typed runtime completed local invocation (possibly with no subscribers).
+    Invoked(PublishReport<E>),
 }
