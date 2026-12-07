@@ -31,6 +31,10 @@ struct Database {
 
 type Fixture = Arc<Mutex<Database>>;
 
+#[cfg(feature = "host")]
+#[path = "session_protocol/hosted.rs"]
+mod hosted;
+
 async fn read(
     AxumState(db): AxumState<Fixture>,
     Query(query): Query<HashMap<String, String>>,
@@ -119,8 +123,11 @@ impl WireMessage for Order {
     const VERSION: u32 = 1;
 }
 
-#[tokio::test]
-async fn independent_sessions_commit_business_and_custody_and_refuse_stale_sagas() {
+async fn start_fixture() -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let db = Arc::new(Mutex::new(Database::default()));
     let app = Router::new()
         .route("/databases/test/docs", get(read))
@@ -138,6 +145,12 @@ async fn independent_sessions_commit_business_and_custody_and_refuse_stale_sagas
             .await
             .unwrap();
     });
+    (address, stop, task)
+}
+
+#[tokio::test]
+async fn independent_sessions_commit_business_and_custody_and_refuse_stale_sagas() {
+    let (address, stop, task) = start_fixture().await;
     let connect = || {
         Store::new(
             &format!("http://{address}"),

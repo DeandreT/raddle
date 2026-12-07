@@ -13,8 +13,12 @@ commit the durable inbox outcome, documents and outgoing work together. External
 publication is a separate operation; retry a lost response only after checking
 the retained state. Discover due deliveries in bounded route-specific Raven
 queries, then settle the exact change vectors. Index visibility may lag a
-committed write. This profile has no automatic host poller, control queue or
-cluster leader.
+committed write.
+
+Enable the `host` feature and register a `ScheduledQueue` with a Solo or Balanced
+Host. The returned `ScheduleHandle` commits bookings for that tenant and local
+route. At the due time, the registered handler's session writes and delivery
+settlement commit together against the observed change vector.
 
 Loopback HTTP is available for local fixtures. Use TLS and a configured client
 certificate for authenticated deployments. The HTTP conformance fixture is
