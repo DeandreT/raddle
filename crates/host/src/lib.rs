@@ -26,7 +26,9 @@ pub use postgres::{
     HostDurabilityError, PollSettings, postgres_exclusive_inbox, postgres_outbox, postgres_worker,
 };
 pub use postgres_agent::{PostgresAgentHandle, PostgresAgentStopError};
-pub use postgres_agent_placement::{PostgresAgentPlacement, PostgresAgentPlacementPass};
+pub use postgres_agent_placement::{
+    PostgresAgentPlacement, PostgresAgentPlacementPass, UnplacedAgent,
+};
 pub use postgres_agent_start::PostgresAgentStart;
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,
