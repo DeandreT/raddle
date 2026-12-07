@@ -33,6 +33,7 @@ mod execution_context;
 #[cfg(feature = "execution-metrics")]
 mod execution_metrics;
 mod family;
+pub mod grouping;
 mod handler;
 mod message;
 pub mod pipeline;
@@ -40,6 +41,7 @@ mod publication;
 pub mod retry;
 pub mod routing;
 mod runtime;
+pub mod sequencing;
 mod subscription_name;
 pub mod transport;
 pub mod wire;
