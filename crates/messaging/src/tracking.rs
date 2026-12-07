@@ -62,8 +62,11 @@ pub enum ActivityKind {
     Received,
     /// The local handler finished successfully or the PostgreSQL scope committed.
     Succeeded,
-    /// The local handler failed or an explicit PostgreSQL rejection was persisted.
+    /// The local handler failed or a PostgreSQL terminal failure was persisted.
     Failed,
+    /// A PostgreSQL endpoint policy committed a retry back to its queue.
+    /// The delivery can be due immediately or at a future time.
+    RetryScheduled,
     /// The handler pipeline returned an explicit cancellation.
     Cancelled,
     /// A delivery ended without a decoded handler outcome, such as when queue

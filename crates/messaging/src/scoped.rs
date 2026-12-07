@@ -250,12 +250,13 @@ pub(crate) async fn run_strict<M, H>(
     context: MessageContext,
     deadline: Instant,
     flush: Arc<dyn Flush>,
+    on_decoded: impl FnOnce(&MessageContext),
 ) -> Result<Committed<H::Reply>, Failure<H::Error>>
 where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    run_inner::<M, H>(handler, scope, context, deadline, flush, true, |_| ()).await
+    run_inner::<M, H>(handler, scope, context, deadline, flush, true, on_decoded).await
 }
 
 async fn run_inner<M, H>(

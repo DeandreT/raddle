@@ -30,11 +30,12 @@ enum LegacyFailure {
     Infrastructure(Error),
 }
 type PolicyHandler = Box<
-    dyn Fn(
+    dyn for<'a> Fn(
             Scope<'static>,
             MessageContext,
             tokio::time::Instant,
-        ) -> BoxFuture<'static, Result<(), crate::policy::AttemptFailure>>
+            &'a mut (dyn FnMut(&MessageContext) + Send),
+        ) -> BoxFuture<'a, Result<(), crate::policy::AttemptFailure>>
         + Send
         + Sync,
 >;
@@ -164,8 +165,9 @@ impl DurableEndpoint {
 
     /// Binds the same frozen application routes used for durable admission.
     /// Handlers can return `context.returned(...)` instead of assembling aliases.
-    /// Typed tracking waits can observe committed completion and persisted
-    /// rejection of decoded ordinary handlers on this endpoint.
+    /// Typed tracking waits observe committed completion and persisted terminal
+    /// failure of decoded handlers. Policy retries are recorded after they are
+    /// committed to the queue tail and do not satisfy the wait.
     pub fn message_bus(&mut self, bus: crate::MessageBus) {
         self.bus = Some(bus);
     }
@@ -228,14 +230,16 @@ impl DurableEndpoint {
         self.policy_handlers.insert(
             key,
             (
-                Box::new(move |scope, context, deadline| {
+                Box::new(move |scope, context, deadline, on_decoded| {
                     let handler = Arc::clone(&handler);
                     let flush = Arc::clone(&flush);
                     Box::pin(async move {
-                        scoped::run_strict::<M, H>(handler, scope, context, deadline, flush)
-                            .await
-                            .map(|_| ())
-                            .map_err(crate::policy::AttemptFailure::scoped)
+                        scoped::run_strict::<M, H>(
+                            handler, scope, context, deadline, flush, on_decoded,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(crate::policy::AttemptFailure::scoped)
                     })
                 }),
                 replay,
