@@ -179,6 +179,16 @@ impl ClusterOptions {
 pub struct Node {
     namespace: String,
     instance: Uuid,
+    mode: MemberMode,
+}
+
+/// Participation mode, fixed for the lifetime of a registered incarnation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemberMode {
+    /// May take ordinary assignments and lead if it has the required role.
+    Serving,
+    /// Heartbeats without taking ordinary assignments or leadership.
+    Warmup,
 }
 
 impl Node {
@@ -190,6 +200,11 @@ impl Node {
     /// The random UUID generated for this particular registration.
     pub fn instance(&self) -> Uuid {
         self.instance
+    }
+
+    /// The mode selected at registration.
+    pub fn mode(&self) -> MemberMode {
+        self.mode
     }
 }
 
@@ -230,6 +245,8 @@ pub struct Member {
     pub label: String,
     /// Validated, allowlisted roles.
     pub roles: Vec<String>,
+    /// Whether this incarnation is serving or warming up.
+    pub mode: MemberMode,
     /// Last heartbeat according to the database clock.
     pub heartbeat_at: DateTime<Utc>,
     /// Membership deadline according to the database clock.
@@ -288,6 +305,11 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// The configured role required to take leadership.
+    pub fn leadership_role(&self) -> Option<&str> {
+        self.options.agents.get(LEADER_AGENT).map(String::as_str)
+    }
+
     /// Initializes a namespace after the application's explicit migrations.
     /// Conflicting role, agent, budget or TTL policy is rejected, not overwritten.
     pub async fn connect(pool: PgPool, options: ClusterOptions) -> Result<Self, ClusterError> {
@@ -312,6 +334,19 @@ impl Cluster {
     /// at least one allowlisted role. Records the registration in the same
     /// transaction. Never restores an old registration.
     pub async fn register(&self, label: &str, roles: &[&str]) -> Result<Node, ClusterError> {
+        self.register_with_mode(label, roles, MemberMode::Serving)
+            .await
+    }
+
+    /// Registers a fresh incarnation with an explicit participation mode.
+    /// Warm-up retains the advertised roles without making the member eligible
+    /// for ordinary assignments or leadership.
+    pub async fn register_with_mode(
+        &self,
+        label: &str,
+        roles: &[&str],
+        mode: MemberMode,
+    ) -> Result<Node, ClusterError> {
         if label.is_empty()
             || label.len() > 128
             || label.chars().any(char::is_control)
@@ -323,6 +358,23 @@ impl Cluster {
             return Err(ClusterError::Invalid("unapproved role"));
         }
         let roles: BTreeSet<_> = roles.iter().map(|role| (*role).to_owned()).collect();
+        // Serving registration also works on the prior schema and takes the
+        // migration's default on the new schema.
+        let (mode_column, mode_value) = match mode {
+            MemberMode::Serving => ("", ""),
+            MemberMode::Warmup => (",warmup", ",true"),
+        };
+        let registration = format!(
+            "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now),
+             member AS (
+                 INSERT INTO raddle_cluster_members
+                     (namespace,instance,label,roles,registered_at,heartbeat_at,expires_at{mode_column})
+                 SELECT $1,$2,$3,$4,now,now,now+$5::bigint*interval '1 millisecond'{mode_value} FROM instant
+                 RETURNING namespace,instance,label,registered_at
+             )
+             INSERT INTO raddle_cluster_node_events(namespace,instance,label,kind,recorded_at)
+             SELECT namespace,instance,label,'registered',registered_at FROM member"
+        );
         self.bounded(async {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
@@ -332,18 +384,8 @@ impl Cluster {
             let count: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_cluster_members WHERE namespace=$1")
                 .bind(&self.options.namespace).fetch_one(&mut *tx).await?;
             if count >= i64::from(self.options.max_members) { return Err(ClusterError::Capacity); }
-            let node = Node { namespace: self.options.namespace.clone(), instance: Uuid::new_v4() };
-            sqlx::query(
-                "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now),
-                 member AS (
-                     INSERT INTO raddle_cluster_members
-                         (namespace,instance,label,roles,registered_at,heartbeat_at,expires_at)
-                     SELECT $1,$2,$3,$4,now,now,now+$5::bigint*interval '1 millisecond' FROM instant
-                     RETURNING namespace,instance,label,registered_at
-                 )
-                 INSERT INTO raddle_cluster_node_events(namespace,instance,label,kind,recorded_at)
-                 SELECT namespace,instance,label,'registered',registered_at FROM member",
-            )
+            let node = Node { namespace: self.options.namespace.clone(), instance: Uuid::new_v4(), mode };
+            sqlx::query(&registration)
                 .bind(&node.namespace).bind(node.instance).bind(label).bind(roles.into_iter().collect::<Vec<_>>())
                 .bind(milliseconds(self.options.member_ttl, 7_200_000)?).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -420,6 +462,11 @@ impl Cluster {
         leadership: Option<&Lease>,
     ) -> Result<Option<Lease>, ClusterError> {
         self.node_namespace(node)?;
+        if node.mode == MemberMode::Warmup {
+            return Err(ClusterError::Invalid(
+                "warm-up member cannot acquire ordinary agents or leadership",
+            ));
+        }
         let role = self
             .options
             .agents
@@ -695,9 +742,23 @@ impl Cluster {
         self.bounded(async {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
-            let rows = sqlx::query("SELECT instance,label,roles,heartbeat_at,expires_at FROM raddle_cluster_members WHERE namespace=$1 AND expires_at>clock_timestamp() ORDER BY instance LIMIT $2")
+            let rows = sqlx::query("SELECT instance,label,roles,heartbeat_at,expires_at,warmup FROM raddle_cluster_members WHERE namespace=$1 AND expires_at>clock_timestamp() ORDER BY instance LIMIT $2")
                 .bind(&self.options.namespace).bind(i64::from(limit)).fetch_all(&mut *tx).await?;
-            let members = rows.into_iter().map(|row| Ok(Member { instance:row.try_get("instance")?, label:row.try_get("label")?, roles:row.try_get("roles")?, heartbeat_at:row.try_get("heartbeat_at")?, expires_at:row.try_get("expires_at")? })).collect::<Result<Vec<_>, sqlx::Error>>()?;
+            let members = rows.into_iter().map(|row| {
+                let mode = if row.try_get("warmup")? {
+                    MemberMode::Warmup
+                } else {
+                    MemberMode::Serving
+                };
+                Ok(Member {
+                    instance: row.try_get("instance")?,
+                    label: row.try_get("label")?,
+                    roles: row.try_get("roles")?,
+                    mode,
+                    heartbeat_at: row.try_get("heartbeat_at")?,
+                    expires_at: row.try_get("expires_at")?,
+                })
+            }).collect::<Result<Vec<_>, sqlx::Error>>()?;
             tx.commit().await?;
             Ok(members)
         }).await

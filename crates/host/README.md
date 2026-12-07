@@ -141,6 +141,10 @@ still starting, and prefers eligible members with fewer live assignments.
 After the incumbent Host shuts down and its member leaves, the next elected
 pass can fill its vacancies through the same fenced START path.
 
+Warm-up members keep their advertised roles and heartbeat, but the evaluator
+does not use them for ordinary vacancies or leadership. PostgreSQL also
+refuses claims for a warm-up incarnation independently of the evaluator.
+
 ## PostgreSQL outgoing recovery
 
 `postgres_outbox` is the continuous polling helper. When an application needs

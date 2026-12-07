@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, Node};
+use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
 
 use crate::PostgresAgentStart;
 
@@ -43,10 +43,32 @@ impl PostgresAgentPlacement {
     }
 
     /// Heartbeats this member and fills vacancies only while elected.
+    /// Warming members and members without the leadership role do not contend.
     /// The destination rechecks the leadership lease and its own eligibility
     /// in the existing START transaction before a factory is queued.
     pub async fn tick(&mut self) -> Result<PostgresAgentPlacementPass, ClusterError> {
         self.cluster.heartbeat(&self.member).await?;
+        if self.member.mode() == MemberMode::Warmup {
+            return Ok(PostgresAgentPlacementPass::default());
+        }
+        let members: BTreeMap<_, _> = self
+            .cluster
+            .members(1024)
+            .await?
+            .into_iter()
+            .filter(|member| member.mode == MemberMode::Serving)
+            .map(|member| (member.instance, member.roles))
+            .collect();
+        let leader_role = self
+            .cluster
+            .leadership_role()
+            .ok_or(ClusterError::Invalid("unconfigured leadership"))?;
+        let local_roles = members
+            .get(&self.member.instance())
+            .ok_or(ClusterError::DeadMember)?;
+        if !local_roles.iter().any(|role| role == leader_role) {
+            return Ok(PostgresAgentPlacementPass::default());
+        }
         if let Some(leadership) = &self.leadership {
             match self.cluster.renew(leadership).await {
                 Ok(()) => {}
@@ -61,13 +83,6 @@ impl PostgresAgentPlacement {
             return Ok(PostgresAgentPlacementPass::default());
         };
 
-        let members: BTreeMap<_, _> = self
-            .cluster
-            .members(1024)
-            .await?
-            .into_iter()
-            .map(|member| (member.instance, member.roles))
-            .collect();
         let assignments = self.cluster.assignments(256).await?;
         let mut load = BTreeMap::<_, usize>::new();
         for row in assignments
