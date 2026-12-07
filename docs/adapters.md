@@ -80,6 +80,11 @@ listener configuration/authentication, never from message headers.
 See [Claim checks](claim-check.md) for filesystem and optional S3 binary
 storage and whole-envelope offload on native TCP.
 
+## Amazon SQS and SNS
+
+See [Amazon SQS and SNS](aws-messaging.md) for SQS receipt custody, explicit
+topology and SNS publishing with SQS subscriptions.
+
 ## Qualification
 
 Normal workspace tests include real-file SQLite and unignored Axum PostgreSQL
