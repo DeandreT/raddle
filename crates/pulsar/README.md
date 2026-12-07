@@ -1,5 +1,12 @@
 # raddle-pulsar
 
+For a foreign JSON topic, `RawJson` decodes a selected `WireMessage` using
+bounded native bytes and an explicit application-property allowlist. A
+broker-position ID stays stable on redelivery within its configured
+cluster and tenant, actual subscription and topic. A trusted application
+can supply an ID explicitly. Native properties and keys carry no routing or
+identity authority. Decoding leaves settlement to the receiver.
+
 For an opt-in native dead-letter budget on a durable Shared or Key_Shared
 subscription, use `Connection::receiver_with_dead_letters`. After a caller
 requests native redelivery enough times, the Pulsar client copies the original
