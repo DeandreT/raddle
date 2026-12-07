@@ -403,6 +403,11 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// The namespace selected when this coordinator was connected.
+    pub fn namespace(&self) -> &str {
+        &self.options.namespace
+    }
+
     /// The configured role required to take leadership.
     pub fn leadership_role(&self) -> Option<&str> {
         self.options.agents.get(LEADER_AGENT).map(String::as_str)
@@ -1194,15 +1199,41 @@ impl Scope<'_> {
         cluster: &Cluster,
         lease: &Lease,
     ) -> Result<(), ClusterError> {
+        self.enforce_agent_from(cluster, lease, None).await
+    }
+
+    /// Fences a command's active owner and validates its authenticated sender
+    /// under the same namespace lock and in the same transaction.
+    pub async fn enforce_agent_command(
+        &mut self,
+        cluster: &Cluster,
+        lease: &Lease,
+        sender: Uuid,
+    ) -> Result<(), ClusterError> {
+        self.enforce_agent_from(cluster, lease, Some(sender)).await
+    }
+
+    async fn enforce_agent_from(
+        &mut self,
+        cluster: &Cluster,
+        lease: &Lease,
+        sender: Option<Uuid>,
+    ) -> Result<(), ClusterError> {
         // Drop also poisons the scope when the caller cancels this future while
         // PostgreSQL is processing a statement. Partial validation is never success.
         let mut validation = Validation {
             scope: self,
             accepted: false,
         };
-        let result = cluster
-            .fence(validation.scope.connection(), lease, true)
-            .await;
+        let connection = validation.scope.connection();
+        let result = async {
+            cluster.fence(connection, lease, true).await?;
+            if let Some(sender) = sender.filter(|sender| *sender != lease.owner) {
+                cluster.live_member(connection, sender).await?;
+            }
+            Ok(())
+        }
+        .await;
         validation.accepted = result.is_ok();
         result
     }
