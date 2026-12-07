@@ -11,6 +11,7 @@ mod context;
 mod durable;
 mod durable_policy;
 pub mod effects;
+pub mod endpoint_policy;
 pub mod event_relay;
 pub mod handler_routing;
 mod ingress;
