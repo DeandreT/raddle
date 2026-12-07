@@ -86,6 +86,83 @@ fn local_queue_runner_respects_host_mode_at_registration() {
     }
 }
 
+#[tokio::test]
+async fn mediator_only_invokes_locally_and_refuses_messaging_at_admission() {
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(|Double(value): Double| async move { Ok(Doubled(value * 2)) })
+        .unwrap();
+    let mut builder = BusBuilder::mediator_only(runtime.build());
+    let (queue, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    assert!(matches!(
+        builder.local("local", queue.clone()),
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(matches!(
+        builder.execution_queue(queue),
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(matches!(
+        builder.remote("peer", UnusedTransport),
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(matches!(
+        builder.response_route(&origin(), "peer"),
+        Err(BusError::MessagingDisabled)
+    ));
+    let bus = builder.build_routed(Default::default()).unwrap();
+    assert_eq!(bus.invoke(Double(21), origin()).await.unwrap().0, 42);
+    let message = Double(1);
+    let ctx = MessageContext::new(origin(), Envelope::encode(&message).unwrap(), Utc::now());
+    for result in [
+        bus.send(&message, origin()).await,
+        bus.send_with_options(&message, origin(), Default::default())
+            .await,
+        bus.publish(&message, origin()).await,
+        bus.publish_with_options(&message, origin(), Default::default())
+            .await,
+        bus.send_to("peer", &message, origin()).await,
+        bus.send_to_with_options("peer", &message, origin(), Default::default())
+            .await,
+        bus.dispatch(ctx.clone(), false).await,
+    ] {
+        assert!(matches!(result, Err(BusError::MessagingDisabled)));
+    }
+    assert!(matches!(
+        bus.send_requiring_response::<Double, Double>(&message, "reply")
+            .await,
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(matches!(
+        bus.receiving_endpoint("peer", origin()),
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(matches!(
+        bus.intent(&message, &ctx, false),
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(matches!(
+        bus.intents(&message, &ctx, false),
+        Err(BusError::MessagingDisabled)
+    ));
+    assert!(matches!(
+        bus.grouped_intents(&message, &ctx, Default::default(), false),
+        Err(BusError::MessagingDisabled)
+    ));
+
+    let mut empty = BusBuilder::mediator_only(RuntimeBuilder::default().build());
+    empty.remote_invoker(Arc::new(NeverReplies), true);
+    assert!(matches!(
+        empty.build().invoke(Double(1), origin()).await,
+        Err(InvokeError::Bus(BusError::RemoteDisabled))
+    ));
+}
+
 #[tokio::test(start_paused = true)]
 async fn default_execution_is_sixty_seconds_and_remote_response_default_is_five() {
     let mut local = RuntimeBuilder::default();
