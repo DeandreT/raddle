@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
-event-model = ["dep:serde"]
+event-model = ["dep:serde", "dep:tempfile"]
 scenarios = ["dep:tokio"]
 scripted-requests = ["dep:raddle-messaging", "raddle-messaging/testkit"]
 
@@ -20,6 +20,7 @@ chrono.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 serde = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
 tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
