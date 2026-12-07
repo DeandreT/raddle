@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use raddle::RuntimeBuilder;
 use raddle::routing::EndpointAlias;
 use raddle::transport::{Transport, TransportError};
@@ -22,7 +22,7 @@ use raddle_messaging::{
     BoxFuture, BusBuilder, DurableEndpoint, JsonIngress, LocalQueue, MessageBus, MessageContext,
     QueueMode, QueueSettings, TrustedOrigin,
 };
-use raddle_postgres::{OutboxWorker, RetryPolicy, Scope, Store};
+use raddle_postgres::{DeliveryKind, JobStatus, OutboxWorker, RetryPolicy, Scope, Store};
 use raddle_tcp::{Consumer, Delivery, Endpoint, Limits, Peer, Publisher, Receiver};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -49,7 +49,7 @@ impl WireMessage for Projected {
 #[derive(Debug, thiserror::Error)]
 #[error("fixture operation failed")]
 struct Fault;
-struct RootHandler;
+struct RootHandler(Option<DateTime<Utc>>);
 impl ScopedHandler<Root> for RootHandler {
     type Resources = ();
     type Reply = ();
@@ -79,6 +79,10 @@ impl ScopedHandler<Root> for RootHandler {
                 .returned_many(&Event(message.0), true)
                 .map_err(|_| Fault)?
             {
+                let intent = match self.0 {
+                    Some(due) => intent.with_available_at(due),
+                    None => intent,
+                };
                 effects.push(Effect::Outgoing(intent)).map_err(|_| Fault)?;
             }
             Ok(HandlerOutput { reply: (), effects })
@@ -199,6 +203,79 @@ async fn drain(endpoint: &DurableEndpoint) {
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn returned_delayed_intent_commits_with_root_and_waits_for_provider_admission(pool: PgPool) {
+    sqlx::query(
+        "CREATE TABLE routing_facts(endpoint text,number integer,PRIMARY KEY(endpoint,number))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = Store::new(pool.clone());
+    let due = Utc::now() + chrono::Duration::minutes(5);
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.durable("roots", store.clone()).unwrap();
+    builder.durable("later", store.clone()).unwrap();
+    builder.route::<Root>("roots").unwrap();
+    builder.route::<Event>("later").unwrap();
+    let bus = builder.build();
+    let mut endpoint = DurableEndpoint::new(store.clone(), "roots", 1, retry()).unwrap();
+    endpoint
+        .handle::<Root, _>(Arc::new(RootHandler(Some(due))), Arc::new(LocalOnlyFlush))
+        .unwrap();
+    endpoint.message_bus(bus.clone());
+
+    let root = Envelope::encode(&Root(15)).unwrap();
+    let root_id = root.id();
+    bus.dispatch(MessageContext::new(origin(), root, Utc::now()), true)
+        .await
+        .unwrap();
+    assert_eq!(endpoint.run_once().await.unwrap(), 1);
+    let saved: Vec<i32> =
+        sqlx::query_scalar("SELECT number FROM routing_facts WHERE endpoint='root'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, [15]);
+
+    let lease = Duration::from_secs(30);
+    assert!(
+        store
+            .claim_for(
+                DeliveryKind::Local,
+                "later",
+                1,
+                lease,
+                due - chrono::Duration::seconds(1)
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut claims = store
+        .claim_for(DeliveryKind::Local, "later", 1, lease, due)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    let claim = claims.pop().unwrap();
+    let work = claim.envelope().unwrap();
+    assert_eq!(claim.tenant(), "routing-tenant");
+    assert_eq!(work.decode::<Event>().unwrap().0, 15);
+    assert_eq!(work.correlation_id(), Some(root_id));
+    assert_eq!(work.causation_id(), Some(root_id));
+    store.complete(&claim, due).await.unwrap();
+    assert_eq!(
+        store
+            .inspect("routing-tenant", claim.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Completed
+    );
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn returned_projections_commit_once_retry_only_failed_destinations_and_dedup_lost_ack(
     pool: PgPool,
 ) {
@@ -276,7 +353,7 @@ async fn returned_projections_commit_once_retry_only_failed_destinations_and_ded
         let root = builder
             .scoped::<Root, _>(
                 "roots",
-                Arc::new(RootHandler),
+                Arc::new(RootHandler(None)),
                 store.clone(),
                 Arc::new(LocalOnlyFlush),
             )
