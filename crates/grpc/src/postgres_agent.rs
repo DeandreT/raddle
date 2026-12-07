@@ -1,4 +1,7 @@
-//! Owner-addressed held STOP through the existing authenticated Dispatch service.
+//! Owner-addressed PostgreSQL agent control over authenticated Dispatch.
+
+mod start;
+pub use start::{PostgresStartEndpoint, StartPostgresAgent, StartRequestRefused};
 
 use std::{collections::BTreeMap, time::Duration};
 
