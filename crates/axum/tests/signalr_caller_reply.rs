@@ -2,6 +2,7 @@
 #![cfg(all(feature = "signalr-client", feature = "transport-messaging"))]
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -11,8 +12,9 @@ use futures_util::{SinkExt, StreamExt};
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_axum::signalr::{
-    CoalescingError, CoalescingOptions, CoalescingWorker, ConnectionPublishError, ConnectionTarget,
-    GroupPublication, Hub, ReplyError, add_caller_to_group, calling_connection,
+    CoalescingError, CoalescingOptions, CoalescingWorker, ConnectionPublishError,
+    ConnectionSelector, ConnectionTarget, GroupPublication, Hub, ReplyError, add_caller_to_group,
+    calling_connection, calling_connection_selector,
     client::{Client, ClientEndpoint},
     remove_caller_from_group, respond_to_caller,
 };
@@ -872,6 +874,151 @@ async fn idle_connection_window_flushes_on_age_while_the_host_is_live() {
 
         chosen.client.close().await.unwrap();
         sibling.client.close().await.unwrap();
+        shutdown.shutdown();
+        hosted.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Deserialize, Serialize)]
+struct ContinueOrder {
+    recipient: ConnectionSelector,
+    number: u32,
+}
+
+impl WireMessage for ContinueOrder {
+    const NAME: &'static str = "continue_order";
+    const VERSION: u32 = 1;
+}
+
+#[tokio::test]
+async fn serialized_continuation_selects_the_original_live_connection() {
+    timeout(WAIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let operation = "Orders.ContinuationNotice";
+        let hub = Hub::new("order-service")
+            .unwrap()
+            .with_publication_operation(operation)
+            .unwrap();
+        let ingress = TrustedOrigin::authenticated("orders", "configured-hub", None).unwrap();
+        let workflow = TrustedOrigin::authenticated("orders", "order-workflow", None).unwrap();
+        let (stage, mut staged) = mpsc::channel::<Vec<u8>>(2);
+        let (results, mut published) = mpsc::channel(2);
+        let (continuations, runner) = queue(QueueMode::Buffered);
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.local("start", queue(QueueMode::Inline).0).unwrap();
+        bus.local("continue", continuations).unwrap();
+        bus.route::<OrderRequest>("start").unwrap();
+        bus.route::<ContinueOrder>("continue").unwrap();
+        bus.handle("start", {
+            let ingress = ingress.clone();
+            move |request: OrderRequest, context: MessageContext| {
+                assert_eq!(context.origin(), &ingress);
+                let stage = stage.clone();
+                async move {
+                    let next = Envelope::encode(&ContinueOrder {
+                        recipient: calling_connection_selector(&context).unwrap(),
+                        number: request.number,
+                    })
+                    .unwrap();
+                    let next = context.outgoing(next, &BTreeSet::new()).unwrap();
+                    stage.try_send(next.to_vec().unwrap()).map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        bus.handle("continue", {
+            let hub = hub.clone().with_publication_operation("Orders.Other").unwrap();
+            let workflow = workflow.clone();
+            move |next: ContinueOrder, context: MessageContext| {
+                assert_eq!(context.origin(), &workflow);
+                assert!(calling_connection(&context).is_none());
+                assert!(calling_connection_selector(&context).is_none());
+                let hub = hub.clone();
+                let results = results.clone();
+                async move {
+                    let reply = Envelope::encode(&OrderNotice {
+                        number: next.number,
+                        text: "continued order".into(),
+                    })
+                    .unwrap();
+                    let reply = context.outgoing(reply, &BTreeSet::new()).unwrap();
+                    let result = hub.resolve_connection(next.recipient)
+                        .and_then(|target| target.publish(&reply))
+                        .map(|()| reply.id());
+                    results.try_send(result).map_err(|_| QueueError::Handler)
+                }
+            }
+        })
+        .unwrap();
+        let bus = bus.build();
+        let router = Router::new().nest(
+            "/orders",
+            hub.router_with_ingress::<OrderRequest>(bus.clone()).layer(Extension(ingress)),
+        );
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        register_hub(&mut host, listener, router);
+        runner.attach(&mut host, "continuation-queue").unwrap();
+        let shutdown = host.handle();
+        let hosted = tokio::spawn(host.run());
+        let endpoint = ClientEndpoint::new(&format!("http://{address}/orders"), "orders-app")
+            .unwrap()
+            .with_receive_operation(operation)
+            .unwrap();
+        let mut caller = RegisteredPeer::connect(&endpoint, "caller").await;
+        let mut sibling = RegisteredPeer::connect(&endpoint, "sibling").await;
+
+        let start = Envelope::encode(&OrderRequest { number: 42 }).unwrap();
+        caller.client.publish(&start).await.unwrap();
+        // Inline ingress has already returned. Only canonical bytes crossed
+        // this boundary; no context, sender, or target is supplied to the bus.
+        let bytes = staged.recv().await.unwrap();
+        let next = Envelope::from_slice(&bytes, Default::default()).unwrap();
+        assert_eq!(next.causation_id(), Some(start.id()));
+        bus.dispatch(MessageContext::new(workflow.clone(), next, Utc::now()), true)
+            .await
+            .unwrap();
+        let reply = published.recv().await.unwrap().unwrap();
+        caller.expect(reply, 42, "continued order").await;
+        println!("decoded server-owned continuation routed the typed reply after the original dispatch ended");
+
+        let pending = Envelope::encode(&OrderRequest { number: 43 }).unwrap();
+        caller.client.publish(&pending).await.unwrap();
+        let pending_bytes = staged.recv().await.unwrap();
+        let pending = Envelope::from_slice(&pending_bytes, Default::default()).unwrap();
+        // Used only to observe the original socket closing; the workflow
+        // handler resolves from the decoded selector on every attempt.
+        let original = hub.resolve_connection(pending.decode::<ContinueOrder>().unwrap().recipient).unwrap();
+        caller.client.close().await.unwrap();
+        original.closed().await;
+        drop(original);
+        let mut replacement = RegisteredPeer::connect(&endpoint, "caller").await;
+        bus.dispatch(MessageContext::new(workflow, pending, Utc::now()), true)
+            .await
+            .unwrap();
+        assert_eq!(published.recv().await.unwrap(), Err(ConnectionPublishError::Closed));
+
+        let control = Envelope::encode(&OrderNotice {
+            number: 0,
+            text: "live control".into(),
+        })
+        .unwrap();
+        assert_eq!(hub.publish(&control).unwrap(), 2);
+        for peer in [&mut sibling, &mut replacement] {
+            peer.expect(control.id(), 0, "live control").await;
+        }
+        // Keep both receives driven long enough to detect an extra frame
+        // behind the control. Cancelling these receives closes the clients.
+        let observe = async {
+            tokio::select! {
+                r = sibling.client.receive() => panic!("sibling received extra work or closed: {r:?}"),
+                r = replacement.client.receive() => panic!("replacement received extra work or closed: {r:?}"),
+            }
+        };
+        assert!(timeout(Duration::from_millis(150), observe).await.is_err());
+        println!("a decoded stale selector returned Closed; the live sibling and replacement saw only the control");
         shutdown.shutdown();
         hosted.await.unwrap().unwrap();
     })

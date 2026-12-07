@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use raddle::wire::Envelope;
 use raddle_messaging::MessageContext;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{OwnedPermit, WeakSender, error::TrySendError};
 use uuid::Uuid;
 
-use super::{Error, Utf8Bytes, caller::Caller, publication};
+use super::{Error, Hub, Utf8Bytes, caller::Caller, publication};
 
 /// A server-issued target for one connection on its original hub.
 ///
@@ -25,6 +26,50 @@ pub struct ConnectionTarget {
 /// native client ingress have no target. No wire field supplies this handle.
 pub fn calling_connection(context: &MessageContext) -> Option<ConnectionTarget> {
     context.local_data::<Caller>().map(Caller::target)
+}
+
+/// A serializable selector for a live connection on its original hub.
+///
+/// Carry this in a server-created typed workflow message. The selector is not
+/// proof of authorization, a socket handle, or an address that survives hub
+/// restart or reconnect.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ConnectionSelector(Uuid);
+
+/// Captures the socket selected by actual server-side `ReceiveMessage` ingress.
+///
+/// This never reads an envelope header or body. Capture it from the initial
+/// registered handler (or its context clone), then carry it in a trusted
+/// continuation. A later dispatch has no caller binding of its own.
+pub fn calling_connection_selector(context: &MessageContext) -> Option<ConnectionSelector> {
+    let caller = context.local_data::<Caller>()?;
+    Some(ConnectionSelector(caller.membership.id()))
+}
+
+impl Hub {
+    /// Resolves a selector from an authorized application continuation on this
+    /// hub. The handler must only pass selectors captured at trusted ingress
+    /// and carried on server-owned routes. Deserializing a selector does not
+    /// authorize it. No client metadata is consulted.
+    ///
+    /// A missing, disconnected, or foreign connection returns
+    /// [`ConnectionPublishError::Closed`], with no fallback to broadcast.
+    pub fn resolve_connection(
+        &self,
+        selector: ConnectionSelector,
+    ) -> Result<ConnectionTarget, ConnectionPublishError> {
+        let (frames, operation) = self
+            .groups
+            .publication_target(selector.0)
+            .ok_or(ConnectionPublishError::Closed)?;
+        Ok(ConnectionTarget {
+            id: selector.0,
+            source: self.source.clone(),
+            operation,
+            frames,
+        })
+    }
 }
 
 /// An explicit connection publication could not be queued.

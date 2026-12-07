@@ -149,6 +149,23 @@ disconnects or cannot accept a frame can miss the publication. Group
 membership is evaluated at flush time. Flush does not acknowledge socket
 receipt or client handling.
 
+### Carry a connection selector through a workflow
+
+Use `signalr::calling_connection_selector(&context)` in the initial
+server-side hub handler. Carry the selector as a typed field in a new
+application message on a server-owned continuation route. After decoding
+that message, the later handler can use `hub.resolve_connection(selector)`
+and publish its reply through the resolved target. Configure the hub's
+public ingress for the initial request contract, not the continuation.
+
+The application must authorize the continuation and its selector before
+resolving it. Do not copy a selector from client bodies, envelope headers,
+or negotiation metadata. The server does not propagate selectors implicitly.
+A selector resolves only on its original running hub while the connection
+is live. A stale or foreign selector returns `Closed`; there is no user
+lookup, reconnect binding or broadcast fallback. Serialization preserves
+the selection, not the socket or delivery guarantee.
+
 ### Publish through a remote hub
 
 Enable `signalr-client` and construct
