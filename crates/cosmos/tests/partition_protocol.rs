@@ -42,6 +42,10 @@ struct Database {
 
 type Fixture = Arc<Mutex<Database>>;
 
+#[cfg(feature = "host")]
+#[path = "partition_protocol/hosted.rs"]
+mod hosted;
+
 fn address(headers: &HeaderMap, verb: &str, container: &str, id: Option<&str>) -> Option<String> {
     let date = headers["x-ms-date"].to_str().unwrap().to_ascii_lowercase();
     let mut resource = format!("dbs/test/colls/{container}");
@@ -230,8 +234,12 @@ impl WireMessage for Order {
     const VERSION: u32 = 1;
 }
 
-#[tokio::test]
-async fn identity_placement_etags_and_one_partition_batches_are_explicit() {
+async fn start_fixture() -> (
+    Fixture,
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let db = Arc::new(Mutex::new(Database::default()));
     let app = Router::new()
         .route("/dbs/test/colls/{container}/docs/{id}", get(read))
@@ -248,6 +256,12 @@ async fn identity_placement_etags_and_one_partition_batches_are_explicit() {
             .await
             .unwrap();
     });
+    (db, address, stop, task)
+}
+
+#[tokio::test]
+async fn identity_placement_etags_and_one_partition_batches_are_explicit() {
+    let (db, address, stop, task) = start_fixture().await;
     let connect = |container| {
         Store::new(
             &format!("http://{address}"),

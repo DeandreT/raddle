@@ -20,8 +20,12 @@ Discover due inbox or outbox work through bounded pages scoped to the
 authorized tenant and route. Discovery can cross partitions; each settlement
 still belongs to the discovered item's original partition. Container-local
 locks use conditional creation, expiry takeover and ETag-fenced renew/release.
-They do not make work in another partition atomic. This profile has no
-automatic host poller or topology agent.
+They do not make work in another partition atomic.
+
+Enable the `host` feature and register a `ScheduledQueue` with a Solo or Balanced
+Host. The returned `ScheduleHandle` commits bookings for that tenant and local
+route. At the due time, the handler can write to the original delivery partition
+in the same conditional batch that settles the delivery.
 
 The local HTTP conformance fixture covers protocol behavior. Real emulator,
 managed credentials, throttling, failover and lifecycle remain separate gates.
