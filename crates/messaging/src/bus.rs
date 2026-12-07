@@ -686,7 +686,7 @@ impl BusBuilder {
                     .map_err(|_| QueueError::Handler)?;
                 let observation = context
                     .bus()
-                    .and_then(|bus| bus.1.received(&endpoint, &context));
+                    .and_then(|bus| bus.1.received(&endpoint, &context, None));
                 let cancellation = context.cancellation().clone();
                 let execution = async {
                     tokio::select! {
@@ -778,7 +778,7 @@ impl BusBuilder {
                     let flush = Arc::clone(&flush);
                     Box::pin(async move {
                         let scope = store.begin().await.map_err(|_| QueueError::Handler)?;
-                        scoped::run::<M, H>(handler, scope, context, deadline, flush)
+                        scoped::run::<M, H>(handler, scope, context, deadline, flush, |_| ())
                             .await
                             .map(|_| HandlerOutcome {
                                 returned: Vec::new(),
@@ -838,8 +838,9 @@ impl MessageBus {
         Self(Arc::new(builder), Arc::new(tracker))
     }
 
-    /// Starts a test session for ordinary local handlers registered with
-    /// [`BusBuilder::handle`]. Bus clones share one active session, and
+    /// Starts a test session for [`BusBuilder::handle`] and ordinary PostgreSQL
+    /// handlers bound with [`crate::DurableEndpoint::message_bus`].
+    /// Bus clones share one active session, and
     /// dropping it stops recording without stopping the bus. Use
     /// [`crate::tracking::TrackedSession::also_track`] to enroll another bus.
     pub fn track_activity(&self) -> Result<crate::tracking::TrackedSession, BusError> {
@@ -1103,7 +1104,9 @@ impl MessageBus {
                 return Err(QueueError::Cancelled);
             }
             let result = match store.begin().await {
-                Ok(scope) => scoped::run::<M, H>(handler, scope, context, deadline, flush).await,
+                Ok(scope) => {
+                    scoped::run::<M, H>(handler, scope, context, deadline, flush, |_| ()).await
+                }
                 Err(error) => Err(Failure::Database(error)),
             };
             let outcome = match &result {

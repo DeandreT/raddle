@@ -11,10 +11,15 @@ use raddle_postgres::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolic
 use tokio::sync::{Mutex, watch};
 
 use crate::scoped::{self, Failure, Flush, ScopedHandler};
+use crate::tracking::ActivityKind;
 use crate::{BoxFuture, Cancellation, MessageContext, TrustedOrigin};
 
 type Handler = Box<
-    dyn Fn(Scope<'static>, MessageContext) -> BoxFuture<'static, Result<(), LegacyFailure>>
+    dyn for<'a> Fn(
+            Scope<'static>,
+            MessageContext,
+            &'a mut (dyn FnMut(&MessageContext) + Send),
+        ) -> BoxFuture<'a, Result<(), LegacyFailure>>
         + Send
         + Sync,
 >;
@@ -159,6 +164,8 @@ impl DurableEndpoint {
 
     /// Binds the same frozen application routes used for durable admission.
     /// Handlers can return `context.returned(...)` instead of assembling aliases.
+    /// Typed tracking waits can observe committed completion and persisted
+    /// rejection of decoded ordinary handlers on this endpoint.
     pub fn message_bus(&mut self, bus: crate::MessageBus) {
         self.bus = Some(bus);
     }
@@ -286,7 +293,7 @@ impl DurableEndpoint {
         let classify = Arc::new(classify);
         self.handlers.insert(
             key,
-            Box::new(move |scope, context| {
+            Box::new(move |scope, context, on_decoded| {
                 let handler = Arc::clone(&handler);
                 let flush = Arc::clone(&flush);
                 let classify = Arc::clone(&classify);
@@ -298,6 +305,7 @@ impl DurableEndpoint {
                         context,
                         tokio::time::Instant::now() + timeout,
                         flush,
+                        on_decoded,
                     )
                     .await
                     .map(|_| ())
@@ -495,7 +503,15 @@ impl DurableEndpoint {
             Err(Error::StaleClaim) => return Ok(ClaimOutcome::OwnershipLost),
             Err(error) => return Err(error),
         };
-        match handler(scope, context).await {
+        let mut observation = None;
+        let outcome = match handler(scope, context, &mut |context| {
+            observation = context.bus().and_then(|bus| {
+                bus.activity_tracker()
+                    .received(&self.name, context, Some(claim.id()))
+            });
+        })
+        .await
+        {
             Ok(()) => Ok(ClaimOutcome::Completed),
             Err(LegacyFailure::Uncertain) => Ok(ClaimOutcome::UncertainRetained),
             Err(LegacyFailure::Infrastructure(error)) => Err(error),
@@ -506,7 +522,15 @@ impl DurableEndpoint {
                 self.record_failure(&claim, disposition, "handler-failed")
                     .await
             }
+        }?;
+        if let Some(observation) = observation {
+            match outcome {
+                ClaimOutcome::Completed => observation.outcome(ActivityKind::Succeeded),
+                ClaimOutcome::Quarantined => observation.outcome(ActivityKind::Failed),
+                _ => {}
+            }
         }
+        Ok(outcome)
     }
 
     async fn record_failure(
