@@ -8,8 +8,9 @@ use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{
     Delivery, DeliveryKind, DurabilityExtension, DurabilityPass, DurabilityPassOptions,
-    DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture, Error,
-    HandlerFailure, JobStatus, OutboxWorker, PassRetention, RetryPolicy, Store,
+    DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture,
+    DurabilityStore, Error, HandlerFailure, JobStatus, OutboxWorker, PassRetention, RetryPolicy,
+    Store, run_durability_stores,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -317,4 +318,112 @@ async fn lost_lock_session_is_reported_and_later_stages_do_not_run(pool: PgPool)
         )
     ));
     assert!(!pass.run(args, &[]).await.unwrap().has_more_work());
+}
+
+#[derive(Default)]
+struct GateExtension {
+    entered: Notify,
+    finish: Notify,
+}
+
+impl DurabilityExtension for GateExtension {
+    fn name(&self) -> &'static str {
+        "gate"
+    }
+
+    fn run<'a>(&'a self, _: &'a Store, _: u32) -> DurabilityStepFuture<'a> {
+        Box::pin(async {
+            self.entered.notify_one();
+            self.finish.notified().await;
+            Ok(DurabilityProgress::default())
+        })
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires two disposable PostgreSQL databases via DATABASE_URL and RADDLE_SECOND_DATABASE_URL"]
+async fn all_store_pass_keeps_skips_local_and_respects_the_shared_deadline(pool: PgPool) {
+    let secondary_pool = PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&std::env::var("RADDLE_SECOND_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    let first_db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let second_db: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&secondary_pool)
+        .await
+        .unwrap();
+    assert_ne!(first_db, second_db);
+    let primary = Store::new(pool);
+    let secondary = Store::new(secondary_pool.clone());
+    secondary.migrate().await.unwrap();
+    let first = DurabilityPass::new(primary.clone(), Sender, RetryPolicy::default());
+    let second = DurabilityPass::new(secondary.clone(), Sender, RetryPolicy::default());
+    let mut stores = [
+        DurabilityStore {
+            name: "primary",
+            pass: &first,
+            retention: None,
+            extensions: &[],
+        },
+        DurabilityStore {
+            name: "ancillary",
+            pass: &second,
+            retention: None,
+            extensions: &[],
+        },
+    ];
+    let gate = GateExtension::default();
+    let bound = Duration::from_secs(15);
+    let pending = stage(
+        &secondary,
+        10,
+        Delivery::new(DeliveryKind::Remote, "receipt", Utc::now()),
+    )
+    .await;
+    let gated: &[&dyn DurabilityExtension] = &[&gate];
+    let (original, ()) = tokio::join!(first.run(options(bound), gated), async {
+        gate.entered.notified().await;
+        let report = run_durability_stores(&stores, 2, bound).await.unwrap();
+        assert!(report.has_more_work() && !report.timed_out);
+        assert_eq!(
+            (report.stores[0].0, report.stores[1].0),
+            ("primary", "ancillary")
+        );
+        let primary_report = report.stores[0].1.as_ref().unwrap();
+        assert!(primary_report.skipped && primary_report.stages.is_empty());
+        assert!(!report.stores[1].1.as_ref().unwrap().has_more_work());
+        assert_job(&secondary, pending, JobStatus::Completed, 1).await;
+        gate.finish.notify_one();
+    });
+    assert!(!original.unwrap().has_more_work());
+
+    let next = stage(
+        &secondary,
+        11,
+        Delivery::new(DeliveryKind::Remote, "receipt", Utc::now()),
+    )
+    .await;
+    let holding = HeldExtension::default();
+    let held_steps: &[&dyn DurabilityExtension] = &[&holding];
+    stores[0].extensions = held_steps;
+    let report = run_durability_stores(&stores, 2, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(report.timed_out && report.has_more_work());
+    assert!(report.stores[0].1.as_ref().unwrap().timed_out);
+    assert!(report.stores[1].1.is_none(), "{report:?}");
+    assert_job(&secondary, next, JobStatus::Ready, 0).await;
+    stores[0].extensions = &[];
+    assert!(
+        !run_durability_stores(&stores, 2, bound)
+            .await
+            .unwrap()
+            .has_more_work()
+    );
+    assert_job(&secondary, next, JobStatus::Completed, 1).await;
+    secondary_pool.close().await;
 }
