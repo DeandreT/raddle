@@ -1,0 +1,203 @@
+use std::time::Duration;
+
+use pulsar::consumer::ConsumerOptions;
+use pulsar::{Producer, Pulsar, SubType, TokioExecutor};
+use raddle::SubscriptionName;
+use raddle::transport::{Transport, TransportError};
+use raddle::wire::Envelope;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+use url::{Host, Url};
+
+use crate::Receiver;
+
+pub(crate) const OPERATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Invalid configuration or a redacted provider error.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The address, topic, alias or consumer configuration is invalid.
+    #[error("invalid Pulsar configuration: {0}")]
+    Invalid(&'static str),
+    /// The operation failed or its outcome is unknown.
+    #[error("Pulsar operation failed or was not confirmed")]
+    Broker,
+    /// The consumer stream ended.
+    #[error("Pulsar consumer closed")]
+    Closed,
+}
+
+/// A fully qualified `persistent://tenant/namespace/topic` name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Topic(String);
+
+impl Topic {
+    /// Accepts three nonempty ASCII name segments using letters, digits, `.`, `_` or `-`.
+    pub fn try_new(name: &str) -> Result<Self, Error> {
+        let invalid = || Error::Invalid("expected persistent://tenant/namespace/topic");
+        let mut parts = name
+            .strip_prefix("persistent://")
+            .ok_or_else(invalid)?
+            .split('/');
+        for _ in 0..3 {
+            let part = parts.next().ok_or_else(invalid)?;
+            if matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+            {
+                return Err(invalid());
+            }
+        }
+        if name.len() > 512 || parts.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    /// The exact validated broker topic.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Creation position for a previously nonexistent durable subscription.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum InitialPosition {
+    /// Begin at the tail. This is the default.
+    #[default]
+    Latest,
+    /// Begin at the oldest retained message.
+    Earliest,
+}
+
+/// Shared Pulsar client. Topic and subscription names are application configuration.
+#[derive(Clone)]
+pub struct Connection(Pulsar<TokioExecutor>);
+
+impl Connection {
+    /// Connects with verified TLS, or plaintext on a numeric loopback seed address.
+    pub async fn connect(uri: &str) -> Result<Self, Error> {
+        let endpoint = Url::parse(uri).map_err(|_| Error::Invalid("invalid broker URL"))?;
+        if !allowed_endpoint(&endpoint) {
+            return Err(Error::Invalid(
+                "expected a Pulsar TLS or loopback broker URL",
+            ));
+        }
+        let client = Pulsar::builder(uri, TokioExecutor)
+            .with_tls_hostname_verification_enabled(true)
+            .build();
+        timeout(OPERATION_TIMEOUT, client)
+            .await
+            .map_err(|_| Error::Broker)?
+            .map(Self)
+            .map_err(|_| Error::Broker)
+    }
+
+    /// Opens a confirmed publisher bound to one destination alias and topic.
+    pub async fn publisher(&self, alias: &str, topic: &Topic) -> Result<Publisher, Error> {
+        let alias =
+            SubscriptionName::try_new(alias).map_err(|_| Error::Invalid("invalid route alias"))?;
+        let producer = self.0.producer().with_topic(topic.as_str()).build();
+        let producer = timeout(OPERATION_TIMEOUT, producer)
+            .await
+            .map_err(|_| Error::Broker)?
+            .map_err(|_| Error::Broker)?;
+        Ok(Publisher {
+            alias,
+            producer: Mutex::new(producer),
+        })
+    }
+
+    /// Opens a named, exclusive and durable subscription. Reopening leaves its
+    /// existing cursor intact, regardless of the supplied creation position.
+    pub async fn receiver(
+        &self,
+        topic: &Topic,
+        subscription: &str,
+        position: InitialPosition,
+    ) -> Result<Receiver, Error> {
+        let subscription = SubscriptionName::try_new(subscription)
+            .map_err(|_| Error::Invalid("invalid subscription name"))?;
+        let position = match position {
+            InitialPosition::Latest => pulsar::consumer::InitialPosition::Latest,
+            InitialPosition::Earliest => pulsar::consumer::InitialPosition::Earliest,
+        };
+        let options = ConsumerOptions::default()
+            .durable(true)
+            .with_initial_position(position)
+            .with_receiver_queue_size(16);
+        let consumer = self
+            .0
+            .consumer()
+            .with_topic(topic.as_str())
+            .with_subscription(subscription.as_str())
+            .with_subscription_type(SubType::Exclusive)
+            .with_batch_size(16)
+            .with_options(options)
+            .build::<Vec<u8>>();
+        timeout(OPERATION_TIMEOUT, consumer)
+            .await
+            .map_err(|_| Error::Broker)?
+            .map(Receiver)
+            .map_err(|_| Error::Broker)
+    }
+}
+
+fn allowed_endpoint(endpoint: &Url) -> bool {
+    endpoint.host().is_some()
+        && endpoint.username().is_empty()
+        && endpoint.password().is_none()
+        && matches!(endpoint.path(), "" | "/")
+        && endpoint.query().is_none()
+        && endpoint.fragment().is_none()
+        && match (endpoint.scheme(), endpoint.host()) {
+            ("pulsar+ssl", _) => true,
+            ("pulsar", Some(Host::Ipv4(ip))) => ip.is_loopback(),
+            ("pulsar", Some(Host::Ipv6(ip))) => ip.is_loopback(),
+            ("pulsar", Some(Host::Domain(host))) => {
+                // `url` treats numeric hosts on non-special schemes as opaque.
+                host.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            }
+            _ => false,
+        }
+}
+
+/// An ordinary Raddle transport waiting for a Pulsar send receipt.
+pub struct Publisher {
+    alias: SubscriptionName,
+    producer: Mutex<Producer<TokioExecutor>>,
+}
+
+impl Transport for Publisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        if destination != self.alias.as_str() {
+            return Err(TransportError::Rejected);
+        }
+        let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
+        if bytes.len() > raddle::wire::EnvelopeLimits::default().max_bytes {
+            return Err(TransportError::Rejected);
+        }
+        let send = async {
+            let pending = self.producer.lock().await.send_non_blocking(bytes).await?;
+            pending.await.map(|_| ())
+        };
+        timeout(OPERATION_TIMEOUT, send)
+            .await
+            .map_err(|_| TransportError::Transient)?
+            .map_err(|_| TransportError::Transient)
+    }
+}
+
+impl Publisher {
+    /// Closes the producer after in-flight callers have joined.
+    pub async fn close(self) -> Result<(), Error> {
+        let mut producer = self.producer.into_inner();
+        timeout(OPERATION_TIMEOUT, producer.close())
+            .await
+            .map_err(|_| Error::Broker)?
+            .map_err(|_| Error::Broker)
+    }
+}
