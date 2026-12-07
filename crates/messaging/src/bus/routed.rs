@@ -33,6 +33,8 @@ impl ReceivingEndpoint {
     /// completion. The envelope is preserved and publication routes are bypassed.
     pub async fn dispatch(&self, envelope: Envelope) -> Result<(), BusError> {
         envelope.require_legacy_dispatch()?;
+        self.bus
+            .require_durable_for_rate_limited_ingress(&self.destination, envelope.contract())?;
         let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
             .with_bus(self.bus.clone());
         self.bus
@@ -274,6 +276,40 @@ impl MessageBus {
             destination: destination.to_owned(),
             origin,
         })
+    }
+
+    pub(crate) async fn dispatch_received(
+        &self,
+        context: MessageContext,
+        require_route: bool,
+    ) -> Result<(), BusError> {
+        let key = (
+            context.envelope().contract().to_owned(),
+            context.envelope().version(),
+        );
+        let routes = self.0.resolver.routes(&key);
+        for route in routes {
+            self.require_durable_for_rate_limited_ingress(
+                &route.destination,
+                route.output_contract(),
+            )?;
+        }
+        self.dispatch(context, require_route).await
+    }
+
+    fn require_durable_for_rate_limited_ingress(
+        &self,
+        endpoint: &str,
+        contract: &str,
+    ) -> Result<(), BusError> {
+        if let Endpoint::Policy(queue) = &self.0.endpoints[endpoint]
+            && queue.limits(contract)
+        {
+            return Err(BusError::Invalid(
+                "rate-limited external listener requires a durable inbox",
+            ));
+        }
+        Ok(())
     }
 
     /// Frozen publication plan and exact legacy invocation view. This executes
