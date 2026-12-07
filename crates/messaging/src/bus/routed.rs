@@ -6,7 +6,7 @@ use raddle::wire::{Envelope, WireMessage};
 use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
 
-use super::{BusBuilder, BusError, CancelOnDrop, Endpoint, MessageBus, key};
+use super::{BusBuilder, BusError, BusMode, CancelOnDrop, Endpoint, MessageBus, key};
 use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
@@ -375,6 +375,19 @@ impl MessageBus {
                 ));
             }
         }
+        // Plain serverless drops local targets before resolving grouped custody
+        // or consulting a PostgreSQL receipt store.
+        let remote_routes;
+        let routes = if self.0.mode == BusMode::Serverless {
+            remote_routes = routes
+                .iter()
+                .filter(|route| matches!(self.0.endpoints[&route.destination], Endpoint::Remote(_)))
+                .cloned()
+                .collect::<Vec<_>>();
+            remote_routes.as_slice()
+        } else {
+            routes
+        };
         let context = context.with_bus(self.clone());
         let mut authority: Option<&raddle_postgres::Store> = None;
         for route in routes {
@@ -646,7 +659,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
-        self.0.require_messaging()?;
+        self.0.require_managed_durability()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         self.envelope_intents(envelope, context, required)
     }
@@ -661,7 +674,7 @@ impl MessageBus {
         mut options: raddle::grouping::DispatchOptions,
         required: bool,
     ) -> Result<Vec<PreparedOutgoing>, BusError> {
-        self.0.require_messaging()?;
+        self.0.require_managed_durability()?;
         if self.0.propagate_group_key && options.partition_key.is_none() {
             options.partition_key = context
                 .envelope()
