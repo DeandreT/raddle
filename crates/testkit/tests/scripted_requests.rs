@@ -2,8 +2,10 @@
 #![cfg(feature = "scripted-requests")]
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
@@ -11,6 +13,7 @@ use raddle::{Request, RuntimeBuilder};
 use raddle_messaging::{
     BusBuilder, BusError, InvokeError, MessageBus, MessageContext, TrustedOrigin,
 };
+use raddle_tcp::{Endpoint, Limits, Publisher};
 use raddle_testkit::{ExpectedReply, ScriptedRequests, ScriptedTransport, SendOutcome};
 use serde::{Deserialize, Serialize};
 
@@ -117,5 +120,73 @@ async fn local_invoke_remote_script_and_broadcast_remain_independent() {
             .map(|item| item.destination.as_str())
             .collect::<std::collections::BTreeSet<_>>(),
         ["audit", "orders"].into_iter().collect()
+    );
+}
+
+#[tokio::test]
+async fn all_remote_bus_publications_use_the_test_script_without_opening_a_socket() {
+    let sentinel = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = sentinel.local_addr().unwrap();
+    let remote = Endpoint::try_new(address.ip().to_string(), address.port()).unwrap();
+    let publisher = |name: &str| {
+        Publisher::try_new(
+            BTreeMap::from([(name.to_owned(), remote.clone())]),
+            Limits::default(),
+        )
+        .unwrap()
+    };
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(|_: Query<3>| async { Ok(Answer(5)) })
+        .unwrap();
+    let mut builder = BusBuilder::new(runtime.build());
+    builder.remote("orders", publisher("orders")).unwrap();
+    let publications = ScriptedTransport::new([SendOutcome::Accept, SendOutcome::Accept]).unwrap();
+    builder.stub_remote_publications(publications.clone());
+    builder.remote("audit", publisher("audit")).unwrap();
+    builder.route::<Query<1>>("orders").unwrap();
+    builder.route::<Answer>("orders").unwrap();
+    builder.route::<Answer>("audit").unwrap();
+    let requests =
+        ScriptedRequests::new([ExpectedReply::new::<Query<1>>("orders", &Answer(19)).unwrap()])
+            .unwrap();
+    builder.remote_invoker(Arc::new(requests), true);
+    let bus = builder.build();
+    let caller = TrustedOrigin::authenticated("test", "caller", None).unwrap();
+    assert_eq!(
+        bus.invoke(Query::<3>(1), caller.clone()).await.unwrap(),
+        Answer(5)
+    );
+    assert_eq!(
+        bus.invoke(Query::<1>(1), caller.clone()).await.unwrap(),
+        Answer(19)
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        bus.publish(&Answer(7), caller.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let receipts = publications.receipts().unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].message_id, receipts[1].message_id);
+    assert_eq!(
+        receipts
+            .iter()
+            .map(|receipt| receipt.destination.as_str())
+            .collect::<Vec<_>>(),
+        ["orders", "audit"]
+    );
+    assert!(matches!(
+        bus.send_to("orders", &Answer(8), caller).await,
+        Err(BusError::Transport(
+            raddle::transport::TransportError::Rejected
+        ))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), sentinel.accept())
+            .await
+            .is_err()
     );
 }

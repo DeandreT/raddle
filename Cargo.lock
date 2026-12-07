@@ -4826,6 +4826,7 @@ dependencies = [
  "raddle",
  "raddle-messaging",
  "raddle-postgres",
+ "raddle-tcp",
  "serde",
  "serde_json",
  "sqlx",
