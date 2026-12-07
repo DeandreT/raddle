@@ -184,6 +184,8 @@ pub struct BusBuilder {
     execution: Option<LocalQueue>,
     pub(crate) combined: Vec<crate::handler_routing::CombinedHandlers>,
     pub(crate) selected_durable: BTreeMap<String, Key>,
+    grouped_durable: BTreeMap<String, (raddle_postgres::grouping::Grouping, BTreeSet<Key>)>,
+    propagate_group_key: bool,
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
 }
 
@@ -206,10 +208,27 @@ impl BusBuilder {
             execution: None,
             combined: Vec::new(),
             selected_durable: BTreeMap::new(),
+            grouped_durable: BTreeMap::new(),
+            propagate_group_key: false,
             endpoint_timeouts: BTreeMap::new(),
         }
     }
     fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
+        if let Endpoint::Local(queue) = &endpoint
+            && let Some(slots) = queue.slot_set()
+        {
+            for existing in self.endpoints.values() {
+                if let Endpoint::Local(other) = existing
+                    && let Some(other) = other.slot_set()
+                    && slots.domain() == other.domain()
+                    && !Arc::ptr_eq(slots, other)
+                {
+                    return Err(BusError::Invalid(
+                        "slot domain already has a different execution owner",
+                    ));
+                }
+            }
+        }
         raddle::SubscriptionName::try_new(name)
             .map_err(|_| BusError::Invalid("invalid endpoint name"))?;
         if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
@@ -232,6 +251,63 @@ impl BusBuilder {
     /// Register the matching handler on `DurableEndpoint` and attach it to the host.
     pub fn durable(&mut self, name: &str, store: Store) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Durable(store))
+    }
+
+    /// Enroll a concrete hosted receiver for grouped custody. Register its
+    /// handlers first, and attach the endpoint itself to the application host.
+    pub fn partitioned_durable(
+        &mut self,
+        endpoint: &crate::DurableEndpoint,
+    ) -> Result<(), BusError> {
+        let grouping = endpoint
+            .grouping
+            .clone()
+            .ok_or(BusError::Invalid("missing PostgreSQL grouping"))?;
+        let contracts: BTreeSet<_> = endpoint.contracts().cloned().collect();
+        if contracts.is_empty() {
+            return Err(BusError::Invalid(
+                "grouped durable endpoint has no handlers",
+            ));
+        }
+        self.grouped_endpoint(&endpoint.name, endpoint.store.clone(), grouping, contracts)
+    }
+
+    /// Enroll a named grouped batch subscription consumed through `BatchStore`.
+    /// Ordinary workers cannot claim its originals. Route this element type to
+    /// the alias, and drive assembly and execution on the matching batch owner.
+    pub fn partitioned_batch<M: WireMessage>(
+        &mut self,
+        name: &str,
+        store: Store,
+        grouping: raddle_postgres::grouping::Grouping,
+    ) -> Result<(), BusError> {
+        if grouping.mode() != raddle_postgres::grouping::Mode::Batch {
+            return Err(BusError::Invalid(
+                "grouped batch requires batch custody mode",
+            ));
+        }
+        let contract = key::<M>()?;
+        self.grouped_endpoint(name, store, grouping, BTreeSet::from([contract]))
+    }
+
+    fn grouped_endpoint(
+        &mut self,
+        name: &str,
+        store: Store,
+        grouping: raddle_postgres::grouping::Grouping,
+        contracts: BTreeSet<Key>,
+    ) -> Result<(), BusError> {
+        if self.grouped_durable.values().any(|(existing, _)| {
+            existing.domain() == grouping.domain() && existing.slot_count() != grouping.slot_count()
+        }) {
+            return Err(BusError::Invalid(
+                "durable grouping domain has conflicting slot counts",
+            ));
+        }
+        self.durable(name, store)?;
+        self.grouped_durable
+            .insert(name.to_owned(), (grouping, contracts));
+        Ok(())
     }
     /// Adds a confirmed transport adapter. Encryption can wrap this typed Transport boundary.
     pub fn remote<T: Transport + 'static>(
@@ -415,7 +491,7 @@ impl BusBuilder {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
-        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Buffered)
+        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Buffered && !queue.is_partitioned())
         {
             return Err(BusError::Invalid(
                 "scoped routes require managed buffered execution",
@@ -457,7 +533,7 @@ impl BusBuilder {
 
     /// Designates a separate bounded host-owned admission queue for scoped Invoke.
     pub fn execution_queue(&mut self, queue: LocalQueue) -> Result<(), BusError> {
-        if queue.mode() != QueueMode::Buffered {
+        if queue.mode() != QueueMode::Buffered || queue.is_partitioned() {
             return Err(BusError::Invalid(
                 "scoped execution requires managed buffering",
             ));
@@ -533,6 +609,7 @@ impl MessageBus {
         M: Request + WireMessage,
         M::Reply: WireMessage,
     {
+        self.require_unpartitioned_execution(context.envelope())?;
         // Compare typed application content only: ingress owns metadata, not a
         // newly encoded envelope. This also validates the exact declared contract.
         let supplied = context.envelope().decode::<M>().map_err(BusError::from)?;
@@ -579,6 +656,7 @@ impl MessageBus {
             )
             .await
             .map_err(|_| InvokeError::TimedOut)??;
+            reply.require_legacy_dispatch().map_err(BusError::from)?;
             reply
                 .decode::<M::Reply>()
                 .map_err(|error| BusError::Wire(error).into())
@@ -630,6 +708,7 @@ impl MessageBus {
             context.envelope().contract().to_owned(),
             context.envelope().version(),
         );
+        self.0.resolver.check_grouping(&key)?;
         self.dispatch_routes(
             context,
             self.0.resolver.routes(&key),
@@ -705,6 +784,12 @@ impl MessageBus {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
+        self.require_unpartitioned_execution(context.envelope())
+            .map_err(|_| {
+                Failure::Wire(WireError::Invalid(
+                    "grouped scoped execution is unsupported",
+                ))
+            })?;
         // Caller/host cancellation flows down, but this execution's deadline or
         // abandoned response must never cancel that shared parent or siblings.
         let execution_cancellation = context.cancellation().child();

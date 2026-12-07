@@ -256,7 +256,7 @@ impl ExclusiveInbox {
             connection.close().await?;
             return Ok(true);
         }
-        let claim = Claim::from_row(&row)?;
+        let claim = Claim::from_row(&row, None, None)?;
         // Keep ownership across the claim commit. On the same connection,
         // transfer the lock to the execution transaction before unlocking
         // the session. Commit or rollback then releases it with the work.

@@ -224,9 +224,18 @@ impl Worker {
         self.handlers.insert(
             key,
             Registration {
-                handler: Box::new(move |envelope, scope| match codecs.decode::<M>(envelope) {
-                    Ok(message) => handler(message, scope),
-                    Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
+                handler: Box::new(move |envelope, scope| {
+                    let message = if scope.is_grouped_execution() {
+                        // Grouped envelopes were canonicalized before admission.
+                        // New codec rules must not reinterpret a retained delivery.
+                        envelope.decode::<M>()
+                    } else {
+                        codecs.decode::<M>(envelope)
+                    };
+                    match message {
+                        Ok(message) => handler(message, scope),
+                        Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
+                    }
                 }),
                 logical_claim,
             },
@@ -241,8 +250,6 @@ impl Worker {
     /// claims belong to recovery, not this poller; other errors propagate after
     /// the current batch joins and leave remaining leases recoverable.
     pub async fn run_once(&self, limit: u32) -> Result<usize, Error> {
-        use futures_util::stream::StreamExt;
-
         let destinations = self
             .handlers
             .keys()
@@ -259,6 +266,39 @@ impl Worker {
                 Utc::now(),
             )
             .await?;
+        self.execute_claims(claims, limit).await
+    }
+
+    /// Poll one enrolled direct subscription through the same transaction and
+    /// retry path as ordinary claims. The slot is acquired before the attempt.
+    pub async fn run_grouped_once(
+        &self,
+        destination: &str,
+        grouping: &crate::grouping::Grouping,
+        limit: u32,
+    ) -> Result<usize, Error> {
+        if grouping.mode() != crate::grouping::Mode::Direct
+            || !self.handlers.keys().any(|(name, _)| name == destination)
+        {
+            return Err(Error::Invalid(
+                "grouped worker requires an enrolled direct handler",
+            ));
+        }
+        let claims = self
+            .store
+            .claim_grouped_for(
+                destination,
+                grouping,
+                limit,
+                self.policy.timeout() + Duration::from_secs(5),
+            )
+            .await?;
+        self.execute_claims(claims, limit).await
+    }
+
+    async fn execute_claims(&self, claims: Vec<crate::Claim>, limit: u32) -> Result<usize, Error> {
+        use futures_util::stream::StreamExt;
+
         let count = claims.len();
         let results = futures_util::stream::iter(claims)
             .map(|claim| self.process(claim, None, None))
@@ -295,7 +335,7 @@ impl Worker {
                 let now = sqlx::query_scalar("SELECT clock_timestamp()")
                     .fetch_one(&mut *transaction)
                     .await?;
-                Store::execution_in(transaction, &claim, now).await?
+                self.store.execution_in(transaction, &claim, now).await?
             }
             None => self.store.execution(&claim, Utc::now()).await?,
         };
@@ -309,7 +349,20 @@ impl Worker {
         )
         .await
         {
-            Ok(Ok(Ok(()))) => scope.commit(Utc::now()).await,
+            Ok(Ok(Ok(()))) => match scope.commit(Utc::now()).await {
+                // Rollback is confirmed; recheck any exclusive assignment
+                // before settling this claim outside the handler transaction.
+                Err(Error::RollbackOnly) => {
+                    self.fail_claim(
+                        &claim,
+                        FailureDisposition::Retry,
+                        "rollback-only",
+                        assignment,
+                    )
+                    .await
+                }
+                result => result,
+            },
             Ok(Err(error)) => {
                 scope.rollback().await?;
                 Err(error)

@@ -1,10 +1,18 @@
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::grouping::{self, Prepared};
 use crate::{Claim, Delivery, Error};
+
+struct GroupedStage<'a> {
+    prepared: Prepared<'a>,
+    root: &'a Envelope,
+    path: &'a [(String, u32)],
+    route_plan: Option<&'a [u8; 32]>,
+}
 
 /// An owned SQLx transaction whose durable effects share the application's connection.
 ///
@@ -16,6 +24,8 @@ pub struct Scope<'connection> {
     poisoned: bool,
     claim: Option<Claim>,
     saga_id: Option<String>,
+    grouped_pool: Option<PgPool>,
+    guard_commit: bool,
 }
 
 // A borrowed future can be dropped while SQLx still has a statement in flight.
@@ -60,6 +70,8 @@ impl<'connection> Scope<'connection> {
             poisoned: false,
             claim: None,
             saga_id: None,
+            grouped_pool: None,
+            guard_commit: false,
         }
     }
 
@@ -91,6 +103,7 @@ impl<'connection> Scope<'connection> {
         }
         let operation = StagingOperation::new(self);
         let result = async {
+            envelope.require_legacy_dispatch()?;
             if source.is_empty() || source.len() > 128 || tenant.is_empty() || tenant.len() > 128 || key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) { return Err(Error::Invalid("invalid idempotency key")); }
             let envelope = operation.scope.apply_saga_header(envelope)?;
             let fingerprint = Sha256::digest(envelope.content_bytes()?).to_vec();
@@ -138,6 +151,27 @@ impl<'connection> Scope<'connection> {
         }
     }
 
+    pub(crate) fn with_grouped_pool(mut self, pool: PgPool, guard_commit: bool) -> Self {
+        self.grouped_pool = Some(pool);
+        self.guard_commit = guard_commit;
+        self
+    }
+
+    /// Whether this worker transaction can stage effects for the exact same
+    /// configured SQLx pool. Cloning the Store preserves the pool binding.
+    pub fn shares_grouped_store(&self, store: &crate::Store) -> bool {
+        self.grouped_pool.as_ref().is_some_and(|pool| {
+            std::sync::Arc::ptr_eq(&pool.connect_options(), &store.pool.connect_options())
+        })
+    }
+
+    /// True only for a scope opened from a grouping-aware fenced claim.
+    pub fn is_grouped_execution(&self) -> bool {
+        self.claim
+            .as_ref()
+            .is_some_and(|claim| claim.grouping_mode.is_some())
+    }
+
     /// Atomically stages independent subscriber jobs and outbox deliveries.
     ///
     /// During a registered saga transition, a missing `saga-id` header is
@@ -160,7 +194,7 @@ impl<'connection> Scope<'connection> {
             let envelope = operation.scope.apply_saga_header(envelope)?;
             operation
                 .scope
-                .stage_inner(source, tenant, &envelope, deliveries, false)
+                .stage_inner(source, tenant, &envelope, deliveries, false, None)
                 .await
         }
         .await;
@@ -188,8 +222,61 @@ impl<'connection> Scope<'connection> {
         let operation = StagingOperation::new(self);
         let result = operation
             .scope
-            .stage_inner(source, tenant, envelope, deliveries, true)
+            .stage_inner(source, tenant, envelope, deliveries, true, None)
             .await;
+        operation.finish(result)
+    }
+
+    /// Accept one prepared local branch. The original input, resolved envelope,
+    /// delivery job and its sequencing assignment share this transaction.
+    pub async fn stage_grouped(
+        &mut self,
+        source: &str,
+        original: &Envelope,
+        path: &[(String, u32)],
+        prepared: Prepared<'_>,
+    ) -> Result<Uuid, Error> {
+        self.stage_grouped_branch(source, original, path, None, prepared)
+            .await
+    }
+
+    /// Like `stage_grouped`, also freezes the current routing plan's SHA-256
+    /// digest. Accepted siblings keep their own results; a changed plan cannot
+    /// add or replace a branch under a previously accepted root identity.
+    pub async fn stage_grouped_branch(
+        &mut self,
+        source: &str,
+        original: &Envelope,
+        path: &[(String, u32)],
+        route_plan: Option<&[u8; 32]>,
+        prepared: Prepared<'_>,
+    ) -> Result<Uuid, Error> {
+        if self.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        let operation = StagingOperation::new(self);
+        let tenant = prepared.tenant.clone();
+        let result = operation
+            .scope
+            .stage_inner(
+                source,
+                &tenant,
+                prepared.envelope,
+                std::slice::from_ref(prepared.delivery),
+                true,
+                Some(GroupedStage {
+                    prepared,
+                    root: original,
+                    path,
+                    route_plan,
+                }),
+            )
+            .await
+            .and_then(|ids| {
+                ids.into_iter()
+                    .next()
+                    .ok_or(Error::Invalid("grouped custody missing"))
+            });
         operation.finish(result)
     }
 
@@ -200,7 +287,11 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
         received: bool,
+        grouped: Option<GroupedStage<'_>>,
     ) -> Result<Vec<Uuid>, Error> {
+        if grouped.is_none() {
+            envelope.require_legacy_dispatch()?;
+        }
         if source.is_empty()
             || source.len() > 128
             || tenant.is_empty()
@@ -222,6 +313,34 @@ impl<'connection> Scope<'connection> {
                 .bind(tenant)
                 .fetch_one(&mut *self.transaction)
                 .await?;
+        if let Some(grouped) = &grouped {
+            if let Some(id) = grouping::receipt(
+                self.connection(),
+                source,
+                tenant,
+                grouped.root,
+                &grouped.prepared.delivery.destination,
+                grouped.path,
+                grouped.route_plan,
+            )
+            .await?
+            {
+                return Ok(vec![id]);
+            }
+            grouped
+                .prepared
+                .binding
+                .enroll(self.connection(), &grouped.prepared.delivery.destination)
+                .await?;
+        }
+        let domain = grouped
+            .as_ref()
+            .map(|grouped| grouped.prepared.binding.domain());
+        let count = grouped
+            .as_ref()
+            .map(|grouped| grouped.prepared.binding.slot_count());
+        let slot = grouped.as_ref().and_then(|grouped| grouped.prepared.slot);
+        let group = grouped.as_ref().and_then(|grouped| grouped.prepared.group);
         let bytes = envelope.to_vec()?;
         let mut ids = Vec::with_capacity(deliveries.len());
         let mut added = false;
@@ -231,7 +350,7 @@ impl<'connection> Scope<'connection> {
             // Compare canonical custody only after that lock, so a concurrent
             // nonce/key retry cannot race the first insert with another receipt time.
             let lookup = if received {
-                "SELECT id,fingerprint,envelope,expires_at,partition_key,max_attempts FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
+                "SELECT id,fingerprint,envelope,expires_at,partition_key,max_attempts,grouping_domain,grouping_slot,grouping_group FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
             } else {
                 "SELECT id,fingerprint FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
             };
@@ -254,6 +373,9 @@ impl<'connection> Scope<'connection> {
                     || existing.try_get::<Option<String>, _>("partition_key")?
                         != delivery.partition_key
                     || existing.try_get::<i32, _>("max_attempts")? != delivery.max_attempts as i32
+                    || existing.try_get::<Option<&str>, _>("grouping_domain")? != domain
+                    || existing.try_get::<Option<i16>, _>("grouping_slot")? != slot
+                    || existing.try_get::<Option<&[u8]>, _>("grouping_group")? != group
                 {
                     return Err(Error::IdentityConflict);
                 }
@@ -281,10 +403,14 @@ impl<'connection> Scope<'connection> {
                 ids.push(existing.try_get("id")?);
                 continue;
             }
+            if grouped.is_none() && delivery.kind == crate::DeliveryKind::Local {
+                grouping::require_legacy_endpoint(&mut self.transaction, &delivery.destination)
+                    .await?;
+            }
             let id = Uuid::new_v4();
             let inserted: Option<Uuid> = sqlx::query_scalar(
-                "INSERT INTO raddle_jobs (id,source,tenant,destination,kind,message_id,envelope,fingerprint,partition_key,available_at,expires_at,max_attempts) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (source,tenant,destination,kind,message_id) DO NOTHING RETURNING id"
-            ).bind(id).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id()).bind(&bytes).bind(&fingerprint).bind(&delivery.partition_key).bind(delivery.available_at).bind(delivery.expires_at).bind(delivery.max_attempts as i32).fetch_optional(&mut *self.transaction).await?;
+                "INSERT INTO raddle_jobs (id,source,tenant,destination,kind,message_id,envelope,fingerprint,partition_key,available_at,expires_at,max_attempts,grouping_domain,grouping_slots,grouping_slot,grouping_group) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (source,tenant,destination,kind,message_id) DO NOTHING RETURNING id"
+            ).bind(id).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id()).bind(&bytes).bind(&fingerprint).bind(&delivery.partition_key).bind(delivery.available_at).bind(delivery.expires_at).bind(delivery.max_attempts as i32).bind(domain).bind(count).bind(slot).bind(group).fetch_optional(&mut *self.transaction).await?;
             if let Some(id) = inserted {
                 added = true;
                 ids.push(id);
@@ -311,6 +437,22 @@ impl<'connection> Scope<'connection> {
         if added && pending - completing > i64::from(capacity) {
             return Err(Error::Capacity);
         }
+        if let Some(grouped) = grouped {
+            sqlx::query(
+                "INSERT INTO raddle_grouping_receipts (source,tenant,root_id,destination,path,original,job_id,route_plan) \
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            )
+            .bind(source)
+            .bind(tenant)
+            .bind(grouped.root.id())
+            .bind(&grouped.prepared.delivery.destination)
+            .bind(sqlx::types::Json(grouped.path))
+            .bind(grouped.root.to_vec()?)
+            .bind(ids.first().copied().ok_or(Error::Invalid("grouped custody missing"))?)
+            .bind(grouped.route_plan.map(|plan| plan.as_slice()))
+            .execute(self.connection())
+            .await?;
+        }
         Ok(ids)
     }
 
@@ -324,6 +466,26 @@ impl<'connection> Scope<'connection> {
             return Err(Error::RollbackOnly);
         }
         if let Some(claim) = &self.claim {
+            if self.guard_commit
+                && let Some(pool) = &self.grouped_pool
+            {
+                // Persist uncertainty outside the work transaction before COMMIT.
+                // A pending guard with a live job means no automated replay. On
+                // success the inbox completion and clearing the guard are atomic.
+                let mut guard =
+                    grouping::commit_guard_connection(pool, &mut self.transaction).await?;
+                sqlx::query(
+                    "INSERT INTO raddle_policy_attempts(job_id,uncertain) VALUES ($1,true) \
+                     ON CONFLICT (job_id) DO UPDATE SET uncertain=true",
+                )
+                .bind(claim.id)
+                .execute(&mut guard)
+                .await?;
+                sqlx::query("UPDATE raddle_policy_attempts SET uncertain=false WHERE job_id=$1")
+                    .bind(claim.id)
+                    .execute(&mut *self.transaction)
+                    .await?;
+            }
             let result = sqlx::query("UPDATE raddle_jobs SET status='completed',completed_at=$4,owner=NULL,lease_until=NULL,last_error=NULL WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active'")
                 .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).execute(&mut *self.transaction).await?;
             if result.rows_affected() != 1 {

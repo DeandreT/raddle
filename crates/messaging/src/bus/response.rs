@@ -114,6 +114,12 @@ impl BusBuilder {
         Fut: std::future::Future<Output = Result<R, QueueError>> + Send + 'static,
         R: ReturnedMessages<N>,
     {
+        if matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(queue)) if queue.is_partitioned())
+        {
+            return Err(BusError::Invalid(
+                "ordinary returns require an unpartitioned local handler",
+            ));
+        }
         self.register_handler(endpoint, move |message, context| {
             let future = handler(message, context);
             async move {

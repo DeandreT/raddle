@@ -24,6 +24,11 @@ impl Store {
             logical_deduplication_mode: LogicalDeduplicationMode::CompareByHash,
         }
     }
+    /// Whether two stores share the exact same SQLx pool. Distinct pools can
+    /// point at the same database, but their effective schema may differ.
+    pub fn shares_pool(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.pool.connect_options(), &other.pool.connect_options())
+    }
     /// Applies checksummed versioned migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
@@ -217,7 +222,8 @@ impl Store {
         sqlx::query(
             "WITH expired AS (
                 SELECT id FROM raddle_jobs
-                WHERE kind=ANY($1) AND ($3::text[] IS NULL OR destination=ANY($3))
+                WHERE kind=ANY($1) AND grouping_domain IS NULL
+                    AND ($3::text[] IS NULL OR destination=ANY($3))
                     AND ($4::text IS NULL OR tenant=$4) AND ($5::uuid[] IS NULL OR id=ANY($5))
                     AND (expires_at <= $2 OR attempts >= max_attempts)
                     AND (status='ready' OR (status='active' AND lease_until <= $2))
@@ -232,7 +238,8 @@ impl Store {
         let rows = sqlx::query(
             "WITH candidates AS (
                 SELECT j.id FROM raddle_jobs j
-                WHERE j.kind=ANY($1) AND ($6::text[] IS NULL OR j.destination=ANY($6))
+                WHERE j.kind=ANY($1) AND j.grouping_domain IS NULL
+                    AND ($6::text[] IS NULL OR j.destination=ANY($6))
                     AND ($7::text IS NULL OR j.tenant=$7) AND ($8::uuid[] IS NULL OR j.id=ANY($8))
                     AND j.available_at <= $2 AND j.attempts < j.max_attempts
                     AND (j.expires_at IS NULL OR j.expires_at > $2)
@@ -256,7 +263,7 @@ impl Store {
         let claims = rows
             .iter()
             .map(|row| {
-                let mut claim = Claim::from_row(row)?;
+                let mut claim = Claim::from_row(row, None, None)?;
                 claim.same_store_queue =
                     row.try_get::<&str, _>("kind")? == DeliveryKind::SameStoreQueue.as_str();
                 Ok(claim)
@@ -273,24 +280,68 @@ impl Store {
         claim: &Claim,
         now: DateTime<Utc>,
     ) -> Result<Scope<'static>, Error> {
-        Self::execution_in(self.pool.begin().await?, claim, now).await
+        self.execution_in(self.pool.begin().await?, claim, now)
+            .await
     }
 
     pub(crate) async fn execution_in(
+        &self,
         mut transaction: Transaction<'static, Postgres>,
         claim: &Claim,
         now: DateTime<Utc>,
     ) -> Result<Scope<'static>, Error> {
-        let held: Option<Uuid> = sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4 FOR UPDATE")
-            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).fetch_optional(&mut *transaction).await?;
-        if held.is_none() {
+        if claim.grouping_mode == Some(crate::grouping::Mode::Policy) {
+            return Err(Error::Invalid(
+                "grouped policy job requires policy execution",
+            ));
+        }
+        if let Some(slot) = &claim.slot {
+            slot.fence_transaction(&mut transaction).await?;
+        }
+        let held = if claim.grouping_mode.is_some() {
+            let row = sqlx::query(
+                "SELECT lease_until,expires_at FROM raddle_jobs \
+                 WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' \
+                 FOR NO KEY UPDATE",
+            )
+            .bind(claim.id)
+            .bind(claim.owner)
+            .bind(claim.generation)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let Some(row) = row else {
+                return Err(Error::StaleClaim);
+            };
+            let Some(until) = row.try_get::<Option<DateTime<Utc>>, _>("lease_until")? else {
+                return Err(Error::StaleClaim);
+            };
+            let expiry: Option<DateTime<Utc>> = row.try_get("expires_at")?;
+            // Take the database clock sample after obtaining the row lock: a
+            // previous executor or operator wait can consume the lease.
+            let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *transaction)
+                .await?;
+            until > now && expiry.is_none_or(|expiry| expiry > now)
+        } else {
+            sqlx::query_scalar::<_, bool>("SELECT true FROM raddle_jobs WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4 FOR UPDATE")
+                .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).fetch_optional(&mut *transaction).await?.is_some()
+        };
+        if !held {
             return Err(Error::StaleClaim);
         }
-        Ok(Scope::enroll(transaction).with_claim(claim.clone()))
+        let scope = Scope::enroll(transaction).with_claim(claim.clone());
+        Ok(if claim.grouping_mode.is_some() {
+            scope.with_grouped_pool(self.pool.clone(), true)
+        } else {
+            scope
+        })
     }
 
     /// Conditionally marks a confirmed outgoing delivery complete.
     pub async fn complete(&self, claim: &Claim, now: DateTime<Utc>) -> Result<(), Error> {
+        if claim.grouping_mode.is_some() {
+            return Err(Error::Invalid("grouped job requires scoped completion"));
+        }
         let changed = sqlx::query("UPDATE raddle_jobs SET status='completed',completed_at=$4,owner=NULL,lease_until=NULL,last_error=NULL WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).execute(&self.pool).await?;
         if changed.rows_affected() == 1 {
@@ -340,6 +391,13 @@ impl Store {
         code: &'static str,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
+        let now = if claim.grouping_mode.is_some() {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&self.pool)
+                .await?
+        } else {
+            now
+        };
         Self::fail_on(&self.pool, claim, disposition, policy, code, now).await
     }
 
@@ -351,6 +409,11 @@ impl Store {
         code: &'static str,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
+        if claim.grouping_mode == Some(crate::grouping::Mode::Policy) {
+            return Err(Error::Invalid(
+                "grouped policy job requires policy settlement",
+            ));
+        }
         let terminal =
             disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
         let due = if terminal {
@@ -362,9 +425,17 @@ impl Store {
             )
             .ok_or(Error::Invalid("retry timestamp overflow"))?
         };
-        let changed = sqlx::query("UPDATE raddle_jobs SET status=$4,available_at=$5,owner=NULL,lease_until=NULL,last_error=$6 WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $7")
-            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).execute(executor).await?;
-        if changed.rows_affected() == 1 {
+        let changed: i64 = sqlx::query_scalar(
+            "WITH failed AS (
+                UPDATE raddle_jobs SET status=$4,available_at=$5,owner=NULL,lease_until=NULL,last_error=$6
+                WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $7 RETURNING id
+             ), rolled_back AS (
+                UPDATE raddle_policy_attempts SET uncertain=false
+                FROM failed WHERE $8 AND job_id=failed.id
+             ) SELECT count(*) FROM failed",
+        )
+            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(if terminal { "dead" } else { "ready" }).bind(due).bind(code).bind(now).bind(claim.grouping_mode.is_some()).fetch_one(executor).await?;
+        if changed == 1 {
             Ok(())
         } else {
             Err(Error::StaleClaim)
