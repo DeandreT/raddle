@@ -24,6 +24,8 @@ mod client;
 mod invoke;
 #[cfg(feature = "transport-client")]
 pub use client::{BatchEndpoint, BatchMember, BatchReport, TransportClient, TransportClientError};
+#[cfg(feature = "transport-cloudevents")]
+pub use invoke::CLOUD_EVENT_CONTENT_TYPE;
 #[cfg(feature = "transport-client")]
 pub use invoke::client::{InvokeClient, InvokeEndpoint, InvokeError};
 pub use invoke::{INVOKE_CONTENT_TYPE, INVOKE_PATH, InvokeIngress};

@@ -4,10 +4,18 @@ use std::time::Duration;
 
 use axum::http::{HeaderValue, StatusCode, header};
 use raddle::wire::{Envelope, EnvelopeLimits, WireMessage};
+#[cfg(feature = "transport-cloudevents")]
+use raddle_serialization::cloudevents::{EventMetadata, Mapper};
 use tokio::time::{Instant, timeout_at};
 use url::Url;
+use uuid::Uuid;
 
-use super::{HandlerFailure, INVOKE_CONTENT_TYPE, INVOKE_PATH, REPLY_CONTRACT, encode_inline};
+#[cfg(feature = "transport-cloudevents")]
+use super::CLOUD_EVENT_CONTENT_TYPE;
+use super::{
+    HandlerFailure, INVOKE_CONTENT_TYPE, INVOKE_PATH, REPLY_CONTRACT, encode_inline,
+    native_envelope,
+};
 use crate::transport::client::{collect_response, configure, peer, valid_tenant};
 use crate::transport::{TransportClientError, valid_name};
 
@@ -96,12 +104,49 @@ impl InvokeClient {
             .map_err(|_| InvokeError::Uncertain)
     }
 
+    /// Sends a structured CloudEvent and validates the native reply against
+    /// the original envelope identity. The peer must opt in to the same
+    /// projection; this method does not fall back to another format.
+    #[cfg(feature = "transport-cloudevents")]
+    pub async fn invoke_cloud_event<R: WireMessage>(
+        &self,
+        destination: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        mapper: &Mapper,
+        external: &EventMetadata,
+    ) -> Result<R, InvokeError> {
+        self.exchange_encoded(destination, tenant, envelope.id(), R::NAME, || {
+            native_envelope(envelope).ok()?;
+            let bytes = mapper.encode_structured(envelope, external).ok()?;
+            (bytes.len() <= EnvelopeLimits::default().max_bytes)
+                .then_some((CLOUD_EVENT_CONTENT_TYPE, bytes))
+        })
+        .await?
+        .decode::<R>()
+        .map_err(|_| InvokeError::Uncertain)
+    }
+
     async fn exchange(
         &self,
         destination: &str,
         tenant: &str,
         envelope: &Envelope,
         reply: &str,
+    ) -> Result<Envelope, InvokeError> {
+        self.exchange_encoded(destination, tenant, envelope.id(), reply, || {
+            encode_inline(envelope).map(|bytes| (INVOKE_CONTENT_TYPE, bytes))
+        })
+        .await
+    }
+
+    async fn exchange_encoded(
+        &self,
+        destination: &str,
+        tenant: &str,
+        request_id: Uuid,
+        reply: &str,
+        encode: impl FnOnce() -> Option<(&'static str, Vec<u8>)>,
     ) -> Result<Envelope, InvokeError> {
         let deadline = Instant::now() + self.timeout;
         let endpoint = self
@@ -112,7 +157,7 @@ impl InvokeClient {
         if !valid_name(reply) || reply == HandlerFailure::NAME {
             return Err(InvokeError::Invalid);
         }
-        let bytes = encode_inline(envelope).ok_or(InvokeError::Invalid)?;
+        let (media, bytes) = encode().ok_or(InvokeError::Invalid)?;
         if Instant::now() >= deadline {
             return Err(InvokeError::Deadline);
         }
@@ -121,7 +166,7 @@ impl InvokeClient {
                 .client
                 .post(endpoint.url.clone())
                 .header(header::AUTHORIZATION, endpoint.authorization.clone())
-                .header(header::CONTENT_TYPE, INVOKE_CONTENT_TYPE)
+                .header(header::CONTENT_TYPE, media)
                 .header(REPLY_CONTRACT, reply)
                 .body(bytes)
                 .send()
@@ -153,9 +198,9 @@ impl InvokeClient {
                 .ok_or(InvokeError::Uncertain)?;
             let response =
                 Envelope::from_slice(&body, limits).map_err(|_| InvokeError::Uncertain)?;
-            super::native_envelope(&response).map_err(|_| InvokeError::Uncertain)?;
-            if response.correlation_id() != Some(envelope.id())
-                || response.causation_id() != Some(envelope.id())
+            native_envelope(&response).map_err(|_| InvokeError::Uncertain)?;
+            if response.correlation_id() != Some(request_id)
+                || response.causation_id() != Some(request_id)
             {
                 return Err(InvokeError::Uncertain);
             }
@@ -165,7 +210,7 @@ impl InvokeClient {
             if status == StatusCode::INTERNAL_SERVER_ERROR
                 && response
                     .decode::<HandlerFailure>()
-                    .is_ok_and(|failure| failure.request_id == envelope.id())
+                    .is_ok_and(|failure| failure.request_id == request_id)
             {
                 return Err(InvokeError::Handler);
             }
