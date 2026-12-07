@@ -93,6 +93,129 @@ async fn filesystem_reopens_and_sweeps_bounded_tenant_scoped_objects() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn filesystem_mime_sidecar_survives_reopen_and_preserves_legacy_claims() {
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let tenant = Tenant::new("production/a").unwrap();
+    let other = Tenant::new("production/b").unwrap();
+    let legacy = Filesystem::open(root.path(), authority(id)).unwrap();
+    let sidecar = Filesystem::open_with_mime_sidecar(root.path(), authority(id)).unwrap();
+    let now = Utc::now();
+    let current = Put {
+        id: Uuid::new_v4(),
+        bytes: &[0, 255, 19, 0, 42, 213],
+        content_type: "application/pdf",
+        retain_until: now + TimeDelta::days(2),
+    };
+    let old = Put {
+        id: Uuid::new_v4(),
+        retain_until: now - TimeDelta::days(1),
+        ..current
+    };
+    let legacy_claim = Put {
+        id: Uuid::new_v4(),
+        ..current
+    };
+    let legacy_token = legacy.put(&tenant, legacy_claim).await.unwrap();
+    assert_eq!(
+        sidecar.put(&tenant, legacy_claim).await.unwrap(),
+        legacy_token
+    );
+    let (first, retry) = tokio::join!(sidecar.put(&tenant, current), sidecar.put(&tenant, current));
+    let first = first.unwrap();
+    assert_eq!(retry.unwrap(), first);
+    assert_eq!(legacy.put(&tenant, current).await.unwrap(), first);
+
+    let namespace = std::fs::read_dir(root.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let object = std::fs::read_dir(&namespace)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "claim"))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(object.join("payload")).unwrap(),
+        current.bytes
+    );
+    assert_eq!(
+        std::fs::read(object.join("content-type")).unwrap(),
+        current.content_type.as_bytes()
+    );
+
+    let expired = sidecar.put(&tenant, old).await.unwrap();
+    let neighboring = sidecar.put(&other, old).await.unwrap();
+    drop((legacy, sidecar));
+    let reader = Filesystem::open(root.path(), authority(id)).unwrap();
+    let reopened = Filesystem::open_with_mime_sidecar(root.path(), authority(id)).unwrap();
+    let stored = reader.load(&tenant, &first).await.unwrap();
+    assert_eq!(stored.bytes, current.bytes);
+    assert_eq!(stored.content_type, current.content_type);
+    assert_eq!(
+        reopened.load(&tenant, &legacy_token).await.unwrap().bytes,
+        current.bytes
+    );
+    assert!(matches!(
+        reopened.load(&other, &first).await,
+        Err(Error::Token)
+    ));
+
+    let new = Put {
+        id: Uuid::new_v4(),
+        ..current
+    };
+    let mut scan = reader.sweep(&tenant, now).unwrap();
+    let (complete, removed) = tokio::join!(reopened.put(&tenant, new), async {
+        let mut removed = 0;
+        for _ in 0..16 {
+            let step = scan.step(1).unwrap();
+            assert!(step.scanned <= 1);
+            removed += step.removed;
+            if step.complete {
+                return removed;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("bounded directory scan did not finish");
+    });
+    assert_eq!(removed, 1);
+    assert_eq!(
+        reader
+            .load(&tenant, &complete.unwrap())
+            .await
+            .unwrap()
+            .bytes,
+        current.bytes
+    );
+    assert!(matches!(
+        reader.load(&tenant, &expired).await,
+        Err(Error::Expired)
+    ));
+    assert_eq!(
+        reader.load(&other, &neighboring).await.unwrap().bytes,
+        current.bytes
+    );
+
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(outside.path(), current.content_type).unwrap();
+    let mime = object.join("content-type");
+    std::fs::remove_file(&mime).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &mime).unwrap();
+    assert!(reader.load(&tenant, &first).await.is_err());
+    reader.delete(&tenant, &first).await.unwrap();
+    reader.delete(&tenant, &first).await.unwrap();
+    assert!(!object.exists());
+    assert_eq!(
+        std::fs::read(outside.path()).unwrap(),
+        current.content_type.as_bytes()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn filesystem_refuses_symlink_redirect_on_reopen() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
