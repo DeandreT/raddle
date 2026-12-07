@@ -118,6 +118,7 @@ impl Store {
                     tenant: row.try_get("tenant")?,
                     source: row.try_get("source")?,
                     destination: row.try_get("destination")?,
+                    same_store_queue: false,
                     attempts: row.try_get("attempts")?,
                     max_attempts: row.try_get("max_attempts")?,
                 })

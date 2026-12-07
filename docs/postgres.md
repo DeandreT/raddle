@@ -82,9 +82,24 @@ destination, and delivery kind. It does not establish a global ordering between
 uncommitted producers. Dead-lettering releases the key; replaying an older dead
 item later is an intentional operator action, not strict historical FIFO.
 
-`OutboxWorker` publishes outside database transactions and marks completion only
-after broker acceptance. A crash after acceptance but before completion causes
-republishing with the same message identity. Consumers must be idempotent.
+For a durable queue in the same PostgreSQL store, stage a delivery with
+`DeliveryKind::SameStoreQueue` and name the local worker's subscription as its
+destination. This is trusted route configuration, persisted as a separate
+outgoing kind when `Scope::commit` succeeds. Older outbox workers leave that
+kind pending for an upgraded worker. The ordinary `OutboxWorker` reuses the store
+that claimed the row, admitting the original envelope to that subscription and
+completing the outgoing job in one transaction. The original outgoing row
+remains as a deduplication record. The transfer creates a ready inbox job; the
+receiving worker runs separately and commits the handler's effects. A failed transfer keeps
+the outgoing job retryable within its attempt budget. A conflicting local
+identity dead-letters the outgoing job instead of substituting different work.
+
+`DeliveryKind::Remote` uses the configured transport, even if its alias
+matches a local subscription. No envelope header, server name, or other store
+selects the same-store path. `OutboxWorker` publishes remote work outside database
+transactions and marks completion only after broker acceptance. A crash after
+acceptance but before completion causes republishing with the same message
+identity. Consumers must be idempotent.
 Lease loss after publication has the same redelivery possibility; an accepted
 publication is not proof that this owner completed the outbox record.
 After its batch futures finish, `outbox.into_transport()` returns the owned

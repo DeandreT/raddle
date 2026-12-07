@@ -19,6 +19,9 @@ pub enum DeliveryKind {
     ExclusiveInbox,
     /// A durable inbox whose listener runs under an elected leadership lease.
     LeaderPinnedInbox,
+    /// An outbox delivery to a durable local subscription in this same store.
+    /// The outbox worker transfers it to the inbox without invoking a transport.
+    SameStoreQueue,
 }
 
 /// Whether a failed attempt can run again.
@@ -38,6 +41,7 @@ impl DeliveryKind {
             Self::Remote => "remote",
             Self::ExclusiveInbox => "exclusive-inbox",
             Self::LeaderPinnedInbox => "leader-pinned-inbox",
+            Self::SameStoreQueue => "same-store-queue",
         }
     }
 }
@@ -130,6 +134,7 @@ pub struct Claim {
     pub(crate) tenant: String,
     pub(crate) source: String,
     pub(crate) destination: String,
+    pub(crate) same_store_queue: bool,
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
 }
@@ -154,6 +159,7 @@ impl Claim {
             tenant: row.try_get("tenant")?,
             source: row.try_get("source")?,
             destination: row.try_get("destination")?,
+            same_store_queue: false,
             attempts: row.try_get("attempts")?,
             max_attempts: row.try_get("max_attempts")?,
         })
