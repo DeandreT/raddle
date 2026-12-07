@@ -23,7 +23,7 @@ pub mod scoped;
 
 pub use bus::ScopedRegistration;
 pub use bus::{
-    BusBuilder, BusError, InvokeError, InvokeOptions, MessageBus, MissingResponse,
+    BusBuilder, BusError, InlineIngress, InvokeError, InvokeOptions, MessageBus, MissingResponse,
     ReceivingEndpoint, RemoteInvoker, ReturnedMessages,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
