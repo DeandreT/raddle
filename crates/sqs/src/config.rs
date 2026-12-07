@@ -4,6 +4,7 @@ use std::time::Duration;
 use aws_sdk_sqs::Client;
 use aws_sdk_sqs::config::retry::RetryConfig;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use raddle::wire::Envelope;
 use url::Url;
 use uuid::Uuid;
 
@@ -183,6 +184,27 @@ impl DeliveryOptions<'_> {
         });
         Ok((group, dedup))
     }
+}
+
+/// Resolves the envelope's native group against an explicit per-send AWS group.
+/// Route defaults apply after this check. AWS has no separate dispatch partition key.
+pub fn project_broker_group<'a>(
+    envelope: &'a Envelope,
+    explicit_group: Option<&'a str>,
+) -> Result<Option<&'a str>, Error> {
+    let Some(dispatch) = envelope.dispatch() else {
+        return Ok(explicit_group);
+    };
+    if dispatch.partition_key().is_some() || envelope.require_plaintext().is_err() {
+        return Err(Error::Rejected);
+    }
+    let native_group = dispatch.group().map(raddle::grouping::GroupId::as_str);
+    if let (Some(native), Some(explicit)) = (native_group, explicit_group)
+        && native != explicit
+    {
+        return Err(Error::Rejected);
+    }
+    Ok(native_group.or(explicit_group))
 }
 
 pub(crate) fn client_without_retries(client: &Client) -> Client {

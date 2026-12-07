@@ -19,8 +19,11 @@ uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
 chrono.workspace = true
+raddle-messaging = { path = "../messaging", version = "0.1.0" }
+raddle-postgres.workspace = true
 raddle-sqlite = { path = "../sqlite", version = "0.1.0" }
 serde.workspace = true
+sqlx.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 url.workspace = true
