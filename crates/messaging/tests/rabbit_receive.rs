@@ -1,0 +1,224 @@
+//! Ordinary managed RabbitMQ intake through current inline and buffered endpoints.
+#![cfg(feature = "rabbitmq-receive")]
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lapin::options::QueueDeclareOptions;
+use raddle::RuntimeBuilder;
+use raddle::transport::Transport;
+use raddle::wire::{Envelope, WireMessage};
+use raddle_host::{Host, RuntimeMode};
+use raddle_messaging::{
+    BusBuilder, BusError, JsonIngress, LocalQueue, QueueError, QueueMode, QueueSettings,
+    ReceiveIdempotency, TrustedOrigin,
+};
+use raddle_rabbitmq::{Connection, Queue, Requeue, Route, Topology};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::{Notify, mpsc},
+    time,
+};
+use uuid::Uuid;
+
+const WAIT: Duration = Duration::from_secs(15);
+
+#[derive(Serialize, Deserialize)]
+struct Work(u32);
+
+impl WireMessage for Work {
+    const NAME: &'static str = "test.rabbit-ordinary-receive";
+    const VERSION: u32 = 1;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable numeric-loopback RADDLE_RABBITMQ_TEST_URI"]
+async fn ordinary_rabbit_receive_guards_inline_and_buffered_bindings() {
+    let uri = std::env::var("RADDLE_RABBITMQ_TEST_URI").unwrap();
+    let address = uri.strip_prefix("amqp://").unwrap();
+    let authority = address.split('/').next().unwrap();
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap();
+    assert!(host.parse::<std::net::Ipv4Addr>().unwrap().is_loopback());
+    let connection = Connection::connect(&uri).await.unwrap();
+    let inspector = lapin::Connection::connect(&uri, lapin::ConnectionProperties::default())
+        .await
+        .unwrap();
+    let inspector_channel = inspector.create_channel().await.unwrap();
+    let passive = QueueDeclareOptions {
+        passive: true,
+        durable: true,
+        ..Default::default()
+    };
+    for mode in [QueueMode::Inline, QueueMode::Buffered] {
+        let broker_queue = format!("ordinary-receive-{}", Uuid::new_v4());
+        let topology = Topology::new(
+            [],
+            [Queue {
+                name: broker_queue.clone(),
+                durable: true,
+            }],
+            [],
+        )
+        .unwrap();
+        connection.declare_topology(&topology).await.unwrap();
+        let publisher = connection
+            .publisher([Route {
+                alias: "orders".into(),
+                exchange: String::new(),
+                routing_key: broker_queue.clone(),
+            }])
+            .await
+            .unwrap();
+        let (local, runner) = LocalQueue::new(QueueSettings {
+            mode,
+            capacity: 4,
+            parallelism: 1,
+        })
+        .unwrap();
+        let (calls, mut observed) = mpsc::unbounded_channel();
+        let mut host = Host::with_mode(RuntimeMode::Solo, WAIT).unwrap();
+        let handle = host.handle();
+        let gate = Arc::new(Notify::new());
+        let finish_first = Arc::clone(&gate);
+        let retried = Arc::new(AtomicBool::new(false));
+        let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+        builder.local("orders", local.clone()).unwrap();
+        builder
+            .handle::<Work, _, _>("orders", move |Work(number), context| {
+                let calls = calls.clone();
+                let finish_first = Arc::clone(&finish_first);
+                let retried = Arc::clone(&retried);
+                async move {
+                    assert_eq!(context.origin().tenant(), "shop");
+                    calls.send(number).unwrap();
+                    match number {
+                        1 if mode == QueueMode::Inline => finish_first.notified().await,
+                        3 if !retried.swap(true, Ordering::Relaxed) => {
+                            return Err(QueueError::Handler);
+                        }
+                        4 => return Err(QueueError::Cancelled),
+                        _ => {}
+                    }
+                    Ok(())
+                }
+            })
+            .unwrap();
+        builder
+            .build()
+            .rabbit_receive(
+                "orders",
+                TrustedOrigin::authenticated("shop", "broker", None).unwrap(),
+                JsonIngress::new(Default::default()),
+                1,
+                Some(ReceiveIdempotency::default()),
+                |error| {
+                    if matches!(error, BusError::Queue(QueueError::Handler)) {
+                        Requeue::Yes
+                    } else {
+                        Requeue::No
+                    }
+                },
+            )
+            .unwrap()
+            .attach(
+                &mut host,
+                "rabbit-orders",
+                connection.clone(),
+                &broker_queue,
+                1,
+            )
+            .unwrap();
+        let hosted = tokio::spawn(host.run());
+        let original = Envelope::encode(&Work(1)).unwrap();
+        publisher.publish("orders", &original).await.unwrap();
+        if mode == QueueMode::Inline {
+            expect_handler(&mut observed, 1).await;
+        }
+        publisher.publish("orders", &original).await.unwrap();
+        publisher
+            .publish("orders", &Envelope::encode(&Work(2)).unwrap())
+            .await
+            .unwrap();
+
+        let queue_host = if mode == QueueMode::Buffered {
+            // Prefetch one prevents the next admission until RabbitMQ sees the
+            // preceding ACK, while the queue runner is still unstarted.
+            time::timeout(WAIT, async {
+                while local.snapshot().buffered < 2 {
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                observed.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            let mut host = Host::new(WAIT).unwrap();
+            runner.attach(&mut host, "buffer").unwrap();
+            Some((host.handle(), tokio::spawn(host.run())))
+        } else {
+            // The inline handler has started but has not returned. Prefetch one
+            // keeps the two following messages ready at the broker until the ACK.
+            let queued = inspector_channel
+                .queue_declare(broker_queue.as_str().into(), passive, Default::default())
+                .await
+                .unwrap();
+            assert_eq!((queued.message_count(), queued.consumer_count()), (2, 1));
+            gate.notify_one();
+            None
+        };
+        if mode == QueueMode::Buffered {
+            expect_handler(&mut observed, 1).await;
+        }
+        expect_handler(&mut observed, 2).await;
+        if mode == QueueMode::Inline {
+            let retry = Envelope::encode(&Work(3)).unwrap();
+            publisher.publish("orders", &retry).await.unwrap();
+            expect_handler(&mut observed, 3).await;
+            expect_handler(&mut observed, 3).await;
+
+            let refused = Envelope::encode(&Work(4)).unwrap();
+            publisher.publish("orders", &refused).await.unwrap();
+            publisher.publish("orders", &refused).await.unwrap();
+            publisher
+                .publish("orders", &Envelope::encode(&Work(5)).unwrap())
+                .await
+                .unwrap();
+            expect_handler(&mut observed, 4).await;
+            expect_handler(&mut observed, 5).await;
+        }
+        handle.shutdown();
+        time::timeout(WAIT, hosted).await.unwrap().unwrap().unwrap();
+        if let Some((stop, task)) = queue_host {
+            stop.shutdown();
+            time::timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+        }
+        assert!(observed.try_recv().is_err());
+        publisher.close().await.unwrap();
+    }
+    inspector_channel
+        .close(200, "fixture complete".into())
+        .await
+        .unwrap();
+    inspector
+        .close(200, "fixture complete".into())
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+}
+
+async fn expect_handler(observed: &mut mpsc::UnboundedReceiver<u32>, expected: u32) {
+    assert_eq!(
+        time::timeout(WAIT, observed.recv()).await.unwrap(),
+        Some(expected)
+    );
+}

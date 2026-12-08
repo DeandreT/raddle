@@ -12,6 +12,7 @@ readme = "README.md"
 default = []
 crypto-ingress = ["dep:raddle-crypto"]
 rabbitmq-postgres-recovery = ["dep:raddle-rabbitmq", "raddle-rabbitmq/postgres-recovery"]
+rabbitmq-receive = ["dep:raddle-rabbitmq"]
 serialization-ingress = ["dep:raddle-serialization"]
 serialization-rpc = ["dep:raddle-serialization"]
 testkit = []
