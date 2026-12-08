@@ -31,7 +31,7 @@ pub mod tracking;
 pub use bus::ScopedRegistration;
 pub use bus::{
     BusBuilder, BusError, InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus,
-    MissingResponse, ReceivingEndpoint, RemoteInvoker, ReturnedMessages,
+    MissingResponse, OutboxTransport, ReceivingEndpoint, RemoteInvoker, ReturnedMessages,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
 #[cfg(feature = "serialization-rpc")]

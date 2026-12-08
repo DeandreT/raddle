@@ -22,8 +22,10 @@ mod hosted_publish;
 mod response;
 mod routed;
 pub use routed::{InlineIngress, LocalBroadcast, ReceivingEndpoint};
+mod serverless;
 mod streaming;
 pub use response::{MissingResponse, ReturnedMessages};
+pub use serverless::OutboxTransport;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
 
 /// Application routing/admission failure, deliberately separate from typed handler errors.
@@ -48,6 +50,9 @@ pub enum BusError {
     /// A remote peer reported handler failure (not a successful reply).
     #[error("remote handler failed")]
     RemoteFailure,
+    /// The dispatch committed; any unconfirmed sends belong to outbox recovery.
+    #[error("committed outbox dispatch is pending")]
+    OutboxPending,
     /// Underlying confirmed transport error; acceptance may be uncertain.
     #[error("message transport failed")]
     Transport(#[from] TransportError),
@@ -282,11 +287,15 @@ pub struct BusBuilder {
     tracking_ignores: Vec<crate::tracking::ActivityFilter>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum BusMode {
     Managed,
     Mediator,
     Serverless,
+    ServerlessWithOutbox {
+        store: Store,
+        policy: raddle_postgres::RetryPolicy,
+    },
 }
 
 impl BusBuilder {
@@ -342,7 +351,7 @@ impl BusBuilder {
     }
 
     fn require_messaging(&self) -> Result<(), BusError> {
-        if self.mode == BusMode::Mediator {
+        if matches!(self.mode, BusMode::Mediator) {
             return Err(BusError::MessagingDisabled);
         }
         Ok(())
@@ -350,7 +359,7 @@ impl BusBuilder {
 
     fn require_managed_durability(&self) -> Result<(), BusError> {
         self.require_messaging()?;
-        if self.mode == BusMode::Serverless {
+        if matches!(self.mode, BusMode::Serverless) {
             return Err(BusError::ServerlessDurabilityDisabled);
         }
         Ok(())
@@ -367,6 +376,17 @@ impl BusBuilder {
 
     fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
         self.require_messaging()?;
+        if let BusMode::ServerlessWithOutbox { store, .. } = &self.mode {
+            match &endpoint {
+                Endpoint::Remote(_) => {}
+                Endpoint::Durable(target) if store.shares_pool(target) => {}
+                _ => {
+                    return Err(BusError::Invalid(
+                        "serverless outbox requires its bound store",
+                    ));
+                }
+            }
+        }
         if let Endpoint::Local(queue) = &endpoint
             && let Some(slots) = queue.slot_set()
         {
@@ -453,6 +473,11 @@ impl BusBuilder {
         grouping: raddle_postgres::grouping::Grouping,
         contracts: BTreeSet<Key>,
     ) -> Result<(), BusError> {
+        if matches!(self.mode, BusMode::ServerlessWithOutbox { .. }) {
+            return Err(BusError::Invalid(
+                "serverless outbox does not run grouped workers",
+            ));
+        }
         if self.grouped_durable.values().any(|(existing, _)| {
             existing.domain() == grouping.domain() && existing.slot_count() != grouping.slot_count()
         }) {
@@ -504,6 +529,11 @@ impl BusBuilder {
         host: &raddle_host::HostHandle,
         circuit: Option<raddle_policies::CircuitBreaker>,
     ) -> Result<(), BusError> {
+        if matches!(self.mode, BusMode::ServerlessWithOutbox { .. }) {
+            return Err(BusError::Invalid(
+                "serverless outbox requires a confirmed transport",
+            ));
+        }
         self.endpoint(
             name,
             Endpoint::Remote(Arc::new(hosted_publish::HostedPublisher::new(
@@ -535,7 +565,7 @@ impl BusBuilder {
         let supported = match self.mode {
             BusMode::Managed => true,
             BusMode::Mediator => false,
-            BusMode::Serverless => remote.replies_inline(),
+            BusMode::Serverless | BusMode::ServerlessWithOutbox { .. } => remote.replies_inline(),
         };
         if supported {
             self.remote = Some(remote);
@@ -810,7 +840,10 @@ impl BusBuilder {
     /// Designates a separate bounded host-owned admission queue for scoped Invoke.
     pub fn execution_queue(&mut self, queue: LocalQueue) -> Result<(), BusError> {
         self.require_managed_durability()?;
-        if queue.mode() != QueueMode::Buffered || queue.is_partitioned() {
+        if !matches!(self.mode, BusMode::Managed)
+            || queue.mode() != QueueMode::Buffered
+            || queue.is_partitioned()
+        {
             return Err(BusError::Invalid(
                 "scoped execution requires managed buffering",
             ));
@@ -855,7 +888,7 @@ impl MessageBus {
         if mode == RuntimeMode::MediatorOnly {
             return Err(BusError::MessagingDisabled);
         }
-        match (mode, self.0.mode) {
+        match (mode, &self.0.mode) {
             (RuntimeMode::Balanced | RuntimeMode::Solo, BusMode::Managed)
             | (RuntimeMode::Serverless, BusMode::Serverless) => Ok(()),
             _ => Err(BusError::Invalid("broadcast bus and host modes differ")),

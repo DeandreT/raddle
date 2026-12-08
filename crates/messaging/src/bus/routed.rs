@@ -351,7 +351,7 @@ impl MessageBus {
         prepare: impl FnOnce(&M) -> Result<MessageContext, BusError>,
     ) -> Result<LocalBroadcast<M::Error>, BusError> {
         let key = key::<M>()?;
-        if self.0.mode != BusMode::Serverless {
+        if !matches!(self.0.mode, BusMode::Serverless) {
             let local: Vec<_> = self
                 .0
                 .resolver
@@ -424,6 +424,11 @@ impl MessageBus {
         expires_at: SystemTime,
     ) -> Result<(), BusError> {
         self.0.require_messaging()?;
+        if matches!(self.0.mode, BusMode::ServerlessWithOutbox { .. }) {
+            return Err(BusError::Invalid(
+                "direct expiration is unsupported by the serverless outbox",
+            ));
+        }
         let Some(Endpoint::Remote(transport)) = self.0.endpoints.get(endpoint) else {
             return Err(BusError::Invalid(
                 "delivery expiration requires a configured remote sender",
@@ -506,10 +511,15 @@ impl MessageBus {
                 ));
             }
         }
+        if let BusMode::ServerlessWithOutbox { store, policy } = &self.0.mode {
+            return self
+                .dispatch_serverless(&context, routes, store, *policy)
+                .await;
+        }
         // Plain serverless drops local targets before resolving grouped custody
         // or consulting a PostgreSQL receipt store.
         let remote_routes;
-        let routes = if self.0.mode == BusMode::Serverless {
+        let routes = if matches!(self.0.mode, BusMode::Serverless) {
             remote_routes = routes
                 .iter()
                 .filter(|route| matches!(self.0.endpoints[&route.destination], Endpoint::Remote(_)))
@@ -936,11 +946,24 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
-        envelope.require_legacy_dispatch()?;
-        context.envelope().require_legacy_dispatch()?;
         let key = (envelope.contract().to_owned(), envelope.version());
         let routes = self.0.resolver.routes(&key);
-        if self.0.resolver.grouping_active(&key)
+        self.prepare_intents(&envelope, context, routes, required)
+    }
+
+    pub(super) fn prepare_intents(
+        &self,
+        envelope: &Envelope,
+        context: &MessageContext,
+        routes: &[Route],
+        required: bool,
+    ) -> Result<Vec<Outgoing>, BusError> {
+        envelope.require_legacy_dispatch()?;
+        context.envelope().require_legacy_dispatch()?;
+        if self
+            .0
+            .resolver
+            .grouping_active(&(envelope.contract().to_owned(), envelope.version()))
             || routes
                 .iter()
                 .any(|route| self.0.is_partitioned(&route.destination))
@@ -965,7 +988,7 @@ impl MessageBus {
             let index = if let Some(index) = prepared.get(&path) {
                 *index
             } else {
-                let output = route.prepare(&envelope, context.origin(), &self.0.propagated)?;
+                let output = route.prepare(envelope, context.origin(), &self.0.propagated)?;
                 let output = self
                     .0
                     .resolver

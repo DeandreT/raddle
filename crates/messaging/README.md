@@ -105,6 +105,24 @@ using `Effect::storage`; document writes share the scope and trusted tenant
 with the handler and its outgoing messages. Use `Upsert` explicitly when a
 document may not exist. Documents are limited to 1 MiB of serialized JSON.
 
+## Serverless with a PostgreSQL outbox
+
+Pair a `ServerlessWithOutbox` host with `BusBuilder::serverless_with_outbox`.
+Register local aliases with `serverless_local` and confirmed publishers with
+`remote`. The bus uses one PostgreSQL store and starts no worker.
+
+`MessageBus::execute_serverless` commits the scoped handler and its delivery
+intents before trying to confirm the remote jobs on that receipt. Check
+`Committed::post_commit` separately from the root response: a flush error
+leaves the root committed. Routed `send` and `publish` also commit their work
+before confirmation; `BusError::OutboxPending` means the dispatch is already
+in durable custody. `schedule` books work without sending it, even when due.
+
+Configure a PostgreSQL `DurabilityPass` with `bus.outbox_transport()` and
+the handlers for the configured local aliases. Run it explicitly through
+`HostHandle::run_durability_pass`. The pass can deliver due local work and
+retry unconfirmed sends without releasing future bookings.
+
 ## Node-local broadcast
 
 `MessageBus::broadcast_local` delivers a typed event only on the current node.

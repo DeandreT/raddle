@@ -84,6 +84,17 @@ pub struct CommitReceipt {
     pub remote: Vec<(Uuid, String)>,
 }
 
+impl CommitReceipt {
+    pub(crate) fn record(&mut self, jobs: Vec<Uuid>, deliveries: &[raddle_postgres::Delivery]) {
+        for (id, delivery) in jobs.iter().zip(deliveries) {
+            if delivery.kind == raddle_postgres::DeliveryKind::Remote {
+                self.remote.push((*id, delivery.destination.clone()));
+            }
+        }
+        self.jobs.extend(jobs);
+    }
+}
+
 /// Post-commit callback/flush/cleanup failures never roll back or replay the parent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -499,12 +510,7 @@ where
                 &outgoing.deliveries,
             )
             .await?;
-        for (id, delivery) in jobs.iter().zip(&outgoing.deliveries) {
-            if delivery.kind == raddle_postgres::DeliveryKind::Remote {
-                receipt.remote.push((*id, delivery.destination.clone()));
-            }
-        }
-        receipt.jobs.extend(jobs);
+        receipt.record(jobs, &outgoing.deliveries);
     }
     Ok((output.reply, receipt))
 }
