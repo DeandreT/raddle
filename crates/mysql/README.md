@@ -138,3 +138,21 @@ dead letters for a later durability pass.
 Each call takes a new snapshot, so retrying after an error or timeout can
 include newly terminal episodes, including a replayed delivery that failed
 again. An error or timeout does not establish the commit outcome.
+
+### Request replay for later recovery
+
+An operator authorized for staged replay on one configured queue can call
+`NativeQueue::request_replay_all_dead_letters_by_contract(contract, actor, reason)`.
+It uses the same exact contract and current-episode checks as immediate replay
+and returns the number of **new requests committed**. Terminal rows remain
+dead letters; their marks and operator details persist even when recovery is
+offline. `NativeQueue::replay_requested_at(id)` reads the committed mark.
+Repeating a request does not count or change existing marks. A later call can
+mark a new failure episode.
+
+Poll `NativeQueue::recover_replay_once()` separately from admission and handler
+polling. Each successful poll consumes one request, reopens that original row,
+and writes the replay audit using the stored operator details in a single
+transaction. The registered worker can then process the unchanged envelope.
+Immediate replay remains available; if it reopens a marked episode first, that
+request is cleared by the same commit and recovery will not reopen it again.
