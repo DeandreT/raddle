@@ -2320,6 +2320,7 @@ dependencies = [
  "storage",
  "tempfile",
  "tokio",
+ "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
@@ -2406,6 +2407,7 @@ dependencies = [
  "roxmltree",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
  "uuid",
 ]
