@@ -1,6 +1,10 @@
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use raddle::{
+    SubscriptionName,
+    wire::{Envelope, EnvelopeLimits},
+};
 use sqlx::{Connection, MySqlConnection, Row, mysql::MySqlRow};
 use uuid::Uuid;
 
@@ -9,6 +13,7 @@ use crate::{Store, external_tables::bounded, outbox::NativeQueue};
 
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PAGE_SIZE: u32 = 10;
+const REPLAY_SCAN_BATCH_SIZE: u32 = 10;
 
 /// A payload-free view of one current terminal failure.
 ///
@@ -191,6 +196,93 @@ impl NativeQueue {
                 items,
                 next_after,
             })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    /// Reopens all current native terminal episodes whose stored wire contract
+    /// matches exactly, and returns the number committed. The caller must
+    /// separately authorize all-matches replay for this configured queue.
+    ///
+    /// The first read establishes the selection snapshot. Only valid retained
+    /// envelopes with the same UUID as their queue row can match. Each matched
+    /// episode is rechecked before reopening; episodes that changed since the
+    /// snapshot are skipped. The reopens and their audits commit together.
+    /// The originals are ready for a worker after commit.
+    ///
+    /// A retry takes a fresh snapshot and can select new or newly failed
+    /// episodes. A database error or timeout does not confirm the commit outcome.
+    pub async fn replay_all_dead_letters_by_contract(
+        &self,
+        contract: &str,
+        actor: &str,
+        reason: &str,
+    ) -> Result<u64, Error> {
+        let contract = SubscriptionName::try_new(contract)
+            .map_err(|_| Error::Invalid("invalid native dead-letter contract"))?;
+        validate_replay_audit(actor, reason)?;
+
+        tokio::time::timeout(OPERATION_TIMEOUT, async {
+            let mut connection = self.store.pool.acquire().await?;
+            connection.close_on_drop();
+            // Keep selection fixed even when the pool's default isolation is
+            // READ COMMITTED. The guarded UPDATE checks the latest row version.
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *connection)
+                .await?;
+            let mut tx = connection.begin().await?;
+            let limits = EnvelopeLimits::default();
+            let mut after = Uuid::nil();
+            let mut reopened = 0;
+            loop {
+                let rows = sqlx::query(
+                    "SELECT envelope_id, failure_episode, failed_at, failure_code,
+                            CASE WHEN OCTET_LENGTH(envelope)<=? THEN envelope END AS envelope
+                     FROM raddle_mysql_native_queue_items
+                     WHERE tenant=? AND destination=? AND work_state='dead' AND envelope_id>?
+                     ORDER BY envelope_id LIMIT ?",
+                )
+                .bind(limits.max_bytes as u64)
+                .bind(self.tenant.as_bytes())
+                .bind(self.destination.as_bytes())
+                .bind(after)
+                .bind(REPLAY_SCAN_BATCH_SIZE)
+                .fetch_all(&mut *tx)
+                .await?;
+                let last_batch = rows.len() < REPLAY_SCAN_BATCH_SIZE as usize;
+                for row in rows {
+                    let id: Uuid = row.try_get("envelope_id")?;
+                    after = id;
+                    let bytes: Option<&[u8]> = row.try_get("envelope")?;
+                    let matches = bytes
+                        .and_then(|bytes| Envelope::from_slice(bytes, limits).ok())
+                        .is_some_and(|envelope| {
+                            envelope.id() == id && envelope.contract() == contract.as_str()
+                        });
+                    if !matches {
+                        continue;
+                    }
+                    let failure = self.terminal_episode(id, row)?;
+                    if reopen_native(
+                        &mut tx,
+                        &self.tenant,
+                        &self.destination,
+                        &failure,
+                        actor,
+                        reason,
+                    )
+                    .await?
+                    {
+                        reopened += 1;
+                    }
+                }
+                if last_batch {
+                    break;
+                }
+            }
+            tx.commit().await?;
+            Ok(reopened)
         })
         .await
         .map_err(|_| Error::Timeout)?
