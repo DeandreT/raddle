@@ -6,6 +6,8 @@
 mod connection;
 mod dead_letter_recovery;
 mod error;
+#[cfg(feature = "host")]
+mod host;
 mod native_ack;
 #[cfg(feature = "postgres-recovery")]
 mod postgres_recovery;
@@ -18,6 +20,8 @@ pub mod topology;
 pub use connection::{Connection, NetworkTransport};
 pub use dead_letter_recovery::{DeadLetterRecovery, RecoveryOutcome};
 pub use error::Error;
+#[cfg(feature = "host")]
+pub use host::PinnedSubscription;
 pub use native_ack::{
     AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckOptions,
     NativeAckReceiver,
