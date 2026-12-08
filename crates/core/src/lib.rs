@@ -43,6 +43,7 @@ pub mod retry;
 pub mod routing;
 mod runtime;
 pub mod sequencing;
+pub mod storage;
 mod subscription_name;
 pub mod transport;
 pub mod validation;
