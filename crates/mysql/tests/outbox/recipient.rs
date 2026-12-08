@@ -10,6 +10,9 @@ use sqlx::migrate::Migrator;
 
 use super::{Envelope, MySqlPool, Notify, Order, Store, Uuid, WAIT, database};
 
+#[path = "recipient/archive.rs"]
+mod archive;
+
 async fn send(store: &Store, tenant: &str, destination: &'static str, envelope: Envelope) -> Uuid {
     let id = envelope.id();
     store
@@ -405,12 +408,12 @@ async fn a_filtered_native_page_replays_only_its_previewed_episodes() {
         rejecting.run_once().await.unwrap(),
         Outcome::DeadLettered(id)
     );
+    store.migrate().await.unwrap();
     assert_eq!(
         queue.dead_letter(id).await.unwrap().unwrap().code(),
         "unregistered-contract"
     );
 
-    store.migrate().await.unwrap();
     let page = queue
         .dead_letters_by_code("handler-rejected", None, 2)
         .await
@@ -758,12 +761,12 @@ async fn replay_requests_survive_reopen_without_dispatch_until_recovered() {
         })
         .unwrap();
     assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+    store.migrate().await.unwrap();
     assert_eq!(
         queue.dead_letter(id).await.unwrap().unwrap().code(),
         "handler-rejected"
     );
 
-    store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, expected);
     println!(
         "preserved {} installed SQLx checksums; added only {REPLAY_REQUESTS}",
