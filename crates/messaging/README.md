@@ -33,6 +33,9 @@ the returned record's `kind` to distinguish success from failure. Receipt and
 explicit cancellation do not satisfy the wait. `session.history()` returns
 payload-free records, including after a timeout.
 
+A selected local endpoint without a matching contract and version records
+`NoHandler` with that endpoint's alias. It does not satisfy a typed wait.
+
 The session observes decoded messages at `BusBuilder::handle` registrations and
 PostgreSQL `DurableEndpoint` handlers bound with `message_bus`. PostgreSQL
 records carry a delivery ID. Success requires a committed handler scope, and

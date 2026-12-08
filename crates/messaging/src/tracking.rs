@@ -14,7 +14,8 @@ const HISTORY_CAPACITY: usize = 1024;
 
 pub(crate) type ActivityFilter = Arc<dyn Fn(&str, &MessageContext) -> bool + Send + Sync>;
 
-/// Filters the entry and outcome of matching decoded handler executions.
+/// Filters the entry and outcome of matching decoded handler executions,
+/// as well as missing-handler records.
 ///
 /// Dispatch and abandonment records, and delivery completion accounting in
 /// [`TrackedSession::execute_and_wait`], are independent of these filters.
@@ -72,6 +73,9 @@ pub enum ActivityKind {
     /// A delivery ended without a decoded handler outcome, such as when queue
     /// admission failed, the job was dropped, or its message could not be decoded.
     Abandoned,
+    /// The selected local endpoint has no handler for the resulting contract
+    /// and version. This does not satisfy a typed wait for handler completion.
+    NoHandler,
 }
 
 /// Why an action-scoped wait did not complete successfully.
@@ -104,6 +108,8 @@ pub enum ExecuteError<E> {
 pub struct Activity {
     /// Point in local execution.
     pub kind: ActivityKind,
+    /// Configured receiving endpoint alias.
+    pub endpoint: String,
     /// Envelope identity.
     pub message_id: Uuid,
     /// Delivery identity for an ordinary PostgreSQL handler. Deliveries in a
@@ -225,8 +231,9 @@ impl TrackedSession {
 
     /// Waits for the first success or failure with `M`'s exact contract and
     /// version at the bus that started this session, including outcomes already
-    /// recorded in this session. Receipt and explicit cancellation do not satisfy
-    /// the wait. Timeout does not stop the session or cancel application work.
+    /// recorded in this session. Receipt, cancellation, scheduled retry, and a
+    /// missing handler do not satisfy the wait. Timeout does not stop the
+    /// session or cancel application work.
     pub async fn wait_for_message<M: WireMessage>(
         &self,
         timeout: Duration,
@@ -349,6 +356,37 @@ impl ActivityTracker {
         context: &MessageContext,
         delivery_id: Option<Uuid>,
     ) -> Option<ObservedHandler> {
+        let session = self.observation_session(endpoint, context)?;
+        let mut activity = Activity::new(
+            ActivityKind::Received,
+            endpoint,
+            context.envelope(),
+            self.id,
+        );
+        activity.delivery_id = delivery_id;
+        session.record(activity.clone());
+        Some(ObservedHandler {
+            session: Arc::downgrade(&session),
+            activity,
+        })
+    }
+
+    pub(crate) fn no_handler(&self, endpoint: &str, context: &MessageContext) {
+        if let Some(session) = self.observation_session(endpoint, context) {
+            session.record(Activity::new(
+                ActivityKind::NoHandler,
+                endpoint,
+                context.envelope(),
+                self.id,
+            ));
+        }
+    }
+
+    fn observation_session(
+        &self,
+        endpoint: &str,
+        context: &MessageContext,
+    ) -> Option<Arc<SessionState>> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let options = &session.options;
         let matches = |filter: &ActivityFilter| {
@@ -359,22 +397,20 @@ impl ActivityTracker {
         {
             return None;
         }
-        let mut activity = Activity::new(ActivityKind::Received, context.envelope(), self.id);
-        activity.delivery_id = delivery_id;
-        session.record(activity.clone());
-        Some(ObservedHandler {
-            session: Arc::downgrade(&session),
-            activity,
-        })
+        Some(session)
     }
 
-    pub(crate) fn dispatched(&self, envelope: &Envelope) -> Option<PendingDelivery> {
+    pub(crate) fn dispatched(
+        &self,
+        endpoint: &str,
+        envelope: &Envelope,
+    ) -> Option<PendingDelivery> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let mut progress = lock(&session.progress);
         let execution = progress.execution.as_mut()?;
         execution.pending += 1;
         let generation = execution.generation;
-        let activity = Activity::new(ActivityKind::Dispatched, envelope, self.id);
+        let activity = Activity::new(ActivityKind::Dispatched, endpoint, envelope, self.id);
         progress.history.record(activity.clone());
         drop(progress);
         session.changed.notify_waiters();
@@ -388,9 +424,10 @@ impl ActivityTracker {
 }
 
 impl Activity {
-    fn new(kind: ActivityKind, envelope: &Envelope, bus_id: Uuid) -> Self {
+    fn new(kind: ActivityKind, endpoint: &str, envelope: &Envelope, bus_id: Uuid) -> Self {
         Self {
             kind,
+            endpoint: endpoint.to_owned(),
             message_id: envelope.id(),
             delivery_id: None,
             contract: envelope.contract().into(),

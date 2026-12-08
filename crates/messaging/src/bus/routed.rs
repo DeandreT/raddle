@@ -726,14 +726,13 @@ impl MessageBus {
         match &self.0.endpoints[destination] {
             Endpoint::Policy(queue) => queue.submit(context).await?,
             Endpoint::Local(queue) => {
-                let handler = self
-                    .0
-                    .handlers
-                    .get(&(destination.into(), key.clone()))
-                    .ok_or(BusError::Invalid("local route has no handler"))?;
+                let Some(handler) = self.0.handlers.get(&(destination.into(), key.clone())) else {
+                    self.1.no_handler(destination, &context);
+                    return Err(BusError::Invalid("local route has no handler"));
+                };
                 let pending = handler
                     .trackable
-                    .then(|| self.1.dispatched(context.envelope()))
+                    .then(|| self.1.dispatched(destination, context.envelope()))
                     .flatten();
                 let execute = Arc::clone(&handler.execute);
                 let timeout = self

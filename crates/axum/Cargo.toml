@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 default = []
+durability-control = ["dep:raddle-host"]
 pubsub-push = ["dep:base64"]
 signalr = ["axum/ws", "dep:thiserror", "futures-util/sink"]
 signalr-client = ["signalr", "dep:reqwest", "dep:tokio-tungstenite"]
@@ -19,6 +20,7 @@ transport-messaging = ["dep:raddle-messaging"]
 
 [dependencies]
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
 raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 raddle-postgres.workspace = true
 raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true }
