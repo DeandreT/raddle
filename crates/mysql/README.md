@@ -156,3 +156,19 @@ and writes the replay audit using the stored operator details in a single
 transaction. The registered worker can then process the unchanged envelope.
 Immediate replay remains available; if it reopens a marked episode first, that
 request is cleared by the same commit and recovery will not reopen it again.
+### Native archive and restore
+
+After `Store::migrate`, use the authorized `NativeQueue::dead_letter(id)` to
+select an exact native failure episode, including an archived one. The
+payload-free result reports its archive timestamp. `archive_dead_letter`
+sets that timestamp and clears any pending replay request in one transaction.
+It keeps the dead state, original envelope and identity, failure episode,
+failure time, and code. Active previews, replay, marking and recovery exclude
+archived episodes.
+
+`restore_dead_letter` clears the timestamp. The same failure is visible again
+and remains dead and unmarked until a separate, authorized replay action. Both
+operations check the selected queue and episode. An archive/restore cycle
+invalidates old selections, even though it preserves the failure episode.
+Authorize the archive or restore separately from reading the queue. Neither
+operation dispatches or deletes a message.
