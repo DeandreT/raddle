@@ -283,6 +283,14 @@ impl Receiver {
         }
     }
 
+    #[cfg(feature = "host")]
+    pub(crate) fn session_locked_until(&self) -> Option<OffsetDateTime> {
+        match &self.link {
+            Link::Session(receiver) => Some(receiver.session_locked_until()),
+            Link::Ordinary(_) => None,
+        }
+    }
+
     /// Waits for at most `max_wait`, including retries, and returns at most `count` messages.
     /// Partial batches retain custody even if a later transfer fails or the deadline elapses.
     /// No message is settled merely by receiving it.
