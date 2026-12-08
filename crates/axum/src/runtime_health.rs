@@ -33,6 +33,22 @@ pub struct ListenerHealth {
     uri: String,
     state: ListenerState,
     in_flight_limit: Option<NonZeroU16>,
+    partition_depth: Option<ListenerPartitionDepth>,
+}
+
+/// Observed waiting and active work in an enrolled partitioned listener.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, JsonSchema, Serialize)]
+pub struct ListenerPartitionDepth {
+    /// Configured execution lanes, excluding the exempt lane.
+    pub lane_count: usize,
+    /// Accepted waiting work, including exempt jobs and excluding active jobs.
+    pub waiting: usize,
+    /// Waiting work in the busiest execution lane, excluding exempt work.
+    pub busiest_lane: usize,
+    /// Waiting work that does not use an execution lane.
+    pub exempt_waiting: usize,
+    /// Active work, sampled independently of the waiting depths.
+    pub active: usize,
 }
 
 impl ListenerHealth {
@@ -53,6 +69,7 @@ impl ListenerHealth {
             uri: parsed.into(),
             state,
             in_flight_limit: None,
+            partition_depth: None,
         })
     }
 
@@ -61,6 +78,13 @@ impl ListenerHealth {
     /// This is distinct from a queue depth, batch size or local buffering limit.
     pub fn with_in_flight_limit(mut self, limit: Option<NonZeroU16>) -> Self {
         self.in_flight_limit = limit;
+        self
+    }
+
+    /// Adds an actual partition depth sample. An unpartitioned listener or
+    /// unavailable sample stays `null`; a sampled empty queue reports zero.
+    pub fn with_partition_depth(mut self, depth: Option<ListenerPartitionDepth>) -> Self {
+        self.partition_depth = depth;
         self
     }
 
