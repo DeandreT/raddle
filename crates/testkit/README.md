@@ -31,6 +31,13 @@ confirmation after acceptance. Exhausting a script rejects subsequent sends;
 it never silently makes them successful. The shared custody contract checks
 deduplication, tenant separation, and immutable-content conflicts.
 
+The opt-in `postgres-observations` feature provides `cluster::ClusterTrace`.
+Use it with the test's existing `raddle_postgres::Cluster` to record bounded,
+ordered leadership and assignment observations, including mismatches and
+deadline failures. A test runner can attach `transcript()` to a failed case.
+The test owns its PostgreSQL fixture and registers its named services through
+the ordinary Host API.
+
 Enable `host-fixtures` to run an application-owned host under a test deadline.
 `host_fixture::with_host` waits for the caller's explicit readiness check, runs
 the case, and joins host shutdown. `wait_for_state` observes a service's
