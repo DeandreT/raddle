@@ -3,6 +3,8 @@
 
 #[path = "outbox/listener_registry.rs"]
 mod listener_registry;
+#[path = "outbox/logical_claims.rs"]
+mod logical_claims;
 #[path = "outbox/native.rs"]
 mod native;
 #[path = "outbox/recipient.rs"]

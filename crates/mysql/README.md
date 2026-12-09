@@ -227,3 +227,11 @@ message. The trusted worker tenant, saga kind, and UUID identify the state.
 The application decides whether a missing correlation starts a saga. Saga
 state and handler SQL commit with inbox settlement; a refusal rolls them
 back and leaves the message in terminal custody.
+
+## Logical deduplication
+
+Provision the hash or collation-aware string claim table explicitly through
+`Store::logical_claims`. `Scope::claim_logical` commits an allowed claim
+with business writes and delivery completion. A rolled-back handler does
+not reserve the ID. The comparison modes use separate tables. Reap expired
+claims after the application's retry and replay window.
