@@ -317,6 +317,42 @@ impl NativeQueue {
         Ok(marked.map(|time| time.and_utc()))
     }
 
+    /// Lists up to ten currently marked, active terminal episodes in this
+    /// queue, in UUID order, without reading envelope bytes or audit inputs.
+    ///
+    /// Authorize read access before calling. Start with `None` and continue
+    /// after the last UUID. Recovery can remove marks between pages; a fresh
+    /// scan sees new marks at or before the old cursor.
+    pub async fn pending_replays(
+        &self,
+        after: Option<Uuid>,
+        limit: u32,
+    ) -> Result<Vec<DeadLetter>, Error> {
+        if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+            return Err(Error::Invalid("invalid pending replay page size"));
+        }
+        tokio::time::timeout(OPERATION_TIMEOUT, async {
+            let rows = sqlx::query(
+                "SELECT envelope_id, failure_episode, failed_at, failure_code, archived_at, archive_revision
+                 FROM raddle_mysql_native_queue_items
+                 WHERE tenant=? AND destination=? AND work_state='dead'
+                       AND archived_at IS NULL AND replay_requested_at IS NOT NULL AND envelope_id>?
+                 ORDER BY envelope_id LIMIT ?",
+            )
+            .bind(self.tenant.as_bytes())
+            .bind(self.destination.as_bytes())
+            .bind(after.unwrap_or(Uuid::nil()))
+            .bind(limit)
+            .fetch_all(&self.store.pool)
+            .await?;
+            rows.into_iter()
+                .map(|row| self.terminal_episode(row.try_get("envelope_id")?, row))
+                .collect()
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
     /// Recovers one unlocked requested episode for this configured queue.
     ///
     /// A caller authorized to run this queue's recovery polls it separately
