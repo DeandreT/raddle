@@ -36,6 +36,15 @@ Kafka binary `ce_` fields keep their standard media types. The application
 chooses the key, aliases, identity mapping, and trusted origin. Foreign context
 and raw headers do not authorize routing or tenant selection.
 
+Enable `raw-json` to map a JSON body to a configured contract with `RawJson`.
+Only allowlisted UTF-8 application headers enter the envelope; reserved
+identity, tenant, saga and protocol headers stay outside it. `ForeignScope`
+derives a stable ID from configured cluster, tenant and group plus the actual
+topic, partition and offset. Supply a different scope if destructive cluster
+or topic recreation can reuse offsets. An application-verified ID can override
+the derived ID. Neither projection nor ID generation commits a Kafka offset
+or records the ID in durable storage.
+
 ## Caller-polled receiving
 
 `Receiver` subscribes to configured topics with an explicit group and custody
