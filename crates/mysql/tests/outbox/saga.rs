@@ -10,6 +10,9 @@ use super::{
     recipient::{install_predecessor, installed_migrations},
 };
 
+#[path = "saga/outbox.rs"]
+mod outbox;
+
 #[derive(Serialize, Deserialize)]
 struct Purchase(u32);
 

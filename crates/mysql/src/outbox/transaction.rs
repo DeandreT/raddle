@@ -18,7 +18,19 @@ pub struct Scope<'scope> {
     staging_failed: &'scope mut bool,
 }
 
-impl Scope<'_> {
+impl<'scope> Scope<'scope> {
+    pub(crate) fn new(
+        connection: &'scope mut MySqlConnection,
+        tenant: &'scope str,
+        staging_failed: &'scope mut bool,
+    ) -> Self {
+        Self {
+            connection,
+            tenant,
+            staging_failed,
+        }
+    }
+
     /// Runs ordinary transactional business SQL. Use InnoDB tables; issuing
     /// transaction/session control or implicitly committing SQL (such as DDL)
     /// breaks this contract.
@@ -155,12 +167,7 @@ impl Store {
             .await
             .map_err(Error::from)?;
         let mut staging_failed = false;
-        let result = work(Scope {
-            connection: &mut tx,
-            tenant,
-            staging_failed: &mut staging_failed,
-        })
-        .await?;
+        let result = work(Scope::new(&mut tx, tenant, &mut staging_failed)).await?;
         if staging_failed {
             return Err(Error::StagingFailed.into());
         }
