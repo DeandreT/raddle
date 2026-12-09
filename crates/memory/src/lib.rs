@@ -1,9 +1,13 @@
-//! Explicitly enabled process-local storage for typed documents and events.
+//! Explicitly enabled process-local storage for typed documents, events and sagas.
+
+mod saga;
+
+pub use saga::Saga;
 
 use std::{
     collections::{HashMap, hash_map::Entry},
     num::NonZeroUsize,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use raddle::{
@@ -41,6 +45,9 @@ pub enum Error {
     /// Another append changed the stream or the event contract differs.
     #[error("in-memory event stream conflict")]
     Conflict,
+    /// Another operation changed the saga after it was loaded.
+    #[error("in-memory saga changed during the transition")]
+    SagaConflict,
     /// The configured maximum number of documents and events was reached.
     #[error("in-memory record capacity reached")]
     Capacity,
@@ -52,9 +59,11 @@ pub enum Error {
     Wire(#[from] WireError),
 }
 
+type DocumentKey = (String, &'static str, String);
+
 #[derive(Default)]
 struct State {
-    documents: HashMap<(String, &'static str, String), Envelope>,
+    documents: HashMap<DocumentKey, Arc<Envelope>>,
     streams: HashMap<(String, Uuid), Vec<Envelope>>,
     count: usize,
 }
@@ -89,7 +98,15 @@ impl Store {
         if matches!(action, StorageAction::Nothing) {
             return Ok(false);
         }
-        let key = document_key::<T>(tenant, id)?;
+        self.apply_document(document_key::<T>(tenant, id)?, action, None)
+    }
+
+    fn apply_document<T: WireMessage>(
+        &self,
+        key: DocumentKey,
+        action: StorageAction<T>,
+        expected: Option<&Arc<Envelope>>,
+    ) -> Result<bool, Error> {
         let (allow_insert, allow_replace, envelope) = match action {
             StorageAction::Insert(value) => (true, false, Envelope::encode(&value)?),
             StorageAction::Update(value) | StorageAction::Store(value) => {
@@ -97,28 +114,46 @@ impl Store {
             }
             StorageAction::Upsert(value) => (true, true, Envelope::encode(&value)?),
             StorageAction::Delete(_) => {
-                let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+                let mut state = self.lock_for_document_write(&key, expected)?;
                 let removed = state.documents.remove(&key).is_some();
                 state.count -= usize::from(removed);
                 return Ok(removed);
             }
             _ => return Err(Error::Invalid),
         };
-        let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+        let mut state = self.lock_for_document_write(&key, expected)?;
         let full = state.count == self.capacity.get();
         match state.documents.entry(key) {
             Entry::Occupied(mut entry) if allow_replace => {
-                entry.insert(envelope);
+                entry.insert(Arc::new(envelope));
             }
             Entry::Occupied(_) => return Err(Error::Exists),
             Entry::Vacant(_) if !allow_insert => return Err(Error::Missing),
             Entry::Vacant(_) if full => return Err(Error::Capacity),
             Entry::Vacant(entry) => {
-                entry.insert(envelope);
+                entry.insert(Arc::new(envelope));
                 state.count += 1;
             }
         }
         Ok(true)
+    }
+
+    fn lock_for_document_write(
+        &self,
+        key: &DocumentKey,
+        expected: Option<&Arc<Envelope>>,
+    ) -> Result<MutexGuard<'_, State>, Error> {
+        let state = self.state.lock().map_err(|_| Error::Unavailable)?;
+        // Compare snapshot identity, including after a delete and restart with identical bytes.
+        if let Some(expected) = expected
+            && !state
+                .documents
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            return Err(Error::SagaConflict);
+        }
+        Ok(state)
     }
 
     /// Reads a typed snapshot without holding the lock while decoding it.
@@ -128,17 +163,19 @@ impl Store {
         id: &str,
         codecs: &Codecs,
     ) -> Result<Option<T>, Error> {
-        let key = document_key::<T>(tenant, id)?;
-        let value = self
+        self.document_snapshot(&document_key::<T>(tenant, id)?)?
+            .map(|value| codecs.decode(&value).map_err(Error::from))
+            .transpose()
+    }
+
+    fn document_snapshot(&self, key: &DocumentKey) -> Result<Option<Arc<Envelope>>, Error> {
+        Ok(self
             .state
             .lock()
             .map_err(|_| Error::Unavailable)?
             .documents
-            .get(&key)
-            .cloned();
-        value
-            .map(|value| codecs.decode(&value).map_err(Error::from))
-            .transpose()
+            .get(key)
+            .cloned())
     }
 
     /// Appends one bounded typed batch at exactly `expected` prior events.
@@ -205,10 +242,7 @@ impl Store {
     }
 }
 
-fn document_key<T: WireMessage>(
-    tenant: &str,
-    id: &str,
-) -> Result<(String, &'static str, String), Error> {
+fn document_key<T: WireMessage>(tenant: &str, id: &str) -> Result<DocumentKey, Error> {
     if !valid_key(tenant) || !valid_key(id) {
         return Err(Error::Invalid);
     }

@@ -1,6 +1,6 @@
 [package]
 name = "raddle-memory"
-description = "Opt-in in-memory document and event storage for Raddle prototypes"
+description = "Opt-in in-memory document, event and saga storage for Raddle prototypes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 serde.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true
