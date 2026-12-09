@@ -184,6 +184,10 @@ impl InMemoryEndpoint {
     pub fn deliveries(&self) -> &[MemoryDelivery] {
         &self.deliveries
     }
+    /// Receive circuit cooldown, independent of policy or quota pauses.
+    pub fn circuit_pause_until(&self) -> Option<Duration> {
+        self.circuit.as_ref().and_then(CircuitBreaker::paused_until)
+    }
     /// The next eligible queue identity in actual queue-tail order. An endpoint
     /// pause or active claim makes no additional work eligible.
     pub fn next_ready(&self, now: Duration) -> Option<&MemoryDelivery> {

@@ -114,3 +114,18 @@ pub async fn wait_for_state<T: Clone>(
         Err(_) => Err(StateWaitError::TimedOut(reports.borrow().clone())),
     }
 }
+
+/// Like [`wait_for_state`], with an explicit cancellation signal. Returns
+/// `Ok(None)` on cancellation, which takes precedence if both are ready.
+pub async fn wait_for_state_until_cancelled<T: Clone>(
+    reports: &mut watch::Receiver<T>,
+    deadline: Instant,
+    matches: impl FnMut(&T) -> bool,
+    cancelled: impl Future<Output = ()>,
+) -> Result<Option<T>, StateWaitError<T>> {
+    tokio::select! {
+        biased;
+        () = cancelled => Ok(None),
+        result = wait_for_state(reports, deadline, matches) => result.map(Some),
+    }
+}
