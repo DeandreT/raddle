@@ -145,10 +145,13 @@ tenant and correlation (or the callout ID if absent), with the callout ID as its
 cause. Text results also include the original callout body.
 
 The worker commits the result delivery and completes the callout together.
-Provider errors and timeouts follow the existing SQLite retry policy; an
-unregistered response type or malformed structured answer dead-letters
-without a result. A provider request is an external effect: if execution
-times out or fails before commit, a retry can call the provider again. The
+`with_provider_retry_cooldown` sets a fixed delay for errors returned by the
+provider. Delivery attempt and expiry limits still apply. Without a cooldown,
+provider errors use the existing SQLite backoff; worker timeouts and storage
+errors always use that backoff. An unregistered response type or malformed
+structured answer dead-letters without a result. A provider request is an
+external effect: if execution times out or fails before commit, a retry can
+call the provider again. The
 producer's transaction has already committed, but the worker holds SQLite's
 single writer while it awaits the provider. Configure a bounded worker timeout
 and use a provider that yields cooperatively and does not re-enter that store.

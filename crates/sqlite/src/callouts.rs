@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -149,9 +150,9 @@ pub struct ModelRequest {
 }
 
 /// Application-owned adapter for a single model completion. Return plain text
-/// or the structured answer as JSON text. Provider errors follow the worker's
-/// retry policy. The future must yield cooperatively and may be dropped on
-/// timeout; dropping it does not guarantee the provider stopped processing.
+/// or the structured answer as JSON text. Provider errors are retryable. The
+/// future must yield cooperatively and may be dropped on timeout; dropping
+/// it does not guarantee the provider stopped processing.
 pub trait ModelProvider: Send + Sync + 'static {
     /// Provider failure. Its details are not written into the durable job.
     type Error: std::error::Error + Send + Sync + 'static;
@@ -174,6 +175,7 @@ pub struct CalloutHandler<P> {
     provider: P,
     defaults: ModelDefaults,
     routes: HashMap<Option<ResponseContract>, ResultRoute>,
+    provider_failure: FailureDisposition,
 }
 
 impl<P: ModelProvider> CalloutHandler<P> {
@@ -183,7 +185,17 @@ impl<P: ModelProvider> CalloutHandler<P> {
             provider,
             defaults,
             routes: HashMap::new(),
+            provider_failure: FailureDisposition::Retry,
         }
+    }
+
+    /// Uses a fixed retry cooldown in milliseconds when the provider returns
+    /// an error. Delivery attempt and expiry limits still apply. Worker
+    /// deadlines and storage errors keep their existing retry policy.
+    #[must_use]
+    pub fn with_provider_retry_cooldown(mut self, millis: NonZeroU32) -> Self {
+        self.provider_failure = FailureDisposition::RetryAfter(millis);
+        self
     }
 
     /// Binds a structured response type and its JSON schema to a separate
@@ -287,7 +299,7 @@ impl<P: ModelProvider> CalloutHandler<P> {
             .provider
             .complete(request)
             .await
-            .map_err(|_| FailureDisposition::Retry)?;
+            .map_err(|_| self.provider_failure)?;
         let result = (route.bind)(callout, answer)
             .and_then(|envelope| {
                 envelope.correlated(
