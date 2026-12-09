@@ -14,6 +14,7 @@ mod durable_policy;
 pub mod effects;
 pub mod endpoint_policy;
 pub mod event_relay;
+mod exception_hooks;
 pub mod handler_routing;
 mod ingress;
 mod policy;
@@ -40,6 +41,7 @@ pub use context::{
     Cancellation, HeaderError, MessageContext, TenantCase, TenantPolicy, TrustedOrigin,
 };
 pub use durable::{DurableControl, DurableEndpoint};
+pub use exception_hooks::ExceptionHooks;
 pub use ingress::{IngressDecoder, IngressError, JsonIngress};
 pub use policy::EndpointPolicies;
 pub use policy_queue::{PolicyQueue, PolicyQueueBuilder, PolicyQueueRunner, PolicyTimeout};

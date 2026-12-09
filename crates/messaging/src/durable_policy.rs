@@ -113,7 +113,7 @@ impl DurableEndpoint {
             Err(Error::Wire(_)) => return terminal(&mut driver).await,
             Err(error) => return Err(error),
         };
-        let Some((handler, replay)) = self
+        let Some(registration) = self
             .policy_handlers
             .get(&(envelope.contract().to_owned(), envelope.version()))
         else {
@@ -130,6 +130,7 @@ impl DurableEndpoint {
                 Err(_) => driver.outcome(),
             };
         };
+        let replay = registration.replay;
         let origin = match TrustedOrigin::authenticated(claim.tenant(), claim.source(), None) {
             Ok(origin) => origin,
             Err(_) => return terminal(&mut driver).await,
@@ -210,7 +211,7 @@ impl DurableEndpoint {
             }
             let mut observation = None;
             // Never drop this future on shutdown: it owns rollback and Finally.
-            let result = handler(scope, context, deadline, &mut |context| {
+            let result = (registration.handler)(scope, context, deadline, &claim, &mut |context| {
                 observation = context.bus().and_then(|bus| {
                     bus.activity_tracker()
                         .received(&self.name, context, Some(claim.id()))
@@ -294,7 +295,7 @@ impl DurableEndpoint {
                             handling: attempts,
                             sending: 0,
                         },
-                        replay: *replay,
+                        replay,
                         mode: ExecutionMode::Queued,
                         now: self.started.elapsed(),
                         jitter_sample: jitter(&claim, attempts),

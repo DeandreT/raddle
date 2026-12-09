@@ -351,16 +351,8 @@ where
                 Err(raddle_postgres::Error::RollbackOnly) => {
                     Err(Failure::Database(raddle_postgres::Error::RollbackOnly))
                 }
-                Err(error) => Err(
-                    if strict_rollback
-                        && !known_commit_rejection(&error)
-                        && !shared_completion_failure(&error)
-                    {
-                        Failure::UncertainDatabase(error)
-                    } else {
-                        Failure::Database(error)
-                    },
-                ),
+                Err(error) if strict_rollback => Err(strict_commit_failure(error)),
+                Err(error) => Err(Failure::Database(error)),
             }
         }
         Err(error) => {
@@ -439,7 +431,17 @@ pub(crate) fn shared_completion_failure(error: &raddle_postgres::Error) -> bool 
         })
 }
 
-async fn bounded<T, E: StdError + 'static>(
+pub(crate) fn strict_commit_failure<E: StdError + 'static>(
+    error: raddle_postgres::Error,
+) -> Failure<E> {
+    if known_commit_rejection(&error) || shared_completion_failure(&error) {
+        Failure::Database(error)
+    } else {
+        Failure::UncertainDatabase(error)
+    }
+}
+
+pub(crate) async fn bounded<T, E: StdError + 'static>(
     deadline: Instant,
     context: &MessageContext,
     future: impl std::future::Future<Output = Result<T, Failure<E>>>,
@@ -498,6 +500,16 @@ where
     for outgoing in prepared_outgoing {
         receipt.jobs.push(outgoing.stage(scope, context).await?);
     }
+    stage_outgoing(scope, context, &mut receipt, outgoing).await?;
+    Ok((output.reply, receipt))
+}
+
+pub(crate) async fn stage_outgoing<E: StdError + 'static>(
+    scope: &mut Scope<'static>,
+    context: &MessageContext,
+    receipt: &mut CommitReceipt,
+    outgoing: Vec<crate::effects::Outgoing>,
+) -> Result<(), Failure<E>> {
     for outgoing in outgoing {
         let envelope = outgoing
             .envelope
@@ -512,7 +524,7 @@ where
             .await?;
         receipt.record(jobs, &outgoing.deliveries);
     }
-    Ok((output.reply, receipt))
+    Ok(())
 }
 
 /// Confirmed outbox flush using the existing worker and real fenced job settlement.
