@@ -81,8 +81,11 @@ mod handlers {
         ///
         /// Cancellation returns `Ok(())`; errors stop the listener. Both
         /// release the reader. Dropping this future also stops the reader and
-        /// any unfinished inline job. There is no broker-backed retry or
-        /// rollback of effects.
+        /// any unfinished inline job. A handler failure is reported to the
+        /// caller and detaches this reader: there is no broker-backed retry,
+        /// native dead-letter publication, or rollback of effects. A new
+        /// reader starts at the current tail, so it cannot recover that error
+        /// by reopening.
         pub async fn listen(
             mut self,
             ingress: &InlineIngress,
