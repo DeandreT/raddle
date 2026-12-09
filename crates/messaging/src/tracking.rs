@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use raddle::wire::{Envelope, WireMessage};
 use tokio::sync::Notify;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::{BusError, MessageBus, MessageContext, QueueError};
@@ -17,8 +18,8 @@ pub(crate) type ActivityFilter = Arc<dyn Fn(&str, &MessageContext) -> bool + Sen
 /// Filters the entry and outcome of matching decoded handler executions,
 /// as well as missing-handler records.
 ///
-/// Dispatch and abandonment records, and delivery completion accounting in
-/// [`TrackedSession::execute_and_wait`], are independent of these filters.
+/// Dispatch and abandonment records, explicit direct publisher acknowledgements,
+/// and delivery completion accounting are independent of these filters.
 #[derive(Default)]
 #[must_use]
 pub struct TrackingOptions {
@@ -53,7 +54,7 @@ impl TrackingOptions {
     }
 }
 
-/// A recorded point in a local delivery or handler execution.
+/// A recorded point in message dispatch or handler execution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ActivityKind {
@@ -76,12 +77,15 @@ pub enum ActivityKind {
     /// The selected local endpoint has no handler for the resulting contract
     /// and version. This does not satisfy a typed wait for handler completion.
     NoHandler,
+    /// A direct remote publisher confirmed transport custody. This does not
+    /// report a business reply, downstream handling, or outbox settlement.
+    Acknowledged,
 }
 
 /// Why an action-scoped wait did not complete successfully.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum ExecuteError<E> {
+pub enum ExecuteError<E, Condition = WaitError> {
     /// The initiating action returned an error.
     #[error("tracked action failed: {0}")]
     Action(E),
@@ -100,6 +104,12 @@ pub enum ExecuteError<E> {
     /// Another action-scoped wait is active on this session.
     #[error("a tracked action is already active")]
     AlreadyExecuting,
+    /// The action and condition require a positive, representable duration.
+    #[error("invalid tracked action timeout")]
+    InvalidTimeout,
+    /// The caller's explicit completion condition failed.
+    #[error("tracked completion condition failed: {0}")]
+    Condition(Condition),
 }
 
 /// Payload-free activity observed at a bus.
@@ -155,6 +165,18 @@ pub enum WaitError {
         contract: &'static str,
         /// Expected version.
         version: u32,
+    },
+    /// No matching correlated observation arrived by the shared deadline.
+    #[error("timed out waiting for {contract} v{version} {kind:?} at correlation {correlation_id}")]
+    ActivityTimedOut {
+        /// Expected activity stage.
+        kind: ActivityKind,
+        /// Expected contract.
+        contract: &'static str,
+        /// Expected version.
+        version: u32,
+        /// Expected correlation.
+        correlation_id: Uuid,
     },
     /// The history filled before any matching outcome was recorded.
     #[error("tracked message history is full")]
@@ -218,7 +240,7 @@ impl TrackedSession {
         timeout: Duration,
         action: impl std::future::Future<Output = Result<T, E>>,
     ) -> Result<T, ExecuteError<E>> {
-        let execution = self.state.begin_execution()?;
+        let execution = self.state.begin_execution(true)?;
         let value = tokio::time::timeout(timeout, action)
             .await
             .map_err(|_| ExecuteError::ActionTimedOut)?
@@ -227,6 +249,42 @@ impl TrackedSession {
             .await
             .map_err(|_| ExecuteError::ActivityTimedOut)??;
         Ok(value)
+    }
+
+    /// Runs an action and an explicit completion condition under one deadline.
+    ///
+    /// The condition sees observations from the start of this action, including
+    /// those recorded before the action returns. Existing buffered work is
+    /// neither drained nor cancelled, and only work chosen by the condition
+    /// participates in completion.
+    pub async fn execute_with_condition<T, E, C, F>(
+        &self,
+        timeout: Duration,
+        action: impl std::future::Future<Output = Result<T, E>>,
+        condition: impl for<'a> AsyncFnOnce(Completion<'a>) -> Result<C, F>,
+    ) -> Result<(T, C), ExecuteError<E, F>> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .filter(|_| !timeout.is_zero())
+            .ok_or(ExecuteError::InvalidTimeout)?;
+        let execution = self.state.begin_execution(false)?;
+        let value = timeout_at(deadline, action)
+            .await
+            .map_err(|_| ExecuteError::ActionTimedOut)?
+            .map_err(ExecuteError::Action)?;
+        if Instant::now() >= deadline {
+            return Err(ExecuteError::ActivityTimedOut);
+        }
+        let observations = Completion {
+            session: self,
+            history_start: execution.history_start,
+            deadline,
+        };
+        let result = timeout_at(deadline, async { condition(observations).await })
+            .await
+            .map_err(|_| ExecuteError::ActivityTimedOut)?
+            .map_err(ExecuteError::Condition)?;
+        Ok((value, result))
     }
 
     /// Waits for the first success or failure with `M`'s exact contract and
@@ -264,16 +322,25 @@ impl TrackedSession {
         bus_id: Uuid,
         timeout: Duration,
     ) -> Result<Activity, WaitError> {
-        tokio::time::timeout(timeout, self.wait::<M>(bus_id))
-            .await
-            .map_err(|_| WaitError::TimedOut {
-                contract: M::NAME,
-                version: M::VERSION,
-            })?
+        tokio::time::timeout(
+            timeout,
+            self.wait::<M>(bus_id, 0, |record| {
+                matches!(record.kind, ActivityKind::Succeeded | ActivityKind::Failed)
+            }),
+        )
+        .await
+        .map_err(|_| WaitError::TimedOut {
+            contract: M::NAME,
+            version: M::VERSION,
+        })?
     }
 
-    async fn wait<M: WireMessage>(&self, bus_id: Uuid) -> Result<Activity, WaitError> {
-        let mut inspected = 0;
+    async fn wait<M: WireMessage>(
+        &self,
+        bus_id: Uuid,
+        mut inspected: usize,
+        matches: impl Fn(&Activity) -> bool,
+    ) -> Result<Activity, WaitError> {
         loop {
             // Notify's broadcast generation is captured before inspecting history.
             let changed = self.state.changed.notified();
@@ -284,7 +351,7 @@ impl TrackedSession {
                     record.bus_id == bus_id
                         && record.contract == M::NAME
                         && record.version == M::VERSION
-                        && matches!(record.kind, ActivityKind::Succeeded | ActivityKind::Failed)
+                        && matches(record)
                 }) {
                     return Ok(record.clone());
                 }
@@ -295,6 +362,47 @@ impl TrackedSession {
             }
             changed.await;
         }
+    }
+}
+
+/// Observations recorded during one explicit completion operation.
+pub struct Completion<'a> {
+    session: &'a TrackedSession,
+    history_start: usize,
+    deadline: Instant,
+}
+
+impl Completion<'_> {
+    /// Time left for additional checks, such as committed storage or projections.
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// Waits for the exact activity, message contract, version, and correlation
+    /// at an enrolled bus. The same shared operation deadline applies here.
+    pub async fn wait_for_at<M: WireMessage>(
+        &self,
+        bus: &MessageBus,
+        correlation_id: Uuid,
+        kind: ActivityKind,
+    ) -> Result<Activity, WaitError> {
+        let tracker = bus.activity_tracker();
+        if !self.session.tracks(tracker) {
+            return Err(WaitError::BusNotTracked);
+        }
+        let wait = self
+            .session
+            .wait::<M>(tracker.id, self.history_start, |record| {
+                record.kind == kind && record.correlation_id == Some(correlation_id)
+            });
+        timeout_at(self.deadline, wait)
+            .await
+            .map_err(|_| WaitError::ActivityTimedOut {
+                kind,
+                contract: M::NAME,
+                version: M::VERSION,
+                correlation_id,
+            })?
     }
 }
 
@@ -382,6 +490,32 @@ impl ActivityTracker {
         }
     }
 
+    pub(crate) fn observe_acknowledgement(
+        &self,
+        endpoint: &str,
+        envelope: &Envelope,
+    ) -> Option<impl FnOnce()> {
+        let session = Arc::clone(lock(self.active.get()?).as_ref()?);
+        let generation = lock(&session.progress)
+            .execution
+            .as_ref()
+            .filter(|execution| !execution.track_deliveries)?
+            .generation;
+        let activity = Activity::new(ActivityKind::Acknowledged, endpoint, envelope, self.id);
+        Some(move || {
+            let mut progress = lock(&session.progress);
+            if progress
+                .execution
+                .as_ref()
+                .is_some_and(|e| e.generation == generation)
+            {
+                progress.history.record(activity);
+                drop(progress);
+                session.changed.notify_waiters();
+            }
+        })
+    }
+
     fn observation_session(
         &self,
         endpoint: &str,
@@ -407,7 +541,7 @@ impl ActivityTracker {
     ) -> Option<PendingDelivery> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let mut progress = lock(&session.progress);
-        let execution = progress.execution.as_mut()?;
+        let execution = progress.execution.as_mut().filter(|e| e.track_deliveries)?;
         execution.pending += 1;
         let generation = execution.generation;
         let activity = Activity::new(ActivityKind::Dispatched, endpoint, envelope, self.id);
@@ -511,6 +645,7 @@ struct Progress {
 
 struct Execution {
     generation: u64,
+    track_deliveries: bool,
     pending: usize,
     failed: bool,
 }
@@ -518,6 +653,7 @@ struct Execution {
 struct ExecutionGuard<'a> {
     state: &'a SessionState,
     generation: u64,
+    history_start: usize,
 }
 
 impl Drop for ExecutionGuard<'_> {
@@ -566,7 +702,10 @@ impl SessionState {
         self.changed.notify_waiters();
     }
 
-    fn begin_execution<E>(&self) -> Result<ExecutionGuard<'_>, ExecuteError<E>> {
+    fn begin_execution<E, F>(
+        &self,
+        track_deliveries: bool,
+    ) -> Result<ExecutionGuard<'_>, ExecuteError<E, F>> {
         let mut progress = lock(&self.progress);
         if progress.execution.is_some() {
             return Err(ExecuteError::AlreadyExecuting);
@@ -577,12 +716,14 @@ impl SessionState {
         progress.generation = progress.generation.wrapping_add(1);
         progress.execution = Some(Execution {
             generation: progress.generation,
+            track_deliveries,
             pending: 0,
             failed: false,
         });
         Ok(ExecutionGuard {
             state: self,
             generation: progress.generation,
+            history_start: progress.history.records.len(),
         })
     }
 }

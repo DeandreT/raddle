@@ -19,7 +19,7 @@ use raddle_messaging::{
     BusBuilder, BusError, LocalQueue, MessageBus, MessageContext, QueueError, QueueMode,
     QueueSettings, TrustedOrigin,
 };
-use raddle_testkit::http::track_call;
+use raddle_testkit::http::{track_call, track_call_with};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
@@ -233,6 +233,32 @@ async fn tracks_a_real_http_response_and_its_buffered_cascade() {
             .iter()
             .any(|record| record.message_id == original)
     );
+
+    let correlated = Uuid::new_v4();
+    let session = bus.track_activity().unwrap();
+    release.notify_one();
+    let explicit = track_call_with(
+        &session,
+        BUDGET,
+        client
+            .post(&url)
+            .json(&Start {
+                id: correlated,
+                fail: false,
+            })
+            .send(),
+        async |condition| {
+            condition
+                .wait_for_at::<Child>(&bus, correlated, ActivityKind::Succeeded)
+                .await
+        },
+    )
+    .await;
+    assert_eq!(explicit.response.unwrap().status(), 202);
+    let child = explicit.completion.unwrap();
+    assert_eq!(child.correlation_id, Some(correlated));
+    assert_eq!(child.causation_id, Some(correlated));
+    assert!(explicit.history.records.contains(&child));
 
     stop_http.send(()).unwrap();
     stop_host.shutdown();

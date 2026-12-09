@@ -979,6 +979,9 @@ impl MessageBus {
                 scope.commit(Utc::now()).await?;
             }
             Endpoint::Remote(transport) => {
+                let acknowledgement = self
+                    .1
+                    .observe_acknowledgement(destination, context.envelope());
                 let result = transport
                     .publish(
                         destination,
@@ -988,6 +991,9 @@ impl MessageBus {
                     .await;
                 self.observe_publication(destination, context.envelope(), result.is_ok());
                 result?;
+                if let Some(acknowledge) = acknowledgement {
+                    acknowledge();
+                }
             }
         }
         Ok(())

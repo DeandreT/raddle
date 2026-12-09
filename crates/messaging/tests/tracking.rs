@@ -748,6 +748,69 @@ async fn execute_and_wait_reports_truncation_and_preserves_retained_typed_outcom
     println!("history retained the first 1024 records and existing typed outcomes");
 }
 
+#[tokio::test(start_paused = true)]
+async fn explicit_condition_uses_only_new_matches_and_shares_the_action_deadline() {
+    let bus = inline_child_bus();
+    let recipient = inline_child_bus();
+    let mut session = bus.track_activity().unwrap();
+    session.also_track(&recipient).unwrap();
+    let correlation = Uuid::new_v4();
+    async fn transmit(bus: &MessageBus, correlation: Uuid) -> Result<Uuid, BusError> {
+        let message = Envelope::encode(&Child(42))?.correlated(correlation, correlation)?;
+        let id = message.id();
+        bus.dispatch(
+            MessageContext::new(origin("fixture"), message, Utc::now()),
+            true,
+        )
+        .await?;
+        Ok(id)
+    }
+    let old = transmit(&recipient, correlation).await.unwrap();
+    let ((other, actual), matched) = session
+        .execute_with_condition(
+            BUDGET,
+            async {
+                let other = transmit(&bus, correlation).await?;
+                transmit(&recipient, Uuid::new_v4()).await?;
+                Ok::<_, BusError>((other, transmit(&recipient, correlation).await?))
+            },
+            async |condition| {
+                condition
+                    .wait_for_at::<Child>(&recipient, correlation, ActivityKind::Succeeded)
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(actual, old);
+    assert_ne!(actual, other);
+    assert_eq!(matched.message_id, actual);
+    assert!(matched.was_observed_at(&recipient));
+
+    let started = tokio::time::Instant::now();
+    let result = session
+        .execute_with_condition(
+            BUDGET,
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok::<_, BusError>(())
+            },
+            async |condition| {
+                assert_eq!(condition.remaining(), Duration::from_secs(2));
+                condition
+                    .wait_for_at::<Child>(&recipient, correlation, ActivityKind::Succeeded)
+                    .await
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(ExecuteError::ActivityTimedOut
+            | ExecuteError::Condition(WaitError::ActivityTimedOut { .. }))
+    ));
+    assert_eq!(started.elapsed(), BUDGET);
+}
+
 fn inline_child_bus() -> MessageBus {
     let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
     let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
