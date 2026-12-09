@@ -14,6 +14,7 @@ use uuid::Uuid;
 const DESTINATION: &str = "orders";
 const ID: &str = "same-order";
 const SAGA_MIGRATION: i64 = 202612030001;
+const INCARNATION_MIGRATION: i64 = 202612030002;
 const DOCUMENTS_MIGRATION: i64 = 202612060004;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -139,7 +140,7 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
     let mut migrations = sqlx::migrate!();
     let predecessor: Vec<_> = migrations
         .iter()
-        .filter(|migration| migration.version != SAGA_MIGRATION)
+        .filter(|migration| ![SAGA_MIGRATION, INCARNATION_MIGRATION].contains(&migration.version))
         .map(|migration| (migration.version, true, migration.checksum.to_vec()))
         .collect();
     let original = if template.is_some() {
@@ -158,16 +159,15 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
         store.close().await;
 
         // Bring the populated #654 file through the already-landed documents
-        // migration before exercising the one incoming saga migration.
+        // migration before exercising saga persistence and incarnation fencing.
         let pool = sqlx::SqlitePool::connect_with(
             sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
         )
         .await
         .unwrap();
-        migrations
-            .migrations
-            .to_mut()
-            .retain(|migration| migration.version != SAGA_MIGRATION);
+        migrations.migrations.to_mut().retain(|migration| {
+            ![SAGA_MIGRATION, INCARNATION_MIGRATION].contains(&migration.version)
+        });
         migrations.run(&pool).await.unwrap();
         pool.close().await;
         Some(rows)
