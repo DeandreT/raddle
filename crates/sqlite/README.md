@@ -69,6 +69,14 @@ identifies the delivery as promoted from a booking.
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
 
+## Transactional documents
+
+`Documents` loads typed documents by tenant and collection within an existing
+SQLite scope. Apply `raddle::storage::StorageAction` decisions to commit document
+changes with business writes, outgoing messages, and inbox completion. A worker
+scope enforces its custody tenant. `StorageAction::Store` updates an existing
+document; use `Upsert` to allow insertion.
+
 ## Dead-letter management
 
 Dead-letter metadata searches support tenant-scoped paging, exact filters and
