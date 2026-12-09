@@ -16,6 +16,7 @@ pub mod native_queue;
 mod outgoing_maintenance;
 mod response_claims;
 mod saga;
+mod saga_handler;
 mod scope;
 mod sender;
 mod store;
@@ -26,6 +27,7 @@ pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
 pub use outgoing_maintenance::OutgoingMaintenance;
 pub use response_claims::{ResponseClaims, StoredClaim, StoredResponse};
 pub use saga::{Saga, SagaState};
+pub use saga_handler::{SagaHandlerFuture, SagaStartFuture};
 pub use scope::{Documents, Scope};
 pub use sender::LocalSender;
 pub use store::{
