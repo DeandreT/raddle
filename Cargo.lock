@@ -4820,6 +4820,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "raddle-s3"
+version = "0.1.0"
+dependencies = [
+ "aws-sdk-s3",
+ "flate2",
+ "hex",
+ "raddle",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "raddle-serialization"
 version = "0.1.0"
 dependencies = [
