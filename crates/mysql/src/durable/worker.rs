@@ -114,8 +114,10 @@ impl Scope<'_> {
         self.native_destination
     }
 
-    /// Claims a logical operation within the current worker transaction. The
-    /// claim rolls back with business writes and commits with custody.
+    /// Claims a logical operation within the current worker transaction.
+    /// An independent reservation can be consumed only by this exact
+    /// envelope, and is restored on rollback. Fresh claims roll back with
+    /// business writes; committed claims refuse subsequent executions.
     /// A false result lets the handler settle the duplicate without effects.
     pub async fn claim_logical(
         &mut self,
@@ -125,7 +127,8 @@ impl Scope<'_> {
         expires: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, sqlx::Error> {
         let key = logical_claims::ClaimKey::new(self.tenant, namespace, id)?;
-        logical_claims::claim_in(self.connection, mode, key, None, expires).await
+        logical_claims::claim_for_handler(self.connection, mode, key, self.envelope.id(), expires)
+            .await
     }
 }
 
