@@ -61,6 +61,11 @@ impl Store {
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
     }
+    /// Explicitly provisions and enables replayable response claims on this
+    /// database. Normal opens and messaging migrations leave them unprovisioned.
+    pub async fn enable_response_claims(&self) -> Result<crate::ResponseClaims, Error> {
+        crate::ResponseClaims::enable(&self.pool).await
+    }
     /// Reads committed saga state for an application-authorized tenant without
     /// creating state or starting a write transaction.
     pub async fn load_saga<S: SagaState>(
