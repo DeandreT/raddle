@@ -11,6 +11,7 @@ readme = "README.md"
 [features]
 default = []
 crypto-ingress = ["dep:raddle-crypto"]
+rabbitmq-hosted-system = ["dep:raddle-rabbitmq"]
 rabbitmq-postgres-recovery = ["dep:raddle-rabbitmq", "raddle-rabbitmq/postgres-recovery"]
 rabbitmq-receive = ["dep:raddle-rabbitmq"]
 serialization-ingress = ["dep:raddle-serialization"]
@@ -47,6 +48,7 @@ raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
 lapin = { version = "4.12.3", default-features = false, features = ["tokio", "rustls", "rustls--ring", "rustls-webpki-roots-certs"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "net", "io-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+url.workspace = true
 
 [lints]
 workspace = true

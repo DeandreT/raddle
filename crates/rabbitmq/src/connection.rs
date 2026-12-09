@@ -162,6 +162,33 @@ impl Connection {
         &self,
         routes: impl IntoIterator<Item = Route>,
     ) -> Result<Publisher, Error> {
+        let configured = self.publisher_routes(routes)?;
+        let channel = self
+            .inner
+            .create_channel()
+            .await
+            .map_err(|_| Error::Broker)?;
+        channel
+            .confirm_select(ConfirmSelectOptions::default())
+            .await
+            .map_err(|_| Error::Broker)?;
+        Ok(Publisher {
+            channel,
+            routes: configured,
+            _connection: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Validates routes and their broker name projection without opening a channel.
+    pub fn validate_publisher_routes(&self, routes: &[Route]) -> Result<(), Error> {
+        self.publisher_routes(routes.iter().take(257).cloned())
+            .map(|_| ())
+    }
+
+    fn publisher_routes(
+        &self,
+        routes: impl IntoIterator<Item = Route>,
+    ) -> Result<HashMap<String, Route>, Error> {
         let mut configured = HashMap::new();
         for mut route in routes.into_iter().take(257) {
             raddle::SubscriptionName::try_new(route.alias.clone())
@@ -186,20 +213,7 @@ impl Connection {
         if configured.is_empty() {
             return Err(Error::Invalid("no routes"));
         }
-        let channel = self
-            .inner
-            .create_channel()
-            .await
-            .map_err(|_| Error::Broker)?;
-        channel
-            .confirm_select(ConfirmSelectOptions::default())
-            .await
-            .map_err(|_| Error::Broker)?;
-        Ok(Publisher {
-            channel,
-            routes: configured,
-            _connection: Arc::clone(&self.inner),
-        })
+        Ok(configured)
     }
     /// Creates an explicit-ack consumer with a finite broker prefetch window.
     pub async fn receiver(&self, queue: &str, prefetch: u16) -> Result<Receiver, Error> {

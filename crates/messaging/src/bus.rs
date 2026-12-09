@@ -26,6 +26,8 @@ pub mod diagnostics;
 mod hosted_publish;
 #[cfg(feature = "rabbitmq-receive")]
 mod rabbit_receive;
+#[cfg(feature = "rabbitmq-hosted-system")]
+mod rabbit_system;
 mod response;
 mod routed;
 pub use routed::{InlineIngress, LocalBroadcast, ReceiveAdmission, ReceivingEndpoint};
@@ -33,6 +35,8 @@ mod serverless;
 mod streaming;
 #[cfg(feature = "rabbitmq-receive")]
 pub use rabbit_receive::RabbitNativeAck;
+#[cfg(feature = "rabbitmq-hosted-system")]
+pub use rabbit_system::{RabbitHostError, RabbitReplyAddress, RabbitReplyRoute, RabbitReplySettings};
 pub use response::{MissingResponse, ReturnedMessages};
 pub use serverless::OutboxTransport;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
