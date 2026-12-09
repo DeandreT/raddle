@@ -37,6 +37,10 @@ or cancel them. Other replies go directly to the ordinary publisher.
 `checkpoint` provides the same observe-and-release behavior at other
 application fixture boundaries; the caller sets the deadline.
 
+`inbox::inbox_control` uses a checkpoint to hold one configured inbox
+identity at an application adapter. It can temporarily refuse access for that
+identity before touching the store while letting other operations continue.
+
 The opt-in `postgres-observations` feature provides `cluster::ClusterTrace`.
 Use it with the test's existing `raddle_postgres::Cluster` to record bounded,
 ordered leadership and assignment observations, including mismatches and

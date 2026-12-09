@@ -14,6 +14,8 @@ pub mod event_model;
 pub mod host_fixture;
 #[cfg(feature = "tracked-http")]
 pub mod http;
+#[cfg(feature = "fault-checkpoints")]
+pub mod inbox;
 #[cfg(feature = "scenarios")]
 pub mod projection;
 #[cfg(feature = "fault-checkpoints")]
