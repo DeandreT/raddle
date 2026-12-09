@@ -4,6 +4,8 @@
 #[path = "../examples/support/telemetry.rs"]
 mod telemetry;
 
+#[path = "typed_socket/schema_wire.rs"]
+mod schema_wire;
 #[path = "typed_socket/wire_trailers.rs"]
 mod wire_trailers;
 

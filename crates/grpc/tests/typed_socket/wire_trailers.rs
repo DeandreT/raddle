@@ -11,7 +11,7 @@ use super::{
     google_rpc, read, telemetry::Reading,
 };
 
-fn filter(command: &mut Command, input: &[u8]) -> Output {
+pub(super) fn filter(command: &mut Command, input: &[u8]) -> Output {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
