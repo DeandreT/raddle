@@ -4,7 +4,7 @@ use raddle::wire::{Codecs, Envelope, EnvelopeLimits, WireMessage};
 use sqlx::{Connection, MySqlConnection, Row};
 use uuid::Uuid;
 
-use super::{Error, source_id};
+use super::{Diagnostic, Error, source_id};
 use crate::{Store, external_tables::bounded, outbox::NativeQueue};
 
 /// A failure returned by a typed handler.
@@ -14,6 +14,10 @@ pub enum HandlerFailure {
     /// Roll back business writes and dead-letter the canonical envelope.
     #[error("handler rejected the delivery")]
     Reject,
+    /// Dead-letter the native delivery with explicitly supplied diagnostics.
+    /// An external-table inbox retains only its fixed rejection code.
+    #[error("handler rejected the delivery with diagnostics")]
+    RejectWithDiagnostic(Diagnostic),
     /// Roll back and leave the delivery ready. The database error is propagated.
     #[error("handler database operation failed")]
     Database(#[from] sqlx::Error),
@@ -78,6 +82,20 @@ enum Binding {
 enum WorkKey<'a> {
     External(u64),
     Native(&'a str),
+}
+
+enum TerminalFailure {
+    Code(&'static str),
+    Diagnosed(Diagnostic),
+}
+
+impl TerminalFailure {
+    fn code(&self) -> &'static [u8] {
+        match self {
+            Self::Code(code) => code.as_bytes(),
+            Self::Diagnosed(_) => b"handler-rejected",
+        }
+    }
 }
 
 /// A one-at-a-time, caller-polled worker for one trusted inbox binding.
@@ -227,6 +245,11 @@ impl Worker {
         let failure = self
             .execute(&mut tx, envelope.as_ref(), native_destination)
             .await?;
+        let failure_code = failure.as_ref().map(TerminalFailure::code);
+        let diagnostic = match &failure {
+            Some(TerminalFailure::Diagnosed(diagnostic)) => Some(diagnostic),
+            _ => None,
+        };
         let (state, outcome) = if failure.is_some() {
             ("dead", Outcome::DeadLettered(id))
         } else {
@@ -242,19 +265,30 @@ impl Worker {
             .bind(state)
             .bind(u8::from(failure.is_some()))
             .bind(failure.is_some())
-            .bind(failure.map(str::as_bytes))
+            .bind(failure_code)
             .bind(source)
             .bind(key),
             WorkKey::Native(destination) => sqlx::query(
-                "UPDATE raddle_mysql_native_queue_items SET
-                     work_state=?, failure_episode=failure_episode+?,
-                     failed_at=CASE WHEN ? THEN UTC_TIMESTAMP(6) END, failure_code=?
+                "UPDATE raddle_mysql_native_queue_items AS item SET
+                     work_state=?, failure_episode=CASE WHEN ? THEN GREATEST(
+                        failure_episode, COALESCE((
+                            SELECT MAX(audit.failure_episode)
+                            FROM raddle_mysql_native_replay_audit AS audit
+                            WHERE audit.tenant=item.tenant AND audit.destination=item.destination
+                                  AND audit.envelope_id=item.envelope_id
+                        ),0)
+                     )+1 ELSE failure_episode END,
+                     failed_at=CASE WHEN ? THEN UTC_TIMESTAMP(6) END, failure_code=?,
+                     diagnostic_category=?, diagnostic_message=?, failure_fingerprint=?
                  WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='ready'",
             )
             .bind(state)
-            .bind(u8::from(failure.is_some()))
             .bind(failure.is_some())
-            .bind(failure.map(str::as_bytes))
+            .bind(failure.is_some())
+            .bind(failure_code)
+            .bind(diagnostic.map(|value| value.category.as_str().as_bytes()))
+            .bind(diagnostic.and_then(|value| value.message.as_deref().map(str::as_bytes)))
+            .bind(diagnostic.map(|value| value.fingerprint().to_vec()))
             .bind(self.tenant.as_bytes())
             .bind(destination.as_bytes())
             .bind(key),
@@ -273,12 +307,12 @@ impl Worker {
         tx: &mut MySqlConnection,
         envelope: Option<&Envelope>,
         native_destination: Option<&str>,
-    ) -> Result<Option<&'static str>, Error> {
+    ) -> Result<Option<TerminalFailure>, Error> {
         let Some(envelope) = envelope else {
-            return Ok(Some("invalid-envelope"));
+            return Ok(Some(TerminalFailure::Code("invalid-envelope")));
         };
         let Some(handler) = self.handlers.get(envelope.contract()) else {
-            return Ok(Some("unregistered-contract"));
+            return Ok(Some(TerminalFailure::Code("unregistered-contract")));
         };
         // The outer transaction owns the inbox lock. Undo the business writes
         // without releasing that lock before writing the terminal disposition.
@@ -300,7 +334,10 @@ impl Worker {
             Err(error) => {
                 business.rollback().await?;
                 match error {
-                    HandlerFailure::Reject => Ok(Some("handler-rejected")),
+                    HandlerFailure::Reject => Ok(Some(TerminalFailure::Code("handler-rejected"))),
+                    HandlerFailure::RejectWithDiagnostic(diagnostic) => {
+                        Ok(Some(TerminalFailure::Diagnosed(diagnostic)))
+                    }
                     HandlerFailure::Database(error) => Err(error.into()),
                 }
             }
