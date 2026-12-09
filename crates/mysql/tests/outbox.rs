@@ -9,6 +9,8 @@ mod native;
 mod recipient;
 #[path = "outbox/remote.rs"]
 mod remote;
+#[path = "outbox/saga.rs"]
+mod saga;
 #[path = "outbox/scheduled.rs"]
 mod scheduled;
 
