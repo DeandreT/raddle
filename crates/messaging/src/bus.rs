@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use raddle::transport::{
-    ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError, Transport,
-    TransportError,
+    ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError, Topic,
+    TopicError, Transport, TransportError,
 };
 use raddle::wire::{Envelope, WireError, WireMessage};
 use raddle::{ExecutionError, Request, Runtime};
@@ -22,7 +22,9 @@ use crate::{
     ObservedOperation, QueueError, QueueMode, TrustedOrigin,
 };
 
+mod destinations;
 pub mod diagnostics;
+pub use destinations::{EndpointUriError, TopicDeliveryOptions};
 mod hosted_publish;
 #[cfg(feature = "rabbitmq-receive")]
 mod rabbit_receive;
@@ -109,6 +111,12 @@ pub enum BusError {
     /// Invalid routing startup or a failed plaintext projection for this input.
     #[error(transparent)]
     Routing(#[from] crate::routing::RoutingError),
+    /// An explicit endpoint URI could not be resolved.
+    #[error(transparent)]
+    EndpointUri(#[from] EndpointUriError),
+    /// An explicit topic or its options could not be admitted.
+    #[error(transparent)]
+    Topic(#[from] TopicError),
 }
 
 /// Local domain failures stay typed; remote failures are acknowledgements, not deserialized exceptions.
@@ -172,6 +180,27 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 pub(crate) trait Publisher: Send + Sync {
     fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError>;
 
+    fn preflight_topic(
+        &self,
+        _destination: &str,
+        _topic: &Topic,
+        _envelope: &Envelope,
+        _expires_at: Option<std::time::SystemTime>,
+    ) -> Result<(), TopicError> {
+        Err(TopicError::Unsupported)
+    }
+
+    fn publish_topic<'a>(
+        &'a self,
+        _destination: &'a str,
+        _topic: &'a Topic,
+        _tenant: &'a str,
+        _envelope: &'a Envelope,
+        _expires_at: Option<std::time::SystemTime>,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(std::future::ready(Err(TopicError::Unsupported.into())))
+    }
+
     fn publish_expiring<'a>(
         &'a self,
         _destination: &'a str,
@@ -202,6 +231,33 @@ struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
     fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError> {
         self.0.preflight_publish(destination, Some(tenant))
+    }
+
+    fn preflight_topic(
+        &self,
+        destination: &str,
+        topic: &Topic,
+        envelope: &Envelope,
+        expires_at: Option<std::time::SystemTime>,
+    ) -> Result<(), TopicError> {
+        self.0
+            .preflight_topic(destination, topic, envelope, expires_at)
+    }
+
+    fn publish_topic<'a>(
+        &'a self,
+        destination: &'a str,
+        topic: &'a Topic,
+        tenant: &'a str,
+        envelope: &'a Envelope,
+        expires_at: Option<std::time::SystemTime>,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .publish_topic(destination, topic, tenant, envelope, expires_at)
+                .await?)
+        })
     }
 
     fn publish_expiring<'a>(
@@ -285,6 +341,7 @@ pub struct BusBuilder {
     runtime: Runtime,
     mode: BusMode,
     pub(crate) endpoints: BTreeMap<String, Endpoint>,
+    uri_schemes: BTreeMap<String, destinations::UriResolver>,
     pub(crate) endpoint_configuration:
         BTreeMap<String, crate::endpoint_policy::EndpointConfiguration>,
     pub(crate) endpoint_policies: Vec<crate::endpoint_policy::Policy>,
@@ -328,6 +385,7 @@ impl BusBuilder {
             runtime,
             mode: BusMode::Managed,
             endpoints: BTreeMap::new(),
+            uri_schemes: BTreeMap::new(),
             endpoint_configuration: BTreeMap::new(),
             endpoint_policies: Vec::new(),
             routes: BTreeMap::new(),
