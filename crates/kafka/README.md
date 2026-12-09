@@ -21,6 +21,21 @@ When idempotence is enabled, `Publisher::connect` refuses explicit settings
 that disable all-ISR acknowledgments or retries, or allow more than five
 in-flight requests. Both native names and their aliases are validated.
 
+## Explicit wire mappings
+
+`Publisher::publish_schema` and `Received::schema_frame` handle the version-zero
+Confluent numeric-ID prefix. Use the returned writer ID to choose the appropriate
+schema and codec for the body. The adapter preserves the native key and headers;
+it does not resolve registry subjects, register schemas, or perform automatic
+Avro or JSON evolution. A tombstone stays distinct from an empty or malformed
+frame, and decoding does not commit an offset.
+
+Enable `cloudevents` to use `CloudEventRecord` and `Received::cloud_event` with
+a configured `raddle_serialization::cloudevents::Mapper`. Structured JSON and
+Kafka binary `ce_` fields keep their standard media types. The application
+chooses the key, aliases, identity mapping, and trusted origin. Foreign context
+and raw headers do not authorize routing or tenant selection.
+
 ## Caller-polled receiving
 
 `Receiver` subscribes to configured topics with an explicit group and custody
@@ -165,8 +180,8 @@ Call `Receiver::shutdown` to join pending native calls and close the consumer of
 an async worker. Unfinished records remain uncommitted. Native shutdown/Drop itself
 is not a hard-deadline guarantee. Await shutdown to completion: cancelling during
 its preliminary flush or simply dropping a Receiver is not graceful close and can
-run native destruction on the dropping thread. This native profile does not establish durable
-key scheduling, retry/DLQ topic workflows or schema interoperability.
+run native destruction on the dropping thread. This receiver does not establish
+durable handler-level key scheduling or exactly-once business effects.
 
 ## Bounded offset replay
 
