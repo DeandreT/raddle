@@ -13,6 +13,17 @@ scope to include earlier, uncommitted writes in that transaction.
 SQLite has one active writer. Keep handlers short and free of network effects;
 use PostgreSQL when parallel writers or its saga-dispatch features are needed.
 
+## Replayable response claims
+
+`Store::enable_response_claims` explicitly provisions response claims in the
+configured file. Opening or migrating the message store does not enable them.
+Use an application-authorized key and a fresh attempt UUID. One concurrent
+claim wins; only that attempt can answer or release an unanswered claim.
+Answers are immutable and survive reopening the file. `delete_expired` removes
+one bounded batch per call, preserving live claims.
+
+These operations commit independently of handler and inbox transactions.
+
 ## Lightweight saga state
 
 Apply `Store::migrate`, implement `SagaState` with a stable kind, and register
