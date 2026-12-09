@@ -48,6 +48,12 @@ async fn rebuild_restores_missing_queue_tables_without_reapplying_migrations() {
                 .map(|migration| { (migration.version, migration.checksum.as_ref()) }))
     );
     assert!(history.iter().any(|(version, ..)| *version == 202612030014));
+    for (table, definition) in &original_definitions {
+        println!("initial_schema={table}\n{definition}");
+    }
+    for (version, _, checksum, _) in &history {
+        println!("initial_sqlx_version={version} checksum={checksum:02x?}");
+    }
 
     let tenant = "north";
     let queue = store.native_queue(tenant, "orders").unwrap();
