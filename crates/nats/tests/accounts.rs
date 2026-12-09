@@ -13,6 +13,9 @@ use raddle_nats::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[path = "accounts/cross_account_mirror.rs"]
+mod cross_account_mirror;
+
 const WAIT: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_millis(100);
 const LEASE_BUDGET: Duration = Duration::from_secs(10);
