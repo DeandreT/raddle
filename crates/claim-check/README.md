@@ -12,6 +12,13 @@ for Amazon S3, `postgres` for a dedicated SQLx PostgreSQL store, or `nats` for
 JetStream Object Store. The `tcp` feature adds property and whole-envelope
 offload over native Raddle TCP.
 
+The optional `azure-blob` profile uses an explicit `raddle-azure-blob`
+container and stable claim authority. It creates immutable claims and verifies
+MIME and bytes when loading or confirming a duplicate. An already missing
+object deletes successfully; a missing container fails as an operational
+error. Manage native Azure lifecycle rules outside the adapter and preserve
+objects through the full retry and dead-letter replay period.
+
 For a broker with durable inbox custody, register the tenant's allowed stores
 with `routing::ClaimRoutes`. Prepare the whole envelope with an
 `EnvelopeRoute`, publish through the normal broker transport, and commit the

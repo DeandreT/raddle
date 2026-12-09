@@ -4416,6 +4416,7 @@ dependencies = [
  "mime",
  "percent-encoding",
  "raddle",
+ "raddle-azure-blob",
  "raddle-crypto",
  "raddle-host",
  "raddle-postgres",
