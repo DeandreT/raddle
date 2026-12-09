@@ -54,6 +54,13 @@ copy leaves both rows in place. `NativeQueue::received` reads the committed
 envelope by identity. Handoff does not establish handler execution. This
 sender does not publish remote rows or infer routing from envelope headers.
 
+If native queue tables are missing in a migrated database, pause native
+activity and call `Store::rebuild_native_queue_storage` with the exact
+database name on an authorized maintenance connection. It recreates missing
+tables empty, preserves surviving tables and staged outbox work, and can be
+retried if a DDL statement fails. Re-provision trusted bindings if the
+registration table was lost.
+
 ### One-time native scheduling
 
 Inside `Store::outbox_transaction`, call
