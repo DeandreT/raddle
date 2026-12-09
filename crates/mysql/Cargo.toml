@@ -16,6 +16,7 @@ sha2.workspace = true
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "mysql", "chrono", "uuid", "migrate", "macros"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
