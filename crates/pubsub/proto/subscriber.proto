@@ -15,6 +15,7 @@ service Publisher {
 
 service Subscriber {
   rpc Pull(PullRequest) returns (PullResponse);
+  rpc StreamingPull(stream StreamingPullRequest) returns (stream StreamingPullResponse);
   rpc Acknowledge(AcknowledgeRequest) returns (google.protobuf.Empty);
   rpc ModifyAckDeadline(ModifyAckDeadlineRequest) returns (google.protobuf.Empty);
   rpc CreateSubscription(Subscription) returns (Subscription);
@@ -92,4 +93,17 @@ message ModifyAckDeadlineRequest {
   string subscription = 1;
   int32 ack_deadline_seconds = 3;
   repeated string ack_ids = 4;
+}
+
+// The initial request only. Settlement uses the unary RPCs above.
+message StreamingPullRequest {
+  string subscription = 1;
+  int32 stream_ack_deadline_seconds = 5;
+  string client_id = 6;
+  int64 max_outstanding_messages = 7;
+  int64 max_outstanding_bytes = 8;
+}
+
+message StreamingPullResponse {
+  repeated ReceivedMessage received_messages = 1;
 }

@@ -2,9 +2,11 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::{Stream, StreamExt, stream};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{HandlerFailure, RetryPolicy, Store, Worker};
 use raddle_pubsub::{Channel, Code, Custody, DeliveryReport, Endpoint, Subscriber};
@@ -12,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::timeout;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 #[path = "pull_socket/grouped_execution.rs"]
 mod grouped_execution;
@@ -29,7 +31,7 @@ mod protocol {
 use protocol::subscriber_server::{Subscriber as Broker, SubscriberServer};
 use protocol::{
     AcknowledgeRequest, ModifyAckDeadlineRequest, PubsubMessage, PullRequest, PullResponse,
-    ReceivedMessage,
+    ReceivedMessage, StreamingPullRequest, StreamingPullResponse,
 };
 
 const A: &str = "projects/orders-alpha/subscriptions/incoming";
@@ -58,6 +60,7 @@ struct State {
     retry_requested: Vec<(String, String, i32)>,
     next_token: u32,
     lose_ack_for_b: bool,
+    stream_client_ids: Vec<String>,
     grouped_destination: Option<&'static str>,
 }
 
@@ -65,6 +68,8 @@ struct State {
 struct Fixture {
     state: Arc<Mutex<State>>,
     pool: PgPool,
+    disconnect: Arc<Notify>,
+    stream_closed: Arc<Notify>,
 }
 
 impl Fixture {
@@ -111,6 +116,30 @@ impl Fixture {
             .push_back(entry);
     }
 
+    fn take_messages(&self, subscription: &str, limit: i64) -> Vec<ReceivedMessage> {
+        let mut state = self.state.lock().unwrap();
+        let mut received = Vec::new();
+        for _ in 0..limit {
+            let Some(entry) = state
+                .pending
+                .entry(subscription.into())
+                .or_default()
+                .pop_front()
+            else {
+                break;
+            };
+            state.next_token += 1;
+            let ack_id = format!("ack-{}", state.next_token);
+            received.push(ReceivedMessage {
+                ack_id: ack_id.clone(),
+                message: Some(entry.message.clone()),
+                delivery_attempt: entry.attempt,
+            });
+            state.in_flight.insert(ack_id, (subscription.into(), entry));
+        }
+        received
+    }
+
     #[allow(clippy::result_large_err)]
     fn take(&self, subscription: &str, handles: Vec<String>) -> Result<Queued, Status> {
         let [token] = handles.as_slice() else {
@@ -128,6 +157,14 @@ impl Fixture {
             ));
         }
         Ok(state.in_flight.remove(token).unwrap().1)
+    }
+}
+
+struct NotifyOnDrop(Arc<Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 
@@ -162,35 +199,62 @@ fn check_request<T>(request: &Request<T>, subscription: &str) -> Result<&'static
     Ok(tenant)
 }
 
+type ResponseStream = Pin<Box<dyn Stream<Item = Result<StreamingPullResponse, Status>> + Send>>;
+
 #[tonic::async_trait]
 impl Broker for Fixture {
     async fn pull(&self, request: Request<PullRequest>) -> Result<Response<PullResponse>, Status> {
         check_request(&request, &request.get_ref().subscription)?;
         let request = request.into_inner();
         assert_eq!(request.max_messages, 8);
-        let mut state = self.state.lock().unwrap();
-        let mut received_messages = Vec::new();
-        for _ in 0..request.max_messages {
-            let Some(entry) = state
-                .pending
-                .entry(request.subscription.clone())
-                .or_default()
-                .pop_front()
-            else {
-                break;
-            };
-            state.next_token += 1;
-            let ack_id = format!("ack-{}", state.next_token);
-            received_messages.push(ReceivedMessage {
-                ack_id: ack_id.clone(),
-                message: Some(entry.message.clone()),
-                delivery_attempt: entry.attempt,
-            });
-            state
-                .in_flight
-                .insert(ack_id, (request.subscription.clone(), entry));
-        }
+        let received_messages =
+            self.take_messages(&request.subscription, i64::from(request.max_messages));
         Ok(Response::new(PullResponse { received_messages }))
+    }
+
+    async fn streaming_pull(
+        &self,
+        mut request: Request<Streaming<StreamingPullRequest>>,
+    ) -> Result<Response<ResponseStream>, Status> {
+        let opening = request
+            .get_mut()
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("opening frame required"))?;
+        check_request(&request, &opening.subscription)?;
+        assert!(request.metadata().get("grpc-timeout").is_none());
+        assert_eq!(opening.stream_ack_deadline_seconds, 30);
+        assert_eq!(opening.max_outstanding_messages, 8);
+        assert_eq!(opening.max_outstanding_bytes, 8 * 1024 * 1024);
+        assert!(!opening.client_id.is_empty());
+        let first = {
+            let mut state = self.state.lock().unwrap();
+            state.stream_client_ids.push(opening.client_id);
+            state.stream_client_ids.len() == 1
+        };
+        // One response can cross a flow threshold before the broker pauses.
+        let response = StreamingPullResponse {
+            received_messages: self
+                .take_messages(&opening.subscription, opening.max_outstanding_messages + 1),
+        };
+        let mut inbound = request.into_inner();
+        let disconnect = Arc::clone(&self.disconnect);
+        let closed = (!first).then(|| NotifyOnDrop(Arc::clone(&self.stream_closed)));
+        let end = async move {
+            let _closed = closed;
+            if first {
+                tokio::select! {
+                    () = disconnect.notified() => Err(Status::unavailable("fixture stream disconnected")),
+                    message = inbound.message() => panic!("unexpected end or client message on active stream: {message:?}"),
+                }
+            } else {
+                assert!(matches!(inbound.message().await, Ok(None) | Err(_)));
+                Err(Status::cancelled("fixture stream closed"))
+            }
+        };
+        // A control-only response can precede real deliveries.
+        let frames = stream::iter([Ok(StreamingPullResponse::default()), Ok(response)]);
+        Ok(Response::new(Box::pin(frames.chain(stream::once(end)))))
     }
 
     async fn acknowledge(
@@ -235,6 +299,13 @@ impl Broker for Fixture {
             present,
             "acknowledgment arrived before committed job and receipt"
         );
+        if entry.message.message_id == "stream-retry" && entry.attempt == 1 {
+            // Custody is visible, but this delivery's ack is not accepted before
+            // the stream disconnects. The fixture permits broker redelivery.
+            self.return_for_retry(request.subscription, entry);
+            self.disconnect.notify_one();
+            return Err(Status::unavailable("fixture lost stream settlement"));
+        }
         {
             let mut state = self.state.lock().unwrap();
             if request.subscription != B || !std::mem::take(&mut state.lose_ack_for_b) {
@@ -307,6 +378,8 @@ async fn serve(
     let fixture = Fixture {
         state: Arc::default(),
         pool: pool.clone(),
+        disconnect: Arc::default(),
+        stream_closed: Arc::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -473,6 +546,132 @@ async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() 
     }
     drop(a);
     drop(b);
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL database streaming via RADDLE_PUBSUB_TEST_PG_SOCKET"]
+async fn streaming_pull_reopens_after_disconnect_and_closes_when_idle() {
+    let (pool, store) = database("streaming").await;
+    let (fixture, channel, stop, task) = serve(&pool).await;
+    let mut subscriber = Subscriber::<Order>::new(channel, A, "tenant-a", "orders", store).unwrap();
+    let auth = "Bearer local-a".parse().unwrap();
+    let wrong_auth = "Bearer local-b".parse().unwrap();
+    assert!(matches!(
+        subscriber.open_stream(Some(&wrong_auth)).await,
+        Err(raddle_pubsub::Error::Stream(Code::PermissionDenied))
+    ));
+    fixture.enqueue(A, "stream-positive", "first-order");
+    fixture.enqueue(A, "stream-retry", "second-order");
+    for index in 0..7 {
+        fixture.enqueue(A, &format!("stream-extra-{index}"), "extra-order");
+    }
+
+    let mut session = subscriber.open_stream(Some(&auth)).await.unwrap();
+    let reports = timeout(Duration::from_secs(10), session.receive_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reports.len(), 9);
+    assert_report(&reports[0], "stream-positive", Custody::Committed, Ok(()));
+    assert_report(
+        &reports[1],
+        "stream-retry",
+        Custody::Committed,
+        Err(Code::Unavailable),
+    );
+    for (index, report) in reports[2..].iter().enumerate() {
+        assert_report(
+            report,
+            &format!("stream-extra-{index}"),
+            Custody::Committed,
+            Ok(()),
+        );
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(8), session.receive_next())
+            .await
+            .unwrap(),
+        Err(raddle_pubsub::Error::Stream(Code::Unavailable))
+    ));
+    drop(session);
+
+    let rows = || async {
+        sqlx::query_as::<_, (String, uuid::Uuid, String, String)>(
+            "SELECT i.key, j.message_id, j.tenant, j.destination FROM raddle_idempotency AS i
+             JOIN raddle_jobs AS j USING (tenant, source, message_id) ORDER BY i.key",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let original = rows().await;
+    assert_eq!(original.len(), 9);
+    for (_, _, tenant, destination) in &original {
+        assert_eq!(
+            (tenant.as_str(), destination.as_str()),
+            ("tenant-a", "orders")
+        );
+    }
+
+    let mut reopened = subscriber.open_stream(Some(&auth)).await.unwrap();
+    let reports = timeout(Duration::from_secs(10), reopened.receive_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_report(&reports[0], "stream-retry", Custody::Committed, Ok(()));
+    assert_eq!(rows().await, original);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 9);
+
+    assert!(
+        timeout(Duration::from_millis(100), reopened.receive_next())
+            .await
+            .is_err()
+    );
+    // The broker must still see an active stream until its owner drops it.
+    assert!(
+        timeout(Duration::from_millis(100), fixture.stream_closed.notified())
+            .await
+            .is_err()
+    );
+    drop(reopened);
+    timeout(Duration::from_secs(5), fixture.stream_closed.notified())
+        .await
+        .unwrap();
+    {
+        let state = fixture.state.lock().unwrap();
+        let [first, second] = state.stream_client_ids.as_slice() else {
+            panic!("expected exactly two authenticated streaming sessions");
+        };
+        assert_eq!(first, second);
+        assert_eq!(state.next_token, 10);
+        assert!(state.in_flight.is_empty());
+        assert_eq!(state.acknowledged.len(), 9);
+        assert!(
+            state
+                .acknowledged
+                .contains(&(A.into(), "stream-positive".into(), 1))
+        );
+        assert!(
+            state
+                .acknowledged
+                .contains(&(A.into(), "stream-retry".into(), 2))
+        );
+    }
+    drop(subscriber);
     stop.send(()).unwrap();
     timeout(Duration::from_secs(8), task)
         .await

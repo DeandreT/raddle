@@ -45,8 +45,8 @@ credential refresh, poll backoff and a normal
 
 The native profile covers the durable intake boundary of Wolverine V6.62.0's
 [`ListenToPubsubSubscription`][listening] with `UseDurableInbox()`. Wolverine uses
-the Google SDK's StreamingPull subscriber; Raddle uses the [unary Subscriber
-RPCs][api]. This profile is separate from HTTP push and uses its own receipt
+the Google SDK's StreamingPull subscriber; Raddle also exposes a bounded native
+`open_stream` on the [Subscriber API][api]. This profile is separate from HTTP push and uses its own receipt
 namespace. It does not implement StreamingPull lease extension, broker ordering,
 literal Wolverine envelopes or batches, or managed authentication.
 For this bounded poll the pull timeout is 15 seconds, each custody timeout is
@@ -64,6 +64,11 @@ publishers and refuses missing or mismatched tenant context before broker I/O.
 verify externally owned bindings without mutations. It refuses drift, cross-project
 targets, and push or otherwise incompatible subscriptions; it never grants IAM
 permissions or makes provider-managed DLQ guarantees.
+
+`open_stream` processes responses on demand with unary settlement after custody.
+Drop it to stop, or reopen the same `Subscriber` after EOF or disconnect with
+current credentials. No background lease renewal or automatic stream reconnect
+is performed.
 
 [listening]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/gcp-pubsub/listening.md
 [api]: https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
