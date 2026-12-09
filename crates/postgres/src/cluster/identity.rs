@@ -1,7 +1,8 @@
+use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Cluster, ClusterError, Node};
+use super::{Cluster, ClusterError, LEADER_AGENT, Node};
 
 /// An application's stable, descriptive identity across fencing incarnations.
 #[derive(Clone, Debug)]
@@ -57,7 +58,66 @@ pub struct NodeRecord {
     pub active_instance: Option<Uuid>,
 }
 
+/// Live node and assignment diagnostics observed at one PostgreSQL snapshot.
+#[derive(Debug, sqlx::FromRow)]
+pub struct NodeDiagnostic {
+    /// Stable logical ID for an identified node, or the live incarnation for a legacy registration.
+    pub id: Uuid,
+    /// Persisted assigned number. Legacy registrations do not have one.
+    pub number: Option<i64>,
+    /// Application-provided display label.
+    pub label: String,
+    /// Start of this incarnation, according to the database.
+    pub started: DateTime<Utc>,
+    /// Last heartbeat, according to the database.
+    pub last_health_check: DateTime<Utc>,
+    /// Names of currently leased agents, including leadership when assigned.
+    pub active_agents: Vec<String>,
+}
+
+impl NodeDiagnostic {
+    /// Whether the node held the live leader lease in this snapshot.
+    pub fn is_leader(&self) -> bool {
+        self.active_agents.iter().any(|agent| agent == LEADER_AGENT)
+    }
+}
+
 impl Cluster {
+    /// Reads all live members and their live assignments for this namespace.
+    /// The configured membership bound and database operation deadlines apply.
+    /// This read supplies no control or fencing authority.
+    pub async fn diagnostic_nodes(&self) -> Result<Vec<NodeDiagnostic>, ClusterError> {
+        self.bounded(async {
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SET TRANSACTION READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+            self.deadlines(&mut tx).await?;
+            // Use one statement snapshot and clock for membership and agent leases.
+            let nodes = sqlx::query_as(
+                "SELECT COALESCE(m.node_id, m.instance) AS id, p.node_number AS number,
+                        m.label, m.registered_at AS started, m.heartbeat_at AS last_health_check,
+                        ARRAY(SELECT a.name FROM raddle_cluster_agents a
+                              WHERE a.namespace = m.namespace AND a.owner = m.instance
+                                AND a.lease_until > statement_timestamp()
+                              ORDER BY a.name) AS active_agents
+                 FROM raddle_cluster_members m
+                 LEFT JOIN raddle_cluster_node_profiles p
+                   ON p.namespace = m.namespace AND p.node_id = m.node_id
+                 WHERE m.namespace = $1 AND m.expires_at > statement_timestamp()
+                 ORDER BY p.node_number NULLS LAST, m.instance
+                 LIMIT $2",
+            )
+            .bind(&self.options.namespace)
+            .bind(i64::from(self.options.max_members))
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(nodes)
+        })
+        .await
+    }
+
     /// Clears the inactive namespace's node records and assignment owners.
     /// Use when retiring a Balanced deployment before starting in Solo mode.
     /// A live member refuses the entire operation. Agent definitions and
