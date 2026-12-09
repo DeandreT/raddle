@@ -8,18 +8,22 @@ pub mod dead_letters;
 pub mod events;
 mod execution;
 pub mod external_tables;
+mod logical_deduplication;
 mod model;
 pub mod native_queue;
 mod outgoing_maintenance;
 mod saga;
 mod scope;
+mod sender;
 mod store;
 mod worker;
 
+pub use logical_deduplication::{LogicalDeduplication, LogicalDeduplicationMode};
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
 pub use outgoing_maintenance::OutgoingMaintenance;
 pub use saga::{Saga, SagaState};
 pub use scope::{Documents, Scope};
+pub use sender::LocalSender;
 pub use store::{
     ClearedCustody, CustodyCounts, DeliveryStatus, Schedule, ScheduledCursor, ScheduledJob,
     ScheduledPage, ScheduledSelector, Store,
