@@ -43,6 +43,10 @@ pub enum HostError {
         /// Number of tasks still owned at the deadline.
         aborted: usize,
     },
+    /// The foreground runner could not register or observe a shutdown signal.
+    #[cfg(feature = "signals")]
+    #[error("unable to observe process shutdown signal")]
+    ShutdownSignal(#[source] std::io::Error),
 }
 
 struct Service {
