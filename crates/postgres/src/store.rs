@@ -18,6 +18,12 @@ const CLAIM_SCOPE: &str = "j.kind=ANY($1) AND j.grouping_domain IS NULL
     AND ($3::text[] IS NULL OR j.destination=ANY($3))
     AND ($5::text IS NULL OR j.tenant=$5) AND ($6::uuid[] IS NULL OR j.id=ANY($6))";
 const READY_OR_STALE: &str = "(j.status='ready' OR (j.status='active' AND j.lease_until <= $2))";
+pub(crate) const DORMANT_INBOX: &str =
+    "j.status='ready' AND j.owner IS NULL AND j.lease_until IS NULL";
+pub(crate) const ORDINARY_INBOX_CUSTODY: &str = "j.grouping_domain IS NULL
+    AND NOT EXISTS (SELECT 1 FROM raddle_endpoint_policy_pauses p WHERE p.destination=j.destination)
+    AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id)
+    AND NOT EXISTS (SELECT 1 FROM raddle_batch_members m WHERE m.job_id=j.id)";
 const TERMINAL: &str = "(j.expires_at <= $4 OR j.attempts >= j.max_attempts)";
 const ELIGIBLE: &str = "j.available_at <= $2 AND j.attempts < j.max_attempts
     AND (j.expires_at IS NULL OR j.expires_at > $4)
@@ -30,6 +36,7 @@ const ELIGIBLE: &str = "j.available_at <= $2 AND j.attempts < j.max_attempts
 
 enum ClaimMode<'a> {
     Ordinary,
+    DormantInbox,
     Receipt { tenant: &'a str, jobs: &'a [Uuid] },
     Recovery { cutoff: DateTime<Utc> },
 }
@@ -203,6 +210,25 @@ impl Store {
         .map(|(claims, _)| claims)
     }
 
+    pub(crate) async fn claim_dormant_local(
+        &self,
+        destination: &str,
+        limit: u32,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Claim>, Error> {
+        self.claim_inner(
+            &[DeliveryKind::Local.as_str()],
+            Some(&[destination]),
+            limit,
+            lease,
+            now,
+            ClaimMode::DormantInbox,
+        )
+        .await
+        .map(|(claims, _)| claims)
+    }
+
     pub(crate) async fn claim_remote_receipt(
         &self,
         tenant: &str,
@@ -327,18 +353,23 @@ impl Store {
                 chrono::Duration::from_std(lease).map_err(|_| Error::Invalid("invalid lease"))?,
             )
             .ok_or(Error::Invalid("lease timestamp overflow"))?;
+        let dormant = matches!(mode, ClaimMode::DormantInbox);
         let (cutoff, terminal_limit, tenant, jobs) = match mode {
-            ClaimMode::Ordinary => (now, None, None, None),
+            ClaimMode::Ordinary | ClaimMode::DormantInbox => (now, None, None, None),
             ClaimMode::Receipt { tenant, jobs } => (now, None, Some(tenant), Some(jobs)),
             ClaimMode::Recovery { cutoff } => (cutoff, Some(i64::from(limit)), None, None),
         };
         let mut transaction = self.pool.begin().await?;
-        if terminal_limit.is_some() {
+        if dormant || terminal_limit.is_some() {
             sqlx::query("SET LOCAL statement_timeout='2s'")
                 .execute(&mut *transaction)
                 .await?;
         }
-        let expired = sqlx::query(&format!(
+        // Dormant plans dispatch only; they never sweep expired or stale custody.
+        let expired = if dormant {
+            0
+        } else {
+            sqlx::query(&format!(
             "WITH expired AS (
                 SELECT j.id FROM raddle_jobs j
                 WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND {TERMINAL}
@@ -359,7 +390,8 @@ impl Store {
         .bind(terminal_limit)
         .execute(&mut *transaction)
         .await?
-        .rows_affected();
+            .rows_affected()
+        };
         let order = if kinds.contains(&DeliveryKind::Remote.as_str()) && jobs.is_none() {
             // A failed send becomes eligible at its retry time; an abandoned
             // active claim becomes eligible when its last lease actually ends.
@@ -367,10 +399,15 @@ impl Store {
         } else {
             "j.sequence"
         };
+        let (ownership, custody) = if dormant {
+            (DORMANT_INBOX, ORDINARY_INBOX_CUSTODY)
+        } else {
+            (READY_OR_STALE, "TRUE")
+        };
         let rows = sqlx::query(
             &format!("WITH candidates AS (
                 SELECT j.id FROM raddle_jobs j
-                WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND {ELIGIBLE}
+                 WHERE {CLAIM_SCOPE} AND {ownership} AND {custody} AND {ELIGIBLE}
                 ORDER BY {order} LIMIT $7 FOR UPDATE OF j SKIP LOCKED
             )
             UPDATE raddle_jobs j

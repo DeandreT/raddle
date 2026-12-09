@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use raddle::transport::Transport;
 use raddle_postgres::{
-    CoordinatedExclusiveInbox, DurabilityStore, DurabilityStoresReport, OutboxWorker, Worker,
-    cluster::ClusterError,
+    CoordinatedExclusiveInbox, DurabilityStore, DurabilityStoresReport, InboxRecoveryPlan,
+    OutboxWorker, Worker, cluster::ClusterError,
 };
 
 use crate::{HostError, HostHandle, RuntimeMode, ServiceContext, ServiceFailure};
@@ -117,6 +117,39 @@ pub async fn postgres_exclusive_inbox(
         tokio::select! {
             biased;
             _ = context.cancelled() => return listener.deactivate().await.map_err(classify),
+            _ = tokio::time::sleep(settings.interval) => {}
+        }
+    }
+}
+
+/// Hosts read-only dormant inbox planning followed by bounded ordinary dispatch.
+///
+/// Configure one service per store. The observer sees due counts and commands
+/// before dispatch. Exclusive and leader-pinned work stays with its listener.
+/// Readiness follows the first successful pass; shutdown drains the current pass.
+pub async fn postgres_inbox_recovery(
+    worker: &Worker,
+    settings: PollSettings,
+    mut context: ServiceContext,
+    mut observe: impl FnMut(&InboxRecoveryPlan<'_>) + Send,
+) -> Result<(), ServiceFailure> {
+    if !context.mode().starts_messaging_services() {
+        return Err(ServiceFailure::Permanent);
+    }
+    loop {
+        if *context.shutdown().borrow() {
+            return Ok(());
+        }
+        let plan = worker.plan_inbox_recovery().await.map_err(classify)?;
+        if *context.shutdown().borrow() {
+            return Ok(());
+        }
+        observe(&plan);
+        plan.dispatch(settings.limit).await.map_err(classify)?;
+        context.set_ready(true);
+        tokio::select! {
+            biased;
+            _ = context.cancelled() => return Ok(()),
             _ = tokio::time::sleep(settings.interval) => {}
         }
     }
