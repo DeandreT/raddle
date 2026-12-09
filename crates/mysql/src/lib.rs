@@ -3,8 +3,13 @@
 pub mod durable;
 pub mod external_tables;
 pub mod outbox;
+mod queue_rebuild;
 
-use sqlx::MySqlPool;
+pub use queue_rebuild::QueueRebuildError;
+
+use sqlx::{MySqlPool, migrate::Migrator};
+
+static MIGRATIONS: Migrator = sqlx::migrate!();
 
 /// Framework-owned storage on a caller-configured database pool.
 #[derive(Clone)]
@@ -25,6 +30,6 @@ impl Store {
         // carrying a lock to the pool if this future is cancelled.
         let mut connection = self.pool.acquire().await?;
         connection.close_on_drop();
-        sqlx::migrate!().run_direct(&mut *connection).await
+        MIGRATIONS.run_direct(&mut *connection).await
     }
 }
