@@ -3,6 +3,7 @@
 pub mod durable;
 pub mod external_tables;
 pub mod listener_registry;
+pub mod logical_claims;
 pub mod operations;
 pub mod outbox;
 mod queue_rebuild;
