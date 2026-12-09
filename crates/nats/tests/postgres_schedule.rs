@@ -292,15 +292,24 @@ async fn broker_owned_schedules_do_not_create_postgres_copies() {
     let peer = async_nats::connect(&nats_url).await.unwrap();
     let context = async_nats::jetstream::new(peer.clone());
     let mut observed = context.get_stream(&stream).await.unwrap();
-    let mut deliveries = core
-        .subscribe(
-            &subject,
-            None,
+    // The broker materializes due entries in JetStream; this stream does not republish to Core.
+    let mut deliveries = jetstream
+        .receiver(
+            &stream,
+            raddle_nats::ConsumerConfig {
+                durable_name: Some("due-deliveries".into()),
+                filter_subject: subject.clone(),
+                ack_wait: Duration::from_secs(10),
+                max_ack_pending: 2,
+                ..Default::default()
+            },
+            Provision::Create,
             Source {
                 client: "fixture".into(),
                 tenant: TENANT.into(),
                 endpoint: ALIAS.into(),
             },
+            Duration::from_secs(20),
         )
         .await
         .unwrap();
@@ -381,27 +390,31 @@ async fn broker_owned_schedules_do_not_create_postgres_copies() {
         );
     };
     no_fallback().await;
-    let mut delivered = Vec::new();
+    let mut remaining = vec![&accepted, &ambiguous];
     for _ in 0..2 {
-        let message = deliveries
-            .receive(Duration::from_secs(45))
+        let mut delivery = deliveries
+            .receive(1, Duration::from_secs(45))
             .await
             .unwrap()
-            .unwrap();
-        delivered.push(message.decode().unwrap().id());
+            .pop()
+            .unwrap_or_else(|| panic!("expected a due entry in JetStream stream {stream}"));
+        let id = delivery.decode().unwrap().id();
+        let index = remaining
+            .iter()
+            .position(|envelope| envelope.id() == id)
+            .unwrap_or_else(|| panic!("unexpected or repeated due envelope {id}"));
+        let original = remaining.swap_remove(index);
+        assert_eq!(delivery.body().unwrap(), original.to_vec().unwrap());
+        delivery.complete().await.unwrap();
     }
-    delivered.sort_unstable();
-    let mut expected = [accepted.id(), ambiguous.id()];
-    expected.sort_unstable();
-    assert_eq!(delivered, expected);
     let worker = OutboxWorker::new(store, normal_route, RetryPolicy::default());
     assert_eq!(worker.run_once_for(ALIAS, 8).await.unwrap(), 0);
     assert!(
         deliveries
-            .receive(Duration::from_millis(500))
+            .receive(1, Duration::from_millis(500))
             .await
             .unwrap()
-            .is_none()
+            .is_empty()
     );
     no_fallback().await;
     println!(
