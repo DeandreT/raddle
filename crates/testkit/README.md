@@ -83,6 +83,12 @@ result, and bounded history together. The caller owns the HTTP client and
 server, and can use an application correlation ID to identify its messages
 in the history.
 
+Use `http::track_call_with` with an explicit tracking session to wait for a
+selected correlation and activity at an enrolled bus. The request and
+condition share one deadline, and a returned HTTP response survives a
+later condition failure. A direct publisher acknowledgement is evidence
+of transport custody, independent of downstream handling.
+
 `transaction::TransactionProbe` records application-owned test sessions and
 their staged writes. It can confirm a commit, refuse it before applying writes,
 or simulate an applied commit whose confirmation was lost. An uncommitted
