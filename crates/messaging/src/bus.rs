@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use raddle::transport::{Transport, TransportError};
+use raddle::transport::{
+    ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError, Transport,
+    TransportError,
+};
 use raddle::wire::{Envelope, WireError, WireMessage};
 use raddle::{ExecutionError, Request, Runtime};
 use raddle_host::RuntimeMode;
@@ -23,7 +26,7 @@ pub mod diagnostics;
 mod hosted_publish;
 mod response;
 mod routed;
-pub use routed::{InlineIngress, LocalBroadcast, ReceivingEndpoint};
+pub use routed::{InlineIngress, LocalBroadcast, ReceiveAdmission, ReceivingEndpoint};
 mod serverless;
 mod streaming;
 pub use response::{MissingResponse, ReturnedMessages};
@@ -71,6 +74,9 @@ pub enum BusError {
     /// Invalid/duplicate/unsupported configuration; no partial registration is applied.
     #[error("invalid message bus configuration: {0}")]
     Invalid(&'static str),
+    /// The receive idempotency option is invalid for the endpoint.
+    #[error(transparent)]
+    ReceiveIdempotency(#[from] ReceiveIdempotencyError),
     /// A return intent cannot atomically use an in-memory queue.
     #[error("atomic returned messages require durable routes")]
     NonAtomicRoute,
@@ -420,6 +426,19 @@ impl BusBuilder {
     /// Adds an inline/buffered named local queue. Attach its runner to the host separately.
     pub fn local(&mut self, name: &str, queue: LocalQueue) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Local(queue))
+    }
+
+    /// Registers a local queue using settings shared with transport endpoints.
+    /// An in-memory idempotency option is invalid here; configure it when
+    /// binding the transport to the receiving endpoint instead.
+    pub fn local_with_idempotency(
+        &mut self,
+        name: &str,
+        queue: LocalQueue,
+        settings: Option<ReceiveIdempotency>,
+    ) -> Result<(), BusError> {
+        ReceiveGuard::new(name, ReceiveEndpointMode::Local, settings)?;
+        self.local(name, queue)
     }
     /// Installs an explicitly registered typed-error policy queue. Attach its
     /// sole runner to Host; Send/Publish acknowledge bounded volatile custody.

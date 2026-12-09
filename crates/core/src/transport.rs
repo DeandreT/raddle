@@ -5,6 +5,12 @@ use std::time::SystemTime;
 
 use crate::wire::Envelope;
 
+mod receive_idempotency;
+pub use receive_idempotency::{
+    ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError,
+    ReceiveSettlement,
+};
+
 /// A transport send failure classification; no payload or credential is included.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
