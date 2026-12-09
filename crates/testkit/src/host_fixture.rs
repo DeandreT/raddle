@@ -9,9 +9,11 @@ use tokio::time::{Instant, timeout_at};
 
 #[cfg(feature = "postgres-agent-fixtures")]
 mod postgres_agent;
+mod reset;
 
 #[cfg(feature = "postgres-agent-fixtures")]
 pub use postgres_agent::register_postgres_agent_fixture;
+pub use reset::{DisposableHost, ResetError};
 
 /// A fixture stopped before it could run the case to completion.
 #[derive(Debug, thiserror::Error)]
