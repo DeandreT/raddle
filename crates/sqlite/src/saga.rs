@@ -145,7 +145,7 @@ impl Scope<'_> {
     }
 
     pub(super) async fn delete_saga<S: SagaState>(&mut self, saga: &Saga<S>) -> Result<(), Error> {
-        let operation = self.staging_operation()?;
+        let operation = self.write_operation()?;
         let result = async {
             check_saga_tenant(operation.scope, saga)?;
             let deleted = sqlx::query(
