@@ -1,5 +1,6 @@
 //! Confirmed publishing, durable subscriptions, bounded replay and live tailing on Apache Pulsar.
 
+mod clients;
 mod connection;
 mod delivery;
 #[cfg(feature = "handler-replay")]
@@ -12,6 +13,7 @@ mod tail;
 #[cfg(feature = "hosted-tail")]
 mod tail_policy;
 
+pub use clients::Clients;
 pub use connection::{
     Connection, DeadLetterPolicy, Error, InitialPosition, Publisher, RetrySubscription, Topic,
 };
