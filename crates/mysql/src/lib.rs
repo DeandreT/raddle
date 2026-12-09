@@ -6,6 +6,7 @@ pub mod listener_registry;
 pub mod operations;
 pub mod outbox;
 mod queue_rebuild;
+pub mod responses;
 
 pub use queue_rebuild::QueueRebuildError;
 

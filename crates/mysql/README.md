@@ -101,6 +101,18 @@ custody. `Store::clear_all_custody` also removes native queue rows and their
 replay audit records in the same transaction. Both require the exact
 database name and preserve routing definitions and application tables.
 
+## Stored request responses
+
+After `Store::migrate`, bind `Store::request_handler` to an authorized tenant
+and a stable operation name. Call `execute(key, request)` with a printable
+ASCII idempotency key and the exact request bytes. The handler's InnoDB
+business writes and response bytes commit together.
+
+The same tenant, operation, key, and request replay the committed response
+without running the handler. A different request under the same key is
+rejected. A refused handler rolls back the claim and effects. If commit is
+uncertain, retry with the same key and request.
+
 ## Native queue recipient
 
 `NativeQueue::admit_once` commits one queued delivery into the durable inbox.
