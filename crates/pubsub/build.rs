@@ -1,4 +1,4 @@
-//! Generate the subset of the Google Pub/Sub Subscriber API used by Raddle.
+//! Generate the subset of the Google Pub/Sub API used by Raddle.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const PROTO: &str = "proto/subscriber.proto";

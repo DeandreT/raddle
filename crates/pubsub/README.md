@@ -23,8 +23,8 @@ Call `receive_once` from the application's consumer loop. The operator supplies
 the authenticated TLS channel and current `Bearer …` metadata value, and selects
 the tenant authorized to consume the configured subscription. Use a separate
 binding per tenant. `None` is for a trusted local endpoint without bearer
-authentication. The crate never looks up credentials or provisions a topic or
-subscription. The application owns credential refresh, poll backoff and a normal
+authentication. The crate never looks up credentials. The application owns
+credential refresh, poll backoff and a normal
 `raddle_postgres::Worker` registered for the destination.
 
 - Each unary `Pull` requests up to eight messages. An empty response is valid
@@ -48,10 +48,17 @@ The native profile covers the durable intake boundary of Wolverine V6.62.0's
 the Google SDK's StreamingPull subscriber; Raddle uses the [unary Subscriber
 RPCs][api]. This profile is separate from HTTP push and uses its own receipt
 namespace. It does not implement StreamingPull lease extension, broker ordering,
-Wolverine envelopes or batches, managed authentication, publishing or provisioning.
+literal Wolverine envelopes or batches, managed authentication, or provisioning.
 For this bounded poll the pull timeout is 15 seconds, each custody timeout is
 5 seconds, and each settlement timeout is 3 seconds. Size the subscription's
 ack deadline for custody and settlement; this adapter never extends it.
+
+For outbound messages, bind `Publisher` to an existing topic, authenticated
+channel, application-supplied bearer value and trusted tenant. `publish` and
+`publish_batch` confirm only when Pub/Sub returns a valid ID for every original.
+A lost reply can be ambiguous, so retries keep the original envelope IDs.
+`PubsubTransport` maps configured MessageBus and outbox aliases to these
+publishers and refuses missing or mismatched tenant context before broker I/O.
 
 [listening]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/gcp-pubsub/listening.md
 [api]: https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
