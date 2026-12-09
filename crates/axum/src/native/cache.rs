@@ -18,7 +18,7 @@ pub enum CacheEligibility {
     /// Anonymous requests without an Authorization header only.
     #[default]
     Anonymous,
-    /// Explicit opt-in; always partition by verified tenant and subject.
+    /// Explicit opt-in; partitions by verified principal and effective tenant.
     AuthenticatedPartition,
 }
 
@@ -66,6 +66,7 @@ impl OutputCachePolicy {
         name: &str,
         input: &RequestInput,
         principal: Option<&Principal>,
+        tenant: Option<&str>,
     ) -> Option<String> {
         match self.eligibility {
             CacheEligibility::Anonymous
@@ -82,7 +83,7 @@ impl OutputCachePolicy {
         }
         // Preserve nested boundaries. Sentinel-delimited flat arrays can collide
         // when repeated query/header values contain the sentinel or the next key.
-        let identity = principal.map(|principal| (principal.tenant(), principal.subject()));
+        let identity = principal.map(|principal| (principal.tenant(), principal.subject(), tenant));
         let query: Vec<_> = self
             .vary_query
             .iter()
@@ -376,8 +377,8 @@ mod tests {
             &contract,
         );
         assert_ne!(
-            policy.key("route@neutral", &a, None),
-            policy.key("route@neutral", &b, None)
+            policy.key("route@neutral", &a, None, None),
+            policy.key("route@neutral", &b, None, None)
         );
     }
 }
