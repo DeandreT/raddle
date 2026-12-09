@@ -6,6 +6,8 @@ mod clock;
 pub mod conformance;
 #[cfg(feature = "event-model")]
 pub mod event_model;
+#[cfg(feature = "host-fixtures")]
+pub mod host_fixture;
 #[cfg(feature = "tracked-http")]
 pub mod http;
 #[cfg(feature = "scripted-requests")]
