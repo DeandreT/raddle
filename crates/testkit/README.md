@@ -31,6 +31,11 @@ confirmation after acceptance. Exhausting a script rejects subsequent sends;
 it never silently makes them successful. The shared custody contract checks
 deduplication, tenant separation, and immutable-content conflicts.
 
+Enable `host-fixtures` to run an application-owned host under a test deadline.
+`host_fixture::with_host` waits for the caller's explicit readiness check, runs
+the case, and joins host shutdown. `wait_for_state` observes a service's
+readiness, connection or failure states through its own watch channel.
+
 With `scripted-requests`, pass a `ScriptedTransport` to
 `BusBuilder::stub_remote_publications` to keep direct publications at every
 configured bus alias in-process. Use `ScriptedRequests` independently for
