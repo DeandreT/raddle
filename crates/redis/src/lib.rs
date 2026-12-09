@@ -5,6 +5,8 @@ mod config;
 mod connection;
 mod delivery;
 mod documents;
+#[cfg(feature = "host-native-ack")]
+mod native_ack;
 mod receiver;
 mod saga;
 mod schedule;
@@ -14,6 +16,8 @@ pub use config::{AckMode, Config, Durability, Error, Ownership, Route, Source};
 pub use connection::{Broker, Capabilities, Receipt};
 pub use delivery::HeldMessage;
 pub use documents::{DocumentError, DocumentStore};
+#[cfg(feature = "host-native-ack")]
+pub use native_ack::{NativeAck, NativeAckSettings, NativeDisposition, NativeMessage};
 pub use receiver::{GroupStart, Pending, Receiver};
 pub use redis::aio::MultiplexedConnection;
 pub use saga::{Saga, SagaError, SagaStore};
