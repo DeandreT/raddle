@@ -11,12 +11,14 @@ pub mod external_tables;
 mod model;
 pub mod native_queue;
 mod outgoing_maintenance;
+mod saga;
 mod scope;
 mod store;
 mod worker;
 
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
 pub use outgoing_maintenance::OutgoingMaintenance;
+pub use saga::{Saga, SagaState};
 pub use scope::{Documents, Scope};
 pub use store::{
     ClearedCustody, CustodyCounts, DeliveryStatus, Schedule, ScheduledCursor, ScheduledJob,

@@ -10,7 +10,7 @@ use crate::clock::Clock;
 use crate::dead_letters::Diagnostic;
 use crate::events::{self, Boundary, BoundaryExistence, EventError, EventPage, EventStream};
 use crate::execution::Execution;
-use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Scope};
+use crate::{Claim, DeliveryKind, Error, FailureDisposition, Job, Saga, SagaState, Scope, saga};
 
 mod clear;
 mod scheduled;
@@ -53,6 +53,15 @@ impl Store {
     /// Applies versioned checksummed migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
         Ok(sqlx::migrate!().run(&self.pool).await?)
+    }
+    /// Reads committed saga state for an application-authorized tenant without
+    /// creating state or starting a write transaction.
+    pub async fn load_saga<S: SagaState>(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<Saga<S>>, Error> {
+        saga::load(&self.pool, tenant, id).await
     }
     /// Loads a bounded, revision-ordered page from a committed read snapshot.
     /// `after_revision` is exclusive; `limit` is 1 through 256. `None` means
