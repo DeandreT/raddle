@@ -26,6 +26,41 @@ pub enum Mode {
     Prototype,
 }
 
+/// The application's declared deployment environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Deployment {
+    /// Local development, testing, or another nonproduction deployment.
+    NonProduction,
+    /// A production deployment.
+    Production,
+}
+
+/// Application startup policy for an explicitly selected prototype store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrototypePolicy {
+    deployment: Deployment,
+    allow_volatile_in_production: bool,
+}
+
+impl PrototypePolicy {
+    /// Requires a declared deployment and refuses volatile production storage by default.
+    pub const fn new(deployment: Deployment) -> Self {
+        Self {
+            deployment,
+            allow_volatile_in_production: false,
+        }
+    }
+
+    /// Accepts losing prototype state when the production process exits.
+    ///
+    /// This does not select the prototype provider or enable a disabled store.
+    #[must_use]
+    pub const fn allow_volatile_in_production(mut self) -> Self {
+        self.allow_volatile_in_production = true;
+        self
+    }
+}
+
 /// A typed storage operation could not be completed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -33,6 +68,9 @@ pub enum Error {
     /// The application did not enable prototype storage.
     #[error("in-memory prototype storage is disabled")]
     Disabled,
+    /// Production use requires explicit approval of volatile storage.
+    #[error("in-memory prototype storage is not allowed in production")]
+    ProductionRefused,
     /// Invalid tenant, identity, decision or bounded page.
     #[error("invalid in-memory storage operation")]
     Invalid,
@@ -76,10 +114,17 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens empty storage only when the caller explicitly selects prototype mode.
-    pub fn open(mode: Mode, capacity: NonZeroUsize) -> Result<Self, Error> {
+    /// Opens empty storage only when the caller selects it and deployment policy allows it.
+    pub fn open(
+        mode: Mode,
+        policy: PrototypePolicy,
+        capacity: NonZeroUsize,
+    ) -> Result<Self, Error> {
         if mode != Mode::Prototype {
             return Err(Error::Disabled);
+        }
+        if policy.deployment == Deployment::Production && !policy.allow_volatile_in_production {
+            return Err(Error::ProductionRefused);
         }
         Ok(Self {
             state: Arc::new(Mutex::new(State::default())),

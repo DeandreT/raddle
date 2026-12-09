@@ -1,13 +1,18 @@
 //! Exercise explicit opt-in and independent tenant snapshots.
 #![allow(clippy::unwrap_used)]
 
-use std::{num::NonZeroUsize, sync::Barrier, thread};
+use std::{
+    num::NonZeroUsize,
+    sync::{Arc, Barrier},
+    thread,
+};
 
 use raddle::{
-    storage::StorageAction,
+    ExecutionError, Request, Runtime, RuntimeBuilder, SubscriptionName,
+    storage::{ProviderMap, ProviderSelectionError, StorageAction},
     wire::{Codecs, WireMessage},
 };
-use raddle_memory::{Error, Mode, Store};
+use raddle_memory::{Deployment, Error, Mode, PrototypePolicy, Store};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -31,11 +36,12 @@ impl WireMessage for Other {
 fn prototype_uses_shared_actions_and_optimistic_tenant_streams() {
     let capacity = NonZeroUsize::new(8).unwrap();
     let codecs = Codecs::default();
+    let policy = PrototypePolicy::new(Deployment::NonProduction);
     assert!(matches!(
-        Store::open(Mode::default(), capacity),
+        Store::open(Mode::default(), policy, capacity),
         Err(Error::Disabled)
     ));
-    let store = Store::open(Mode::Prototype, capacity).unwrap();
+    let store = Store::open(Mode::Prototype, policy, capacity).unwrap();
     assert!(matches!(
         store.apply("north", "same-id", StorageAction::Store(Count(77))),
         Err(Error::Missing)
@@ -145,7 +151,7 @@ fn prototype_uses_shared_actions_and_optimistic_tenant_streams() {
         5
     );
 
-    let reopened = Store::open(Mode::Prototype, capacity).unwrap();
+    let reopened = Store::open(Mode::Prototype, policy, capacity).unwrap();
     assert!(
         reopened
             .document::<Count>("north", "same-id", &codecs)
@@ -158,4 +164,80 @@ fn prototype_uses_shared_actions_and_optimistic_tenant_streams() {
             .unwrap()
             .is_empty()
     );
+}
+
+struct ReadCount;
+
+#[derive(Debug, thiserror::Error)]
+enum ReadError {
+    #[error(transparent)]
+    Selection(#[from] ProviderSelectionError),
+    #[error(transparent)]
+    Storage(#[from] Error),
+}
+
+impl Request for ReadCount {
+    type Reply = Option<Count>;
+    type Error = ReadError;
+}
+
+fn configure_runtime(
+    mode: Option<Mode>,
+    policy: PrototypePolicy,
+    initial: Option<Count>,
+) -> Result<Runtime, Error> {
+    let mut providers = ProviderMap::default();
+    let name = SubscriptionName::try_new("prototype").unwrap();
+    if let Some(mode) = mode {
+        let store = Store::open(mode, policy, NonZeroUsize::new(8).unwrap())?;
+        if let Some(value) = initial {
+            store.apply("north", "count", StorageAction::Insert(value))?;
+        }
+        providers
+            .register::<Count>(name.clone(), Some("north"), store)
+            .unwrap();
+    }
+    let providers = Arc::new(providers);
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(move |_: ReadCount| {
+            let providers = providers.clone();
+            let name = name.clone();
+            async move {
+                let store = providers.resolve::<Count>("north", Some(&name))?;
+                Ok(store.document("north", "count", &Codecs::default())?)
+            }
+        })
+        .unwrap();
+    Ok(runtime.build())
+}
+
+#[tokio::test]
+async fn declared_production_requires_separate_permission_before_runtime_startup() {
+    let local = PrototypePolicy::new(Deployment::NonProduction);
+    let production = PrototypePolicy::new(Deployment::Production);
+    assert!(matches!(
+        configure_runtime(Some(Mode::Prototype), production, Some(Count(1))),
+        Err(Error::ProductionRefused)
+    ));
+
+    let allowed = production.allow_volatile_in_production();
+    assert!(matches!(
+        configure_runtime(Some(Mode::Disabled), allowed, None),
+        Err(Error::Disabled)
+    ));
+    let unselected = configure_runtime(None, allowed, None).unwrap();
+    assert!(matches!(
+        unselected.invoke(ReadCount).await,
+        Err(ExecutionError::Handler(ReadError::Selection(
+            ProviderSelectionError::Unmapped
+        )))
+    ));
+
+    for policy in [local, allowed] {
+        let running = configure_runtime(Some(Mode::Prototype), policy, Some(Count(1))).unwrap();
+        assert_eq!(running.invoke(ReadCount).await.unwrap(), Some(Count(1)));
+        let reopened = configure_runtime(Some(Mode::Prototype), policy, None).unwrap();
+        assert_eq!(reopened.invoke(ReadCount).await.unwrap(), None);
+    }
 }
