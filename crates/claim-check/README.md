@@ -19,6 +19,12 @@ object deletes successfully; a missing container fails as an operational
 error. Manage native Azure lifecycle rules outside the adapter and preserve
 objects through the full retry and dead-letter replay period.
 
+The optional `sqlserver` profile uses the normal claim-check token over a
+dedicated `varbinary(max)` table with an application-supplied Tiberius
+connection factory. Offline coverage is limited to local validation and
+factory refusal; provisioning, LOB operations, and retention need live
+qualification.
+
 For a broker with durable inbox custody, register the tenant's allowed stores
 with `routing::ClaimRoutes`. Prepare the whole envelope with an
 `EnvelopeRoute`, publish through the normal broker transport, and commit the
