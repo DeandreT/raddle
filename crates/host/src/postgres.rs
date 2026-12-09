@@ -1,15 +1,18 @@
 use std::future::Future;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use raddle::transport::Transport;
 use raddle_postgres::{
     CoordinatedExclusiveInbox, CoordinatedExclusiveRecoveryState,
     CoordinatedExclusiveRecoveryStore, DurabilityStore, DurabilityStoresReport, InboxRecoveryPlan,
-    OutboxWorker, Worker, cluster::ClusterError, recover_coordinated_exclusive_stores,
+    OutboxWorker, RecurringScheduler, Worker, cluster::ClusterError,
+    recover_coordinated_exclusive_stores,
 };
 use tokio::sync::watch;
 
-use crate::{HostError, HostHandle, RuntimeMode, ServiceContext, ServiceFailure};
+use crate::{
+    Host, HostError, HostHandle, RestartPolicy, RuntimeMode, ServiceContext, ServiceFailure,
+};
 
 /// Refusal to start a durability pass, or invalid pass configuration.
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +68,39 @@ impl PollSettings {
     /// Time to wait before polling again.
     pub fn interval(self) -> Duration {
         self.interval
+    }
+}
+
+impl Host {
+    /// Runs a bounded PostgreSQL recurring scheduler as a managed messaging
+    /// service. Register schedules and destination workers separately.
+    /// Readiness follows the first successful scheduler pass.
+    pub fn postgres_recurring(
+        &mut self,
+        name: &str,
+        scheduler: RecurringScheduler,
+        settings: PollSettings,
+        restart: RestartPolicy,
+    ) -> Result<(), HostError> {
+        let scheduler = Arc::new(scheduler);
+        self.messaging_service(name, restart, move |mut context| {
+            let scheduler = Arc::clone(&scheduler);
+            async move {
+                while !*context.shutdown().borrow() {
+                    scheduler
+                        .run_once(settings.limit, settings.limit)
+                        .await
+                        .map_err(classify)?;
+                    context.set_ready(true);
+                    tokio::select! {
+                        biased;
+                        () = context.cancelled() => break,
+                        () = tokio::time::sleep(settings.interval) => {}
+                    }
+                }
+                Ok(())
+            }
+        })
     }
 }
 
