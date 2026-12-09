@@ -44,6 +44,7 @@ pub struct NativeApiBuilder {
     version_paths: BTreeMap<Option<String>, Map<String, Value>>,
     schemas: Map<String, Value>,
     cookie_auth: bool,
+    missing_response_default: MissingResponse,
 }
 
 impl NativeApiBuilder {
@@ -63,6 +64,7 @@ impl NativeApiBuilder {
             version_paths: BTreeMap::new(),
             schemas,
             cookie_auth: false,
+            missing_response_default: MissingResponse::NotFound,
         }
     }
 
@@ -72,6 +74,22 @@ impl NativeApiBuilder {
         let mut builder = Self::new(runtime, sessions);
         builder.cookie_auth = true;
         builder
+    }
+
+    /// Sets the application default for a missing GET/QUERY response before
+    /// mounting endpoints. Explicit route and endpoint-type policies take
+    /// precedence; other methods still default to 404.
+    pub fn missing_response_default(
+        &mut self,
+        policy: MissingResponse,
+    ) -> Result<&mut Self, Problem> {
+        if !self.routes.is_empty() {
+            return Err(Problem::invalid(
+                "set missing response default before mounting endpoints",
+            ));
+        }
+        self.missing_response_default = policy;
+        Ok(self)
     }
 
     /// Mounts an explicitly prepared candidate only when the application
@@ -97,10 +115,20 @@ impl NativeApiBuilder {
     ) -> Result<&mut Self, Problem> {
         let EndpointRegistration {
             endpoint,
-            contract,
+            mut contract,
             writers,
             forwarding,
         } = registration;
+        if contract.missing == MissingResponse::Inherit {
+            let missing = if contract.method.supports_empty_missing()
+                && self.missing_response_default == MissingResponse::NoContent
+            {
+                MissingResponse::NoContent
+            } else {
+                MissingResponse::NotFound
+            };
+            Arc::make_mut(&mut contract).missing = missing;
+        }
         let paths = contract.paths()?;
         let url_reader = contract.versioning.as_ref().is_some_and(|config| {
             !config.neutral

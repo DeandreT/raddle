@@ -9,6 +9,8 @@ use super::Problem;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MissingResponse {
+    /// Use the endpoint type's policy, then the application's read default.
+    Inherit,
     /// Empty 404.
     #[default]
     NotFound,
@@ -147,7 +149,7 @@ impl<R: Serialize> EndpointResponse<R> {
             Self::Status(status) => status.into_response(),
             Self::Empty => StatusCode::NO_CONTENT.into_response(),
             Self::Missing => match missing {
-                MissingResponse::NotFound => StatusCode::NOT_FOUND,
+                MissingResponse::Inherit | MissingResponse::NotFound => StatusCode::NOT_FOUND,
                 MissingResponse::NoContent => StatusCode::NO_CONTENT,
             }
             .into_response(),

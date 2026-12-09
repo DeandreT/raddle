@@ -21,8 +21,8 @@ use tracing::{Instrument, Span, field};
 use uuid::Uuid;
 
 use super::{
-    CsrfPolicy, EndpointContract, EndpointResponse, HttpForwarding, Problem, RequestInput,
-    ResourceWriter, Validation,
+    CsrfPolicy, EndpointContract, EndpointResponse, HttpForwarding, MissingResponse, Problem,
+    RequestInput, ResourceWriter, Validation,
 };
 use crate::{Authenticator, Permission, Principal};
 
@@ -119,6 +119,12 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Evaluated when routes are mounted, never while writing a response.
     fn writer_schema(&self, _media_type: &str) -> Option<serde_json::Value> {
         None
+    }
+    /// Default for a missing resource returned by this endpoint. An explicit
+    /// route policy wins; if both inherit, the application default applies.
+    /// This policy does not govern entity loading or binding errors.
+    fn missing_response_default(&self) -> MissingResponse {
+        MissingResponse::Inherit
     }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
     /// roll back committed work and must retain the response claim. In separate
@@ -281,9 +287,12 @@ impl<E: Endpoint> EndpointRegistration<E> {
     /// use distinct newtypes for independent definitions of the same business code.
     pub fn prepare(
         runtime: &mut RuntimeBuilder,
-        contract: EndpointContract,
+        mut contract: EndpointContract,
         endpoint: E,
     ) -> Result<Self, Problem> {
+        if contract.missing == MissingResponse::Inherit {
+            contract.missing = endpoint.missing_response_default();
+        }
         contract.validate()?;
         let forwarding = endpoint.forwarding();
         for declaration in &forwarding {
