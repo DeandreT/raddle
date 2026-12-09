@@ -180,6 +180,10 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 pub(crate) trait Publisher: Send + Sync {
     fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError>;
 
+    fn discards(&self) -> bool {
+        false
+    }
+
     fn preflight_topic(
         &self,
         _destination: &str,
@@ -227,6 +231,30 @@ pub(crate) trait Publisher: Send + Sync {
         envelope: &'a Envelope,
     ) -> BoxFuture<'a, Result<(), BusError>>;
 }
+
+#[cfg(feature = "testkit")]
+struct DiscardedPublication;
+
+#[cfg(feature = "testkit")]
+impl Publisher for DiscardedPublication {
+    fn preflight_publish(&self, _: &str, _: &str) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn discards(&self) -> bool {
+        true
+    }
+
+    fn publish<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a Envelope,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(std::future::ready(Err(TransportError::Rejected.into())))
+    }
+}
+
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
     fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError> {
@@ -487,7 +515,9 @@ impl BusBuilder {
         self.validate_endpoint(name)?;
         #[cfg(feature = "testkit")]
         let endpoint = match (&self.publication_stub, endpoint) {
-            (Some(stub), Endpoint::Remote(_)) => Endpoint::Remote(Arc::clone(stub)),
+            (Some(stub), Endpoint::Remote(publisher)) if !publisher.discards() => {
+                Endpoint::Remote(Arc::clone(stub))
+            }
             (_, endpoint) => endpoint,
         };
         self.endpoints.insert(name.to_owned(), endpoint);
@@ -594,6 +624,17 @@ impl BusBuilder {
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
     }
 
+    /// Registers a test alias that deliberately discards direct publications.
+    /// No provider is constructed, no custody is acknowledged, and the alias
+    /// cannot be staged in an outbox. Request/reply configuration is separate.
+    #[cfg(feature = "testkit")]
+    pub fn discard_direct_publications(&mut self, name: &str) -> Result<(), BusError> {
+        if matches!(self.mode, BusMode::ServerlessWithOutbox { .. }) {
+            return Err(BusError::NonAtomicRoute);
+        }
+        self.endpoint(name, Endpoint::Remote(Arc::new(DiscardedPublication)))
+    }
+
     /// Opens and registers a direct publication adapter during bus setup.
     /// Disabled messaging and invalid aliases are rejected before opening the adapter. An active
     /// testkit publication stub is installed without calling `connect`.
@@ -639,14 +680,17 @@ impl BusBuilder {
         )
     }
     /// Replaces direct bus publications for all current and future remote
-    /// aliases. Routing plans and local handlers still apply. Remote requests
-    /// use their own invoker, and the fixture owns its listeners and outbox senders.
+    /// aliases except explicit discard aliases. Routing plans and local handlers
+    /// still apply. Remote requests use their own invoker, and the fixture owns
+    /// its listeners and outbox senders.
     /// Use [`Self::remote_with`] to skip the connection factory during setup.
     #[cfg(feature = "testkit")]
     pub fn stub_remote_publications(&mut self, replacement: impl Transport + 'static) {
         let stub: Arc<dyn Publisher> = Arc::new(TypedPublisher(replacement));
         for endpoint in self.endpoints.values_mut() {
-            if let Endpoint::Remote(publisher) = endpoint {
+            if let Endpoint::Remote(publisher) = endpoint
+                && !publisher.discards()
+            {
                 *publisher = Arc::clone(&stub);
             }
         }

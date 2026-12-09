@@ -80,6 +80,9 @@ pub enum ActivityKind {
     /// A direct remote publisher confirmed transport custody. This does not
     /// report a business reply, downstream handling, or outbox settlement.
     Acknowledged,
+    /// A direct publication was deliberately discarded by a test alias.
+    /// No provider or handler received it.
+    Discarded,
 }
 
 /// Why an action-scoped wait did not complete successfully.
@@ -490,10 +493,11 @@ impl ActivityTracker {
         }
     }
 
-    pub(crate) fn observe_acknowledgement(
+    pub(crate) fn observe_tracked_publication(
         &self,
         endpoint: &str,
         envelope: &Envelope,
+        kind: ActivityKind,
     ) -> Option<impl FnOnce()> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let generation = lock(&session.progress)
@@ -501,7 +505,7 @@ impl ActivityTracker {
             .as_ref()
             .filter(|execution| !execution.track_deliveries)?
             .generation;
-        let activity = Activity::new(ActivityKind::Acknowledged, endpoint, envelope, self.id);
+        let activity = Activity::new(kind, endpoint, envelope, self.id);
         Some(move || {
             let mut progress = lock(&session.progress);
             if progress

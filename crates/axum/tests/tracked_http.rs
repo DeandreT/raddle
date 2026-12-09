@@ -81,6 +81,34 @@ impl Endpoint for Submit {
     }
 }
 
+async fn serve_jobs(bus: MessageBus) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let mut runtime = RuntimeBuilder::default();
+    let mut contract = EndpointContract::new(HttpMethod::Post, "/jobs", "jobs");
+    contract.body = BodyMode::Json {
+        optional: false,
+        max_bytes: 1024,
+    };
+    contract.responses = vec![ResponseKind::Accepted];
+    let endpoint = EndpointRegistration::prepare(&mut runtime, contract, Submit(bus)).unwrap();
+    let mut server = NativeApiBuilder::new(runtime.build(), |_: &_| {
+        Principal::try_new("fixture-tenant", "fixture-user", [Permission::Invoke])
+    });
+    server.endpoint(endpoint).unwrap();
+    let router = server.build().router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/jobs", listener.local_addr().unwrap());
+    let (stop_http, stopped) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    (url, stop_http, task)
+}
+
 #[tokio::test]
 async fn tracks_a_real_http_response_and_its_buffered_cascade() {
     let settings = QueueSettings {
@@ -140,31 +168,7 @@ async fn tracks_a_real_http_response_and_its_buffered_cascade() {
         .unwrap();
     let bus = builder.build();
 
-    let mut runtime = RuntimeBuilder::default();
-    let mut contract = EndpointContract::new(HttpMethod::Post, "/jobs", "jobs");
-    contract.body = BodyMode::Json {
-        optional: false,
-        max_bytes: 1024,
-    };
-    contract.responses = vec![ResponseKind::Accepted];
-    let endpoint =
-        EndpointRegistration::prepare(&mut runtime, contract, Submit(bus.clone())).unwrap();
-    let mut server = NativeApiBuilder::new(runtime.build(), |_: &_| {
-        Principal::try_new("fixture-tenant", "fixture-user", [Permission::Invoke])
-    });
-    server.endpoint(endpoint).unwrap();
-    let router = server.build().router();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/jobs", listener.local_addr().unwrap());
-    let (stop_http, stopped) = oneshot::channel();
-    let http_task = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-    });
+    let (url, stop_http, http_task) = serve_jobs(bus.clone()).await;
     let client = reqwest::Client::new();
 
     let original = Uuid::new_v4();
@@ -268,4 +272,75 @@ async fn tracks_a_real_http_response_and_its_buffered_cascade() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn tracked_http_identifies_explicit_external_discard_without_acknowledging_custody() {
+    let (inline, _) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 2,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("root", inline).unwrap();
+    builder.discard_direct_publications("suppressed").unwrap();
+    builder.route::<Start>("root").unwrap();
+    builder.route::<Child>("suppressed").unwrap();
+    builder
+        .handle("root", |start: Start, context: MessageContext| async move {
+            let bus = context.bus().ok_or(QueueError::Handler)?;
+            let child = Child(start.fail);
+            assert!(matches!(
+                bus.intents(&child, &context, true),
+                Err(BusError::NonAtomicRoute)
+            ));
+            let envelope = Envelope::encode(&child).map_err(|_| QueueError::Handler)?;
+            let envelope = context
+                .outgoing(envelope, &BTreeSet::new())
+                .map_err(|_| QueueError::Handler)?;
+            bus.dispatch(
+                MessageContext::new(context.origin().clone(), envelope, context.now()),
+                true,
+            )
+            .await
+            .map_err(|_| QueueError::Handler)
+        })
+        .unwrap();
+    let bus = builder.build();
+    let (url, stop, task) = serve_jobs(bus.clone()).await;
+    let session = bus.track_activity().unwrap();
+    let original = Uuid::new_v4();
+    let call = track_call_with(
+        &session,
+        BUDGET,
+        reqwest::Client::new()
+            .post(url)
+            .json(&Start {
+                id: original,
+                fail: false,
+            })
+            .send(),
+        async |condition| {
+            condition
+                .wait_for_at::<Child>(&bus, original, ActivityKind::Discarded)
+                .await
+        },
+    )
+    .await;
+    let discarded = call.completion.unwrap();
+    assert_eq!(discarded.endpoint, "suppressed");
+    assert_eq!(discarded.causation_id, Some(original));
+    let response = call.response.unwrap();
+    assert_eq!(response.status(), 202);
+    assert_eq!(response.json::<Uuid>().await.unwrap(), original);
+    let observed: Vec<_> = call
+        .history
+        .records
+        .iter()
+        .filter(|r| r.contract == Child::NAME)
+        .collect();
+    assert_eq!(observed, [&discarded]);
+    stop.send(()).unwrap();
+    tokio::time::timeout(BUDGET, task).await.unwrap().unwrap();
 }
