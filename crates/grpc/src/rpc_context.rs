@@ -2,6 +2,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::telemetry::TraceContext;
+
 /// A local RPC deadline and cancellation signal, supplied to the typed handler.
 /// Cancellation does not undo completed effects and does not stop other RPCs.
 #[derive(Clone, Debug)]
@@ -9,6 +11,7 @@ pub struct RpcContext {
     deadline: Instant,
     cancelled: watch::Sender<bool>,
     correlation_id: Option<Uuid>,
+    pub(crate) trace: Option<TraceContext>,
 }
 
 impl RpcContext {
@@ -18,6 +21,7 @@ impl RpcContext {
             deadline,
             cancelled,
             correlation_id,
+            trace: None,
         }
     }
 
