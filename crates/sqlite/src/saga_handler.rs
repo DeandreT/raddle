@@ -1,0 +1,191 @@
+use std::{future::Future, pin::Pin, sync::Arc};
+
+use raddle::{
+    SubscriptionName,
+    wire::{Codecs, WireMessage},
+};
+
+use crate::saga::{self, SAGA_ID_HEADER};
+use crate::{Error, FailureDisposition, Saga, SagaState, Scope, Worker};
+
+/// A start handler returning initial state in the inbox transaction.
+pub type SagaStartFuture<'scope, S> =
+    Pin<Box<dyn Future<Output = Result<S, FailureDisposition>> + Send + 'scope>>;
+
+/// A handler borrowing the current saga and its inbox transaction.
+pub type SagaHandlerFuture<'scope> =
+    Pin<Box<dyn Future<Output = Result<(), FailureDisposition>> + Send + 'scope>>;
+
+impl Worker {
+    /// Registers a create-only saga handler for a typed start command.
+    ///
+    /// The selector converts the command's identity to a stable string; an
+    /// incoming `saga-id` header is not used. The inbox claim selects the tenant.
+    /// The initializer receives the resolved ID and can stage outgoing work on
+    /// the same scope. On success the worker inserts the returned state at
+    /// revision one. A duplicate identity rejects the command and rolls back
+    /// its staged work.
+    pub fn handle_saga_start<M, S, I, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: I,
+        initialize: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        I: Fn(&M) -> Result<String, FailureDisposition> + Send + Sync + 'static,
+        F: for<'scope> Fn(M, &'scope str, &'scope mut Scope<'static>) -> SagaStartFuture<'scope, S>
+            + Send
+            + Sync
+            + 'static,
+    {
+        SubscriptionName::try_new(S::NAME).map_err(|_| Error::Invalid("invalid saga kind"))?;
+        let initialize = Arc::new(initialize);
+        self.handle::<M, _>(subscription, codecs, move |message, scope| {
+            let id = identity(&message);
+            let initialize = Arc::clone(&initialize);
+            Box::pin(async move {
+                let id = id?;
+                let tenant = scope.tenant().ok_or(FailureDisposition::Reject)?;
+                saga::validate::<S>(tenant, &id).map_err(|_| FailureDisposition::Reject)?;
+                scope.bind_saga(id.clone());
+                let state = initialize(message, &id, scope).await?;
+                scope
+                    .insert_saga(&id, state)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| match error {
+                        Error::Invalid(_) | Error::SagaConflict | Error::SagaState(_) => {
+                            FailureDisposition::Reject
+                        }
+                        _ => FailureDisposition::Retry,
+                    })
+            })
+        })
+    }
+
+    /// Registers a handler for existing saga state. The explicit message
+    /// selector wins; returning `None` falls back to the inbox's `saga-id`
+    /// header. Neither source selects the tenant. Missing or unknown identities
+    /// are rejected without starting a saga.
+    ///
+    /// The worker saves the state on success, or removes it if the handler
+    /// calls [`Saga::mark_completed`]. During the handler, normal
+    /// staging supplies the active saga ID unless the outgoing envelope already
+    /// sets a nonempty `saga-id`.
+    pub fn handle_existing_saga<M, S, I, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: I,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        I: Fn(&M) -> Option<&str> + Send + Sync + 'static,
+        F: for<'scope> Fn(
+                M,
+                &'scope mut Saga<S>,
+                &'scope mut Scope<'static>,
+            ) -> SagaHandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.handle_saga_transition(subscription, codecs, identity, None, handler)
+    }
+
+    /// Runs a typed transition on existing state or starts it from `initial`.
+    /// A missing identity still rejects; a valid unknown identity starts state
+    /// in the handler's writer transaction. The cascade uses the resolved ID.
+    pub fn handle_saga_start_or_handle<M, S, I, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: I,
+        initial: fn() -> S,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        I: Fn(&M) -> Option<&str> + Send + Sync + 'static,
+        F: for<'scope> Fn(
+                M,
+                &'scope mut Saga<S>,
+                &'scope mut Scope<'static>,
+            ) -> SagaHandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.handle_saga_transition(subscription, codecs, identity, Some(initial), handler)
+    }
+
+    fn handle_saga_transition<M, S, I, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: I,
+        initial: Option<fn() -> S>,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        I: Fn(&M) -> Option<&str> + Send + Sync + 'static,
+        F: for<'scope> Fn(
+                M,
+                &'scope mut Saga<S>,
+                &'scope mut Scope<'static>,
+            ) -> SagaHandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        SubscriptionName::try_new(S::NAME).map_err(|_| Error::Invalid("invalid saga kind"))?;
+        let handler = Arc::new(handler);
+        self.handle::<M, _>(subscription, codecs, move |message, scope| {
+            let id = identity(&message).map(str::to_owned);
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let id = match id {
+                    Some(id) => id,
+                    None => scope
+                        .envelope()
+                        .map_err(|_| FailureDisposition::Reject)?
+                        .and_then(|envelope| envelope.headers().get(SAGA_ID_HEADER).cloned())
+                        .ok_or(FailureDisposition::Reject)?,
+                };
+                let mut saga = match scope.load_saga::<S>(&id).await.map_err(classify)? {
+                    Some(saga) => saga,
+                    None => {
+                        let initialize = initial.ok_or(FailureDisposition::Reject)?;
+                        scope
+                            .insert_saga(&id, initialize())
+                            .await
+                            .map_err(classify)?
+                    }
+                };
+                scope.bind_saga(id);
+                handler(message, &mut saga, scope).await?;
+                let result = if saga.is_completed() {
+                    scope.delete_saga(&saga).await
+                } else {
+                    scope.save_saga(&mut saga).await
+                };
+                result.map_err(|_| FailureDisposition::Retry)
+            })
+        })
+    }
+}
+
+fn classify(error: Error) -> FailureDisposition {
+    match error {
+        Error::Invalid(_) | Error::SagaState(_) => FailureDisposition::Reject,
+        _ => FailureDisposition::Retry,
+    }
+}

@@ -35,7 +35,7 @@ pub enum Error {
     /// The configured tenant budget is full.
     #[error("durable queue capacity reached")]
     Capacity,
-    /// The saga already exists, or its expected revision no longer matches.
+    /// The saga already exists, or the expected instance or revision no longer matches.
     #[error("saga revision conflict")]
     SagaConflict,
     /// Typed saga state could not be encoded or decoded.

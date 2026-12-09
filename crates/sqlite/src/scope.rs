@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::execution::Execution;
+use crate::saga::SAGA_ID_HEADER;
 use crate::{Claim, Delivery, Error};
 
 mod documents;
@@ -53,6 +54,7 @@ pub struct Scope<'connection> {
     transaction: ScopeTransaction<'connection>,
     poisoned: bool,
     claim: Option<Claim>,
+    saga_id: Option<String>,
 }
 
 // A caller may drop a borrowed write future and retain this Scope.
@@ -84,6 +86,7 @@ impl<'connection> Scope<'connection> {
             transaction: ScopeTransaction::Enrolled(transaction),
             poisoned: false,
             claim: None,
+            saga_id: None,
         }
     }
     /// Gives application repositories the same connection.
@@ -123,11 +126,16 @@ impl<'connection> Scope<'connection> {
         self
     }
 
+    pub(crate) fn bind_saga(&mut self, id: String) {
+        self.saga_id = Some(id);
+    }
+
     pub(crate) fn execution(execution: Execution) -> Self {
         Self {
             transaction: ScopeTransaction::Execution(execution),
             poisoned: false,
             claim: None,
+            saga_id: None,
         }
     }
 
@@ -147,6 +155,8 @@ impl<'connection> Scope<'connection> {
 
     /// Stages all local/remote destinations atomically with application writes.
     /// A failed or cancelled borrowed staging operation makes this scope rollback-only.
+    /// An active saga supplies a default `saga-id` and restricts staging to the
+    /// persisted inbox tenant.
     pub async fn stage(
         &mut self,
         source: &str,
@@ -218,6 +228,23 @@ impl<'connection> Scope<'connection> {
         {
             return Err(Error::Invalid("invalid custody bounds"));
         }
+        let envelope = if let Some(id) = &self.saga_id {
+            if self.tenant() != Some(tenant) {
+                return Err(Error::Invalid(
+                    "outgoing tenant does not match saga execution",
+                ));
+            }
+            match envelope.headers().get(SAGA_ID_HEADER) {
+                Some(value) if !value.is_empty() => Cow::Borrowed(envelope),
+                _ => Cow::Owned(
+                    envelope
+                        .clone()
+                        .with_header(SAGA_ID_HEADER.into(), id.clone())?,
+                ),
+            }
+        } else {
+            Cow::Borrowed(envelope)
+        };
         envelope.validate(Default::default())?;
         let bytes = envelope.to_vec()?;
         let scheduled = matches!(mode, StageMode::Scheduled);

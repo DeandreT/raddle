@@ -24,8 +24,18 @@ another tenant. Saga writes, outgoing messages staged on the scope, and inbox
 completion share the transaction. Discard snapshots from rolled-back scopes.
 
 `Store::load_saga` reads committed state for an application-authorized tenant.
-The API provides load, insert and revision-checked update; the application
-owns correlation, lifecycle policy and database selection.
+Use `Worker::handle_saga_start` for create-only commands with an explicit
+identity selector, `handle_existing_saga` for existing state, or
+`handle_saga_start_or_handle` to initialize a valid identity if absent.
+The transition selectors fall back to the incoming `saga-id` only when
+they return `None`. The inbox supplies the tenant; message headers cannot
+select it. Missing identities reject without running the transition.
+
+`Saga::mark_completed` removes the loaded instance on successful settlement.
+The removal, inbox completion and outgoing work share the writer transaction.
+Recreation uses a fresh instance token; an old snapshot cannot update it even
+if its revision matches. Outgoing work in the handler inherits `saga-id` unless
+it specifies a nonempty value, and must remain in the inbox tenant.
 
 ## Transactional event streams
 
