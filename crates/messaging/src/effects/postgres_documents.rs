@@ -107,6 +107,7 @@ impl<T: Serialize + Send, S> Storage<T, S> for PostgresDocuments<T> {
                        SET document=EXCLUDED.document",
                     false,
                 ),
+                _ => return Err(EffectError::Failed("unsupported document action")),
             };
             let tenant = tenant(scope, context)?;
             let id = (self.identity)(&item);
