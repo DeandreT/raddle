@@ -15,6 +15,10 @@ use rumqttc::v5::mqttbytes::v5::Packet;
 use rumqttc::v5::{AsyncClient, Event, EventLoop};
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+#[path = "broker/persisted_qos1.rs"]
+mod persisted_qos1;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Order(u32);
 impl WireMessage for Order {
