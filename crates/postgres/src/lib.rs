@@ -59,10 +59,12 @@ pub use scope::Scope;
 pub use store::Store;
 pub use tracking::{FaultObservationError, TrackedFaults};
 pub use worker::{
-    CoordinatedExclusiveInbox, DurabilityExtension, DurabilityPass, DurabilityPassOptions,
+    CoordinatedExclusiveInbox, CoordinatedExclusiveRecoveryState,
+    CoordinatedExclusiveRecoveryStore, DurabilityExtension, DurabilityPass, DurabilityPassOptions,
     DurabilityPassReport, DurabilityProgress, DurabilityStage, DurabilityStageOutcome,
     DurabilityStepFuture, DurabilityStore, DurabilityStoresReport, ExclusiveInbox,
-    FaultHandlerFuture, HandlerFailure, HandlerFuture, InboxRecoveryCount, InboxRecoveryPlan,
-    OutboxRecoveryReport, OutboxWorker, PassRetention, SendingPolicies, Worker,
-    run_durability_stores,
+    ExclusiveRecoveryOutcome, ExclusiveRecoveryStore, FaultHandlerFuture, HandlerFailure,
+    HandlerFuture, InboxRecoveryCount, InboxRecoveryPlan, OutboxRecoveryReport, OutboxWorker,
+    PassRetention, SendingPolicies, Worker, recover_coordinated_exclusive_stores,
+    recover_exclusive_stores, run_durability_stores,
 };
