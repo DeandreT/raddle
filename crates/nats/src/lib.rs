@@ -5,6 +5,8 @@ mod config;
 mod core;
 mod delivery;
 mod jetstream;
+#[cfg(feature = "host-native-ack")]
+mod native_ack;
 #[cfg(feature = "postgres")]
 mod postgres;
 mod push;
@@ -22,6 +24,8 @@ pub use delivery::{HeldMessage, Position};
 pub use jetstream::{
     JetStream, Provision, PublishOptions, Receipt, Receiver, ScheduleOptions, ScheduleResult,
 };
+#[cfg(feature = "host-native-ack")]
+pub use native_ack::{NativeAck, NativeAckSettings, NativeDisposition, NativeMessage};
 #[cfg(feature = "postgres")]
 pub use postgres::{PostgresRoute, PostgresScheduleError, PostgresScheduler, ScheduledSend};
 pub use push::{PushDelivery, PushReceiver};

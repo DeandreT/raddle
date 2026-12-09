@@ -4618,6 +4618,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "raddle",
+ "raddle-host",
  "raddle-messaging",
  "raddle-postgres",
  "serde",
@@ -4626,6 +4627,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
  "uuid",
 ]

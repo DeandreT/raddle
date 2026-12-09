@@ -12,8 +12,18 @@ business completion or application database custody.
 Configure trusted client/tenant namespaces separately from envelope headers.
 Broker deduplication is scoped and opt-in, with the broker's finite window.
 Consumers retain native receipts across decoding failures and require explicit
-settlement after handling or inbox commit. Applications own lease renewal and
-host lifecycle; this crate does not start a hidden receiving worker.
+settlement after handling or inbox commit. For caller-polled consumers, the
+application owns lease renewal and the receiving lifecycle.
+
+With `host-native-ack`, use `JetStream::native_ack(...).attach(...)` to register
+an external pull service on a Host using a caller-opened connection.
+`Host::suppress_external_startup()` skips the service, including pull consumer
+setup. The service bounds admitted work, renews queued and running receipts,
+checks ownership before running the handler, and drains admitted work on
+shutdown. Groups are serialized within this registration; JetStream does not
+assign a group to one host. A failed dead-letter publish leaves the original
+eligible for retry. Without a configured dead-letter route, the service warns
+and terminates the delivery without a copy.
 
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for provisioning, scheduling, lease limits, security and interoperability bounds.
