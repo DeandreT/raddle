@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use raddle_postgres::cluster::{Cluster, ClusterError};
 use tokio::sync::watch;
 use tokio::task::{Id, JoinSet};
 
@@ -29,6 +30,9 @@ pub enum HostError {
         /// Kind of service that could not be registered.
         service_kind: &'static str,
     },
+    /// The explicitly bound PostgreSQL namespace could not be retired.
+    #[error("PostgreSQL namespace retirement prevented Solo startup")]
+    SoloRetirement(#[source] ClusterError),
     /// A permanent failure, panic, or exhausted restart budget stopped the host.
     #[error("service {name} failed: {failure:?}")]
     ServiceFailed {
@@ -138,6 +142,7 @@ impl HostHandle {
 /// Owns at most 256 service factories. No tasks start during registration.
 pub struct Host {
     mode: RuntimeMode,
+    solo_retirement: Option<Cluster>,
     services: Vec<Service>,
     suppress_external: watch::Sender<bool>,
     grace: Duration,
@@ -159,6 +164,7 @@ impl Host {
         }
         Ok(Self {
             mode,
+            solo_retirement: None,
             services: Vec::new(),
             suppress_external: watch::channel(false).0,
             grace,
@@ -171,6 +177,31 @@ impl Host {
     /// The host's immutable messaging policy.
     pub fn mode(&self) -> RuntimeMode {
         self.mode
+    }
+
+    /// Retires one explicitly bound PostgreSQL cluster namespace on Solo startup.
+    ///
+    /// Bind the migrated store and the old Balanced namespace via its `Cluster`.
+    /// Stop that deployment first. `run` refuses if a member is still live, and
+    /// does not start any service until retirement commits. This is a one-time
+    /// startup operation, not a reservation against future Balanced registrations.
+    /// It leaves message ownership and other namespaces untouched.
+    pub fn retire_postgres_namespace_on_solo_startup(
+        &mut self,
+        cluster: Cluster,
+    ) -> Result<(), HostError> {
+        if self.mode != RuntimeMode::Solo {
+            return Err(HostError::Invalid(
+                "namespace retirement requires Solo mode",
+            ));
+        }
+        if self.solo_retirement.is_some() {
+            return Err(HostError::Invalid(
+                "a Solo retirement namespace is already bound",
+            ));
+        }
+        self.solo_retirement = Some(cluster);
+        Ok(())
     }
 
     /// Registers a local queue, listener or other managed messaging service.
@@ -333,9 +364,10 @@ impl Host {
     ///
     /// Transient failures consume finite restart budgets; permanent failures and
     /// exhausted budgets stop siblings cooperatively. Success is not restarted.
-    /// An empty host returns immediately. Dropping this future requests shutdown
-    /// and aborts owned tasks, but cannot asynchronously join: await it for joined
-    /// shutdown. Services must yield; blocking code can prevent even abort/join.
+    /// An empty host returns after any configured Solo retirement. Dropping this
+    /// future requests shutdown and aborts owned tasks, but cannot asynchronously
+    /// join: await it for joined shutdown. Services must yield; blocking code can
+    /// prevent even abort/join.
     pub async fn run(mut self) -> Result<(), HostError> {
         if *self.suppress_external.borrow() {
             self.services.retain(|service| !service.external);
@@ -348,6 +380,15 @@ impl Host {
         };
         if *shutdown.borrow() {
             return Ok(());
+        }
+        if let Some(cluster) = self.solo_retirement.take() {
+            cluster
+                .clear_inactive_node_records()
+                .await
+                .map_err(HostError::SoloRetirement)?;
+            if *shutdown.borrow() {
+                return Ok(());
+            }
         }
         self.running.send_replace(true);
         let mut tasks = JoinSet::new();
