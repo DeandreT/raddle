@@ -35,7 +35,7 @@ pub enum Error {
     Database(#[from] sqlx::Error),
 }
 
-fn validate_tenant(tenant: &str) -> Result<(), Error> {
+pub(crate) fn validate_tenant(tenant: &str) -> Result<(), Error> {
     if tenant.len() > 128 || tenant.trim().is_empty() || tenant.chars().any(char::is_control) {
         return Err(Error::Invalid("tenant"));
     }

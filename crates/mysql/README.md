@@ -77,6 +77,14 @@ and registered worker path handles it as an ordinary native delivery.
 Applications can explicitly register these polls with `raddle_host::Host`
 and choose their cadence. See the [hosted MariaDB case](tests/outbox/scheduled.rs).
 
+## Tenant custody maintenance
+
+Stop admission and drain workers for the selected tenant before maintenance.
+`Store::clear_envelope_storage` removes staged delivery and external inbox
+custody. `Store::clear_all_custody` also removes native queue rows and their
+replay audit records in the same transaction. Both require the exact
+database name and preserve routing definitions and application tables.
+
 ## Native queue recipient
 
 `NativeQueue::admit_once` commits one queued delivery into the durable inbox.
