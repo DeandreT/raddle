@@ -12,7 +12,7 @@ use tokio::sync::{Mutex, watch};
 
 use crate::scoped::{self, Failure, Flush, ScopedHandler};
 use crate::tracking::ActivityKind;
-use crate::{BoxFuture, Cancellation, MessageContext, TrustedOrigin};
+use crate::{BoxFuture, Cancellation, ExceptionHooks, MessageContext, TrustedOrigin};
 
 type Handler = Box<
     dyn for<'a> Fn(
@@ -34,11 +34,18 @@ type PolicyHandler = Box<
             Scope<'static>,
             MessageContext,
             tokio::time::Instant,
+            &'a Claim,
             &'a mut (dyn FnMut(&MessageContext) + Send),
         ) -> BoxFuture<'a, Result<(), crate::policy::AttemptFailure>>
         + Send
         + Sync,
 >;
+
+pub(crate) struct PolicyRegistration {
+    pub(crate) handler: PolicyHandler,
+    pub(crate) replay: raddle_policies::ReplaySafety,
+    exception_hooks: bool,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ClaimOutcome {
@@ -84,8 +91,7 @@ pub struct DurableEndpoint {
     receiving: Mutex<()>,
     pub(crate) bus: Option<crate::MessageBus>,
     pub(crate) policies: Option<crate::EndpointPolicies>,
-    pub(crate) policy_handlers:
-        BTreeMap<(String, u32), (PolicyHandler, raddle_policies::ReplaySafety)>,
+    pub(crate) policy_handlers: BTreeMap<(String, u32), PolicyRegistration>,
     pub(crate) started: tokio::time::Instant,
     pub(crate) unknown: Mutex<raddle_policies::UnknownMessageHandler>,
     pub(crate) grouping: Option<Grouping>,
@@ -149,6 +155,15 @@ impl DurableEndpoint {
     pub fn partitioned(&mut self, domain: &str, slots: usize) -> Result<(), Error> {
         if self.grouping.is_some() {
             return Err(Error::Invalid("duplicate durable grouping"));
+        }
+        if self
+            .policy_handlers
+            .values()
+            .any(|entry| entry.exception_hooks)
+        {
+            return Err(Error::Invalid(
+                "exception hooks require ordinary durable custody",
+            ));
         }
         let mode = if self.policies.is_some() {
             Mode::Policy
@@ -217,6 +232,43 @@ impl DurableEndpoint {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
+        self.register_policy::<M, H>(handler, flush, replay, None)
+    }
+
+    /// Registers ordered, typed application-error hooks on an ordinary
+    /// policy endpoint. A match completes the original claim and commits its
+    /// outgoing intents after the failed handler has rolled back and joined
+    /// cleanup. If no hook matches, the ordinary retry policy still applies.
+    pub fn handle_policy_with_exception_hooks<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        hooks: ExceptionHooks<H::Error>,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
+        if self.grouping.is_some() {
+            return Err(Error::Invalid(
+                "exception hooks require ordinary durable custody",
+            ));
+        }
+        self.register_policy::<M, H>(handler, flush, replay, Some(Arc::new(hooks)))
+    }
+
+    fn register_policy<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        hooks: Option<Arc<ExceptionHooks<H::Error>>>,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
         let key = (M::NAME.to_owned(), M::VERSION);
         raddle::routing::WireMessageType::of::<M>()
             .map_err(|_| Error::Invalid("invalid wire contract"))?;
@@ -227,23 +279,44 @@ impl DurableEndpoint {
         {
             return Err(Error::Invalid("missing policies or duplicate handler"));
         }
+        let store = self.store.clone();
         self.policy_handlers.insert(
             key,
-            (
-                Box::new(move |scope, context, deadline, on_decoded| {
+            PolicyRegistration {
+                replay,
+                exception_hooks: hooks.is_some(),
+                handler: Box::new(move |scope, context, deadline, claim, on_decoded| {
                     let handler = Arc::clone(&handler);
                     let flush = Arc::clone(&flush);
+                    let recovery = hooks
+                        .as_ref()
+                        .map(|hooks| {
+                            (
+                                Arc::clone(hooks),
+                                store.clone(),
+                                context.clone(),
+                                Arc::clone(&flush),
+                            )
+                        });
                     Box::pin(async move {
-                        scoped::run_strict::<M, H>(
+                        let result = scoped::run_strict::<M, H>(
                             handler, scope, context, deadline, flush, on_decoded,
                         )
                         .await
-                        .map(|_| ())
-                        .map_err(crate::policy::AttemptFailure::scoped)
+                        .map(|_| ());
+                        if let (Err(Failure::Handler(error)), Some((hooks, store, context, flush))) =
+                            (&result, recovery)
+                            && hooks
+                                .recover(error, &store, claim, &context, deadline, flush.as_ref())
+                                .await
+                                .map_err(crate::policy::AttemptFailure::scoped)?
+                        {
+                            return Ok(());
+                        }
+                        result.map_err(crate::policy::AttemptFailure::scoped)
                     })
                 }),
-                replay,
-            ),
+            },
         );
         Ok(())
     }
