@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::{
     CsrfPolicy, EndpointContract, EndpointResponse, HttpForwarding, MissingResponse, Problem,
-    RequestInput, ResourceWriter, Validation,
+    RequestInput, ResourceWriter, ResponseCache, Validation,
 };
 use crate::{Authenticator, Permission, Principal};
 
@@ -125,6 +125,11 @@ pub trait Endpoint: Send + Sync + 'static {
     /// This policy does not govern entity loading or binding errors.
     fn missing_response_default(&self) -> MissingResponse {
         MissingResponse::Inherit
+    }
+    /// Cache headers for this endpoint type when its route supplies no policy.
+    /// Evaluated at preparation so execution and OpenAPI share the decision.
+    fn response_cache(&self) -> Option<ResponseCache> {
+        None
     }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
     /// roll back committed work and must retain the response claim. In separate
@@ -292,6 +297,9 @@ impl<E: Endpoint> EndpointRegistration<E> {
     ) -> Result<Self, Problem> {
         if contract.missing == MissingResponse::Inherit {
             contract.missing = endpoint.missing_response_default();
+        }
+        if contract.response_cache.is_none() {
+            contract.response_cache = endpoint.response_cache();
         }
         contract.validate()?;
         let forwarding = endpoint.forwarding();

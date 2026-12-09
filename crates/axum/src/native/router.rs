@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::endpoint::NativeCall;
 use super::{
     BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpEndpointDescriptor, HttpMethod,
-    MissingResponse, Problem, ResponseKind, VersionReader,
+    MissingResponse, Problem, ResponseCache, ResponseKind, VersionReader,
 };
 use crate::{Api, Authenticator};
 
@@ -45,6 +45,7 @@ pub struct NativeApiBuilder {
     schemas: Map<String, Value>,
     cookie_auth: bool,
     missing_response_default: MissingResponse,
+    response_cache: Option<ResponseCache>,
 }
 
 impl NativeApiBuilder {
@@ -65,6 +66,7 @@ impl NativeApiBuilder {
             schemas,
             cookie_auth: false,
             missing_response_default: MissingResponse::NotFound,
+            response_cache: None,
         }
     }
 
@@ -107,6 +109,18 @@ impl NativeApiBuilder {
         }
     }
 
+    /// Supplies a private or no-store fallback for routes with no cache policy.
+    /// Configure before mounting the first endpoint. Public caching needs an
+    /// explicit registration or endpoint-type policy.
+    pub fn default_response_cache(&mut self, policy: ResponseCache) -> Result<&mut Self, Problem> {
+        if !self.routes.is_empty() || (policy.public && policy.max_age.is_some()) {
+            return Err(Problem::invalid("default response cache policy"));
+        }
+        policy.validate()?;
+        self.response_cache = Some(policy);
+        Ok(self)
+    }
+
     /// Mounts prepared routes with deterministic duplicate/conflict rejection.
     /// The router and schema are updated together, never partially on failure.
     pub fn endpoint<E: Endpoint>(
@@ -128,6 +142,11 @@ impl NativeApiBuilder {
                 MissingResponse::NotFound
             };
             Arc::make_mut(&mut contract).missing = missing;
+        }
+        if let Some(cache) = &self.response_cache
+            && contract.response_cache.is_none()
+        {
+            Arc::make_mut(&mut contract).response_cache = Some(cache.clone());
         }
         let paths = contract.paths()?;
         let url_reader = contract.versioning.as_ref().is_some_and(|config| {
