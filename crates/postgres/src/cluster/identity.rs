@@ -118,7 +118,7 @@ impl Cluster {
         .await
     }
 
-    /// Clears the inactive namespace's node records and assignment owners.
+    /// Clears the inactive namespace's node records, assignment owners and pins.
     /// Use when retiring a Balanced deployment before starting in Solo mode.
     /// A live member refuses the entire operation. Agent definitions and
     /// fence counters remain so no old capability can regain authority.
@@ -141,8 +141,9 @@ impl Cluster {
                 return Err(ClusterError::LiveMembers);
             }
             sqlx::query(
-                "UPDATE raddle_cluster_agents SET owner=NULL,lease_until=NULL
-                 WHERE namespace=$1 AND owner IS NOT NULL",
+                "UPDATE raddle_cluster_agents
+                 SET owner=NULL,lease_until=NULL,pinned_node=NULL,pinned_owner=NULL
+                 WHERE namespace=$1 AND (owner IS NOT NULL OR pinned_node IS NOT NULL)",
             )
             .bind(namespace)
             .execute(&mut *tx)
@@ -252,6 +253,18 @@ impl Cluster {
         .bind(label)
         .bind(roles)
         .bind(ttl)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE raddle_cluster_agents
+             SET pinned_owner=CASE WHEN required_role=ANY($4::text[]) THEN $3::uuid END,
+                 owner=NULL,lease_until=NULL
+             WHERE namespace=$1 AND pinned_node=$2",
+        )
+        .bind(&node.namespace)
+        .bind(identity.id)
+        .bind(node.instance)
+        .bind(roles)
         .execute(tx)
         .await?;
         Ok(())

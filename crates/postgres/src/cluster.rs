@@ -22,7 +22,9 @@ mod stale_nodes;
 pub use stale_nodes::StaleNodeObserver;
 
 mod identity;
+mod pin;
 pub use identity::{NodeDiagnostic, NodeIdentity, NodeRecord};
+pub use pin::AgentPin;
 
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
@@ -75,6 +77,9 @@ pub enum ClusterError {
     /// The caller-supplied logical node already has a live incarnation.
     #[error("cluster node identity is already registered")]
     NodeAlreadyRegistered,
+    /// A live assignment to another member must be joined before pinning.
+    #[error("agent is still assigned to another member")]
+    AgentPinBusy,
     /// Membership cannot be cleared while the namespace has a live node.
     #[error("cannot clear node records while cluster members are live")]
     LiveMembers,
@@ -578,7 +583,7 @@ impl Cluster {
     /// Acquires an ordinary agent for the named destination under current
     /// leadership. The leadership check and acquisition share the namespace
     /// lock; a delayed command cannot claim after the leader loses its lease.
-    /// A live assignment or operator hold still blocks acquisition.
+    /// A live assignment, operator hold or incompatible pin blocks acquisition.
     pub async fn acquire_for_start(
         &self,
         leadership: &Lease,
@@ -668,6 +673,7 @@ impl Cluster {
                      UPDATE raddle_cluster_agents a SET owner=$3,epoch=epoch+1,
                          lease_until=clock_timestamp()+$4::bigint*interval '1 millisecond'
                       WHERE namespace=$1 AND name=$2 AND NOT paused AND $7 AND (SELECT live FROM authorized)
+                       AND (pinned_node IS NULL OR pinned_owner=$3)
                        AND EXISTS (SELECT 1 FROM raddle_cluster_members applicant
                            WHERE applicant.namespace=a.namespace AND applicant.instance=$3 AND applicant.expires_at>clock_timestamp())
                        AND (owner IS NULL OR lease_until<=clock_timestamp() OR NOT EXISTS (
@@ -857,7 +863,7 @@ impl Cluster {
     }
 
     /// Verifies that the exact source and leader still own their leases and
-    /// the destination is a live serving member with the required role.
+    /// the destination is a live serving member allowed by the role and pin.
     pub async fn validate_relocation(
         &self,
         leadership: &Lease,
@@ -871,7 +877,7 @@ impl Cluster {
 
     /// Replaces an exact live lease with its successor in one transaction.
     /// The caller must have joined the source task before calling this method.
-    /// Holds, expired authority and newer generations take precedence.
+    /// Holds, node pins, expired authority and newer generations take precedence.
     pub async fn transfer_joined_agent(
         &self,
         leadership: &Lease,
@@ -918,6 +924,7 @@ impl Cluster {
                     JOIN raddle_cluster_members dst ON dst.namespace=a.namespace AND dst.instance=$7
                     WHERE a.namespace=$1 AND a.name=$2 AND a.owner=$3 AND a.epoch=$4
                         AND NOT a.paused AND a.lease_until>clock_timestamp()
+                        AND (a.pinned_node IS NULL OR a.pinned_owner=$7)
                         AND src.expires_at>clock_timestamp()
                         AND dst.expires_at>clock_timestamp() AND NOT dst.warmup
                         AND a.required_role=ANY(dst.roles)
@@ -1109,16 +1116,61 @@ impl Cluster {
 
     /// Reads at most 256 assignments, including persistent released tombstones.
     pub async fn assignments(&self, limit: u32) -> Result<Vec<Assignment>, ClusterError> {
+        Ok(self
+            .assignments_with_pins(limit)
+            .await?
+            .into_iter()
+            .map(|(assignment, _)| assignment)
+            .collect())
+    }
+
+    /// Reads the same bounded assignment page with each agent's stable pin,
+    /// if any. These are observations; authorization is checked when claiming.
+    pub async fn assignments_with_pins(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<(Assignment, Option<AgentPin>)>, ClusterError> {
         page(limit, 256)?;
         self.bounded(async {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
-            let rows = sqlx::query("SELECT a.name,a.required_role,a.owner,a.epoch,a.lease_until,(a.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()) IS TRUE AS live FROM raddle_cluster_agents a LEFT JOIN raddle_cluster_members m ON m.namespace=a.namespace AND m.instance=a.owner WHERE a.namespace=$1 ORDER BY a.name LIMIT $2")
-                .bind(&self.options.namespace).bind(i64::from(limit)).fetch_all(&mut *tx).await?;
-            let assignments = rows.into_iter().map(|row| Ok(Assignment { agent:row.try_get("name")?, required_role:row.try_get("required_role")?, owner:row.try_get("owner")?, epoch:row.try_get("epoch")?, lease_until:row.try_get("lease_until")?, live:row.try_get("live")? })).collect::<Result<Vec<_>, sqlx::Error>>()?;
+            let rows = sqlx::query(
+                "SELECT a.name,a.required_role,a.owner,a.epoch,a.lease_until,
+                        (a.lease_until>clock_timestamp() AND m.expires_at>clock_timestamp()) IS TRUE AS live,
+                        a.pinned_node,p.instance AS pinned_instance
+                 FROM raddle_cluster_agents a
+                 LEFT JOIN raddle_cluster_members m ON m.namespace=a.namespace AND m.instance=a.owner
+                 LEFT JOIN raddle_cluster_members p ON p.namespace=a.namespace
+                     AND p.instance=a.pinned_owner AND p.expires_at>clock_timestamp()
+                 WHERE a.namespace=$1 ORDER BY a.name LIMIT $2",
+            )
+            .bind(&self.options.namespace)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *tx)
+            .await?;
             tx.commit().await?;
-            Ok(assignments)
-        }).await
+            rows.into_iter()
+                .map(|row| {
+                    let assignment = Assignment {
+                        agent: row.try_get("name")?,
+                        required_role: row.try_get("required_role")?,
+                        owner: row.try_get("owner")?,
+                        epoch: row.try_get("epoch")?,
+                        lease_until: row.try_get("lease_until")?,
+                        live: row.try_get("live")?,
+                    };
+                    let logical_node: Option<Uuid> = row.try_get("pinned_node")?;
+                    let instance = row.try_get("pinned_instance")?;
+                    let pin = logical_node.map(|logical_node| AgentPin {
+                        logical_node,
+                        instance,
+                    });
+                    Ok((assignment, pin))
+                })
+                .collect::<Result<_, sqlx::Error>>()
+                .map_err(ClusterError::from)
+        })
+        .await
     }
 
     async fn bounded<T>(
@@ -1218,12 +1270,37 @@ impl Cluster {
             self.lease_namespace(lease)?;
             self.deadlines(connection).await?;
             self.lock(connection, fail_fast).await?;
-            self.live_member(connection, lease.owner).await.map_err(|error| match error { ClusterError::DeadMember => ClusterError::StaleLease, other => other })?;
-            let epoch: Option<i64> = sqlx::query_scalar("SELECT epoch FROM raddle_cluster_agents a WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp()) FOR UPDATE")
-                .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner).bind(lease.epoch).fetch_optional(connection).await?;
-            if epoch.is_none() { return Err(ClusterError::StaleLease); }
-            Ok(())
-        }).await
+            self.require_locked_lease(connection, lease).await
+        })
+        .await
+    }
+
+    // The caller already holds the namespace lock in this transaction.
+    async fn require_locked_lease(
+        &self,
+        connection: &mut PgConnection,
+        lease: &Lease,
+    ) -> Result<(), ClusterError> {
+        self.live_member(connection, lease.owner)
+            .await
+            .map_err(|error| match error {
+                ClusterError::DeadMember => ClusterError::StaleLease,
+                other => other,
+            })?;
+        let epoch: Option<i64> = sqlx::query_scalar(
+            "SELECT epoch FROM raddle_cluster_agents a
+             WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp()
+               AND EXISTS(SELECT 1 FROM raddle_cluster_members m
+                 WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp())
+             FOR UPDATE",
+        )
+        .bind(&lease.namespace)
+        .bind(&lease.agent)
+        .bind(lease.owner)
+        .bind(lease.epoch)
+        .fetch_optional(connection)
+        .await?;
+        epoch.map(|_| ()).ok_or(ClusterError::StaleLease)
     }
 }
 
