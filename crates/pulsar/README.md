@@ -40,6 +40,14 @@ publisher with one application alias and a fully qualified
 `persistent://tenant/namespace/topic` name. A receiver uses the same topic,
 a named exclusive subscription, and an explicit `InitialPosition`.
 
+Use `receiver_failover` to attach multiple consumers to the same named durable
+subscription. Pulsar chooses one active consumer per physical partition;
+standby consumers can receive unsettled deliveries after the active consumer
+detaches. Settlement is individual; targeted retry is available only to the
+Shared and Key_Shared APIs. The `tenant/namespace` in each `Topic` selects native
+Pulsar resources on this connection. Routing an application tenant to a
+different broker connection is a separate application binding.
+
 `Latest` is the default. `Earliest` includes retained messages from before
 subscription creation. Pulsar owns the cursor: closing a receiver preserves
 the subscription, and reopening it with a different initial position does not
