@@ -19,6 +19,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
+#[path = "host_native_ack/socket_loss.rs"]
+mod socket_loss;
+
 const WAIT: Duration = Duration::from_secs(12);
 const ACK_WAIT: Duration = Duration::from_millis(900);
 const CONSUMER: &str = "native";
