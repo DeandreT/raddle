@@ -30,6 +30,8 @@ mod start_audit;
 pub mod tracking;
 mod wiretap;
 
+#[cfg(feature = "rabbitmq-receive")]
+pub use bus::RabbitNativeAck;
 pub use bus::ScopedRegistration;
 pub use bus::{
     BusBuilder, BusError, InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus,

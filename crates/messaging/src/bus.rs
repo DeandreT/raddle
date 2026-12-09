@@ -24,11 +24,15 @@ use crate::{
 
 pub mod diagnostics;
 mod hosted_publish;
+#[cfg(feature = "rabbitmq-receive")]
+mod rabbit_receive;
 mod response;
 mod routed;
 pub use routed::{InlineIngress, LocalBroadcast, ReceiveAdmission, ReceivingEndpoint};
 mod serverless;
 mod streaming;
+#[cfg(feature = "rabbitmq-receive")]
+pub use rabbit_receive::RabbitNativeAck;
 pub use response::{MissingResponse, ReturnedMessages};
 pub use serverless::OutboxTransport;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
