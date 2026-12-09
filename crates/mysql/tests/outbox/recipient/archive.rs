@@ -3,7 +3,8 @@ use raddle_mysql::outbox::NativeQueue;
 
 use super::{
     Envelope, MySqlPool, Order, Outcome, State, Store, Uuid, create_effects, database,
-    install_predecessor, installed_migrations, misleading, quantity, send, worker,
+    install_predecessor, installed_migrations, misleading, quantity, send, terminal_before_upgrade,
+    worker,
 };
 
 #[tokio::test]
@@ -11,7 +12,8 @@ use super::{
 async fn archived_native_episode_survives_reopen_and_restores_without_replay() {
     const ARCHIVE: i64 = 202612030014;
     let pool = database().await;
-    let expected = install_predecessor(&pool, ARCHIVE).await;
+    // The retention index also needs the archive columns.
+    let expected = install_predecessor(&pool, &[ARCHIVE, 202612060020]).await;
     create_effects(&pool).await;
     let store = Store::new(pool.clone());
     let selected = store.native_queue("north", "orders").unwrap();
@@ -31,16 +33,13 @@ async fn archived_native_episode_survives_reopen_and_restores_without_replay() {
             id
         );
         assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-        let refusing = worker(queue, tenant, destination, original.clone(), true);
-        assert!(
-            matches!(refusing.run_once().await.unwrap(), Outcome::DeadLettered(found) if found == id)
-        );
+        terminal_before_upgrade(&pool, tenant, destination, id, "handler-rejected").await;
     }
     store.migrate().await.unwrap();
     assert_eq!(installed_migrations(&pool).await, expected);
     println!(
-        "preserved {} installed SQLx checksums; added only {ARCHIVE}",
-        expected.len() - 1
+        "preserved {} installed SQLx checksums; added archive and retention",
+        expected.len() - 2
     );
     let before = selected.dead_letter(id).await.unwrap().unwrap();
     let episode = before.episode();
