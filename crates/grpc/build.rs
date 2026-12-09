@@ -3,6 +3,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut prost = prost_build::Config::new();
     prost.protoc_executable(protoc_bin_vendored::protoc_bin_path()?);
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?);
+    prost.file_descriptor_set_path(out.join("raddle_grpc_descriptor.bin"));
     tonic_prost_build::configure().compile_with_config(
         prost,
         &[

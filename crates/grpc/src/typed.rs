@@ -17,13 +17,14 @@ use tower_service::Service;
 use tracing::Instrument as _;
 
 use crate::completion::Completion;
+use crate::diagnostics::{Schema, schemas};
 #[cfg(feature = "messaging")]
 use crate::logical::{LogicalCall, LogicalPolicy};
 use crate::server::{Ingress, ResponseFuture, authenticate, canonical, deadline_status, immediate};
 use crate::telemetry::{Observation, TraceContext, grpc_code};
 use crate::{
     Authenticated, Authenticator, ConfigurationError, ErrorPolicy, MAX_MESSAGE_BYTES, Principal,
-    Rejection, RpcContext, TenantSelection,
+    Rejection, RpcContext, RpcEndpoint, TenantSelection,
 };
 
 /// Pull-driven protobuf replies for a generated Tonic method.
@@ -63,6 +64,28 @@ impl TypedGrpc {
         service: S,
         methods: &[(&str, &str)],
     ) -> Result<TypedService<S>, ConfigurationError> {
+        self.configure_service(service, methods, None)
+    }
+
+    /// Configures a generated service and its local endpoint diagnostics from
+    /// the same method allowlist. Supply the `FileDescriptorSet` emitted when
+    /// generating this Tonic service, including its original package name.
+    /// Methods outside the allowlist are neither routed nor reported.
+    pub fn service_with_descriptors<S: NamedService>(
+        &self,
+        service: S,
+        methods: &[(&str, &str)],
+        descriptor_set: &[u8],
+    ) -> Result<TypedService<S>, ConfigurationError> {
+        self.configure_service(service, methods, Some(descriptor_set))
+    }
+
+    fn configure_service<S: NamedService>(
+        &self,
+        service: S,
+        methods: &[(&str, &str)],
+        descriptor_set: Option<&[u8]>,
+    ) -> Result<TypedService<S>, ConfigurationError> {
         if methods.is_empty() || methods.len() > 256 {
             return Err(ConfigurationError::InvalidBudget);
         }
@@ -72,6 +95,9 @@ impl TypedGrpc {
         {
             return Err(ConfigurationError::InvalidContract);
         }
+        let schemas = descriptor_set
+            .map(|data| schemas(S::NAME, data))
+            .transpose()?;
         let mut routes = BTreeMap::new();
         for &(method, permission) in methods {
             if method.len() > 128 || !identifier(method) {
@@ -80,8 +106,21 @@ impl TypedGrpc {
             if permission.len() > 128 || SubscriptionName::try_new(permission).is_err() {
                 return Err(ConfigurationError::InvalidPrincipal);
             }
+            let schema = schemas
+                .as_ref()
+                .map(|schemas| {
+                    schemas
+                        .get(method)
+                        .ok_or(ConfigurationError::InvalidDescriptor)
+                        .and_then(Schema::from_method)
+                })
+                .transpose()?;
             let route = format!("/{}/{method}", S::NAME);
-            if routes.insert(route, permission.to_owned()).is_some() {
+            let configured = ConfiguredMethod {
+                permission: permission.to_owned(),
+                schema,
+            };
+            if routes.insert(route, configured).is_some() {
                 return Err(ConfigurationError::InvalidContract);
             }
         }
@@ -313,10 +352,15 @@ where
 pub struct TypedService<S> {
     inner: S,
     grpc: TypedGrpc,
-    routes: Arc<BTreeMap<String, String>>,
+    routes: Arc<BTreeMap<String, ConfiguredMethod>>,
     tenant_selection: Option<TenantSelection>,
     #[cfg(feature = "messaging")]
     logical: Arc<BTreeMap<String, LogicalPolicy>>,
+}
+
+struct ConfiguredMethod {
+    permission: String,
+    schema: Option<Schema>,
 }
 
 impl<S> TypedService<S> {
@@ -332,7 +376,28 @@ impl<S> TypedService<S> {
     pub fn methods(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
         self.routes
             .iter()
-            .map(|(path, permission)| (path.as_str(), permission.as_str()))
+            .map(|(path, method)| (path.as_str(), method.permission.as_str()))
+    }
+}
+
+impl<S: NamedService> TypedService<S> {
+    /// Configured endpoints with protobuf schemas, sorted by canonical path.
+    /// A service registered with [`TypedGrpc::service`] has path diagnostics
+    /// in [`Self::methods`] but supplies no protobuf endpoint descriptors.
+    pub fn endpoint_descriptors(&self) -> impl Iterator<Item = RpcEndpoint<'_>> {
+        self.routes.iter().filter_map(|(path, method)| {
+            let schema = method.schema.as_ref()?;
+            let (_, method_name) = path.rsplit_once('/')?;
+            Some(RpcEndpoint {
+                service: S::NAME,
+                method: method_name,
+                path,
+                request_type: &schema.request_type,
+                response_type: &schema.response_type,
+                shape: schema.shape,
+                permission: Some(&method.permission),
+            })
+        })
     }
 }
 
@@ -385,7 +450,7 @@ where
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        let Some(permission) = self
+        let Some(configured) = self
             .routes
             .get(request.uri().path())
             .filter(|_| canonical(&request))
@@ -402,7 +467,7 @@ where
         call.context.trace = Some(trace);
         request.extensions_mut().insert(call.context.clone());
         let observation = Observation::start(request.uri().path(), &call.context, trace);
-        let permission = permission.clone();
+        let permission = configured.permission.clone();
         let auth = Arc::clone(&self.grpc.auth);
         let tenant_selection = self.tenant_selection.clone();
         // Preserve the ready instance across asynchronous credential validation.

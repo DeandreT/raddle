@@ -14,6 +14,7 @@ use super::protocol::{
     Receipts,
 };
 use super::{Delivery, MAX_BATCH_MEMBERS, limits};
+use crate::diagnostics::BUILTIN_DESCRIPTORS;
 use crate::error::runtime_status;
 use crate::typed::authenticated;
 use crate::{
@@ -99,7 +100,7 @@ impl<C: PeerConsumer> PeerBuilder<C> {
             runtime: self.grpc.runtime.clone(),
             inline: self.inline,
         };
-        self.grpc.service(
+        self.grpc.service_with_descriptors(
             PeerServer::from_arc(Arc::new(receiver))
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
@@ -109,6 +110,7 @@ impl<C: PeerConsumer> PeerBuilder<C> {
                 ("SendBatch", send_permission),
                 ("Call", call_permission),
             ],
+            BUILTIN_DESCRIPTORS,
         )
     }
 }

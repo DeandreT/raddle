@@ -20,7 +20,10 @@ use crate::protocol::dispatch_server::{Dispatch, DispatchServer};
 use crate::protocol::{InvokeReply, InvokeRequest};
 use crate::registry::Registration;
 use crate::rpc_context::CancelOnDrop;
-use crate::{AuthenticationError, Authenticator, ErrorPolicy, Principal, RpcContext, TypedGrpc};
+use crate::{
+    AuthenticationError, Authenticator, ErrorPolicy, Principal, RegisteredContract, RpcContext,
+    RpcEndpoint, RpcShape, TypedGrpc,
+};
 
 /// The one canonical, case-sensitive protobuf gRPC unary route.
 pub const INVOKE_PATH: &str = "/raddle.v1.Dispatch/Invoke";
@@ -87,6 +90,7 @@ impl Dispatch for Dispatcher {
 pub struct GrpcService {
     inner: DispatchServer<Dispatcher>,
     typed: TypedGrpc,
+    registrations: Arc<BTreeMap<(&'static str, u32), Registration>>,
 }
 
 #[derive(Clone)]
@@ -112,6 +116,7 @@ impl GrpcService {
             errors,
         );
         Self {
+            registrations: Arc::clone(&dispatcher.registrations),
             inner: DispatchServer::new(dispatcher)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES),
@@ -123,6 +128,32 @@ impl GrpcService {
     /// whole-call deadline and shared admission capacity.
     pub fn typed(&self) -> TypedGrpc {
         self.typed.clone()
+    }
+
+    /// The configured generic Dispatch protobuf route. Its permission is
+    /// checked per `(contract, version)`; see [`Self::registered_contracts`].
+    pub fn endpoint_descriptor(&self) -> RpcEndpoint<'static> {
+        RpcEndpoint {
+            service: Self::NAME,
+            method: "Invoke",
+            path: INVOKE_PATH,
+            request_type: "raddle.v1.InvokeRequest",
+            response_type: "raddle.v1.InvokeReply",
+            shape: RpcShape::Unary,
+            permission: None,
+        }
+    }
+
+    /// Application wire contracts registered on this Dispatch service, sorted
+    /// by name and version. Typed sibling services report their own endpoints.
+    pub fn registered_contracts(&self) -> impl ExactSizeIterator<Item = RegisteredContract<'_>> {
+        self.registrations
+            .iter()
+            .map(|(&(name, version), registration)| RegisteredContract {
+                name,
+                version,
+                permission: &registration.permission,
+            })
     }
 }
 
