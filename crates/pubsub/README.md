@@ -48,7 +48,7 @@ The native profile covers the durable intake boundary of Wolverine V6.62.0's
 the Google SDK's StreamingPull subscriber; Raddle uses the [unary Subscriber
 RPCs][api]. This profile is separate from HTTP push and uses its own receipt
 namespace. It does not implement StreamingPull lease extension, broker ordering,
-literal Wolverine envelopes or batches, managed authentication, or provisioning.
+literal Wolverine envelopes or batches, or managed authentication.
 For this bounded poll the pull timeout is 15 seconds, each custody timeout is
 5 seconds, and each settlement timeout is 3 seconds. Size the subscription's
 ack deadline for custody and settlement; this adapter never extends it.
@@ -59,6 +59,11 @@ channel, application-supplied bearer value and trusted tenant. `publish` and
 A lost reply can be ambiguous, so retries keep the original envelope IDs.
 `PubsubTransport` maps configured MessageBus and outbox aliases to these
 publishers and refuses missing or mismatched tenant context before broker I/O.
+
+`Topology` can create owned project-scoped topics and pull subscriptions or
+verify externally owned bindings without mutations. It refuses drift, cross-project
+targets, and push or otherwise incompatible subscriptions; it never grants IAM
+permissions or makes provider-managed DLQ guarantees.
 
 [listening]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/gcp-pubsub/listening.md
 [api]: https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
