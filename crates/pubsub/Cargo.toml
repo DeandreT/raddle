@@ -30,6 +30,10 @@ protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+raddle-batching = { path = "../batching", version = "0.1.0", features = ["postgres"] }
+raddle-host.workspace = true
+raddle-messaging = { path = "../messaging", version = "0.1.0" }
+raddle-policies = { path = "../policies", version = "0.1.0" }
 serde.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt"] }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{HandlerFailure, RetryPolicy, Store, Worker};
-use raddle_pubsub::{Code, Custody, DeliveryReport, Endpoint, Subscriber};
+use raddle_pubsub::{Channel, Code, Custody, DeliveryReport, Endpoint, Subscriber};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -17,6 +17,9 @@ use tokio::time::timeout;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
+
+#[path = "pull_socket/grouped_execution.rs"]
+mod grouped_execution;
 
 #[allow(dead_code, missing_docs, clippy::all)]
 mod protocol {
@@ -55,6 +58,7 @@ struct State {
     retry_requested: Vec<(String, String, i32)>,
     next_token: u32,
     lose_ack_for_b: bool,
+    grouped_destination: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -80,6 +84,10 @@ impl Fixture {
             ]),
             ordering_key: String::new(),
         };
+        self.enqueue_message(subscription, message);
+    }
+
+    fn enqueue_message(&self, subscription: &str, message: PubsubMessage) {
         self.state
             .lock()
             .unwrap()
@@ -192,16 +200,37 @@ impl Broker for Fixture {
         let tenant = check_request(&request, &request.get_ref().subscription)?;
         let request = request.into_inner();
         let entry = self.take(&request.subscription, request.ack_ids)?;
-        let present: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT FROM raddle_idempotency AS i
-               JOIN raddle_jobs AS j USING (tenant, source, message_id)
-               WHERE i.tenant=$1 AND i.key=$2 AND j.destination='orders')",
-        )
-        .bind(tenant)
-        .bind(&entry.message.message_id)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
+        let grouped_destination = self.state.lock().unwrap().grouped_destination;
+        let present: bool = if let Some(destination) = grouped_destination {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM raddle_grouping_receipts AS r
+                   JOIN raddle_jobs AS j ON j.id=r.job_id AND j.tenant=r.tenant
+                    WHERE r.tenant=$1 AND r.root_id=$2 AND j.destination=$3
+                        AND j.grouping_domain IS NOT NULL AND r.original=$4)",
+            )
+            .bind(tenant)
+            .bind(
+                entry.message.attributes["id"]
+                    .parse::<uuid::Uuid>()
+                    .unwrap(),
+            )
+            .bind(destination)
+            .bind(&entry.message.data)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+        } else {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM raddle_idempotency AS i
+                   JOIN raddle_jobs AS j USING (tenant, source, message_id)
+                   WHERE i.tenant=$1 AND i.key=$2 AND j.destination='orders')",
+            )
+            .bind(tenant)
+            .bind(&entry.message.message_id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+        };
         assert!(
             present,
             "acknowledgment arrived before committed job and receipt"
@@ -250,9 +279,7 @@ fn assert_report(
     assert_eq!(report.settlement, settlement);
 }
 
-#[tokio::test]
-#[ignore = "requires a fresh local PostgreSQL cluster via RADDLE_PUBSUB_TEST_PG_SOCKET"]
-async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() {
+async fn database(name: &str) -> (PgPool, Store) {
     let socket = std::env::var("RADDLE_PUBSUB_TEST_PG_SOCKET").unwrap();
     let pool = PgPoolOptions::new()
         .max_connections(8)
@@ -260,31 +287,23 @@ async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() 
             PgConnectOptions::new()
                 .socket(socket)
                 .username(&std::env::var("USER").unwrap())
-                .database("postgres"),
+                .database(name),
         )
         .await
         .unwrap();
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
-    sqlx::query("CREATE TABLE applied_orders (tenant text, name text, PRIMARY KEY (tenant, name))")
-        .execute(&pool)
-        .await
-        .unwrap();
-    let mut worker = Worker::new(store.clone(), RetryPolicy::default());
-    worker
-        .handle::<Order, _>("orders", Codecs::default(), |order, scope| {
-            Box::pin(async move {
-                let tenant = scope.tenant().ok_or(HandlerFailure::Reject)?.to_owned();
-                sqlx::query("INSERT INTO applied_orders VALUES ($1, $2)")
-                    .bind(tenant)
-                    .bind(order.name)
-                    .execute(scope.connection())
-                    .await
-                    .map_err(|_| HandlerFailure::Retry)?;
-                Ok(())
-            })
-        })
-        .unwrap();
+    (pool, store)
+}
+
+async fn serve(
+    pool: &PgPool,
+) -> (
+    Fixture,
+    Channel,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+) {
     let fixture = Fixture {
         state: Arc::default(),
         pool: pool.clone(),
@@ -306,6 +325,33 @@ async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() 
         .connect()
         .await
         .unwrap();
+    (fixture, channel, stop, task)
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh local PostgreSQL cluster via RADDLE_PUBSUB_TEST_PG_SOCKET"]
+async fn pull_commits_before_ack_and_redelivery_preserves_independent_custody() {
+    let (pool, store) = database("postgres").await;
+    sqlx::query("CREATE TABLE applied_orders (tenant text, name text, PRIMARY KEY (tenant, name))")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut worker = Worker::new(store.clone(), RetryPolicy::default());
+    worker
+        .handle::<Order, _>("orders", Codecs::default(), |order, scope| {
+            Box::pin(async move {
+                let tenant = scope.tenant().ok_or(HandlerFailure::Reject)?.to_owned();
+                sqlx::query("INSERT INTO applied_orders VALUES ($1, $2)")
+                    .bind(tenant)
+                    .bind(order.name)
+                    .execute(scope.connection())
+                    .await
+                    .map_err(|_| HandlerFailure::Retry)?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let (fixture, channel, stop, task) = serve(&pool).await;
     let mut a =
         Subscriber::<Order>::new(channel.clone(), A, "tenant-a", "orders", store.clone()).unwrap();
     let mut b = Subscriber::<Order>::new(channel, B, "tenant-b", "orders", store.clone()).unwrap();
