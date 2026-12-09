@@ -104,6 +104,12 @@ separate. If the caller disconnects, a queued reply can be lost. An already
 closed or full queue returns an error. Replies never spill over to a
 broadcast or a replacement connection.
 
+To acknowledge committed work, a handler registered with `BusBuilder::scoped`
+can call `respond_to_caller` from `ScopedHandler::after_commit`. The hook receives
+the original trusted context after SQL commit and successful configured flush.
+The reply goes directly to the socket queue without staging another outbox job
+or flushing earlier effects again.
+
 `Hub::publish` still broadcasts to the configured audience.
 Targeted messages and broadcasts use separate queues, with no ordering
 guarantee between the two.
