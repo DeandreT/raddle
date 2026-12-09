@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
 use raddle::wire::{Codecs, Envelope};
-use sqlx::Row;
+use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::saga::SAGA_TIMEOUT_SOURCE;
@@ -53,6 +53,14 @@ fn decode_timeout(bytes: &[u8], message_id: Uuid, codecs: &Codecs) -> Option<Sag
         return None;
     }
     codecs.decode(&envelope).ok()
+}
+
+pub(super) fn valid_discard_audit(actor: &str, reason: &str) -> bool {
+    [(actor, 128), (reason, 512)]
+        .into_iter()
+        .all(|(value, max)| {
+            !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+        })
 }
 
 impl Store {
@@ -157,22 +165,13 @@ impl Store {
         if id.is_nil()
             || tenant.is_empty()
             || tenant.len() > 128
-            || ![(actor, 128), (reason, 512)]
-                .into_iter()
-                .all(|(value, max)| {
-                    !value.trim().is_empty()
-                        && value.len() <= max
-                        && !value.chars().any(char::is_control)
-                })
+            || !valid_discard_audit(actor, reason)
         {
             return Err(Error::Invalid(
                 "invalid scheduled saga timeout cancellation",
             ));
         }
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout='2s'")
-            .execute(&mut *transaction)
-            .await?;
+        let mut transaction = self.begin_scheduled_mutation().await?;
         let row = sqlx::query(
             "SELECT message_id,envelope FROM raddle_jobs
              WHERE tenant=$1 AND source=$2 AND id=$3 AND kind='local' AND status='ready'
@@ -214,5 +213,15 @@ impl Store {
         .await?;
         transaction.commit().await?;
         Ok(changed.rows_affected() == 1)
+    }
+
+    pub(super) async fn begin_scheduled_mutation(
+        &self,
+    ) -> Result<Transaction<'static, Postgres>, Error> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout='2s'")
+            .execute(&mut *transaction)
+            .await?;
+        Ok(transaction)
     }
 }
