@@ -9,19 +9,22 @@ readme = "README.md"
 description = "Explicit Core NATS and confirmed JetStream adapters for raddle"
 
 [features]
+host-native-ack = ["dep:raddle-host", "dep:tracing"]
 postgres = ["dep:raddle-postgres"]
 
 [dependencies]
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
 raddle-postgres = { workspace = true, optional = true }
 async-nats = "0.52"
-tokio = { workspace = true, features = ["time", "rt", "macros"] }
+tokio = { workspace = true, features = ["time", "rt", "sync", "macros"] }
 futures-util.workspace = true
 thiserror.workspace = true
 url.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 raddle-messaging = { path = "../messaging", version = "0.1.0" }
