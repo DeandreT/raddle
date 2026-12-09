@@ -36,6 +36,81 @@ async fn application(pool: &PgPool, schema: &str) -> (PgPool, Store) {
     (pool, store)
 }
 
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn provisioning_rebuilds_a_missing_transport_table_without_clearing_surviving_custody(
+    pool: PgPool,
+) {
+    let store = Store::new(pool.clone());
+    let queue = Queue::new("rebuild_transport", "orders")
+        .unwrap()
+        .deterministic();
+    let neighbor = Queue::new("rebuild_neighbor", "orders").unwrap();
+    queue.provision(&pool).await.unwrap();
+    neighbor.provision(&pool).await.unwrap();
+
+    let first = Envelope::encode(&Order(1)).unwrap();
+    let second = Envelope::encode(&Order(2)).unwrap();
+    let retained = Envelope::encode(&Order(3)).unwrap();
+    let now = Utc::now();
+    let due = now + TimeDelta::minutes(1);
+    queue.schedule(&pool, &first, due).await.unwrap();
+    queue.schedule(&pool, &second, due).await.unwrap();
+    neighbor.send(&pool, &retained).await.unwrap();
+    let mut scope = store.begin().await.unwrap();
+    scope
+        .stage(
+            "app",
+            "north",
+            &retained,
+            &[Delivery::new(DeliveryKind::Remote, "publish", now)],
+        )
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+
+    sqlx::query("DROP TABLE rebuild_transport.raddle_native_ready")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        queue.poll_buffered(&store, due, 8).await,
+        Err(Error::Database(_))
+    ));
+    tokio::try_join!(queue.provision(&pool), queue.provision(&pool)).unwrap();
+    assert!(
+        queue
+            .poll_buffered(&store, now, 8)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let recovered = queue.poll_buffered(&store, due, 8).await.unwrap();
+    assert_eq!(
+        recovered.iter().map(Envelope::id).collect::<Vec<_>>(),
+        [first.id(), second.id()]
+    );
+    assert_eq!(recovered[0].to_vec().unwrap(), first.to_vec().unwrap());
+
+    queue
+        .send_batch(&pool, &[second.clone(), first.clone()])
+        .await
+        .unwrap();
+    assert_eq!(queue.purge(&pool).await.unwrap(), 2);
+    assert_eq!(queue.purge(&pool).await.unwrap(), 0);
+    assert_eq!(
+        neighbor.poll_buffered(&store, due, 8).await.unwrap()[0].id(),
+        retained.id()
+    );
+    let stored: Vec<u8> =
+        sqlx::query_scalar("SELECT envelope FROM raddle_jobs WHERE message_id=$1")
+            .bind(retained.id())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, retained.to_vec().unwrap());
+}
+
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn independent_applications_use_native_transport_and_poll_through_notification_loss() {
