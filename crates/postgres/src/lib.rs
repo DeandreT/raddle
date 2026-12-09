@@ -10,6 +10,7 @@ pub mod endpoint_policies;
 mod error;
 pub mod events;
 pub mod external_tables;
+mod fault;
 pub mod grouping;
 pub mod http_responses;
 mod job;
@@ -24,6 +25,7 @@ pub mod saga_dispatch;
 mod scope;
 mod store;
 pub mod tenancy;
+mod tracking;
 mod worker;
 
 pub use conversation::{
@@ -36,6 +38,7 @@ pub use dead_letter_selection::{
 };
 pub use dead_letters::{DeadLetter, DeadLetterQuery, DeadLetterScan, UnavailableDeadLetter};
 pub use error::Error;
+pub use fault::{AUTO_PUBLISHED, FaultFailure, HandlerFault};
 pub use job::{Claim, Delivery, DeliveryKind, FailureDisposition, Job, JobStatus, RetryPolicy};
 pub use logical_deduplication::{LogicalDeduplicationMode, LogicalDeduplicationScope};
 pub use outgoing_maintenance::OutgoingMaintenance;
@@ -48,10 +51,11 @@ pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
 pub use scope::Scope;
 pub use store::Store;
+pub use tracking::{FaultObservationError, TrackedFaults};
 pub use worker::{
     CoordinatedExclusiveInbox, DurabilityExtension, DurabilityPass, DurabilityPassOptions,
     DurabilityPassReport, DurabilityProgress, DurabilityStage, DurabilityStageOutcome,
-    DurabilityStepFuture, DurabilityStore, DurabilityStoresReport, ExclusiveInbox, HandlerFailure,
-    HandlerFuture, OutboxRecoveryReport, OutboxWorker, PassRetention, SendingPolicies, Worker,
-    run_durability_stores,
+    DurabilityStepFuture, DurabilityStore, DurabilityStoresReport, ExclusiveInbox,
+    FaultHandlerFuture, HandlerFailure, HandlerFuture, OutboxRecoveryReport, OutboxWorker,
+    PassRetention, SendingPolicies, Worker, run_durability_stores,
 };

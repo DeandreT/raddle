@@ -153,6 +153,10 @@ impl std::fmt::Debug for Claim {
 }
 
 impl Claim {
+    pub(crate) fn terminal(&self, disposition: FailureDisposition) -> bool {
+        disposition == FailureDisposition::Reject || self.attempts >= self.max_attempts
+    }
+
     pub(crate) fn from_row(
         row: &PgRow,
         grouping_mode: Option<crate::grouping::Mode>,
