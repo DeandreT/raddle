@@ -183,6 +183,47 @@ impl JetStream {
         envelope
             .validate(self.core.bounds.envelope)
             .map_err(|_| Error::Invalid("envelope"))?;
+        let body = envelope.to_vec().map_err(|_| Error::Invalid("envelope"))?;
+        self.send_payload(subject, body, Some(envelope.id()), options)
+            .await
+    }
+
+    /// Publishes bounded native bytes to an explicitly configured subject.
+    /// Use the structured publish options for JetStream controls and supply a
+    /// stable deduplication identifier explicitly for raw payloads that need it.
+    /// Only application binding determines the subject and deduplication scope.
+    pub async fn send_native(
+        &self,
+        alias: &str,
+        body: &[u8],
+        options: PublishOptions,
+    ) -> Result<Receipt, Error> {
+        let subject = self
+            .core
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        if body.len() > self.core.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if options.headers.iter().any(|(name, _)| {
+            let name: &str = name.as_ref();
+            name.get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nats-"))
+        }) {
+            return Err(Error::Invalid("native JetStream control header"));
+        }
+        self.send_payload(subject, body.to_vec(), None, options)
+            .await
+    }
+
+    async fn send_payload(
+        &self,
+        subject: &str,
+        body: Vec<u8>,
+        envelope_id: Option<uuid::Uuid>,
+        options: PublishOptions,
+    ) -> Result<Receipt, Error> {
         config::headers(&options.headers, self.core.bounds.envelope.max_headers)?;
         let mut header_dedup = None;
         let mut headers = async_nats::HeaderMap::new();
@@ -204,8 +245,10 @@ impl JetStream {
         if self.dedup_scope.is_none() && requested_key.is_some() {
             return Err(Error::Invalid("trusted deduplication scope required"));
         }
-        if let Some(scope) = &self.dedup_scope {
-            let logical_key = requested_key.unwrap_or_else(|| envelope.id().to_string());
+        if let Some(scope) = &self.dedup_scope
+            && let Some(logical_key) =
+                requested_key.or_else(|| envelope_id.map(|id| id.to_string()))
+        {
             if logical_key.is_empty()
                 || logical_key.len() > 128
                 || logical_key.bytes().any(|b| b < 32 || b == 127)
@@ -234,12 +277,9 @@ impl JetStream {
             );
         }
         config::headers(&headers, self.core.bounds.envelope.max_headers)?;
-        let message = PublishMessage::build().headers(headers).payload(
-            envelope
-                .to_vec()
-                .map_err(|_| Error::Invalid("envelope"))?
-                .into(),
-        );
+        let message = PublishMessage::build()
+            .headers(headers)
+            .payload(body.into());
         self.publish_message(subject, message).await
     }
 
