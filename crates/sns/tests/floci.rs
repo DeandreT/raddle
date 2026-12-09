@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+#[path = "floci/reverse_wire.rs"]
+mod reverse_wire;
+
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Event(String);
 
