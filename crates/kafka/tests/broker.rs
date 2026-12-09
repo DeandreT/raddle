@@ -33,6 +33,8 @@ mod retry_tiers;
 #[cfg(unix)]
 #[path = "broker/socket_custody.rs"]
 mod socket_custody;
+#[path = "broker/tenant_failure.rs"]
+mod tenant_failure;
 #[path = "broker/transactions.rs"]
 mod transactions;
 
