@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::{Delivery, DeliveryKind, Error, FailureDisposition, Scope, Worker};
 
 mod budget;
+#[cfg(feature = "model-callout-metrics")]
+mod metrics;
 pub mod testing;
 pub use budget::TokenBudget;
 
@@ -159,12 +161,24 @@ pub struct ModelCompletion {
     pub text: String,
     /// Provider-reported total; missing usage is not estimated.
     pub total_tokens: Option<u64>,
+    /// Provider-reported input tokens, if supplied.
+    pub input_tokens: Option<u64>,
+    /// Provider-reported output tokens, if supplied.
+    pub output_tokens: Option<u64>,
+    /// Actual response model identifier reported by the provider, if supplied.
+    pub model_id: Option<String>,
 }
 
 impl ModelCompletion {
     /// Creates an answer with the provider's reported total, if supplied.
     pub fn new(text: String, total_tokens: Option<u64>) -> Self {
-        Self { text, total_tokens }
+        Self {
+            text,
+            total_tokens,
+            input_tokens: None,
+            output_tokens: None,
+            model_id: None,
+        }
     }
 }
 
@@ -210,6 +224,8 @@ pub struct CalloutHandler<P> {
     prompt_limit: Option<NonZeroUsize>,
     provider_timeout: Duration,
     token_budget: Option<TokenBudget>,
+    #[cfg(feature = "model-callout-metrics")]
+    metrics: Option<metrics::UsageMetrics>,
     provider_failure: FailureDisposition,
 }
 
@@ -223,6 +239,8 @@ impl<P: ModelProvider> CalloutHandler<P> {
             prompt_limit: None,
             provider_timeout: Duration::from_secs(120),
             token_budget: None,
+            #[cfg(feature = "model-callout-metrics")]
+            metrics: None,
             provider_failure: FailureDisposition::Retry,
         }
     }
@@ -252,6 +270,15 @@ impl<P: ModelProvider> CalloutHandler<P> {
     #[must_use]
     pub fn with_token_budget(mut self, budget: TokenBudget) -> Self {
         self.token_budget = Some(budget);
+        self
+    }
+
+    /// Records provider-reported usage on an application-supplied meter.
+    /// Use callout tags suitable for metrics; prompts and answers are not recorded.
+    #[cfg(feature = "model-callout-metrics")]
+    #[must_use]
+    pub fn with_usage_metrics(mut self, meter: &opentelemetry::metrics::Meter) -> Self {
+        self.metrics = Some(metrics::UsageMetrics::new(meter));
         self
     }
 
@@ -382,6 +409,10 @@ impl<P: ModelProvider> CalloutHandler<P> {
         .map_err(|_| self.provider_failure)?;
         if let (Some(budget), Some(tokens)) = (&self.token_budget, answer.total_tokens) {
             budget.record(tokens);
+        }
+        #[cfg(feature = "model-callout-metrics")]
+        if let Some(metrics) = &self.metrics {
+            metrics.record(callout.tag.as_deref(), &answer);
         }
         let result = (route.bind)(callout, answer.text)
             .and_then(|envelope| {

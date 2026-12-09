@@ -21,6 +21,8 @@ pub enum ScriptStep {
         /// Total tokens reported by this scripted attempt.
         total_tokens: u64,
     },
+    /// A detailed answer, including separate input/output usage or model identity.
+    Completion(ModelCompletion),
     /// A transient provider failure.
     Fail,
     /// A reply after a cancellable delay.
@@ -100,6 +102,7 @@ impl ModelProvider for ScriptedProvider {
         };
         match step {
             ScriptStep::Answer(answer) => Ok(ModelCompletion::new(answer, None)),
+            ScriptStep::Completion(answer) => Ok(answer),
             ScriptStep::AnswerWithUsage {
                 answer,
                 total_tokens,

@@ -154,6 +154,11 @@ process-local window. Reported tokens count even if the answer cannot be
 bound. Missing usage is excluded; requests already in flight do not reserve
 tokens.
 
+With `model-callout-metrics`, `with_usage_metrics` records reported input,
+output and total token counters on an application-owned OpenTelemetry meter.
+Use metric-safe callout tags. Counters label the actual response model and
+omit prompt and answer contents. An absent count is not inferred.
+
 The worker commits the result delivery and completes the callout together.
 `with_provider_retry_cooldown` sets a fixed delay for errors returned by the
 provider. Delivery attempt and expiry limits still apply. Without a cooldown,
