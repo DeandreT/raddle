@@ -4967,6 +4967,7 @@ dependencies = [
  "opentelemetry_sdk",
  "raddle",
  "raddle-host",
+ "raddle-postgres",
  "raddle-tcp",
  "raddle-testkit",
  "schemars",
