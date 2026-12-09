@@ -1,8 +1,12 @@
 # raddle-memory
 
-Opt-in prototype storage for typed documents, event streams and sagas. The disabled
-mode refuses to start. Use `Mode::Prototype` and an explicit record capacity
-only when process-local storage loss is acceptable.
+Opt-in prototype storage for typed documents, event streams and sagas. At startup,
+pass `Mode::Prototype`, a `PrototypePolicy` with the application's declared
+`Deployment`, and a record capacity to `Store::open`. `Deployment::Production`
+refuses by default. Call `PrototypePolicy::allow_volatile_in_production` only
+when production policy explicitly accepts losing all state on exit.
+`Mode::Disabled` refuses even with that permission. Register the provider only
+after the store opens successfully.
 
 Documents use `raddle::storage::StorageAction`; `Store` updates an existing row,
 and `Upsert` explicitly allows insertion. Tenant, document type and document ID

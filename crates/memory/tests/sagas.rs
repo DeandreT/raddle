@@ -7,7 +7,7 @@ use raddle::{
     ExecutionError, Request, Runtime, RuntimeBuilder,
     wire::{Codecs, WireMessage},
 };
-use raddle_memory::{Error, Mode, Saga, Store};
+use raddle_memory::{Deployment, Error, Mode, PrototypePolicy, Saga, Store};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -52,7 +52,12 @@ impl Request for Deliver {
 }
 
 fn prototype() -> Store {
-    Store::open(Mode::Prototype, NonZeroUsize::new(3).unwrap()).unwrap()
+    Store::open(
+        Mode::Prototype,
+        PrototypePolicy::new(Deployment::NonProduction),
+        NonZeroUsize::new(3).unwrap(),
+    )
+    .unwrap()
 }
 
 fn register(store: Store) -> Runtime {
