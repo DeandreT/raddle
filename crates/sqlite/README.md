@@ -173,6 +173,18 @@ and use a provider that yields cooperatively and does not re-enter that store.
 `callouts::testing::ScriptedProvider` supplies FIFO answers or failures for
 tests without replacing the worker or store.
 
+For concurrent model I/O, configure a separate
+`CalloutHandler::hosted(store, concurrency, idle)` and drive
+`CalloutReceiver::run(context.cancelled())` as a host service. Register result
+handlers on ordinary workers. Each hosted lane claims one request, releases
+the SQLite writer during the provider call, and reacquires a fenced execution
+transaction to write the answer and settle that claim together. Other durable
+work can proceed during provider I/O. Work beyond the receiver's concurrency
+limit remains on the durable queue. Use only one receiver for a process-wide
+limit; multiple receivers and the ordinary callout registration have independent
+admission. Shutdown can leave claims awaiting lease recovery. A new owner may
+invoke the provider again, but a stale completion cannot commit an answer.
+
 ## Dead-letter management
 
 Dead-letter metadata searches support tenant-scoped paging, exact filters and

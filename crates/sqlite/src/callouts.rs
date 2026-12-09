@@ -15,10 +15,12 @@ use serde::{Deserialize, Serialize};
 use crate::{Delivery, DeliveryKind, Error, FailureDisposition, Scope, Worker};
 
 mod budget;
+mod hosted;
 #[cfg(feature = "model-callout-metrics")]
 mod metrics;
 pub mod testing;
 pub use budget::TokenBudget;
+pub use hosted::CalloutReceiver;
 
 /// Dedicated local queue for all model callouts.
 pub const CALLOUT_QUEUE: &str = "llm-callouts";
@@ -359,14 +361,27 @@ impl<P: ModelProvider> CalloutHandler<P> {
         callout: ModelCallout,
         scope: &mut Scope<'_>,
     ) -> Result<(), FailureDisposition> {
-        let route = self
-            .routes
-            .get(&callout.response)
-            .ok_or(FailureDisposition::Reject)?;
         let tenant = scope.tenant().ok_or(FailureDisposition::Reject)?.to_owned();
         let incoming = scope
             .envelope()
             .map_err(|_| FailureDisposition::Reject)?
+            .ok_or(FailureDisposition::Reject)?;
+        let (result, delivery) = self.answer(callout, &incoming).await?;
+        scope
+            .stage(CALLOUT_QUEUE, &tenant, &result, &[delivery])
+            .await
+            .map_err(|_| FailureDisposition::Retry)?;
+        Ok(())
+    }
+
+    async fn answer(
+        &self,
+        callout: ModelCallout,
+        incoming: &Envelope,
+    ) -> Result<(Envelope, Delivery), FailureDisposition> {
+        let route = self
+            .routes
+            .get(&callout.response)
             .ok_or(FailureDisposition::Reject)?;
         let prompt = match callout.context() {
             Some(context) if !context.is_empty() => format!("{}\n\n{context}", callout.prompt),
@@ -423,10 +438,6 @@ impl<P: ModelProvider> CalloutHandler<P> {
             })
             .map_err(|_| FailureDisposition::Reject)?;
         let delivery = Delivery::new(DeliveryKind::Local, route.destination.as_str(), Utc::now());
-        scope
-            .stage(CALLOUT_QUEUE, &tenant, &result, &[delivery])
-            .await
-            .map_err(|_| FailureDisposition::Retry)?;
-        Ok(())
+        Ok((result, delivery))
     }
 }
