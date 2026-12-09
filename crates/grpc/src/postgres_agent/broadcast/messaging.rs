@@ -44,8 +44,9 @@ pub enum NodeBroadcastError {
 
 /// Broadcasts one prepared event using the host's mode. Balanced hosts with
 /// configured node-control routes admit on self and at each live serving peer.
-/// Without that configuration, or in Solo or plain Serverless mode, delivery
-/// stays local. Ordinary remote publication routes are never used.
+/// Without that configuration, or in Solo or either serverless mode, delivery
+/// stays local. ServerlessWithOutbox registers configured local deliveries for
+/// the explicit durability pass. Ordinary remote publication routes are never used.
 /// Mediator-only hosts, incompatible buses and other host modes are refused.
 ///
 /// Call from [`raddle_messaging::scoped::ScopedHandler::after_commit`] when the

@@ -13,7 +13,7 @@ use chrono::Utc;
 use raddle::{
     Event, EventDelivery, RuntimeBuilder, SubscriptionName,
     transport::{Transport, TransportError},
-    wire::{Envelope, WireError, WireMessage},
+    wire::{Codecs, Envelope, WireError, WireMessage},
 };
 use raddle_grpc::{
     GrpcClient,
@@ -30,7 +30,7 @@ use raddle_messaging::{
     scoped::{CommitReceipt, Failure, HandleFuture, LocalOnlyFlush, ScopedHandler},
 };
 use raddle_postgres::{
-    Scope, Store,
+    DurabilityPass, DurabilityStore, JobStatus, RetryPolicy, Scope, Store,
     cluster::{AgentSpec, Cluster, ClusterOptions},
 };
 use serde::{Deserialize, Serialize};
@@ -186,7 +186,7 @@ fn context(id: i32) -> MessageContext {
     )
 }
 
-async fn check_local_modes(catalog: &Catalog) {
+async fn check_local_modes(catalog: &Catalog, pool: &PgPool) {
     let parent = context(1);
     let prepared = parent
         .outgoing(
@@ -251,7 +251,8 @@ async fn check_local_modes(catalog: &Catalog) {
                 result,
                 Err(NodeBroadcastError::Bus(BusError::MessagingDisabled))
             )),
-            // There is no matching public bus for either of these modes.
+            // Warmup is refused; a managed bus cannot substitute for the
+            // store-bound ServerlessWithOutbox bus.
             RuntimeMode::ProjectionWarmup | RuntimeMode::ServerlessWithOutbox => {
                 assert!(matches!(
                     result,
@@ -318,6 +319,87 @@ async fn check_local_modes(catalog: &Catalog) {
     solo_handle.shutdown();
     timeout(WAIT, solo_run).await.unwrap().unwrap().unwrap();
     assert!(received.try_recv().is_err());
+    check_serverless_outbox_broadcast(catalog, pool, prepared_context()).await;
+}
+
+async fn check_serverless_outbox_broadcast(
+    catalog: &Catalog,
+    pool: &PgPool,
+    context: MessageContext,
+) {
+    let host = Host::with_mode(RuntimeMode::ServerlessWithOutbox, WAIT).unwrap();
+    let handle = host.handle();
+    let store = Store::new(pool.clone());
+    let policy = RetryPolicy::default();
+    let mut builder = BusBuilder::serverless_with_outbox(
+        RuntimeBuilder::default().build(),
+        &handle,
+        store.clone(),
+        policy,
+    )
+    .unwrap();
+    builder.serverless_local("outbox-local").unwrap();
+    builder.route::<Invalidate>("outbox-local").unwrap();
+    builder.remote("external", OrdinaryRoute).unwrap();
+    builder.route::<Invalidate>("external").unwrap();
+    let bus = builder.build();
+    let envelope = context.envelope().clone();
+    let tenant = context.origin().tenant().to_owned();
+    let (send, mut received) = mpsc::unbounded_channel();
+    let mut pass = DurabilityPass::new(store.clone(), bus.outbox_transport(), policy);
+    pass.inbox()
+        .handle::<Invalidate, _>("outbox-local", Codecs::default(), move |invalidate, _| {
+            let send = send.clone();
+            Box::pin(async move {
+                send.send(invalidate.0).unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        broadcast_to_nodes::<Invalidate>(&bus, &handle, context, Some(catalog.routes()))
+            .await
+            .unwrap(),
+        NodeBroadcast::Local(LocalBroadcast::Admitted)
+    ));
+    assert!(handle.snapshot().services.is_empty());
+    assert!(received.try_recv().is_err());
+    let rows: Vec<(Uuid, String, String, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, tenant, destination, kind::text, envelope FROM raddle_jobs WHERE message_id=$1",
+    )
+    .bind(envelope.id())
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let [(job, stored_tenant, destination, kind, bytes)] = rows.as_slice() else {
+        panic!("expected exactly one local custody row");
+    };
+    assert_eq!(stored_tenant, &tenant);
+    assert_eq!(
+        (destination.as_str(), kind.as_str()),
+        ("outbox-local", "local")
+    );
+    assert_eq!(bytes, &envelope.to_vec().unwrap());
+    handle
+        .run_durability_pass(
+            &[DurabilityStore {
+                name: "broadcast",
+                pass: &pass,
+                retention: None,
+                extensions: &[],
+            }],
+            4,
+            WAIT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(received.try_recv().unwrap(), 4);
+    assert!(received.try_recv().is_err());
+    let completed = store.inspect(&tenant, *job).await.unwrap().unwrap();
+    assert_eq!(
+        (completed.status, completed.attempts),
+        (JobStatus::Completed, 1)
+    );
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]
@@ -469,7 +551,7 @@ async fn only_a_committed_scoped_update_broadcasts_to_itself_and_the_live_peer(p
         (1, true, right.3, Some(cause))
     );
     assert_eq!((right.1, right.2, right.4), (1, true, Some(cause)));
-    check_local_modes(&catalog).await;
+    check_local_modes(&catalog, &pool).await;
     local_stop.shutdown();
     remote_stop.shutdown();
     timeout(WAIT, local_run).await.unwrap().unwrap().unwrap();

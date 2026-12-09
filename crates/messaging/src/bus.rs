@@ -956,8 +956,8 @@ impl MessageBus {
     }
 
     /// Verifies that this bus and host can be paired for node broadcast.
-    /// Balanced and Solo hosts use a managed bus; plain Serverless uses a
-    /// serverless bus. Mediator-only and other modes refuse broadcast.
+    /// Balanced and Solo hosts use a managed bus. Serverless hosts use their
+    /// matching plain or outbox bus. Mediator-only and other modes refuse.
     pub fn check_node_broadcast_mode(&self, mode: RuntimeMode) -> Result<(), BusError> {
         self.0.require_messaging()?;
         if mode == RuntimeMode::MediatorOnly {
@@ -965,7 +965,8 @@ impl MessageBus {
         }
         match (mode, &self.0.mode) {
             (RuntimeMode::Balanced | RuntimeMode::Solo, BusMode::Managed)
-            | (RuntimeMode::Serverless, BusMode::Serverless) => Ok(()),
+            | (RuntimeMode::Serverless, BusMode::Serverless)
+            | (RuntimeMode::ServerlessWithOutbox, BusMode::ServerlessWithOutbox { .. }) => Ok(()),
             _ => Err(BusError::Invalid("broadcast bus and host modes differ")),
         }
     }
