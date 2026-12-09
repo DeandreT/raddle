@@ -156,18 +156,68 @@ impl Publisher {
             {
                 return Err(PublishError::Invalid);
             }
-            messages.push(PubsubMessage {
-                data: envelope.to_vec().map_err(|_| PublishError::Invalid)?,
-                attributes: BTreeMap::from([
-                    ("content-type".into(), NATIVE_CONTENT_TYPE.into()),
-                    ("id".into(), envelope.id().to_string()),
-                    ("message-type".into(), envelope.contract().into()),
-                    ("tenant-id".into(), self.tenant.clone()),
-                ]),
-                ordering_key: key,
-                ..Default::default()
-            });
+            messages.push(self.envelope_message(envelope, key)?);
         }
+        let ids = self.confirm_messages(messages).await?;
+        Ok(envelopes
+            .iter()
+            .zip(ids)
+            .map(|(envelope, message_id)| PublishReceipt {
+                envelope_id: envelope.id(),
+                message_id,
+            })
+            .collect())
+    }
+
+    pub(crate) fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    pub(crate) async fn publish_diagnostic(
+        &self,
+        tenant: &str,
+        envelope: &Envelope,
+        attributes: BTreeMap<String, String>,
+    ) -> Result<PublishReceipt, PublishError> {
+        if tenant != self.tenant {
+            return Err(PublishError::WrongTenant);
+        }
+        let mut message = self.envelope_message(envelope, String::new())?;
+        message.attributes.extend(attributes);
+        let message_id = self
+            .confirm_messages(vec![message])
+            .await?
+            .pop()
+            .ok_or(PublishError::InvalidReceipt)?;
+        Ok(PublishReceipt {
+            envelope_id: envelope.id(),
+            message_id,
+        })
+    }
+
+    fn envelope_message(
+        &self,
+        envelope: &Envelope,
+        ordering_key: String,
+    ) -> Result<PubsubMessage, PublishError> {
+        Ok(PubsubMessage {
+            data: envelope.to_vec().map_err(|_| PublishError::Invalid)?,
+            attributes: BTreeMap::from([
+                ("content-type".into(), NATIVE_CONTENT_TYPE.into()),
+                ("id".into(), envelope.id().to_string()),
+                ("message-type".into(), envelope.contract().into()),
+                ("tenant-id".into(), self.tenant.clone()),
+            ]),
+            ordering_key,
+            ..Default::default()
+        })
+    }
+
+    async fn confirm_messages(
+        &self,
+        messages: Vec<PubsubMessage>,
+    ) -> Result<Vec<String>, PublishError> {
+        let count = messages.len();
         let body = PublishRequest {
             topic: self.topic.clone(),
             messages,
@@ -191,21 +241,14 @@ impl Publisher {
             .into_inner()
             .message_ids;
         let mut seen = BTreeSet::new();
-        if ids.len() != envelopes.len()
+        if ids.len() != count
             || ids
                 .iter()
                 .any(|id| !bounded_id(id) || !seen.insert(id.as_str()))
         {
             return Err(PublishError::InvalidReceipt);
         }
-        Ok(envelopes
-            .iter()
-            .zip(ids)
-            .map(|(envelope, message_id)| PublishReceipt {
-                envelope_id: envelope.id(),
-                message_id,
-            })
-            .collect())
+        Ok(ids)
     }
 
     fn ordering_key(

@@ -9,7 +9,10 @@ use std::time::Duration;
 use futures_util::{Stream, StreamExt, stream};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{HandlerFailure, RetryPolicy, Store, Worker};
-use raddle_pubsub::{Channel, Code, Custody, DeliveryReport, Endpoint, Subscriber};
+use raddle_pubsub::{
+    Channel, Code, Custody, DeliveryReport, Endpoint, Failure, InlineDisposition, InlineOutcome,
+    NativeDeadLetter, PublishError, Publisher, Subscriber,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -34,6 +37,9 @@ use protocol::{
     ReceivedMessage, StreamingPullRequest, StreamingPullResponse,
 };
 
+const PUBLISH_TOPIC: &str = "projects/orders-alpha/topics/outbound";
+const DLQ_TOPIC: &str = "projects/orders-alpha/topics/terminal";
+const NATIVE_TYPE: &str = "application/vnd.raddle.envelope+json";
 const A: &str = "projects/orders-alpha/subscriptions/incoming";
 const B: &str = "projects/orders-beta/subscriptions/incoming";
 
@@ -61,7 +67,15 @@ struct State {
     next_token: u32,
     lose_ack_for_b: bool,
     stream_client_ids: Vec<String>,
+    next_publication: u32,
+    terminal: Option<TerminalFixture>,
     grouped_destination: Option<&'static str>,
+}
+
+struct TerminalFixture {
+    source_message: String,
+    reject: bool,
+    copies: Vec<PubsubMessage>,
 }
 
 #[derive(Clone)]
@@ -172,6 +186,82 @@ impl Drop for NotifyOnDrop {
     }
 }
 
+#[tonic::async_trait]
+impl protocol::publisher_server::Publisher for Fixture {
+    async fn publish(
+        &self,
+        request: Request<protocol::PublishRequest>,
+    ) -> Result<Response<protocol::PublishResponse>, Status> {
+        if request
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            != Some("Bearer local-a")
+        {
+            return Err(Status::permission_denied(
+                "wrong fixture topic or authorization",
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        if request.get_ref().topic == DLQ_TOPIC {
+            assert_eq!(
+                request
+                    .metadata()
+                    .get("x-goog-request-params")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "topic=projects%2Forders-alpha%2Ftopics%2Fterminal"
+            );
+            let terminal = state
+                .terminal
+                .as_mut()
+                .ok_or_else(|| Status::not_found("terminal"))?;
+            if terminal.reject {
+                return Err(Status::permission_denied(
+                    "fixture terminal publish refused",
+                ));
+            }
+            let [message]: [PubsubMessage; 1] = request.into_inner().messages.try_into().unwrap();
+            assert!(message.message_id.is_empty());
+            assert!(message.publish_time.is_none());
+            terminal.copies.push(message);
+            return Ok(Response::new(protocol::PublishResponse {
+                message_ids: vec!["confirmed-terminal".into()],
+            }));
+        }
+        if request.get_ref().topic != PUBLISH_TOPIC {
+            return Err(Status::not_found("fixture topic"));
+        }
+        let mut message_ids = Vec::new();
+        for mut message in request.into_inner().messages {
+            assert_eq!(message.ordering_key, "active-order");
+            assert_eq!(message.attributes["content-type"], NATIVE_TYPE);
+            assert_eq!(message.attributes["tenant-id"], "tenant-a");
+            state.next_publication += 1;
+            message.message_id = format!("native-{}", state.next_publication);
+            message.publish_time = Some(prost_types::Timestamp {
+                seconds: 1_800_000_000,
+                nanos: 0,
+            });
+            // A broker/native attribute is not an authenticated Raddle tenant.
+            message
+                .attributes
+                .insert("tenant-id".into(), "tenant-b".into());
+            message_ids.push(message.message_id.clone());
+            state
+                .pending
+                .entry(A.into())
+                .or_default()
+                .push_back(Queued {
+                    message,
+                    attempt: 1,
+                });
+        }
+        Ok(Response::new(protocol::PublishResponse { message_ids }))
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn check_request<T>(request: &Request<T>, subscription: &str) -> Result<&'static str, Status> {
     let (tenant, token, routing) = match subscription {
@@ -210,7 +300,7 @@ impl Broker for Fixture {
     async fn pull(&self, request: Request<PullRequest>) -> Result<Response<PullResponse>, Status> {
         check_request(&request, &request.get_ref().subscription)?;
         let request = request.into_inner();
-        assert_eq!(request.max_messages, 8);
+        assert!(matches!(request.max_messages, 1 | 8));
         let received_messages =
             self.take_messages(&request.subscription, i64::from(request.max_messages));
         Ok(Response::new(PullResponse { received_messages }))
@@ -268,6 +358,25 @@ impl Broker for Fixture {
         let tenant = check_request(&request, &request.get_ref().subscription)?;
         let request = request.into_inner();
         let entry = self.take(&request.subscription, request.ack_ids)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(terminal) = &state.terminal
+                && entry.message.message_id == terminal.source_message
+            {
+                assert_eq!(
+                    terminal.copies.len(),
+                    1,
+                    "source ACK must follow a confirmed terminal copy"
+                );
+                assert_eq!(terminal.copies[0].data, entry.message.data);
+                state.acknowledged.push((
+                    request.subscription,
+                    entry.message.message_id,
+                    entry.attempt,
+                ));
+                return Ok(Response::new(()));
+            }
+        }
         let grouped_destination = self.state.lock().unwrap().grouped_destination;
         let present: bool = if let Some(destination) = grouped_destination {
             sqlx::query_scalar(
@@ -391,7 +500,8 @@ async fn serve(
     let broker = fixture.clone();
     let task = tokio::spawn(async move {
         Server::builder()
-            .add_service(SubscriberServer::new(broker))
+            .add_service(SubscriberServer::new(broker.clone()))
+            .add_service(protocol::publisher_server::PublisherServer::new(broker))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                 let _ = stopped.await;
             })
@@ -763,5 +873,125 @@ async fn streaming_ordered_custody_defers_same_key_when_predecessor_ack_is_lost(
     pool.close().await;
     println!(
         "an unconfirmed head ACK deferred same-key custody while an unrelated key committed; reopen acknowledged head then follower with three unique receipts"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL database via RADDLE_PUBSUB_TEST_PG_SOCKET"]
+async fn inline_terminal_publication_refusal_leaves_the_original_for_redelivery() {
+    let (pool, store) = database("inline_failure").await;
+    let (fixture, channel, stop, task) = serve(&pool).await;
+    let auth: raddle_pubsub::AsciiMetadataValue = "Bearer local-a".parse().unwrap();
+    let sender = Publisher::new(channel.clone(), PUBLISH_TOPIC, "tenant-a", auth.clone()).unwrap();
+    assert!(matches!(
+        NativeDeadLetter::new(PUBLISH_TOPIC, sender.clone()),
+        Err(PublishError::Invalid)
+    ));
+    let target = Publisher::new(channel.clone(), DLQ_TOPIC, "tenant-a", auth.clone()).unwrap();
+    let route = NativeDeadLetter::new(PUBLISH_TOPIC, target).unwrap();
+    let original = Envelope::encode(&Order {
+        name: "original".into(),
+    })
+    .unwrap()
+    .with_header("exception-type".into(), "untrusted-source".into())
+    .unwrap();
+    let publication = sender
+        .publish("tenant-a", &original, Some("active-order"))
+        .await
+        .unwrap();
+    fixture.state.lock().unwrap().terminal = Some(TerminalFixture {
+        source_message: publication.message_id.clone(),
+        reject: true,
+        copies: Vec::new(),
+    });
+    let subscriber = || {
+        Subscriber::<Order>::new(channel.clone(), A, "tenant-a", "orders", store.clone()).unwrap()
+    };
+    let decided = async |message: &Envelope| {
+        assert_eq!(message.id(), original.id());
+        InlineDisposition::DeadLetter(Failure {
+            exception_type: "LocalBrokenRule".into(),
+            message: "terminal test".into(),
+            stack: "α".repeat(900),
+            failed_at: chrono::DateTime::from_timestamp(1_750_000_000, 0).unwrap(),
+            attempts: 4,
+        })
+    };
+    let refused = subscriber()
+        .receive_inline_once(Some(&auth), &route, decided)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        refused.outcome,
+        InlineOutcome::DeadLetter(Err(PublishError::Rejected(Code::PermissionDenied)))
+    ));
+    assert_eq!(refused.settlement, Ok(()));
+    {
+        let mut state = fixture.state.lock().unwrap();
+        assert!(state.acknowledged.is_empty());
+        assert_eq!(
+            state.retry_requested,
+            [(A.into(), publication.message_id.clone(), 1)]
+        );
+        let terminal = state.terminal.as_mut().unwrap();
+        assert!(terminal.copies.is_empty());
+        terminal.reject = false;
+    }
+
+    let mut reopened = subscriber();
+    let confirmed = reopened
+        .receive_inline_once(Some(&auth), &route, decided)
+        .await
+        .unwrap()
+        .unwrap();
+    let InlineOutcome::DeadLetter(Ok(copy)) = confirmed.outcome else {
+        panic!("expected confirmed terminal copy");
+    };
+    assert_eq!(copy.envelope_id, original.id());
+    assert_eq!(copy.message_id, "confirmed-terminal");
+    assert_eq!(confirmed.settlement, Ok(()));
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.acknowledged, [(A.into(), publication.message_id, 2)]);
+        let [message] = state.terminal.as_ref().unwrap().copies.as_slice() else {
+            panic!("expected one positively confirmed terminal payload");
+        };
+        let attributes = &message.attributes;
+        assert_eq!(message.data, original.to_vec().unwrap());
+        assert_eq!(attributes["tenant-id"], "tenant-a");
+        assert_eq!(attributes["exception-type"], "LocalBrokenRule");
+        assert_eq!(attributes["exception-message"], "terminal test");
+        assert_eq!(attributes["exception-stack"], "α".repeat(512));
+        assert_eq!(attributes["failed-at"], "1750000000000");
+        assert_eq!(attributes["original-destination"], PUBLISH_TOPIC);
+        assert_eq!(attributes["original-subscription"], A);
+        assert_eq!(attributes["attempts"], "4");
+    }
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        jobs, 0,
+        "the explicit inline path never stages a durable job"
+    );
+    assert!(
+        reopened
+            .receive_inline_once(Some(&auth), &route, decided)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop((reopened, channel, sender, route));
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    pool.close().await;
+    println!(
+        "denied terminal Publish left source for fresh-handle redelivery; repaired route confirmed exact bytes and bounded diagnostics before the only ACK"
     );
 }
