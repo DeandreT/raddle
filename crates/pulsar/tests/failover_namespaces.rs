@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
 
+#[path = "failover_namespaces/partition_loss.rs"]
+mod partition_loss;
+
 const WAIT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(400);
 const SUBSCRIPTION: &str = "orders";
