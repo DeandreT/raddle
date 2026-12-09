@@ -1706,6 +1706,7 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -2313,6 +2314,7 @@ dependencies = [
  "raddle-messaging",
  "raddle-postgres",
  "raddle-servicebus",
+ "raddle-sqlite",
  "serde",
  "serde_amqp",
  "server",
@@ -2399,6 +2401,8 @@ version = "0.1.0"
 dependencies = [
  "azservicebus",
  "azure_core",
+ "chrono",
+ "fe2o3-amqp-types",
  "futures-util",
  "jiff 0.2.32",
  "raddle",
@@ -2406,10 +2410,26 @@ dependencies = [
  "raddle-postgres",
  "reqwest",
  "roxmltree",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "raddle-sqlite"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "raddle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
  "uuid",
 ]
 

@@ -38,4 +38,5 @@ sw-auth = { package = "auth", git = "https://github.com/DeandreT/switchyard", re
 [dev-dependencies]
 raddle-host = { path = "../crates/host" }
 raddle-messaging = { path = "../crates/messaging" }
+raddle-sqlite = { path = "../crates/sqlite" }
 tracing = "0.1"
