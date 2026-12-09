@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
+use futures_util::stream::{self, StreamExt};
 use raddle::SubscriptionName;
 use raddle::wire::{Envelope, EnvelopeLimits, EnvelopeMetadata, WireMessage};
+use raddle_postgres::grouping::Grouping;
 use raddle_postgres::{Delivery, DeliveryKind, Error as StoreError, Store};
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
@@ -24,6 +26,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const PULL_TIMEOUT: Duration = Duration::from_secs(15);
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+const ENVELOPE_CONTENT_TYPE: &str = "application/vnd.raddle.envelope+json";
 
 /// Subscriber configuration or pull-level failure, before a batch is processed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -48,7 +51,7 @@ pub enum Custody {
     Committed,
     /// The message cannot be mapped to the configured wire type.
     Invalid,
-    /// This provider message ID already has different immutable content in custody.
+    /// This provider message ID or grouped envelope ID already has different content in custody.
     Conflict,
     /// Custody was not established, including a possibly uncertain commit.
     Unavailable,
@@ -66,7 +69,7 @@ pub struct DeliveryReport {
     pub settlement: Result<(), Code>,
 }
 
-/// Pulls typed JSON for one existing subscription using an application-owned channel.
+/// Pulls typed JSON or opt-in grouped canonical envelopes for one subscription.
 ///
 /// The constructor pins the exact subscription, trusted local tenant, durable
 /// destination and store. No values in the broker message change that binding.
@@ -78,6 +81,7 @@ pub struct Subscriber<M> {
     destination: String,
     source: String,
     store: Store,
+    grouping: Option<Grouping>,
     contract: PhantomData<fn() -> M>,
 }
 
@@ -113,8 +117,20 @@ impl<M: WireMessage> Subscriber<M> {
             destination: destination.into(),
             source: format!("pubsub.pull.{:x}", Sha256::digest(subscription.as_bytes())),
             store,
+            grouping: None,
             contract: PhantomData,
         })
+    }
+
+    /// Admits canonical Raddle envelopes into the configured PostgreSQL group.
+    ///
+    /// Use a fresh subscription and worker destination with trusted producers
+    /// that send resolved canonical envelopes. Grouped custody uses a different
+    /// receipt format from raw JSON. Pub/Sub ordering keys do not select local
+    /// execution groups.
+    pub fn with_grouped_custody(mut self, grouping: Grouping) -> Self {
+        self.grouping = Some(grouping);
+        self
     }
 
     /// Pulls up to eight deliveries and independently commits and settles each one.
@@ -149,6 +165,19 @@ impl<M: WireMessage> Subscriber<M> {
         {
             return Err(Error::InvalidResponse);
         }
+        if self.grouping.is_some() {
+            // Preserve local admission order within a pull without making
+            // later commits wait on earlier settlement RPCs.
+            let subscriber = &*self;
+            return Ok(stream::iter(received)
+                .then(|item| subscriber.admit(item))
+                .map(|(ack_id, message_id, custody)| {
+                    subscriber.settle(ack_id, message_id, custody, authorization)
+                })
+                .buffered(MAX_PULL as usize)
+                .collect()
+                .await);
+        }
         Ok(join_all(
             received
                 .into_iter()
@@ -162,6 +191,12 @@ impl<M: WireMessage> Subscriber<M> {
         item: ReceivedMessage,
         authorization: Option<&AsciiMetadataValue>,
     ) -> DeliveryReport {
+        let (ack_id, message_id, custody) = self.admit(item).await;
+        self.settle(ack_id, message_id, custody, authorization)
+            .await
+    }
+
+    async fn admit(&self, item: ReceivedMessage) -> (String, Option<String>, Custody) {
         let message_id = item
             .message
             .as_ref()
@@ -176,6 +211,16 @@ impl<M: WireMessage> Subscriber<M> {
             },
             None => Custody::Invalid,
         };
+        (item.ack_id, message_id, custody)
+    }
+
+    async fn settle(
+        &self,
+        ack_id: String,
+        message_id: Option<String>,
+        custody: Custody,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> DeliveryReport {
         let mut client = self.client.clone();
         let settlement = timeout(SETTLE_TIMEOUT, async {
             if custody == Custody::Committed {
@@ -183,7 +228,7 @@ impl<M: WireMessage> Subscriber<M> {
                     .acknowledge(self.request(
                         AcknowledgeRequest {
                             subscription: self.subscription.clone(),
-                            ack_ids: vec![item.ack_id],
+                            ack_ids: vec![ack_id],
                         },
                         authorization,
                         SETTLE_TIMEOUT,
@@ -194,7 +239,7 @@ impl<M: WireMessage> Subscriber<M> {
                     .modify_ack_deadline(self.request(
                         ModifyAckDeadlineRequest {
                             subscription: self.subscription.clone(),
-                            ack_ids: vec![item.ack_id],
+                            ack_ids: vec![ack_id],
                             ack_deadline_seconds: 0,
                         },
                         authorization,
@@ -225,6 +270,22 @@ impl<M: WireMessage> Subscriber<M> {
             return None;
         }
         let created_at = DateTime::from_timestamp(timestamp.seconds, nanos)?;
+        if self.grouping.is_some() {
+            if message.attributes.get("content-type")?.as_str() != ENVELOPE_CONTENT_TYPE {
+                return None;
+            }
+            let envelope = Envelope::from_slice(&message.data, EnvelopeLimits::default()).ok()?;
+            if message.attributes.get("id")? != &envelope.id().to_string()
+                || message.attributes.get("message-type")?.as_str() != envelope.contract()
+                || !envelope
+                    .dispatch()
+                    .is_some_and(|dispatch| dispatch.is_resolved())
+            {
+                return None;
+            }
+            envelope.decode::<M>().ok()?;
+            return Some(envelope);
+        }
         let decoded: M = serde_json::from_slice(&message.data).ok()?;
         let mut identity = Sha256::new();
         identity.update(b"raddle.pubsub.pull.v1\0");
@@ -268,19 +329,26 @@ impl<M: WireMessage> Subscriber<M> {
         let now = Utc::now();
         let mut scope = self.store.begin().await?;
         let delivery = Delivery::new(DeliveryKind::Local, &self.destination, now);
-        let provider_id = envelope
-            .headers()
-            .get("pubsub-message-id")
-            .ok_or(StoreError::Invalid("missing Pub/Sub message ID"))?;
-        scope
-            .stage_idempotent(
-                &self.source,
-                &self.tenant,
-                provider_id,
-                envelope,
-                &[delivery],
-            )
-            .await?;
+        if let Some(grouping) = &self.grouping {
+            let prepared = grouping.prepare(&self.tenant, envelope, &delivery, false)?;
+            scope
+                .stage_grouped(&self.source, envelope, &[], prepared)
+                .await?;
+        } else {
+            let provider_id = envelope
+                .headers()
+                .get("pubsub-message-id")
+                .ok_or(StoreError::Invalid("missing Pub/Sub message ID"))?;
+            scope
+                .stage_idempotent(
+                    &self.source,
+                    &self.tenant,
+                    provider_id,
+                    envelope,
+                    &[delivery],
+                )
+                .await?;
+        }
         scope.commit(now).await
     }
 
