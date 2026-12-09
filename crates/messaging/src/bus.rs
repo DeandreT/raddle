@@ -13,8 +13,10 @@ use tokio::sync::oneshot;
 use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
 use crate::tracking::{ActivityTracker, PendingDelivery};
+use crate::wiretap::WireTap;
 use crate::{
-    BoxFuture, LocalQueue, MessageContext, MessageStartAudit, QueueError, QueueMode, TrustedOrigin,
+    BoxFuture, EndpointObservation, LocalQueue, MessageContext, MessageStartAudit,
+    ObservedOperation, QueueError, QueueMode, TrustedOrigin,
 };
 
 pub mod diagnostics;
@@ -284,6 +286,7 @@ pub struct BusBuilder {
     grouped_durable: BTreeMap<String, (raddle_postgres::grouping::Grouping, BTreeSet<Key>)>,
     propagate_group_key: bool,
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
+    endpoint_taps: BTreeMap<String, WireTap>,
     tracking_ignores: Vec<crate::tracking::ActivityFilter>,
 }
 
@@ -325,6 +328,7 @@ impl BusBuilder {
             grouped_durable: BTreeMap::new(),
             propagate_group_key: false,
             endpoint_timeouts: BTreeMap::new(),
+            endpoint_taps: BTreeMap::new(),
             tracking_ignores: Vec::new(),
         }
     }
@@ -658,6 +662,32 @@ impl BusBuilder {
             .insert((endpoint.to_owned(), key::<M>()?), timeout);
         Ok(())
     }
+    /// Observes outcomes at one registered local or remote endpoint.
+    ///
+    /// A local tap sees the ordinary typed handler's returned result, before
+    /// admitting any returned messages. A remote tap sees the direct transport
+    /// publisher's result. Admission, decoding errors and interrupted waits
+    /// do not report an outcome. Use a short synchronous callback, such as
+    /// a nonblocking `try_send`; a callback panic does not change the outcome.
+    pub fn wire_tap(
+        &mut self,
+        endpoint: &str,
+        tap: impl Fn(EndpointObservation) + Send + Sync + 'static,
+    ) -> Result<(), BusError> {
+        if !matches!(
+            self.endpoints.get(endpoint),
+            Some(Endpoint::Local(_) | Endpoint::Remote(_))
+        ) || self.endpoint_taps.contains_key(endpoint)
+        {
+            return Err(BusError::Invalid(
+                "wire tap requires a unique local or remote registration",
+            ));
+        }
+        self.endpoint_taps
+            .insert(endpoint.to_owned(), Arc::new(tap));
+        Ok(())
+    }
+
     /// Explicit typed local handler. Returned failures affect only this queued job.
     pub fn handle<M, F, Fut>(&mut self, endpoint: &str, handler: F) -> Result<(), BusError>
     where
@@ -726,6 +756,19 @@ impl BusBuilder {
                 let observation = context
                     .bus()
                     .and_then(|bus| bus.1.received(&endpoint, &context, None));
+                let tap = context
+                    .bus()
+                    .and_then(|bus| bus.0.endpoint_taps.get(endpoint.as_ref()))
+                    .map(|tap| {
+                        (
+                            Arc::clone(tap),
+                            EndpointObservation::new(
+                                &endpoint,
+                                context.envelope(),
+                                ObservedOperation::Handle,
+                            ),
+                        )
+                    });
                 let cancellation = context.cancellation().clone();
                 let execution = async {
                     tokio::select! {
@@ -735,7 +778,12 @@ impl BusBuilder {
                             cancellation.cancel();
                             Err(QueueError::Handler)
                         }
-                        result = handler(message, context) => result,
+                        result = handler(message, context) => {
+                            if let Some((tap, event)) = tap {
+                                event.record(&tap, result.is_ok());
+                            }
+                            result
+                        },
                     }
                 };
                 let result = if let Some(observation) = observation {

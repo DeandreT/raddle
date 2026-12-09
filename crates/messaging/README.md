@@ -24,6 +24,15 @@ handler. Each declared member has its own structured `message_start_audit`
 event at that level. Ordinary registrations and `LevelFilter::OFF` emit no
 business-member events.
 
+## Opt-in endpoint outcomes
+
+Use `BusBuilder::wire_tap` after registering a local handler endpoint or direct
+remote publisher. The callback receives the endpoint, wire contract/version,
+message ID, operation and result. Local observations report what the typed
+handler returned; remote observations report what the publisher returned.
+Bodies, headers, tenant and error details are omitted. Keep the callback short:
+it runs synchronously, and its panic cannot change the operation's result.
+
 ## Tracking local handlers in tests
 
 Start `bus.track_activity()?` before sending messages on the normal `MessageBus`.

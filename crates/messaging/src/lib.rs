@@ -27,6 +27,7 @@ pub mod scoped;
 mod shared_rate_limits;
 mod start_audit;
 pub mod tracking;
+mod wiretap;
 
 pub use bus::ScopedRegistration;
 pub use bus::{
@@ -49,6 +50,7 @@ pub use rabbit_recovery::attach_rabbit_dead_letter_recovery;
 pub use request_reply::{RemoteResponder, ReplyHubInvoker};
 pub use shared_rate_limits::SharedRateLimits;
 pub use start_audit::MessageStartAudit;
+pub use wiretap::{EndpointObservation, ObservedOperation};
 
 /// Boxed only at a reusable asynchronous extension boundary, never through `Any`.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
