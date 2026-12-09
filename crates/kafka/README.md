@@ -75,6 +75,12 @@ returns one native record or `None` after a short poll, not an end-of-stream mar
 their offset barrier; durably quarantine them before calling `complete`. No
 envelope header authenticates a source, tenant or group.
 
+`Received::message()` preserves a keyed Kafka tombstone as a native `None`
+payload. Empty bytes and the literal JSON bytes `null` remain non-null values.
+The receiver does not decode or silently skip these records. A tombstone has
+the same offset custody as any other received record; handle it explicitly
+before completing it.
+
 Call `complete` only after successful handling or durable inbox commit. Concurrent
 completion order is independent of native offset order: a later record returns
 `Deferred` until all earlier observed records have custody and the policy flushes.

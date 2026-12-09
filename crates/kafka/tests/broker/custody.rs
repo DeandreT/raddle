@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use raddle::wire::Envelope;
 use raddle_kafka::{
     Admin, ClientSettings, CommitStrategy, ConsumerSettings, Error, Limits, Membership, Publisher,
     Receiver, Record, Settlement, Topic, TopicSpec,
@@ -60,6 +61,106 @@ fn bounded(capacity: usize) -> ClientSettings {
         },
     )
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Kafka 4 via RADDLE_KAFKA_TEST_BROKERS"]
+async fn inbound_tombstone_is_distinct_and_blocks_unfinished_partition_progress() {
+    let topic = name("inbound-tombstone");
+    let specs = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
+    let admin = Admin::connect(&settings()).await.unwrap();
+    admin.declare(&specs).await.unwrap();
+    let producer: FutureProducer = config().create().unwrap();
+    let key = [0, 255, 7];
+    let ordinary = Envelope::encode(&super::Input(42))
+        .unwrap()
+        .to_vec()
+        .unwrap();
+    let payloads: [Option<&[u8]>; 4] = [None, Some(b""), Some(b"null"), Some(&ordinary)];
+    let mut offsets = Vec::new();
+    for payload in payloads {
+        let record = FutureRecord::<[u8], [u8]>::to(topic.as_str())
+            .partition(0)
+            .key(&key);
+        let record = match payload {
+            Some(bytes) => record.payload(bytes),
+            None => record,
+        };
+        let confirmed = producer
+            .send(record, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(confirmed.partition, 0);
+        offsets.push(confirmed.offset);
+    }
+    assert!(offsets.windows(2).all(|pair| pair[1] == pair[0] + 1));
+
+    let group = format!("raddle-inbound-tombstone-{}", Uuid::new_v4());
+    let configured = || subscription(&group, &topic, CommitStrategy::PerMessage);
+    let mut receiver = Receiver::connect(settings(), configured()).await.unwrap();
+    let records = [
+        next(&mut receiver).await,
+        next(&mut receiver).await,
+        next(&mut receiver).await,
+        next(&mut receiver).await,
+    ];
+    for ((record, payload), offset) in records.iter().zip(payloads).zip(&offsets) {
+        record.validate().unwrap();
+        let message = record.message();
+        assert_eq!((message.partition(), message.offset()), (0, *offset));
+        assert_eq!(message.key(), Some(key.as_slice()));
+        assert_eq!(message.payload(), payload);
+    }
+
+    for record in &records[1..] {
+        assert_eq!(
+            receiver.complete(record).await.unwrap(),
+            Settlement::Deferred
+        );
+    }
+    receiver.flush().await.unwrap();
+    assert_eq!(receiver.pending(), 4);
+    assert_eq!(committed(&group, &topic, 0).await, None);
+    assert_eq!(
+        receiver.complete(&records[0]).await.unwrap(),
+        Settlement::Committed
+    );
+    let resumed_offset = offsets[3] + 1;
+    assert_eq!(receiver.pending(), 0);
+    assert_eq!(committed(&group, &topic, 0).await, Some(resumed_offset));
+    receiver.shutdown().await.unwrap();
+
+    let confirmed = producer
+        .send(
+            FutureRecord::to(topic.as_str())
+                .partition(0)
+                .key(&key)
+                .payload(b"after-commit"),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.offset, resumed_offset);
+    let mut successor = Receiver::connect(settings(), configured()).await.unwrap();
+    let resumed = next(&mut successor).await;
+    assert_eq!(resumed.message().offset(), resumed_offset);
+    assert_eq!(
+        resumed.message().payload(),
+        Some(b"after-commit".as_slice())
+    );
+    assert_eq!(
+        successor.complete(&resumed).await.unwrap(),
+        Settlement::Committed
+    );
+    assert_eq!(committed(&group, &topic, 0).await, Some(resumed_offset + 1));
+    successor.shutdown().await.unwrap();
+
+    drop(producer);
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
+    println!(
+        "inbound_values=[keyed_null,empty_bytes,json_null_bytes,ordinary_envelope]; offsets={offsets:?}; held_tombstone_group_offset=None; after_explicit_completion={resumed_offset}; successor_offset={resumed_offset}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
