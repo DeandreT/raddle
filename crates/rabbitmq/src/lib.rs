@@ -12,6 +12,7 @@ mod native;
 #[cfg(feature = "postgres-recovery")]
 mod postgres_recovery;
 mod recovery;
+mod shards;
 mod topology;
 
 pub use connection::{Connection, Publisher, Receiver, Route, SystemQueue, SystemReceiver};
@@ -23,6 +24,7 @@ pub use postgres_recovery::{
     PostgresDeadLetterRecovery, PostgresRecoveryBinding, PostgresRecoveryError,
 };
 pub use recovery::{DeadLetterRecovery, RecoveryOutcome};
+pub use shards::{NativeAckShards, ShardedPublisher};
 pub use topology::{
     Binding, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, ManagedResource, Queue,
     QueueKind, QueueOptions, Topology, TopologyOptions,

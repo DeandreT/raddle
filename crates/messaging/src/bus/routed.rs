@@ -781,7 +781,7 @@ impl MessageBus {
             Err(unsupported)
         }
     }
-    async fn admit(
+    pub(super) async fn admit(
         &self,
         destination: &str,
         context: MessageContext,

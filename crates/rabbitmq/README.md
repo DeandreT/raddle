@@ -68,6 +68,22 @@ store/ACK are separate operations; a restart may leave physical native copies.
 Production connections require TLS. Plaintext is limited to numeric loopback
 fixtures. RabbitMQ does not provide the Service Bus session/lock-renewal contract.
 
+## Native-acknowledgment shards
+
+`NativeAckShards::new("orders-", 3)` configures `orders-1` through `orders-3`.
+Declare the durable classic single-active queues explicitly, or use compatible
+existing queues. Publishers and receivers must agree on the shard set. Bind the
+sharded publisher with `for_tenant` and use the shard base name as the bus alias.
+The trusted tenant and logical group select a queue.
+
+With `raddle-messaging/rabbitmq-native-ack`, bind each broker slot to an inline
+endpoint with `MessageBus::rabbit_shard` and attach it to a `Host` using an
+application-owned connection. A group runs on one sequential lane, and prefetch
+is twice the lane count. Success ACKs the original delivery; malformed,
+misrouted, or failed work is rejected without requeue. Cooperative shutdown
+drains admitted work before closing the consumer. Connection loss can redeliver
+unsettled work while former application code is still running.
+
 - [Setup and backend-specific guarantees](https://github.com/DeandreT/raddle/blob/main/docs/adapters.md)
 - [Real-broker durable request/reply example test](https://github.com/DeandreT/raddle/blob/main/crates/rabbitmq/tests/conversation.rs)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
