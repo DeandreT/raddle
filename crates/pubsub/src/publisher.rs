@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
@@ -19,6 +20,7 @@ const MAX_MESSAGES: usize = 8;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+type OrderingSelector = dyn Fn(&Envelope) -> Option<String> + Send + Sync;
 
 /// Facts from a complete Pub/Sub `PublishResponse`, in request order.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -61,6 +63,7 @@ pub struct Publisher {
     tenant: String,
     routing: AsciiMetadataValue,
     authorization: AsciiMetadataValue,
+    ordering: Option<Arc<OrderingSelector>>,
 }
 
 impl Publisher {
@@ -88,13 +91,30 @@ impl Publisher {
             tenant: tenant.into(),
             routing,
             authorization,
+            ordering: None,
         })
+    }
+
+    /// Enables native group projection for this topic with a fallback selector.
+    ///
+    /// The envelope's logical group takes precedence, then this function,
+    /// then the caller's or mapper's suggested key at publish time. Configure
+    /// this on routes whose consumers accept dispatch-bearing envelopes; legacy
+    /// PostgreSQL pull intake does not accept them. Pub/Sub itself treats the
+    /// empty key as unordered even when an explicit empty group selected it.
+    pub fn with_ordering_key_selector(
+        mut self,
+        selector: impl Fn(&Envelope) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.ordering = Some(Arc::new(selector));
+        self
     }
 
     /// Sends one canonical native envelope and waits for its broker ID.
     ///
     /// Supply the trusted tenant from application context and an optional
-    /// application-selected ordering key. Envelope headers are not routing inputs.
+    /// caller- or mapper-selected fallback key. Envelope headers do not
+    /// automatically affect ordering or authentication.
     pub async fn publish(
         &self,
         tenant: &str,
@@ -109,8 +129,10 @@ impl Publisher {
 
     /// Sends 1–8 native messages in one request to the configured topic.
     ///
-    /// An ordering key, if supplied, is shared by all entries. Receipts are
-    /// returned in request order only when every broker ID is confirmed.
+    /// All entries must resolve to the same native ordering key. Mixed keys
+    /// fail before any publication. Receipts are returned in request order
+    /// only when every broker ID is confirmed. Without an ordering selector
+    /// binding, dispatch-bearing envelopes remain unsupported.
     /// An unconfirmed request has no per-entry outcome; any retry must keep
     /// the original envelopes and can create duplicates at the broker.
     pub async fn publish_batch(
@@ -125,30 +147,27 @@ impl Publisher {
         if !(1..=MAX_MESSAGES).contains(&envelopes.len()) {
             return Err(PublishError::Invalid);
         }
-        let key = ordering_key.unwrap_or_default();
-        if key.len() > 1024 {
-            return Err(PublishError::Invalid);
+        let mut messages: Vec<PubsubMessage> = Vec::with_capacity(envelopes.len());
+        for envelope in envelopes {
+            let key = self.ordering_key(envelope, ordering_key)?;
+            if messages
+                .first()
+                .is_some_and(|first| first.ordering_key != key)
+            {
+                return Err(PublishError::Invalid);
+            }
+            messages.push(PubsubMessage {
+                data: envelope.to_vec().map_err(|_| PublishError::Invalid)?,
+                attributes: BTreeMap::from([
+                    ("content-type".into(), NATIVE_CONTENT_TYPE.into()),
+                    ("id".into(), envelope.id().to_string()),
+                    ("message-type".into(), envelope.contract().into()),
+                    ("tenant-id".into(), self.tenant.clone()),
+                ]),
+                ordering_key: key,
+                ..Default::default()
+            });
         }
-        let messages = envelopes
-            .iter()
-            .map(|envelope| {
-                envelope
-                    .require_legacy_dispatch()
-                    .map_err(|_| PublishError::Invalid)?;
-                let data = envelope.to_vec().map_err(|_| PublishError::Invalid)?;
-                Ok(PubsubMessage {
-                    data,
-                    attributes: BTreeMap::from([
-                        ("content-type".into(), NATIVE_CONTENT_TYPE.into()),
-                        ("id".into(), envelope.id().to_string()),
-                        ("message-type".into(), envelope.contract().into()),
-                        ("tenant-id".into(), self.tenant.clone()),
-                    ]),
-                    ordering_key: key.into(),
-                    ..Default::default()
-                })
-            })
-            .collect::<Result<Vec<_>, PublishError>>()?;
         let body = PublishRequest {
             topic: self.topic.clone(),
             messages,
@@ -187,6 +206,34 @@ impl Publisher {
                 message_id,
             })
             .collect())
+    }
+
+    fn ordering_key(
+        &self,
+        envelope: &Envelope,
+        fallback: Option<&str>,
+    ) -> Result<String, PublishError> {
+        let dispatch = envelope.dispatch();
+        let key = if let Some(select) = &self.ordering {
+            if dispatch.is_some_and(|dispatch| dispatch.partition_key().is_some()) {
+                return Err(PublishError::Invalid);
+            }
+            dispatch
+                .and_then(|dispatch| dispatch.group())
+                .map(|group| group.as_str().to_owned())
+                .or_else(|| select(envelope))
+                .or_else(|| fallback.map(str::to_owned))
+                .unwrap_or_default()
+        } else {
+            envelope
+                .require_legacy_dispatch()
+                .map_err(|_| PublishError::Invalid)?;
+            fallback.unwrap_or_default().to_owned()
+        };
+        if key.len() > 1024 {
+            return Err(PublishError::Invalid);
+        }
+        Ok(key)
     }
 }
 

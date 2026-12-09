@@ -62,6 +62,8 @@ pub enum Custody {
     Conflict,
     /// Custody was not established, including a possibly uncertain commit.
     Unavailable,
+    /// No write was attempted because a preceding delivery of this key did not settle.
+    Deferred,
 }
 
 /// One delivery's custody and broker settlement attempt. Contains no ack token.
@@ -88,6 +90,7 @@ pub struct Subscriber<M> {
     destination: String,
     source: String,
     client_id: String,
+    ordered_custody: bool,
     store: Store,
     grouping: Option<Grouping>,
     contract: PhantomData<fn() -> M>,
@@ -121,6 +124,7 @@ impl<M: WireMessage> Subscriber<M> {
             destination: destination.into(),
             source: format!("pubsub.pull.{:x}", Sha256::digest(subscription.as_bytes())),
             client_id: Uuid::new_v4().to_string(),
+            ordered_custody: false,
             store,
             grouping: None,
             contract: PhantomData,
@@ -135,6 +139,19 @@ impl<M: WireMessage> Subscriber<M> {
     /// execution groups.
     pub fn with_grouped_custody(mut self, grouping: Grouping) -> Self {
         self.grouping = Some(grouping);
+        self
+    }
+
+    /// Processes deliveries of each nonempty native ordering key serially within
+    /// a broker response. When one fails custody or ACK, later deliveries in
+    /// that key request redelivery without staging jobs. Other keys can proceed.
+    ///
+    /// Enable ordering on the subscription so the provider sequences a key across
+    /// responses and consumers. This orders durable intake, not handler execution.
+    /// Grouped custody keeps its own admission discipline and does not use
+    /// native ordering keys.
+    pub fn with_ordered_custody(mut self) -> Self {
+        self.ordered_custody = true;
         self
     }
 
@@ -227,12 +244,62 @@ impl<M: WireMessage> Subscriber<M> {
                 .collect()
                 .await);
         }
+        if self.ordered_custody {
+            return Ok(self.process_ordered(received, authorization).await);
+        }
         // A response can cross the requested flow-control window.
         Ok(stream::iter(received)
             .map(|item| self.process(item, authorization))
             .buffered(MAX_PULL as usize)
             .collect()
             .await)
+    }
+
+    async fn process_ordered(
+        &self,
+        received: Vec<ReceivedMessage>,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Vec<DeliveryReport> {
+        #[derive(Eq, Ord, PartialEq, PartialOrd)]
+        enum Lane {
+            Key(String),
+            Independent(usize),
+        }
+        let mut lanes = BTreeMap::<Lane, Vec<_>>::new();
+        for (index, item) in received.into_iter().enumerate() {
+            let lane = match item.message.as_ref() {
+                Some(message) if !message.ordering_key.is_empty() => {
+                    Lane::Key(message.ordering_key.clone())
+                }
+                _ => Lane::Independent(index),
+            };
+            lanes.entry(lane).or_default().push((index, item));
+        }
+        let mut outcomes = stream::iter(lanes.into_values())
+            .map(|items| async move {
+                let mut blocked = false;
+                let mut outcomes = Vec::with_capacity(items.len());
+                for (index, item) in items {
+                    let report = if blocked {
+                        let message_id = delivery_message_id(&item);
+                        self.settle(item.ack_id, message_id, Custody::Deferred, authorization)
+                            .await
+                    } else {
+                        self.process(item, authorization).await
+                    };
+                    blocked = report.custody != Custody::Committed || report.settlement.is_err();
+                    outcomes.push((index, report));
+                }
+                outcomes
+            })
+            .buffer_unordered(MAX_PULL as usize)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        outcomes.sort_unstable_by_key(|(index, _)| *index);
+        outcomes.into_iter().map(|(_, report)| report).collect()
     }
 
     async fn process(
@@ -246,12 +313,7 @@ impl<M: WireMessage> Subscriber<M> {
     }
 
     async fn admit(&self, item: ReceivedMessage) -> (String, Option<String>, Custody) {
-        let message_id = item
-            .message
-            .as_ref()
-            .map(|message| message.message_id.as_str())
-            .filter(|id| bounded_id(id))
-            .map(str::to_owned);
+        let message_id = delivery_message_id(&item);
         let custody = match item.message.and_then(|message| self.envelope(message)) {
             Some(envelope) => match timeout(STORE_TIMEOUT, self.commit(&envelope)).await {
                 Ok(Ok(())) => Custody::Committed,
@@ -455,4 +517,12 @@ impl<M: WireMessage> StreamingPull<'_, M> {
         }
         Ok(None)
     }
+}
+
+fn delivery_message_id(item: &ReceivedMessage) -> Option<String> {
+    item.message
+        .as_ref()
+        .map(|message| message.message_id.as_str())
+        .filter(|id| bounded_id(id))
+        .map(str::to_owned)
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle::RuntimeBuilder;
+use raddle::grouping::{Dispatch, GroupId};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireMessage};
 use raddle_messaging::{BusBuilder, BusError, MessageContext, TrustedOrigin};
@@ -506,4 +507,80 @@ async fn routes_preflight_and_outbox_rechecks_the_persisted_tenant_before_publis
         .unwrap();
     worker_pool.close().await;
     pool.close().await;
+}
+
+#[tokio::test]
+async fn ordered_publish_projects_only_the_configured_native_key() {
+    let fixture = Fixture::default();
+    let (channel, stop, server) = serve(&fixture).await;
+    let b = Publisher::new(channel, B, "tenant-b", "Bearer local-b".parse().unwrap()).unwrap();
+    let ordered = b.clone().with_ordering_key_selector(|envelope| {
+        let order = envelope.decode::<OrderPlaced>().ok()?;
+        (order.0 == "select").then(|| "configured-order".to_owned())
+    });
+    let selected = envelope(4, "select");
+    let fallback = envelope(5, "fallback");
+    let grouped = selected
+        .clone()
+        .with_dispatch(Dispatch::resolved(Some(GroupId::new("native-group")), None))
+        .unwrap();
+    let empty_group = selected
+        .clone()
+        .with_dispatch(Dispatch::resolved(Some(GroupId::new("")), None))
+        .unwrap();
+    let transport_key = fallback
+        .clone()
+        .with_dispatch(Dispatch::resolved(None, Some("unsupported-key".into())))
+        .unwrap();
+    assert_eq!(
+        b.publish("tenant-b", &grouped, None).await,
+        Err(PublishError::Invalid)
+    );
+    assert_eq!(
+        ordered.publish("tenant-b", &transport_key, None).await,
+        Err(PublishError::Invalid)
+    );
+    assert_eq!(
+        ordered
+            .publish_batch(
+                "tenant-b",
+                &[grouped.clone(), selected.clone()],
+                Some("mapper-order"),
+            )
+            .await,
+        Err(PublishError::Invalid)
+    );
+    assert_eq!(fixture.accepted.lock().unwrap().len(), 0);
+    for (envelope, fallback, expected) in [
+        (&grouped, Some("mapper-order"), "native-group"),
+        (&selected, Some("mapper-order"), "configured-order"),
+        (&fallback, Some("mapper-order"), "mapper-order"),
+        (&fallback, None, ""),
+        (&empty_group, Some("mapper-order"), ""),
+    ] {
+        ordered
+            .publish("tenant-b", envelope, fallback)
+            .await
+            .unwrap();
+        let accepted = fixture.accepted.lock().unwrap();
+        let observed = accepted.last().unwrap();
+        assert_wire(
+            &observed.request.messages[0],
+            envelope,
+            "tenant-b",
+            expected,
+        );
+    }
+    assert_eq!(fixture.accepted.lock().unwrap().len(), 5);
+    println!(
+        "group, configured selector, mapper fallback, unkeyed and explicit-empty cases reached the native wire; heterogeneous batches and unsupported partition keys made no RPC"
+    );
+    drop(ordered);
+    drop(b);
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(8), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
