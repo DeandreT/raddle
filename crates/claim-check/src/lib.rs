@@ -8,6 +8,8 @@ mod token;
 mod azure_blob;
 #[cfg(feature = "hosted-expiry")]
 pub mod expiry;
+#[cfg(feature = "gcs")]
+mod gcs;
 #[cfg(feature = "nats")]
 mod nats;
 #[cfg(feature = "postgres")]
@@ -27,6 +29,8 @@ use uuid::Uuid;
 #[cfg(feature = "azure-blob")]
 pub use azure_blob::AzureBlob;
 pub use filesystem::{Filesystem, Sweep, SweepProgress};
+#[cfg(feature = "gcs")]
+pub use gcs::Gcs;
 #[cfg(feature = "nats")]
 pub use nats::{Nats, NatsScan, NatsSweep};
 #[cfg(feature = "postgres")]

@@ -1,5 +1,14 @@
 # raddle-claim-check
 
+The optional `gcs` profile uses a preconfigured Google Cloud Storage bucket
+and an application-managed access token. It conditionally creates immutable
+objects, checks MIME and bytes against the authenticated claim, and treats an
+already missing payload as a successful delete. Bucket lifecycle is configured
+outside Raddle and must preserve objects for the configured retry and replay
+window. A plain HTTP, no-token profile is available only on literal loopback
+for local fixtures. The local JSON API tests do not qualify managed IAM or
+bucket lifecycle.
+
 `Filesystem::open_with_mime_sidecar` writes a raw `payload` and a separate
 `content-type` file in a single published directory per claim. Either filesystem
 constructor can read, delete and sweep both the existing framed layout and the
