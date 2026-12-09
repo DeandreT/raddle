@@ -1,6 +1,7 @@
-use sqlx::Connection;
+use sqlx::{Connection, MySql, QueryBuilder};
 
 use super::{Binding, DeadLetter, Error, NativeQueue, OPERATION_TIMEOUT};
+use crate::external_tables::bounded;
 
 impl NativeQueue {
     /// Archives the selected current episode in this queue, clearing any
@@ -19,6 +20,34 @@ impl NativeQueue {
         self.set_dead_letter_archive(failure, false).await
     }
 
+    /// Archives all active dead letters with this exact stored failure code
+    /// in the configured queue. Clears pending replay requests and preserves
+    /// the original messages and failures.
+    ///
+    /// Authorize the all-matches action separately from a listing. One
+    /// transaction changes the entire matching set, independently of preview
+    /// paging. Returns the number of committed transitions. An error or
+    /// timeout does not establish the commit outcome.
+    pub async fn archive_all_dead_letters_by_code(&self, code: &str) -> Result<u64, Error> {
+        self.set_group_archive(code, true).await
+    }
+
+    /// Restores all archived dead letters with this exact stored failure code
+    /// in the configured queue. They remain dead and unmarked.
+    ///
+    /// Like [`Self::archive_all_dead_letters_by_code`], operates on all
+    /// eligible matches in one transaction and returns committed transitions.
+    pub async fn restore_all_dead_letters_by_code(&self, code: &str) -> Result<u64, Error> {
+        self.set_group_archive(code, false).await
+    }
+
+    async fn set_group_archive(&self, code: &str, archive: bool) -> Result<u64, Error> {
+        if !bounded(code, 32) {
+            return Err(Error::Invalid("invalid native dead-letter query"));
+        }
+        self.update_archive(code, archive, None).await
+    }
+
     async fn set_dead_letter_archive(
         &self,
         failure: &DeadLetter,
@@ -30,35 +59,55 @@ impl NativeQueue {
         {
             return Ok(false);
         }
+        Ok(self
+            .update_archive(&failure.code, archive, Some(failure))
+            .await?
+            == 1)
+    }
+
+    async fn update_archive(
+        &self,
+        code: &str,
+        archive: bool,
+        selected: Option<&DeadLetter>,
+    ) -> Result<u64, Error> {
         tokio::time::timeout(OPERATION_TIMEOUT, async {
             let mut connection = self.store.pool.acquire().await?;
             connection.close_on_drop();
             let mut tx = connection.begin().await?;
             // Keep the failure episode intact but invalidate old previews
             // even when archive and restore share the same DB timestamp.
-            let changed = sqlx::query(
+            let mut update = QueryBuilder::<MySql>::new(
                 "UPDATE raddle_mysql_native_queue_items
-                 SET archived_at=CASE WHEN ? THEN UTC_TIMESTAMP(6) ELSE NULL END,
-                     archive_revision=archive_revision+1,
-                     replay_requested_at=NULL, replay_requested_by=NULL, replay_requested_reason=NULL
-                 WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='dead'
-                       AND failure_episode=? AND failed_at=? AND failure_code=?
-                       AND archive_revision=? AND (archived_at IS NULL)=?",
-            )
-            .bind(archive)
-            .bind(self.tenant.as_bytes())
-            .bind(self.destination.as_bytes())
-            .bind(failure.id)
-            .bind(failure.episode)
-            .bind(failure.failed_at.naive_utc())
-            .bind(failure.code.as_bytes())
-            .bind(failure.archive_revision)
-            .bind(archive)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+                 SET archived_at=CASE WHEN ",
+            );
+            update
+                .push_bind(archive)
+                .push(" THEN UTC_TIMESTAMP(6) ELSE NULL END,
+                         archive_revision=archive_revision+1,
+                         replay_requested_at=NULL, replay_requested_by=NULL, replay_requested_reason=NULL
+                       WHERE work_state='dead' AND tenant=")
+                .push_bind(self.tenant.as_bytes())
+                .push(" AND destination=")
+                .push_bind(self.destination.as_bytes())
+                .push(" AND failure_code=")
+                .push_bind(code.as_bytes())
+                .push(" AND (archived_at IS NULL)=")
+                .push_bind(archive);
+            if let Some(failure) = selected {
+                update
+                    .push(" AND envelope_id=")
+                    .push_bind(failure.id)
+                    .push(" AND failure_episode=")
+                    .push_bind(failure.episode)
+                    .push(" AND failed_at=")
+                    .push_bind(failure.failed_at.naive_utc())
+                    .push(" AND archive_revision=")
+                    .push_bind(failure.archive_revision);
+            }
+            let changed = update.build().execute(&mut *tx).await?.rows_affected();
             tx.commit().await?;
-            Ok(changed == 1)
+            Ok(changed)
         })
         .await
         .map_err(|_| Error::Timeout)?
