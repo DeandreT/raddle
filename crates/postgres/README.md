@@ -78,6 +78,40 @@ oversized result is rejected before the decision can proceed.
 - [Saga and conversation contracts](https://github.com/DeandreT/raddle/blob/main/docs/orchestration.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
 
+## Native queue transport
+
+`native_queue::Queue` addresses a queue by **database, transport schema and
+queue name**. Applications can share a transport schema without sharing their
+application tables: configure each application's pool with its own envelope
+schema in `search_path`. Use `Queue::provision` on an administrative connection.
+The queue tables are separate from the ordinary job, inbox and outbox tables.
+
+- `send` and `schedule` write the transport directly. `publisher` plugs into
+  `OutboxWorker`; publication can repeat after an uncertain commit.
+- `poll_into` promotes due transport rows and transfers a bounded batch into
+  the receiving application's inbox in one transaction. The receiver selects
+  its source, tenant and handler alias. It must use the queue's database.
+- `poll_buffered` removes the batch before handing it to the caller, with no
+  durable inbox. `purge` removes only the named queue's transport rows.
+
+Use `deterministic().provision(...)` to add sequence tie-breakers in place. Old
+ties cannot be reconstructed, but valid backlog survives with distinct values.
+Choose the same ordering setting on all consumers of a queue. Ordering is for
+the rows visible and available to one poll, not global transaction commit or
+concurrent handler order.
+
+Poll on a bounded interval whether notifications are enabled or not.
+`notify_on_ready` sends a hint on commit for sends and due promotions.
+`listen` adds one long-lived backend session per active `Wakeup`, separate from
+the work pool. It requires a direct connection or a session-mode pooler.
+Transaction/statement pooling and multiplexing are unsupported; declare that
+mode with `NotificationSession::Multiplexed` to reject it at configuration.
+SQLx itself does not use Npgsql multiplexing. Poll immediately on a hint, on
+every timeout, and after a listener error. Repeated calls to `Wakeup::wait`
+reconnect and resubscribe after a lost session. A sender without notifications
+still delivers on the next regular poll, as does scheduling while no listener
+is connected.
+
 MIT licensed. Source versions are not evidence of a registry release.
 `Store::enable_logical_claim_recovery` adds an optional envelope owner to the
 selected logical claim table. Existing store-wide claims still block repeats.
