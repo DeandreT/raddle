@@ -456,6 +456,11 @@ async fn execute_inner<E: Endpoint>(
                 .parameters
                 .headers()
                 .contains_key(parameter.name.as_str()),
+            super::ParameterSource::Form => {
+                let form = input.form().await?;
+                form.values.contains_key(&parameter.name)
+                    || form.files(&parameter.name).next().is_some()
+            }
             _ => true,
         };
         if !present {
