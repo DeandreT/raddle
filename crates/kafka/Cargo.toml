@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 cloudevents = ["dep:raddle-serialization"]
+listener = ["dep:raddle-messaging"]
 replay = ["dep:raddle-messaging"]
 
 [dependencies]

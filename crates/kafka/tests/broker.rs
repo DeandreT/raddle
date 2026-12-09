@@ -22,6 +22,9 @@ mod custody;
 mod failure_acl;
 #[path = "broker/failure_handoff.rs"]
 mod failure_handoff;
+#[cfg(feature = "listener")]
+#[path = "broker/listener.rs"]
+mod listener;
 #[path = "broker/membership.rs"]
 mod membership;
 #[path = "broker/quorum.rs"]
