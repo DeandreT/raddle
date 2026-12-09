@@ -20,6 +20,9 @@ pub enum Error {
     /// The worker no longer owns the claimed generation.
     #[error("claim was lost or expired")]
     StaleClaim,
+    /// The maintenance deadline elapsed. A timed-out commit can have succeeded.
+    #[error("stale inbox recovery timed out")]
+    InboxRecoveryTimeout,
     /// Membership or the hosted exclusive listener assignment could not be used.
     #[error("exclusive inbox coordination failed")]
     Cluster(#[from] crate::cluster::ClusterError),
