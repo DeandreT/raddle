@@ -250,8 +250,11 @@ still takes the normal terminal path with its effects and outgoing rows
 rolled back.
 
 Provide the output UUID, body, and any correlation or causation metadata on
-the envelope. Staging keeps it unchanged. A separate native handoff transfers
-the committed output, and admission and recipient execution follow separately.
+the envelope. Staging keeps it unchanged for `Worker::handle_saga`. If you
+register with `Worker::handle_saga_with_identity`, staging fills a missing or
+empty `saga-id` header with the resolved saga ID. A separate native handoff
+transfers the committed output; admission and recipient execution follow
+separately.
 
 ## Logical deduplication
 

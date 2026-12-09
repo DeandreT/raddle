@@ -2,12 +2,14 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use raddle::{
     SubscriptionName,
-    wire::{Codecs, WireMessage},
+    wire::{Codecs, Envelope, WireMessage},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use super::{Error, HandlerFailure, Scope, Worker};
+
+pub(super) const SAGA_ID_HEADER: &str = "saga-id";
 
 /// JSON state for one named saga kind within an authorized tenant.
 pub trait SagaState: Serialize + DeserializeOwned + Send + 'static {
@@ -54,15 +56,66 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.register_saga(
+            codecs,
+            move |message, _| Some(correlate(message)),
+            handle,
+            false,
+        )
+    }
+
+    /// Registers a typed saga with an explicit identity selector. Returning
+    /// `None` selects the incoming `saga-id` if it is a non-nil UUID.
+    /// A selector can also use the envelope ID explicitly. The worker's
+    /// trusted tenant always scopes the state. Cascades staged by this
+    /// registration inherit the resolved ID when they omit the header.
+    pub fn handle_saga_with_identity<M, S, C, F>(
+        &mut self,
+        codecs: Codecs,
+        correlate: C,
+        handle: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState,
+        C: Fn(&M, &Envelope) -> Option<Uuid> + Send + Sync + 'static,
+        F: for<'scope> Fn(M, Option<S>, Scope<'scope>) -> SagaFuture<'scope, S>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_saga(codecs, correlate, handle, true)
+    }
+
+    fn register_saga<M, S, C, F>(
+        &mut self,
+        codecs: Codecs,
+        correlate: C,
+        handle: F,
+        inherit_saga_id: bool,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState,
+        C: Fn(&M, &Envelope) -> Option<Uuid> + Send + Sync + 'static,
+        F: for<'scope> Fn(M, Option<S>, Scope<'scope>) -> SagaFuture<'scope, S>
+            + Send
+            + Sync
+            + 'static,
+    {
         SubscriptionName::try_new(S::NAME).map_err(|_| Error::Invalid("invalid saga kind"))?;
         let handle = Arc::new(handle);
         self.handle::<M, _>(codecs, move |message, mut scope| {
-            let id = correlate(&message);
+            let envelope = scope.envelope();
+            let id = correlate(&message, envelope).or_else(|| {
+                envelope
+                    .headers()
+                    .get(SAGA_ID_HEADER)
+                    .and_then(|id| Uuid::parse_str(id).ok())
+            });
             let handle = Arc::clone(&handle);
             Box::pin(async move {
-                if id.is_nil() {
-                    return Err(HandlerFailure::Reject);
-                }
+                let id = id.filter(|id| !id.is_nil()).ok_or(HandlerFailure::Reject)?;
                 // The handler may write business DML, but it cannot release the
                 // state lock or settle its inbox row independently.
                 let tenant = scope.tenant().as_bytes().to_vec();
@@ -81,6 +134,7 @@ impl Worker {
                     .map(|json| serde_json::from_str::<S>(&json))
                     .transpose()
                     .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+                scope.saga_id = inherit_saga_id.then_some(id);
                 let transition = handle(message, state, scope.reborrow()).await?;
                 match transition {
                     SagaTransition::Save(state) => {
