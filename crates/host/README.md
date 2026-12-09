@@ -10,6 +10,12 @@ has joined every owned task, including deadline-aborted tasks. Dropping run
 aborts tasks but cannot asynchronously join them; always await it for graceful
 shutdown. Service code must yield and must not detach its own work.
 
+For a foreground process, enable the `signals` feature and await
+`Host::run_until_signal` at the entry point. Ctrl+C, and SIGTERM on Unix,
+request the same bounded shutdown and the call returns after all owned tasks
+join. The adapter installs process-wide signal handlers; application setup and
+service registration remain explicit.
+
 Use `Host::cron_timer_skip_while_running` for a local timer without a message
 store. It waits for the invocation to finish and picks the next cron instant
 afterward. Missed ticks are not queued or replayed after restart. The callback

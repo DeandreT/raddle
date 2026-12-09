@@ -13,6 +13,8 @@ mod postgres_agent_placement;
 mod postgres_agent_start;
 mod recurring_timer;
 mod service;
+#[cfg(feature = "signals")]
+mod signals;
 
 pub use application::{
     Application, ApplicationBuilder, ApplicationConfig, ApplicationError, ApplicationModule,
