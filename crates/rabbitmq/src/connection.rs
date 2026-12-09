@@ -9,10 +9,10 @@ use lapin::options::{
 };
 use lapin::types::{AMQPValue, FieldTable, LongString};
 use lapin::{BasicProperties, Channel, Confirmation, ConnectionProperties, Consumer};
-use raddle::transport::{Transport, TransportError};
+use raddle::transport::{Topic, TopicError, Transport, TransportError};
 use raddle::wire::Envelope;
 
-use crate::topology::{prefixed_name, validate_name};
+use crate::topology::{concrete_topic, prefixed_name, validate_name};
 use crate::{
     DeadLetterFailure, DeadLetterReport, Error, HeldMessage, ManagedResource, Topology, native,
 };
@@ -175,8 +175,28 @@ impl Connection {
         Ok(Publisher {
             channel,
             routes: configured,
+            topic_alias: None,
             _connection: Arc::clone(&self.inner),
         })
+    }
+
+    /// Opens a confirmed publisher for one alias on a configured topic exchange.
+    /// `route.routing_key` is the default for ordinary sends. Explicit topic
+    /// publication can select a different concrete key on the same exchange.
+    /// Declare the topology separately; this operation does not provision it.
+    pub async fn topic_publisher(
+        &self,
+        topology: &Topology,
+        route: Route,
+    ) -> Result<Publisher, Error> {
+        if !topology.declares_topic_exchange(&route.exchange) || !concrete_topic(&route.routing_key)
+        {
+            return Err(Error::Invalid("invalid topic publisher route"));
+        }
+        let alias = route.alias.clone();
+        let mut publisher = self.publisher([route]).await?;
+        publisher.topic_alias = Some(alias);
+        Ok(publisher)
     }
 
     /// Validates routes and their broker name projection without opening a channel.
@@ -321,6 +341,7 @@ impl Connection {
 pub struct Publisher {
     channel: Channel,
     routes: HashMap<String, Route>,
+    topic_alias: Option<String>,
     _connection: Arc<lapin::Connection>,
 }
 impl Transport for Publisher {
@@ -329,7 +350,8 @@ impl Transport for Publisher {
     }
 
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
-        self.publish_envelope(destination, envelope, None).await
+        self.publish_envelope(destination, None, envelope, None)
+            .await
     }
 
     async fn publish_expiring(
@@ -338,7 +360,36 @@ impl Transport for Publisher {
         envelope: &Envelope,
         expires_at: SystemTime,
     ) -> Result<(), TransportError> {
-        self.publish_envelope(destination, envelope, Some(expires_at))
+        self.publish_envelope(destination, None, envelope, Some(expires_at))
+            .await
+    }
+
+    fn preflight_topic(
+        &self,
+        destination: &str,
+        _topic: &Topic,
+        envelope: &Envelope,
+        _expires_at: Option<SystemTime>,
+    ) -> Result<(), TopicError> {
+        if self.topic_alias.as_deref() != Some(destination) {
+            return Err(TopicError::Unsupported);
+        }
+        envelope
+            .require_legacy_dispatch()
+            .map_err(|_| TopicError::UnsupportedDeliveryOverrides)
+    }
+
+    async fn publish_topic(
+        &self,
+        destination: &str,
+        topic: &Topic,
+        _tenant: &str,
+        envelope: &Envelope,
+        expires_at: Option<SystemTime>,
+    ) -> Result<(), TransportError> {
+        self.preflight_topic(destination, topic, envelope, expires_at)
+            .map_err(|_| TransportError::Rejected)?;
+        self.publish_envelope(destination, Some(topic.as_str()), envelope, expires_at)
             .await
     }
 }
@@ -347,6 +398,7 @@ impl Publisher {
     async fn publish_envelope(
         &self,
         destination: &str,
+        topic: Option<&str>,
         envelope: &Envelope,
         expires_at: Option<SystemTime>,
     ) -> Result<(), TransportError> {
@@ -366,7 +418,8 @@ impl Publisher {
             let milliseconds = remaining.as_nanos().div_ceil(1_000_000);
             properties = properties.with_expiration(milliseconds.to_string().into());
         }
-        self.publish_native(destination, &bytes, &properties).await
+        self.publish_native_to(destination, topic, &bytes, &properties)
+            .await
     }
 
     /// Publishes an explicitly mapped body with bounded native properties.
@@ -375,6 +428,17 @@ impl Publisher {
     pub async fn publish_native(
         &self,
         destination: &str,
+        body: &[u8],
+        properties: &BasicProperties,
+    ) -> Result<(), TransportError> {
+        self.publish_native_to(destination, None, body, properties)
+            .await
+    }
+
+    async fn publish_native_to(
+        &self,
+        destination: &str,
+        topic: Option<&str>,
         body: &[u8],
         properties: &BasicProperties,
     ) -> Result<(), TransportError> {
@@ -389,7 +453,7 @@ impl Publisher {
             .channel
             .basic_publish(
                 route.exchange.clone().into(),
-                route.routing_key.clone().into(),
+                topic.unwrap_or(&route.routing_key).into(),
                 BasicPublishOptions {
                     mandatory: true,
                     ..Default::default()

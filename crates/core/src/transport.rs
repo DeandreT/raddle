@@ -29,6 +29,42 @@ pub enum TransportError {
     Oversized,
 }
 
+/// A concrete logical topic, separate from an endpoint alias or broker address.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Topic(crate::SubscriptionName);
+
+impl Topic {
+    /// Validates a lowercase name of at most 128 ASCII bytes with nonempty
+    /// dot-separated segments. Binding wildcards are not topic names.
+    pub fn try_new(name: &str) -> Result<Self, TopicError> {
+        let name = crate::SubscriptionName::try_new(name).map_err(|_| TopicError::InvalidTopic)?;
+        if name.as_str().split('.').any(str::is_empty) {
+            return Err(TopicError::InvalidTopic);
+        }
+        Ok(Self(name))
+    }
+
+    /// The logical name to project within a configured topic endpoint.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// A topic publication refused before broker I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum TopicError {
+    /// This endpoint has no configured topic publication capability.
+    #[error("endpoint does not support topic publication")]
+    Unsupported,
+    /// The topic is not a concrete destination accepted by the endpoint.
+    #[error("invalid topic for endpoint")]
+    InvalidTopic,
+    /// The endpoint cannot honor the supplied per-message delivery overrides.
+    #[error("endpoint does not support the requested topic delivery overrides")]
+    UnsupportedDeliveryOverrides,
+}
+
 /// A confirmed publisher. Success means broker acceptance, not consumer completion.
 pub trait Transport: Send + Sync {
     /// Whether the adapter can project an absolute deadline to native
@@ -70,6 +106,33 @@ pub trait Transport: Send + Sync {
         _tenant: Option<&str>,
     ) -> Result<(), TransportError> {
         Ok(())
+    }
+
+    /// Checks the alias, concrete topic and requested overrides without I/O.
+    /// Topic support is independent of ordinary named publication.
+    fn preflight_topic(
+        &self,
+        _destination: &str,
+        _topic: &Topic,
+        _envelope: &Envelope,
+        _expires_at: Option<SystemTime>,
+    ) -> Result<(), TopicError> {
+        Err(TopicError::Unsupported)
+    }
+
+    /// Confirms publication to a topic within the configured alias's transport
+    /// scope, using the independently trusted tenant. If an absolute expiration
+    /// is supported, an already expired delivery is skipped. There is no
+    /// fallback to ordinary publication when the topic or override is unsupported.
+    fn publish_topic(
+        &self,
+        _destination: &str,
+        _topic: &Topic,
+        _tenant: &str,
+        _envelope: &Envelope,
+        _expires_at: Option<SystemTime>,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        std::future::ready(Err(TransportError::Rejected))
     }
 
     /// Publishes using the tenant from trusted ingress or durable custody.

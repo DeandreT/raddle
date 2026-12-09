@@ -821,7 +821,7 @@ impl MessageBus {
         self.with_endpoint_deadline(destination, admission).await
     }
 
-    async fn with_endpoint_deadline(
+    pub(super) async fn with_endpoint_deadline(
         &self,
         destination: &str,
         admission: impl Future<Output = Result<(), BusError>>,
@@ -986,19 +986,19 @@ impl MessageBus {
                         context.envelope(),
                     )
                     .await;
-                if let Some(tap) = self.0.endpoint_taps.get(destination) {
-                    EndpointObservation::new(
-                        destination,
-                        context.envelope(),
-                        ObservedOperation::Publish,
-                    )
-                    .record(tap, result.is_ok());
-                }
+                self.observe_publication(destination, context.envelope(), result.is_ok());
                 result?;
             }
         }
         Ok(())
     }
+    pub(super) fn observe_publication(&self, destination: &str, envelope: &Envelope, ok: bool) {
+        if let Some(tap) = self.0.endpoint_taps.get(destination) {
+            EndpointObservation::new(destination, envelope, ObservedOperation::Publish)
+                .record(tap, ok);
+        }
+    }
+
     /// Resolves all payload branches once, before transaction staging. Any
     /// volatile destination or failed projection rejects the whole returned unit.
     pub fn intents<M: WireMessage>(
@@ -1157,7 +1157,7 @@ fn route_plan(routes: &[Route]) -> Result<[u8; 32], raddle::wire::WireError> {
     Ok(Sha256::digest(bytes).into())
 }
 
-fn with_options(
+pub(super) fn with_options(
     envelope: Envelope,
     options: raddle::grouping::DispatchOptions,
 ) -> Result<Envelope, raddle::wire::WireError> {

@@ -134,6 +134,12 @@ pub enum ManagedResource<'a> {
 }
 
 impl Topology {
+    pub(crate) fn declares_topic_exchange(&self, name: &str) -> bool {
+        self.exchanges
+            .iter()
+            .any(|exchange| exchange.name == name && exchange.kind == ExchangeKind::Topic)
+    }
+
     pub(crate) fn manages(&self, resource: ManagedResource<'_>) -> bool {
         match resource {
             ManagedResource::Queue(name) => self.queues.iter().any(|queue| queue.name == name),
@@ -472,6 +478,10 @@ fn validate_binding_key(kind: ExchangeKind, key: &str) -> Result<(), Error> {
         return Err(Error::Invalid("invalid binding key"));
     }
     Ok(())
+}
+
+pub(crate) fn concrete_topic(key: &str) -> bool {
+    !key.contains(['*', '#']) && validate_binding_key(ExchangeKind::Topic, key).is_ok()
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<(), Error> {

@@ -97,7 +97,23 @@ requires exactly one legacy exact remote alias. The operation-specific invocatio
 view is frozen in the same resolver and visible in explanations. Selectors and
 projections do not change RPC cardinality, concrete replies or selected-RPC codecs.
 `send_to(alias, message, origin)` explicitly selects a configured alias without
-publication selectors/projections; untrusted endpoint URIs are not accepted.
+publication selectors/projections. For application endpoint URIs, register a
+scheme with `BusBuilder::register_uri_scheme`. The resolver maps the parsed,
+absolute URI to an existing `EndpointAlias`, and `send_to_uri` uses that
+endpoint's ordinary direct admission. `resolve_endpoint_uri` performs lookup
+without sending. Malformed addresses, unregistered schemes and unresolved
+aliases are separate errors. URI lookup never opens a connection or treats
+the address as an adapter connection string.
+
+`broadcast_to_topic(alias, topic, message, origin, options)` explicitly sends
+through one configured topic endpoint; the broker fans out to matching
+subscriptions. For RabbitMQ, register a `Connection::topic_publisher` for a
+declared topic exchange. The alias fixes the exchange and the topic selects a
+concrete routing key within it. Ordinary sends on the same alias keep their
+configured routing key. `TopicDeliveryOptions` can override envelope
+correlation and causation and request native message expiration. RabbitMQ
+supports expiration for this operation and refuses unsupported grouping/key
+overrides before sending. The operation has no local or durable outbox fallback.
 
 ## Plaintext typed projections
 
