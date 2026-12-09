@@ -107,6 +107,20 @@ impl AgentSpec {
         Self::build(name, required_role)
     }
 
+    /// Defines a singleton keyed by an absolute application URI, preserved
+    /// exactly as supplied. Accepts up to 500 ASCII bytes without userinfo.
+    pub fn from_uri(uri: &str, required_role: &str) -> Result<Self, ClusterError> {
+        if uri.len() > 500 || !uri.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(ClusterError::Invalid("invalid agent URI"));
+        }
+        let parsed =
+            url::Url::parse(uri).map_err(|_| ClusterError::Invalid("invalid agent URI"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ClusterError::Invalid("agent URI carries userinfo"));
+        }
+        Self::build(uri, required_role)
+    }
+
     /// Defines the singleton for a hosted PostgreSQL inbox endpoint.
     /// Its identity is the PostgreSQL transport plus endpoint name within
     /// the cluster namespace. All hosts of that endpoint use the same spec.
