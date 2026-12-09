@@ -24,7 +24,10 @@ use super::{
     CsrfPolicy, EndpointContract, EndpointResponse, HttpForwarding, MissingResponse, Problem,
     RequestInput, ResourceWriter, ResponseCache, Validation,
 };
-use crate::{Authenticator, Permission, Principal};
+use crate::{Permission, Principal};
+
+use super::AuthenticationFailure;
+use super::authentication::Verify;
 
 /// Explicit native endpoint with typed input, resource and domain error.
 /// All runtime hooks, including binding and resource authorization, execute while
@@ -345,7 +348,7 @@ pub(crate) struct NativeCall<E: Endpoint> {
     pub endpoint: Arc<E>,
     pub contract: Arc<EndpointContract>,
     pub request: axum::extract::Request,
-    pub auth: Arc<dyn Authenticator>,
+    pub auth: Arc<Verify>,
     pub url_version: Option<String>,
     pub writers: Arc<Vec<ResourceWriter<E::Resource>>>,
 }
@@ -398,7 +401,7 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         let result = execute_inner(
             endpoint.as_ref(),
             &contract,
-            &auth,
+            auth.as_ref(),
             &mut input,
             &mut context,
             writers.as_slice(),
@@ -439,22 +442,23 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
 async fn execute_inner<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
-    auth: &Arc<dyn Authenticator>,
+    auth: &Verify,
     input: &mut RequestInput,
     context: &mut EndpointContext,
     writers: &[ResourceWriter<E::Resource>],
 ) -> Result<Response, Problem> {
-    if contract.anonymous {
-        context.principal = auth.authenticate(input.parameters.headers()).ok();
-    } else {
-        let principal = auth
-            .authenticate(input.parameters.headers())
-            .map_err(|_| Problem::new(StatusCode::UNAUTHORIZED))?;
-        principal
-            .require(Permission::Invoke)
-            .map_err(|_| Problem::new(StatusCode::FORBIDDEN))?;
-        context.principal = Some(principal);
-    }
+    context.principal = match auth(input.parameters.headers()).await {
+        Ok(principal) => {
+            if !contract.anonymous {
+                principal
+                    .require(Permission::Invoke)
+                    .map_err(|_| Problem::new(StatusCode::FORBIDDEN))?;
+            }
+            Some(principal)
+        }
+        Err(AuthenticationFailure::InvalidCredentials) if contract.anonymous => None,
+        Err(failure) => return Err(failure.problem()),
+    };
     context
         .request_span
         .record("authenticated", context.principal.is_some());
