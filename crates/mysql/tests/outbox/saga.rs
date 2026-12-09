@@ -10,6 +10,8 @@ use super::{
     recipient::{install_predecessor, installed_migrations},
 };
 
+#[path = "saga/lifecycle.rs"]
+mod lifecycle;
 #[path = "saga/outbox.rs"]
 mod outbox;
 
