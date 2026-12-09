@@ -1,3 +1,4 @@
+use crate::{EndpointDirection, EndpointHealth, EndpointStatus, TransportHealth};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -157,6 +158,12 @@ impl Connection {
             prefix: None,
         })
     }
+    /// Samples the existing AMQP connection without sending traffic.
+    /// This does not establish that a destination exists or is reachable.
+    pub fn health(&self) -> TransportHealth {
+        TransportHealth::sample(&self.inner)
+    }
+
     /// Enables publisher confirms on a dedicated channel and freezes named routes.
     pub async fn publisher(
         &self,
@@ -395,6 +402,29 @@ impl Transport for Publisher {
 }
 
 impl Publisher {
+    /// Samples the confirmed channel for a configured alias without sending traffic.
+    /// An available publisher does not prove that the route is bound or a future send will succeed.
+    pub fn health(&self, alias: &str) -> Option<EndpointHealth<'_>> {
+        let route = self.routes.get(alias)?;
+        let channel = self.channel.status();
+        let status = match TransportHealth::sample(&self._connection) {
+            TransportHealth::Disconnected => EndpointStatus::Unavailable,
+            TransportHealth::Blocked | TransportHealth::Connected
+                if !channel.connected() || !channel.confirm() =>
+            {
+                EndpointStatus::Unavailable
+            }
+            TransportHealth::Blocked => EndpointStatus::Blocked,
+            TransportHealth::Connected => EndpointStatus::Available,
+        };
+        Some(EndpointHealth {
+            name: &route.alias,
+            direction: EndpointDirection::Sending,
+            status,
+            in_flight_limit: None,
+        })
+    }
+
     async fn publish_envelope(
         &self,
         destination: &str,
