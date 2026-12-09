@@ -149,6 +149,11 @@ context, in UTF-16 code units. Oversized prompts fail before calling the model.
 `with_provider_timeout` bounds the call itself (two minutes by default); the
 worker deadline still bounds the entire delivery.
 
+Share a `TokenBudget` across handlers to count provider-reported usage in a
+process-local window. Reported tokens count even if the answer cannot be
+bound. Missing usage is excluded; requests already in flight do not reserve
+tokens.
+
 The worker commits the result delivery and completes the callout together.
 `with_provider_retry_cooldown` sets a fixed delay for errors returned by the
 provider. Delivery attempt and expiry limits still apply. Without a cooldown,

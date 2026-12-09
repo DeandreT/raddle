@@ -1,14 +1,17 @@
 //! Real SQLite inbox and answer routing with only the model replaced.
 #![allow(clippy::unwrap_used)]
 
-use std::num::{NonZeroU32, NonZeroUsize};
-use std::time::Duration;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_sqlite::callouts::testing::{ScriptStep, ScriptedProvider};
 use raddle_sqlite::callouts::{
     CALLOUT_QUEUE, CalloutHandler, ModelCallout, ModelDefaults, ModelOptions, ModelTextResult,
+    TokenBudget,
 };
 use raddle_sqlite::{DeliveryKind, FailureDisposition, Scope, Store, Worker};
 use schemars::JsonSchema;
@@ -62,6 +65,90 @@ async fn record_result(route: &str, scope: &mut Scope<'_>) -> Result<(), Failure
         .await
         .unwrap();
     Ok(())
+}
+
+#[tokio::test]
+async fn token_window_is_shared_and_expires_reported_usage_even_after_refused_answers() {
+    let fixture = tempfile::tempdir().unwrap();
+    let store = Store::open(fixture.path().join("token-window.sqlite"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let mut scope = store.begin().await.unwrap();
+    let mut jobs = Vec::new();
+    for callout in [
+        ModelCallout::ask::<Triage>("invalid answer").unwrap(),
+        ModelCallout::ask_text("over budget"),
+        ModelCallout::ask_text("missing usage"),
+        ModelCallout::ask_text("reported usage"),
+    ] {
+        jobs.push(enqueue(&mut scope, &Envelope::encode(&callout).unwrap()).await);
+    }
+    scope.commit(Utc::now()).await.unwrap();
+
+    let time = Arc::new(AtomicU64::new(0));
+    let fake_clock = time.clone();
+    let begin = Instant::now();
+    let budget = TokenBudget::with_clock(
+        NonZeroU64::new(10).unwrap(),
+        Duration::from_secs(2),
+        move || begin + Duration::from_secs(fake_clock.load(Ordering::Relaxed)),
+    )
+    .unwrap();
+    let first = ScriptedProvider::new([ScriptStep::AnswerWithUsage {
+        answer: "not JSON".into(),
+        total_tokens: 10,
+    }]);
+    let second = ScriptedProvider::new([
+        ScriptStep::Answer("no usage supplied".into()),
+        ScriptStep::AnswerWithUsage {
+            answer: "usage supplied".into(),
+            total_tokens: 3,
+        },
+    ]);
+    let mut worker_a = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    let mut handler = CalloutHandler::new(first.clone(), ModelDefaults::default())
+        .with_token_budget(budget.clone());
+    handler.route::<Triage>(TYPED_RESULTS).unwrap();
+    handler.route_text(TEXT_RESULTS).unwrap();
+    handler.register(&mut worker_a).unwrap();
+    let mut worker_b = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    let mut handler = CalloutHandler::new(second.clone(), ModelDefaults::default())
+        .with_token_budget(budget.clone());
+    handler.route::<Triage>(TYPED_RESULTS).unwrap();
+    handler.route_text(TEXT_RESULTS).unwrap();
+    handler.register(&mut worker_b).unwrap();
+
+    assert!(worker_a.run_once().await.unwrap());
+    assert_job(&store, jobs[0], "dead", 1).await;
+    assert_eq!(first.take_requests().await.len(), 1);
+    time.store(1, Ordering::Relaxed);
+    assert_eq!(budget.tokens_in_window(), 10);
+    assert!(worker_b.run_once().await.unwrap());
+    assert_job(&store, jobs[1], "dead", 1).await;
+    assert!(second.take_requests().await.is_empty());
+
+    time.store(2, Ordering::Relaxed);
+    assert_eq!(budget.tokens_in_window(), 0);
+    assert!(worker_b.run_once().await.unwrap());
+    assert_job(&store, jobs[2], "completed", 1).await;
+    assert_eq!(budget.tokens_in_window(), 0);
+    assert!(worker_b.run_once().await.unwrap());
+    assert_job(&store, jobs[3], "completed", 1).await;
+    assert_eq!(budget.tokens_in_window(), 3);
+    assert_eq!(
+        second
+            .take_requests()
+            .await
+            .into_iter()
+            .map(|request| request.prompt)
+            .collect::<Vec<_>>(),
+        ["missing usage", "reported usage"],
+    );
+    time.store(4, Ordering::Relaxed);
+    assert_eq!(budget.tokens_in_window(), 0);
+    store.close().await;
+    fixture.close().unwrap();
 }
 
 #[tokio::test]
