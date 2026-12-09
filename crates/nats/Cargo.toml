@@ -8,8 +8,12 @@ repository.workspace = true
 readme = "README.md"
 description = "Explicit Core NATS and confirmed JetStream adapters for raddle"
 
+[features]
+postgres = ["dep:raddle-postgres"]
+
 [dependencies]
 raddle.workspace = true
+raddle-postgres = { workspace = true, optional = true }
 async-nats = "0.52"
 tokio = { workspace = true, features = ["time", "rt", "macros"] }
 futures-util.workspace = true
@@ -23,6 +27,8 @@ sha2.workspace = true
 raddle-messaging = { path = "../messaging", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]
 workspace = true

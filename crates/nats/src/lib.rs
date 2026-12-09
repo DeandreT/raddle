@@ -5,6 +5,8 @@ mod config;
 mod core;
 mod delivery;
 mod jetstream;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod push;
 mod routed_subject;
 
@@ -20,5 +22,7 @@ pub use delivery::{HeldMessage, Position};
 pub use jetstream::{
     JetStream, Provision, PublishOptions, Receipt, Receiver, ScheduleOptions, ScheduleResult,
 };
+#[cfg(feature = "postgres")]
+pub use postgres::{PostgresRoute, PostgresScheduleError, PostgresScheduler, ScheduledSend};
 pub use push::{PushDelivery, PushReceiver};
 pub use routed_subject::SubjectPublisher;
