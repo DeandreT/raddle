@@ -689,13 +689,14 @@ impl BusBuilder {
             .insert((endpoint.to_owned(), key::<M>()?), timeout);
         Ok(())
     }
-    /// Observes outcomes at one registered local or remote endpoint.
+    /// Observes outcomes at one registered local, remote, or durable endpoint.
     ///
     /// A local tap sees the ordinary typed handler's returned result, before
     /// admitting any returned messages. A remote tap sees the direct transport
-    /// publisher's result. Admission, decoding errors and interrupted waits
-    /// do not report an outcome. Use a short synchronous callback, such as
-    /// a nonblocking `try_send`; a callback panic does not change the outcome.
+    /// publisher's result. A durable tap sees each attempt on a worker bound
+    /// with `message_bus`. Local and remote admission, decoding errors and
+    /// interrupted waits do not report an outcome. A callback panic does not
+    /// change the result; use a short synchronous callback like `try_send`.
     pub fn wire_tap(
         &mut self,
         endpoint: &str,
@@ -703,11 +704,11 @@ impl BusBuilder {
     ) -> Result<(), BusError> {
         if !matches!(
             self.endpoints.get(endpoint),
-            Some(Endpoint::Local(_) | Endpoint::Remote(_))
+            Some(Endpoint::Local(_) | Endpoint::Remote(_) | Endpoint::Durable(_))
         ) || self.endpoint_taps.contains_key(endpoint)
         {
             return Err(BusError::Invalid(
-                "wire tap requires a unique local or remote registration",
+                "wire tap requires a unique local, remote or durable registration",
             ));
         }
         self.endpoint_taps
@@ -991,6 +992,23 @@ impl MessageBus {
 
     pub(crate) fn activity_tracker(&self) -> &Arc<ActivityTracker> {
         &self.1
+    }
+
+    pub(crate) fn durable_attempt_tap(
+        &self,
+        endpoint: &str,
+        context: &MessageContext,
+    ) -> Option<(crate::EndpointObservation, crate::wiretap::WireTap)> {
+        if !matches!(self.0.endpoints.get(endpoint), Some(Endpoint::Durable(_))) {
+            return None;
+        }
+        let tap = self.0.endpoint_taps.get(endpoint)?;
+        let observation = crate::EndpointObservation::new(
+            endpoint,
+            context.envelope(),
+            crate::ObservedOperation::DurableHandle,
+        );
+        Some((observation, Arc::clone(tap)))
     }
 
     /// Local-first typed invocation. Remote serialization is opt-in through WireMessage.

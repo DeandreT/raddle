@@ -9,6 +9,7 @@ use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure
 use raddle_postgres::grouping::{Grouping, Mode};
 use raddle_postgres::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
 use tokio::sync::{Mutex, watch};
+use tracing::{Instrument, Span};
 
 use crate::scoped::{self, Failure, Flush, ScopedHandler};
 use crate::tracking::ActivityKind;
@@ -95,6 +96,7 @@ pub struct DurableEndpoint {
     pub(crate) started: tokio::time::Instant,
     pub(crate) unknown: Mutex<raddle_policies::UnknownMessageHandler>,
     pub(crate) grouping: Option<Grouping>,
+    trace_attempts: bool,
 }
 
 impl DurableEndpoint {
@@ -130,6 +132,7 @@ impl DurableEndpoint {
                     .map_err(|_| Error::Invalid("invalid unknown-message options"))?,
             ),
             grouping: None,
+            trace_attempts: false,
         })
     }
     /// Sets the global pre-commit budget before typed handlers are registered.
@@ -185,6 +188,21 @@ impl DurableEndpoint {
     /// committed to the queue tail and do not satisfy the wait.
     pub fn message_bus(&mut self, bus: crate::MessageBus) {
         self.bus = Some(bus);
+    }
+
+    /// Enables a tracing span and phase events for each admitted handler attempt.
+    /// This records custody identity and validated trace IDs, but never a message
+    /// body, arbitrary header, error text, or stack trace.
+    pub fn trace_attempts(&mut self, enabled: bool) {
+        self.trace_attempts = enabled;
+    }
+
+    pub(crate) fn attempt_span(&self, context: &mut MessageContext) -> Span {
+        if !self.trace_attempts {
+            return Span::none();
+        }
+        context.enable_durable_attempt_trace();
+        crate::attempt_telemetry::span(&self.name, context)
     }
 
     /// Opts this subscription into policy-owned retry budgets, instead of the
@@ -581,15 +599,24 @@ impl DurableEndpoint {
             Err(Error::StaleClaim) => return Ok(ClaimOutcome::OwnershipLost),
             Err(error) => return Err(error),
         };
+        let span = self.attempt_span(&mut context);
+        let tap = self
+            .bus
+            .as_ref()
+            .and_then(|bus| bus.durable_attempt_tap(&self.name, &context));
         let mut observation = None;
-        let outcome = match handler(scope, context, &mut |context| {
+        let result = handler(scope, context, &mut |context| {
             observation = context.bus().and_then(|bus| {
                 bus.activity_tracker()
                     .received(&self.name, context, Some(claim.id()))
             });
         })
-        .await
-        {
+        .instrument(span)
+        .await;
+        if let Some((event, tap)) = tap {
+            event.record(&tap, result.is_ok());
+        }
+        let outcome = match result {
             Ok(()) => Ok(ClaimOutcome::Completed),
             Err(LegacyFailure::Uncertain) => Ok(ClaimOutcome::UncertainRetained),
             Err(LegacyFailure::Infrastructure(error)) => Err(error),

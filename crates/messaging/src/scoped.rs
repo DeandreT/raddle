@@ -11,6 +11,7 @@ use raddle_postgres::{Scope, Store};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::attempt_telemetry::phase as observe_phase;
 use crate::effects::{Effect, EffectError, HandlerOutput};
 use crate::{BoxFuture, MessageContext};
 
@@ -286,7 +287,15 @@ where
     if !scope.is_grouped_execution() {
         context.envelope().require_legacy_dispatch()?;
     }
-    let message = context.envelope().decode::<M>()?;
+    if context.trace_durable_attempt() {
+        tracing::Span::current().record("handler_type", std::any::type_name::<H>());
+    }
+    let decoded = context.envelope().decode::<M>();
+    observe_phase(&context, "deserialization", decoded.is_ok());
+    if decoded.is_err() {
+        observe_phase(&context, "attempt_finished", false);
+    }
+    let message = decoded?;
     // A rejected wire body never enters the typed handler pipeline.
     on_decoded(&context);
     let mut scope = scope;
@@ -300,7 +309,10 @@ where
     {
         Ok(resources) => resources,
         Err(error) => {
-            if let Err(rollback) = scope.rollback().await {
+            let rollback = scope.rollback().await;
+            observe_phase(&context, "rollback", rollback.is_ok());
+            observe_phase(&context, "attempt_finished", false);
+            if let Err(rollback) = rollback {
                 return Err(if strict_rollback {
                     Failure::UncertainDatabase(rollback)
                 } else {
@@ -320,12 +332,15 @@ where
         Ok((reply, receipt)) => {
             // Never drop an in-progress commit on caller cancellation. Commit I/O
             // failure has an uncertain outcome and needs identity reconciliation.
-            match scope.commit(Utc::now()).await {
+            let commit = scope.commit(Utc::now()).await;
+            observe_phase(&context, "commit", commit.is_ok());
+            match commit {
                 Ok(()) => {
-                    let post_commit = match AssertUnwindSafe(async { flush.flush(&receipt).await })
+                    let flushed = AssertUnwindSafe(async { flush.flush(&receipt).await })
                         .catch_unwind()
-                        .await
-                    {
+                        .await;
+                    observe_phase(&context, "outbox_flush", matches!(flushed, Ok(Ok(()))));
+                    let post_commit = match flushed {
                         Ok(Ok(())) => match AssertUnwindSafe(async {
                             handler
                                 .after_commit(&mut resources, &receipt, &context)
@@ -358,13 +373,16 @@ where
         Err(error) => {
             // Keep the original failure if rollback also fails; the connection's
             // drop still prevents it being reused as a successful transaction.
-            match scope.rollback().await {
+            let rollback = scope.rollback().await;
+            observe_phase(&context, "rollback", rollback.is_ok());
+            match rollback {
                 Err(rollback) if strict_rollback => Err(Failure::UncertainDatabase(rollback)),
                 _ => Err(error),
             }
         }
     };
     if let Err(error) = &result {
+        observe_phase(&context, "exception", false);
         let _ =
             AssertUnwindSafe(async { handler.on_exception(error, &mut resources, &context).await })
                 .catch_unwind()
@@ -382,6 +400,7 @@ where
     let dispose_result = AssertUnwindSafe(async { handler.dispose(resources, &context).await })
         .catch_unwind()
         .await;
+    observe_phase(&context, "attempt_finished", result.is_ok());
     match result {
         Ok(mut committed) => {
             if committed.post_commit.is_ok()
@@ -471,10 +490,13 @@ where
             .await
             .map_err(Failure::Handler)?;
     }
+    observe_phase(context, "handler_started", true);
     let output = handler
         .handle(message, resources, scope, context)
         .await
-        .map_err(Failure::Handler)?;
+        .map_err(Failure::Handler);
+    observe_phase(context, "handler_finished", output.is_ok());
+    let output = output?;
     let mut outgoing = Vec::new();
     let mut prepared_outgoing = Vec::new();
     for effect in output.effects.into_items() {
