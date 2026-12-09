@@ -376,7 +376,8 @@ impl Store {
             UPDATE raddle_jobs j
             SET status='active', owner=$8, lease_until=$9, generation=generation+1, attempts=attempts+1
             FROM candidates c WHERE j.id=c.id
-            RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.kind,j.attempts,j.max_attempts"),
+            RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.kind,
+                      j.attempts,j.max_attempts,j.kafka_topic,j.kafka_partition,j.kafka_offset"),
         )
         .bind(kinds).bind(cutoff).bind(destinations).bind(now)
         .bind(tenant).bind(jobs).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(until)
@@ -389,7 +390,7 @@ impl Store {
                     row.try_get::<&str, _>("kind")? == DeliveryKind::SameStoreQueue.as_str();
                 Ok(claim)
             })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+            .collect::<Result<Vec<_>, Error>>()?;
         transaction.commit().await?;
         Ok((claims, expired))
     }

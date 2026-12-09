@@ -487,7 +487,8 @@ impl Store {
                     generation=j.generation + CASE WHEN s.terminal THEN 0 ELSE 1 END,
                     attempts=j.attempts + CASE WHEN s.terminal OR $2 THEN 0 ELSE 1 END
                FROM state s WHERE j.id=s.id
-             RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts,s.terminal",
+             RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts,
+                       j.kafka_topic,j.kafka_partition,j.kafka_offset,s.terminal",
         )
         .bind(id)
         .bind(policy)

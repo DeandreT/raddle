@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use raddle::KafkaRecordCoordinates;
 use raddle::wire::Envelope;
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
@@ -138,6 +139,7 @@ pub struct Claim {
     pub(crate) same_store_queue: bool,
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
+    kafka_coordinates: Option<KafkaRecordCoordinates>,
     pub(crate) grouping_mode: Option<crate::grouping::Mode>,
     pub(crate) slot: Option<Arc<crate::grouping::Reservation>>,
 }
@@ -161,7 +163,15 @@ impl Claim {
         row: &PgRow,
         grouping_mode: Option<crate::grouping::Mode>,
         slot: Option<Arc<crate::grouping::Reservation>>,
-    ) -> Result<Self, sqlx::Error> {
+    ) -> Result<Self, Error> {
+        let kafka_coordinates = match row.try_get::<Option<String>, _>("kafka_topic")? {
+            Some(topic) => Some(KafkaRecordCoordinates::try_new(
+                topic,
+                row.try_get::<i32, _>("kafka_partition")?,
+                row.try_get::<i64, _>("kafka_offset")?,
+            )?),
+            None => None,
+        };
         Ok(Self {
             id: row.try_get("id")?,
             owner: row.try_get("owner")?,
@@ -173,6 +183,7 @@ impl Claim {
             same_store_queue: false,
             attempts: row.try_get("attempts")?,
             max_attempts: row.try_get("max_attempts")?,
+            kafka_coordinates,
             grouping_mode,
             slot,
         })
@@ -193,6 +204,10 @@ impl Claim {
     /// Resolved destination alias.
     pub fn destination(&self) -> &str {
         &self.destination
+    }
+    /// Native Kafka coordinates retained from the first admission, if supplied.
+    pub fn kafka_coordinates(&self) -> Option<&KafkaRecordCoordinates> {
+        self.kafka_coordinates.as_ref()
     }
     /// Validates stored framing before dispatch.
     pub fn envelope(&self) -> Result<Envelope, Error> {

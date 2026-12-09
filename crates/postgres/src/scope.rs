@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use raddle::KafkaRecordCoordinates;
 use raddle::wire::Envelope;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgConnectOptions};
@@ -12,6 +13,12 @@ struct GroupedStage<'a> {
     root: &'a Envelope,
     path: &'a [(String, u32)],
     route_plan: Option<&'a [u8; 32]>,
+}
+
+enum Admission<'a> {
+    Scheduled,
+    Received(Option<&'a KafkaRecordCoordinates>),
+    Grouped(GroupedStage<'a>),
 }
 
 /// An owned SQLx transaction whose durable effects share the application's connection.
@@ -223,7 +230,7 @@ impl<'connection> Scope<'connection> {
             let envelope = operation.scope.apply_saga_header(envelope)?;
             operation
                 .scope
-                .stage_inner(source, tenant, &envelope, deliveries, false, None)
+                .stage_inner(source, tenant, &envelope, deliveries, Admission::Scheduled)
                 .await
         }
         .await;
@@ -245,13 +252,45 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
+        self.stage_ingress(source, tenant, envelope, deliveries, None)
+            .await
+    }
+
+    /// Accepts canonical Kafka ingress and its native coordinates atomically.
+    /// Equivalent duplicates keep the coordinates of the first admission.
+    pub async fn stage_received_kafka(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+        coordinates: &KafkaRecordCoordinates,
+    ) -> Result<Vec<Uuid>, Error> {
+        self.stage_ingress(source, tenant, envelope, deliveries, Some(coordinates))
+            .await
+    }
+
+    async fn stage_ingress(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+        coordinates: Option<&KafkaRecordCoordinates>,
+    ) -> Result<Vec<Uuid>, Error> {
         if self.poisoned {
             return Err(Error::RollbackOnly);
         }
         let operation = StagingOperation::new(self);
         let result = operation
             .scope
-            .stage_inner(source, tenant, envelope, deliveries, true, None)
+            .stage_inner(
+                source,
+                tenant,
+                envelope,
+                deliveries,
+                Admission::Received(coordinates),
+            )
             .await;
         operation.finish(result)
     }
@@ -292,8 +331,7 @@ impl<'connection> Scope<'connection> {
                 &tenant,
                 prepared.envelope,
                 std::slice::from_ref(prepared.delivery),
-                true,
-                Some(GroupedStage {
+                Admission::Grouped(GroupedStage {
                     prepared,
                     root: original,
                     path,
@@ -315,9 +353,13 @@ impl<'connection> Scope<'connection> {
         tenant: &str,
         envelope: &Envelope,
         deliveries: &[Delivery],
-        received: bool,
-        grouped: Option<GroupedStage<'_>>,
+        admission: Admission<'_>,
     ) -> Result<Vec<Uuid>, Error> {
+        let (received, coordinates, grouped) = match admission {
+            Admission::Scheduled => (false, None, None),
+            Admission::Received(coordinates) => (true, coordinates, None),
+            Admission::Grouped(grouped) => (true, None, Some(grouped)),
+        };
         if grouped.is_none() {
             envelope.require_legacy_dispatch()?;
         }
@@ -438,8 +480,14 @@ impl<'connection> Scope<'connection> {
             }
             let id = Uuid::new_v4();
             let inserted: Option<Uuid> = sqlx::query_scalar(
-                "INSERT INTO raddle_jobs (id,source,tenant,destination,kind,message_id,envelope,fingerprint,partition_key,available_at,expires_at,max_attempts,grouping_domain,grouping_slots,grouping_slot,grouping_group) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (source,tenant,destination,kind,message_id) DO NOTHING RETURNING id"
-            ).bind(id).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id()).bind(&bytes).bind(&fingerprint).bind(&delivery.partition_key).bind(delivery.available_at).bind(delivery.expires_at).bind(delivery.max_attempts as i32).bind(domain).bind(count).bind(slot).bind(group).fetch_optional(&mut *self.transaction).await?;
+                "INSERT INTO raddle_jobs (id,source,tenant,destination,kind,message_id,envelope,fingerprint,partition_key,available_at,expires_at,max_attempts,grouping_domain,grouping_slots,grouping_slot,grouping_group,kafka_topic,kafka_partition,kafka_offset)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+                 ON CONFLICT (source,tenant,destination,kind,message_id) DO NOTHING RETURNING id"
+            ).bind(id).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id()).bind(&bytes).bind(&fingerprint).bind(&delivery.partition_key).bind(delivery.available_at).bind(delivery.expires_at).bind(delivery.max_attempts as i32).bind(domain).bind(count).bind(slot).bind(group)
+                .bind(coordinates.map(KafkaRecordCoordinates::topic))
+                .bind(coordinates.map(KafkaRecordCoordinates::partition))
+                .bind(coordinates.map(KafkaRecordCoordinates::offset))
+                .fetch_optional(&mut *self.transaction).await?;
             if let Some(id) = inserted {
                 added = true;
                 ids.push(id);

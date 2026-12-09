@@ -4,6 +4,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use raddle::KafkaRecordCoordinates;
 use raddle::wire::{Envelope, WireError};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -199,6 +200,7 @@ pub enum HeaderError {
 pub struct MessageContext {
     origin: TrustedOrigin,
     envelope: Envelope,
+    kafka_coordinates: Option<KafkaRecordCoordinates>,
     now: DateTime<Utc>,
     cancellation: Cancellation,
     bus: Option<crate::MessageBus>,
@@ -213,6 +215,7 @@ impl MessageContext {
         Self {
             origin,
             envelope,
+            kafka_coordinates: None,
             now,
             cancellation: Cancellation::new(),
             bus: None,
@@ -227,6 +230,11 @@ impl MessageContext {
     /// Original message, including untrusted application headers.
     pub fn envelope(&self) -> &Envelope {
         &self.envelope
+    }
+    /// Position supplied by Kafka ingress, never inferred from message headers.
+    /// It is diagnostic and does not authorize a tenant or destination.
+    pub fn kafka_coordinates(&self) -> Option<&KafkaRecordCoordinates> {
+        self.kafka_coordinates.as_ref()
     }
     /// Time sampled by the ingress for this execution.
     pub fn now(&self) -> DateTime<Utc> {
@@ -324,6 +332,14 @@ impl MessageContext {
 
     pub(crate) fn with_envelope(mut self, envelope: Envelope) -> Self {
         self.envelope = envelope;
+        self
+    }
+
+    pub(crate) fn with_kafka_coordinates(
+        mut self,
+        coordinates: Option<KafkaRecordCoordinates>,
+    ) -> Self {
+        self.kafka_coordinates = coordinates;
         self
     }
 
