@@ -388,3 +388,170 @@ async fn expect_handler(observed: &mut mpsc::UnboundedReceiver<u32>, expected: u
         Some(expected)
     );
 }
+
+#[cfg(feature = "crypto-ingress")]
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL and numeric-loopback RADDLE_RABBITMQ_TEST_URI"]
+async fn managed_missing_key_dead_letters_before_handler_policy(pool: sqlx::PgPool) {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
+
+    use raddle::wire::Codecs;
+    use raddle_crypto::{
+        CryptoError, EncryptionCodec, EncryptionPolicy, KeyId, RotatingKeys, SecretKey, Selection,
+    };
+    use raddle_postgres::{RetryPolicy, Store, Worker};
+    use raddle_rabbitmq::{DeadLetter, QueueOptions, TopologyOptions};
+
+    let connection = Connection::connect(&loopback_broker_uri()).await.unwrap();
+    let queue = format!("decoder-{}", Uuid::new_v4());
+    let dead = format!("{queue}-dead");
+    let queues = [&queue, &dead].map(|name| Queue {
+        name: name.clone(),
+        durable: true,
+    });
+    let topology = Topology::new_with_options(
+        [],
+        queues,
+        [],
+        TopologyOptions {
+            queues: HashMap::from([(
+                queue.clone(),
+                QueueOptions {
+                    dead_letter: Some(DeadLetter {
+                        exchange: String::new(),
+                        routing_key: Some(dead.clone()),
+                    }),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    connection.declare_topology(&topology).await.unwrap();
+    let publisher = connection
+        .publisher([Route {
+            alias: "orders".into(),
+            exchange: String::new(),
+            routing_key: queue.clone(),
+        }])
+        .await
+        .unwrap();
+
+    let configured = RotatingKeys::new(1).unwrap();
+    let unknown = RotatingKeys::new(1).unwrap();
+    for (keyring, name) in [(&configured, "receiver-key"), (&unknown, "sender-only-key")] {
+        keyring
+            .insert(
+                KeyId::new(name).unwrap(),
+                SecretKey::generate().unwrap(),
+                true,
+            )
+            .unwrap();
+    }
+    let policy = || EncryptionPolicy {
+        send: Selection::All,
+        receive_required: Selection::All,
+    };
+    let decoder = EncryptionCodec::new(configured, policy(), Default::default());
+    let sender = EncryptionCodec::new(unknown, policy(), Default::default());
+    let rejected = sender
+        .encode(&Envelope::encode(&Work(1)).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        decoder.decode(&rejected).await,
+        Err(CryptoError::KeyUnavailable)
+    ));
+    let healthy = Envelope::encode(&Work(2)).unwrap();
+    let encoded = decoder.encode(&healthy).await.unwrap();
+
+    let store = Store::new(pool.clone());
+    let mut host = Host::new(WAIT).unwrap();
+    let handle = host.handle();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.durable("orders", store.clone()).unwrap();
+    let retries = Arc::new(AtomicUsize::new(0));
+    builder
+        .build()
+        .rabbit_receive(
+            "orders",
+            TrustedOrigin::authenticated("shop", "broker", None).unwrap(),
+            decoder,
+            1,
+            None,
+            {
+                let retries = Arc::clone(&retries);
+                move |_| {
+                    retries.fetch_add(1, Ordering::Relaxed);
+                    Requeue::Yes
+                }
+            },
+        )
+        .unwrap()
+        .attach(&mut host, "protected-orders", connection.clone(), &queue, 1)
+        .unwrap();
+    let hosted = tokio::spawn(host.run());
+    publisher.publish("orders", &rejected).await.unwrap();
+    publisher.publish("orders", &encoded).await.unwrap();
+
+    let mut dead = connection.receiver(&dead, 1).await.unwrap();
+    let mut held = dead.receive(WAIT).await.unwrap().unwrap();
+    assert_eq!(held.native().unwrap().0, rejected.to_vec().unwrap());
+    held.complete().await.unwrap();
+    let only_job = time::timeout(WAIT, async {
+        loop {
+            let rows: Vec<(String, Vec<u8>)> =
+                sqlx::query_as("SELECT tenant,envelope FROM raddle_jobs")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            if !rows.is_empty() {
+                break rows;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(only_job, [("shop".into(), healthy.to_vec().unwrap())]);
+
+    sqlx::query("CREATE TABLE effects (value integer NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut worker = Worker::new(store, RetryPolicy::default());
+    worker
+        .handle::<Work, _>("orders", Codecs::default(), |Work(value), scope| {
+            Box::pin(async move {
+                sqlx::query("INSERT INTO effects VALUES ($1)")
+                    .bind(value as i32)
+                    .execute(scope.connection())
+                    .await
+                    .unwrap();
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert_eq!(worker.run_once(8).await.unwrap(), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("SELECT value FROM effects")
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        [2]
+    );
+    assert_eq!(retries.load(Ordering::Relaxed), 0);
+    assert!(
+        dead.receive(Duration::from_millis(150))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    handle.shutdown();
+    time::timeout(WAIT, hosted).await.unwrap().unwrap().unwrap();
+    dead.close().await.unwrap();
+    publisher.close().await.unwrap();
+    connection.close().await.unwrap();
+}
