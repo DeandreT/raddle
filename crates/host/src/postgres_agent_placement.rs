@@ -381,13 +381,14 @@ impl PostgresAgentPlacement {
             }
         }
 
-        let mut assignments = self.cluster.assignments(256).await?;
+        let mut assignments = self.cluster.assignments_with_pins(256).await?;
         let size_of = |agent: &str| self.group_sizes.get(agent).copied().unwrap_or(1);
-        assignments.sort_by_key(|row| Reverse(size_of(&row.agent)));
+        assignments.sort_by_key(|(row, _)| Reverse(size_of(&row.agent)));
         let mut load = BTreeMap::<_, usize>::new();
         let mut projection_counts = BTreeMap::<&str, BTreeMap<_, usize>>::new();
         for row in assignments
             .iter()
+            .map(|(row, _)| row)
             .filter(|row| row.live && row.agent != LEADER_AGENT)
         {
             if let Some(owner) = row.owner {
@@ -410,7 +411,10 @@ impl PostgresAgentPlacement {
             .as_ref()
             .and_then(|capacity| capacity.shedding);
         let mut attempted_shedding = BTreeMap::<_, usize>::new();
-        for row in assignments.iter().filter(|row| row.agent != LEADER_AGENT) {
+        for (row, pin) in assignments
+            .iter()
+            .filter(|(row, _)| row.agent != LEADER_AGENT)
+        {
             let Some(routes) = self.routes.get(&row.agent) else {
                 continue;
             };
@@ -443,9 +447,9 @@ impl PostgresAgentPlacement {
                 self.companions
                     .get(&row.agent)
                     .and_then(|name| {
-                        assignments
-                            .iter()
-                            .find(|companion| companion.live && &companion.agent == name)
+                        assignments.iter().find_map(|(companion, _)| {
+                            (companion.live && &companion.agent == name).then_some(companion)
+                        })
                     })
                     .and_then(|companion| companion.owner)
             };
@@ -464,6 +468,9 @@ impl PostgresAgentPlacement {
                 .filter_map(|route| {
                     let (_, destination) = route.placement_target();
                     let instance = destination.instance();
+                    if pin.is_some_and(|pin| pin.instance != Some(instance)) {
+                        return None;
+                    }
                     destinations
                         .get(&instance)
                         .is_some_and(|member| member.roles.contains(&row.required_role))

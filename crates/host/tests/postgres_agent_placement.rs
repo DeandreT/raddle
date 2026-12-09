@@ -10,7 +10,7 @@ use raddle_postgres::{
     Scope, Store,
     cluster::{
         AgentSpec, Assignment, Cluster, ClusterError, ClusterOptions, LEADER_AGENT, Lease, Member,
-        MemberMode, Node, NodeEventKind,
+        MemberMode, Node, NodeEventKind, NodeIdentity,
     },
     events::{EventStream, ExpectedRevision},
 };
@@ -36,6 +36,89 @@ struct AffinityEvent;
 impl WireMessage for AffinityEvent {
     const NAME: &'static str = "test.affinity-projected";
     const VERSION: u32 = 1;
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn placement_keeps_offline_pins_vacant_and_routes_only_to_the_live_pin(pool: PgPool) {
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = ClusterOptions::new(
+        "stable-placement",
+        &["leader", "worker"],
+        vec![
+            AgentSpec::leader("leader").unwrap(),
+            AgentSpec::new("work", "worker").unwrap(),
+        ],
+    )
+    .unwrap();
+    let leader = FixtureNode::new(&pool, &options, "leader", &["leader"]).await;
+    let fallback = FixtureNode::new(&pool, &options, "fallback", &["worker"]).await;
+    let logical_node = Uuid::new_v4();
+    let identity = NodeIdentity::new(logical_node, "dbcontrol://pinned", "1.0").unwrap();
+    let register = || {
+        leader
+            .cluster
+            .register_identified(&identity, "pinned", &["worker"])
+    };
+    let offline = register().await.unwrap();
+    leader.cluster.leave(&offline).await.unwrap();
+    let leadership = leader
+        .cluster
+        .acquire_leadership(&leader.node)
+        .await
+        .unwrap()
+        .unwrap();
+    leader
+        .cluster
+        .set_agent_pin(&leadership, "work", Some(logical_node))
+        .await
+        .unwrap();
+    // Leave the pin in place and allow the evaluator to acquire its own fence.
+    leader.cluster.release(&leadership).await.unwrap();
+
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut fallback_host = Host::new(WAIT).unwrap();
+    let fallback_route = fallback.startable(&mut fallback_host, "work", None, &started);
+    let fallback_host = fallback.spawn(fallback_host);
+    let mut placement = PostgresAgentPlacement::new(
+        leader.cluster.clone(),
+        leader.node.clone(),
+        vec![fallback_route],
+    );
+    placement.monitor_capacity(50, 80, |_| Some(0)).unwrap();
+    let pass = placement.tick().await.unwrap();
+    assert_eq!(pass.queued, 0);
+    assert_eq!(
+        pass.unplaced,
+        vec![("work".to_owned(), raddle_host::UnplacedAgent::NoCapableNode)]
+    );
+    assert!(starts.try_recv().is_err());
+
+    let target = FixtureNode {
+        pool: pool.clone(),
+        cluster: leader.cluster.clone(),
+        node: register().await.unwrap(),
+    };
+    let mut target_host = Host::new(WAIT).unwrap();
+    placement
+        .register_route(target.startable(&mut target_host, "work", None, &started))
+        .unwrap();
+    let target_host = target.spawn(target_host);
+    assert_eq!(placement.tick().await.unwrap().queued, 1);
+    let lease = tokio::time::timeout(WAIT, starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.owner(), target.node.instance());
+    assert_eq!(lease.epoch(), 1);
+    assert!(starts.try_recv().is_err());
+    stop(target_host).await;
+    stop(fallback_host).await;
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]
@@ -1360,8 +1443,25 @@ impl FixtureNode {
                             _ = gate.finish.notified() => {}
                         }
                     }
-                    let mut scope = Scope::enroll(pool.begin().await.unwrap());
-                    scope.enforce_agent(&cluster, &lease).await.unwrap();
+                    // Two starts in one placement pass share the namespace
+                    // lock. Retry fail-fast contention in a fresh transaction.
+                    let mut scope = tokio::time::timeout(WAIT, async {
+                        loop {
+                            let mut scope = Scope::enroll(pool.begin().await.unwrap());
+                            match scope.enforce_agent(&cluster, &lease).await {
+                                Ok(()) => break scope,
+                                Err(ClusterError::Database(sqlx::Error::Database(error)))
+                                    if error.code().as_deref() == Some("55P03") =>
+                                {
+                                    scope.rollback().await.unwrap();
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                }
+                                Err(error) => panic!("unexpected agent fence error: {error}"),
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
                     sqlx::query("INSERT INTO effects VALUES($1,$2,$3)")
                         .bind(lease.agent())
                         .bind(lease.epoch())
