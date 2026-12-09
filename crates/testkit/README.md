@@ -55,6 +55,10 @@ failed checks are returned together. `Checks::keys` compares key counts and
 `Checks::refused` can match a typed failure. Handlers can append structured
 diagnostics to a `scenario::CaseEvents` collector owned by the current case.
 
+`projection::wait_for_checkpoints` can observe named, committed revisions
+through application-supplied read-only probes. It reports checkpoints that did
+not catch up and skips zero-revision targets.
+
 The opt-in `tracked-http` feature runs a caller-supplied HTTP request inside a
 dedicated bus tracking session. `http::track_call` gives the request and local
 delivery wait separate deadlines and reports the HTTP response, delivery
