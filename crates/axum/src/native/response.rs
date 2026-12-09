@@ -18,6 +18,39 @@ pub enum MissingResponse {
     NoContent,
 }
 
+/// Early response when a registered required lookup finds no entity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MissingEntity {
+    /// Empty 404.
+    NotFound,
+    /// Empty 204, permitted only for GET/QUERY at registration.
+    NoContent,
+    /// 400 with Problem Details.
+    BadRequestProblem,
+    /// 404 with Problem Details.
+    NotFoundProblem,
+}
+
+impl MissingEntity {
+    pub(crate) fn response(self) -> Response {
+        match self {
+            Self::NotFound => StatusCode::NOT_FOUND.into_response(),
+            Self::NoContent => StatusCode::NO_CONTENT.into_response(),
+            Self::BadRequestProblem | Self::NotFoundProblem => {
+                let status = if self == Self::BadRequestProblem {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                Problem::new(status)
+                    .detail("Required entity was not found")
+                    .into_response()
+            }
+        }
+    }
+}
+
 /// Released writer selection semantics, not RFC Accept preference negotiation.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
