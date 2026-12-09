@@ -28,7 +28,11 @@ pub use durability_pass::{
     DurabilityProgress, DurabilityStage, DurabilityStageOutcome, DurabilityStepFuture,
     DurabilityStore, DurabilityStoresReport, PassRetention, run_durability_stores,
 };
-pub use exclusive_inbox::{CoordinatedExclusiveInbox, ExclusiveInbox};
+pub use exclusive_inbox::{
+    CoordinatedExclusiveInbox, CoordinatedExclusiveRecoveryState,
+    CoordinatedExclusiveRecoveryStore, ExclusiveInbox, ExclusiveRecoveryOutcome,
+    ExclusiveRecoveryStore, recover_coordinated_exclusive_stores, recover_exclusive_stores,
+};
 pub use inbox_recovery::{InboxRecoveryCount, InboxRecoveryPlan};
 pub use outbox_recovery::OutboxRecoveryReport;
 pub use sending::SendingPolicies;

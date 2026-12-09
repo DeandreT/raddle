@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use sqlx::{Acquire, PgConnection, Row, Transaction, postgres::PgRow};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -21,6 +23,139 @@ pub struct ExclusiveInbox {
     destination: String,
     accepting: bool,
     kind: DeliveryKind,
+}
+
+/// One of the current stores served by the same Solo listener.
+pub struct ExclusiveRecoveryStore<'a> {
+    /// Unique label used in the sweep report.
+    pub name: &'a str,
+    /// Listener binding with this store's own worker, tenant and custody.
+    pub inbox: &'a mut ExclusiveInbox,
+}
+
+/// What one store observed during a listener-owned sweep.
+#[derive(Debug)]
+pub struct ExclusiveRecoveryOutcome<'a> {
+    /// The store named by the caller.
+    pub name: &'a str,
+    /// Observed claims and terminalized rows before any subsequent error.
+    pub processed: u32,
+    /// The failure for this store, if any. Later stores are still swept.
+    pub error: Option<Error>,
+}
+
+/// Sweeps the current stores for one accepting Solo listener. Each store gets
+/// a page of at most `limit` jobs and settles them with its own worker. A
+/// latched circuit touches no stores. Use [`recover_coordinated_exclusive_stores`]
+/// for bindings that hold a distributed assignment in each store.
+pub async fn recover_exclusive_stores<'a>(
+    stores: &mut [ExclusiveRecoveryStore<'a>],
+    limit: u32,
+    accepting: bool,
+) -> Result<Vec<ExclusiveRecoveryOutcome<'a>>, Error> {
+    validate_sweep(
+        limit,
+        stores
+            .iter()
+            .map(|binding| (binding.name, binding.inbox.destination.as_str())),
+    )?;
+    let mut outcomes = Vec::with_capacity(stores.len());
+    for binding in stores {
+        let mut outcome = ExclusiveRecoveryOutcome {
+            name: binding.name,
+            processed: 0,
+            error: None,
+        };
+        if accepting {
+            for _ in 0..limit {
+                match binding.inbox.run_once().await {
+                    Ok(true) => outcome.processed += 1,
+                    Ok(false) => break,
+                    Err(error) => {
+                        outcome.error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
+}
+
+/// A store-local assignment and inbox belonging to a coordinated listener.
+pub struct CoordinatedExclusiveRecoveryStore<'a> {
+    /// Unique label used in the sweep report.
+    pub name: &'a str,
+    /// This store's binding, including its own membership and lease.
+    pub inbox: &'a mut CoordinatedExclusiveInbox,
+}
+
+/// What a coordinated sweep observed in one store.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CoordinatedExclusiveRecoveryState {
+    /// Listener circuit was latched; the store was untouched.
+    Latched,
+    /// The local binding does not own a live assignment in the store.
+    Standby,
+    /// The local binding owns the assignment and finished its bounded poll.
+    Owned,
+    /// This store could not finish its poll; other stores were still checked.
+    Failed(Error),
+}
+
+/// Polls a coordinated listener across its current stores. Each independent
+/// binding heartbeats, obtains its own fence, releases up to `release_limit`
+/// abandoned jobs and dispatches at most one dormant job. A latched circuit
+/// performs no database calls. Store failures do not stop the remainder.
+pub async fn recover_coordinated_exclusive_stores<'a>(
+    stores: &mut [CoordinatedExclusiveRecoveryStore<'a>],
+    release_limit: u32,
+    accepting: bool,
+) -> Result<Vec<(&'a str, CoordinatedExclusiveRecoveryState)>, Error> {
+    validate_sweep(
+        release_limit,
+        stores
+            .iter()
+            .map(|binding| (binding.name, binding.inbox.inbox.destination.as_str())),
+    )?;
+    let mut outcomes = Vec::with_capacity(stores.len());
+    for binding in stores {
+        let state = if accepting {
+            match binding.inbox.poll(release_limit).await {
+                Ok(true) => CoordinatedExclusiveRecoveryState::Owned,
+                Ok(false) => CoordinatedExclusiveRecoveryState::Standby,
+                Err(error) => CoordinatedExclusiveRecoveryState::Failed(error),
+            }
+        } else {
+            CoordinatedExclusiveRecoveryState::Latched
+        };
+        outcomes.push((binding.name, state));
+    }
+    Ok(outcomes)
+}
+
+fn validate_sweep<'a>(
+    limit: u32,
+    stores: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Error> {
+    if !(1..=256).contains(&limit) {
+        return Err(Error::Invalid("invalid exclusive inbox sweep bound"));
+    }
+    let mut names = BTreeSet::new();
+    let mut destination = None;
+    for (name, bound) in stores {
+        if raddle::SubscriptionName::try_new(name).is_err()
+            || !names.insert(name)
+            || *destination.get_or_insert(bound) != bound
+        {
+            return Err(Error::Invalid(
+                "invalid store registration for exclusive listener",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Host-driven listener using an endpoint assignment or a supplied leadership lease.
