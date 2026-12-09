@@ -177,6 +177,7 @@ pub struct Receiver {
     commit: Option<PendingCommit>,
     incidental: Option<Received>,
     strategy: CommitStrategy,
+    live_tail: bool,
     last_flush: Instant,
     warnings: Vec<ConfigurationWarning>,
     failure_publisher: Option<Publisher>,
@@ -215,6 +216,7 @@ impl Receiver {
                 commit: None,
                 incidental: None,
                 strategy: subscription.strategy,
+                live_tail: subscription.live_tail,
                 last_flush: Instant::now(),
                 warnings: resolved.warnings,
                 failure_publisher: None,
@@ -713,12 +715,18 @@ impl Receiver {
     }
 
     /// Joins outstanding native work and leaves unfinished records uncommitted.
+    /// A live-tail receiver only stores safe custody locally on shutdown.
+    /// Any commit from native close belongs to Kafka auto-commit.
     /// Native close/Drop is performed off the async worker. Destruction itself
     /// is not hard-deadline-cancellable. Await this method fully: cancellation
     /// during its preliminary flush can drop self on the caller's thread;
     /// cancellation after the close worker starts does not stop that worker.
     pub async fn shutdown(mut self) -> Result<(), Error> {
-        let settlement = self.flush().await;
+        let settlement = if self.live_tail {
+            self.settle(Operation::Store).await
+        } else {
+            self.flush().await
+        };
         let publication = match self.failure_publisher.take() {
             Some(publisher) => publisher.shutdown().await,
             None => Ok(()),
