@@ -23,6 +23,7 @@ tracing.workspace = true
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+raddle-testkit.workspace = true
 sqlx.workspace = true
 serde.workspace = true
 uuid.workspace = true
