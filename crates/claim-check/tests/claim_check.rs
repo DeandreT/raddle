@@ -392,7 +392,8 @@ mod native {
 
     pub(super) async fn tcp_roundtrip<S: Store + 'static>(
         store: Arc<S>,
-        count_objects: impl AsyncFn() -> usize,
+        receiving_store: Arc<S>,
+        count_objects: impl AsyncFn() -> Option<usize>,
     ) {
         let settings = Settings {
             threshold: 2048,
@@ -416,7 +417,7 @@ mod native {
         let cancellation = CancellationToken::new();
         let (sender, mut inbox) = mpsc::channel(4);
         let receiver_store = Arc::new(TemporarilyUnavailable {
-            underlying: store.clone(),
+            underlying: receiving_store,
             fail_first_load: AtomicBool::new(true),
         });
         let consumer = Rehydrate::new(
@@ -478,7 +479,7 @@ mod native {
         let first_carrier = wire.try_recv().unwrap().to_vec().unwrap();
         assert!(inbox.try_recv().is_err());
         assert_eq!(document.to_vec().unwrap(), original);
-        assert_eq!(count_objects().await, initial_count + 1);
+        assert_eq!(count_objects().await, initial_count.map(|count| count + 1));
 
         let carrier = Envelope::from_slice(&first_carrier, limits.envelope).unwrap();
         let token = carrier.decode::<Pointer>().unwrap().token;
@@ -488,7 +489,7 @@ mod native {
             .await
             .unwrap();
         assert_eq!(wire.try_recv().unwrap().to_vec().unwrap(), first_carrier);
-        assert_eq!(count_objects().await, initial_count + 1);
+        assert_eq!(count_objects().await, initial_count.map(|count| count + 1));
         assert_eq!(inbox.recv().await.unwrap().to_vec().unwrap(), original);
         assert_eq!(store.load(&tenant, &token).await.unwrap().bytes, original);
 
@@ -518,24 +519,27 @@ mod native {
     #[tokio::test]
     async fn filesystem_offload_rehydrates_over_normal_tcp_publication() {
         let root = tempfile::tempdir().unwrap();
-        let store = Filesystem::open(root.path(), super::authority(Uuid::new_v4())).unwrap();
-        tcp_roundtrip(Arc::new(store), async || {
-            std::fs::read_dir(root.path())
-                .unwrap()
-                .map(|entry| {
-                    std::fs::read_dir(entry.unwrap().path())
-                        .unwrap()
-                        .filter(|entry| {
-                            entry
-                                .as_ref()
-                                .unwrap()
-                                .path()
-                                .extension()
-                                .is_some_and(|ext| ext == "claim")
-                        })
-                        .count()
-                })
-                .sum()
+        let store =
+            Arc::new(Filesystem::open(root.path(), super::authority(Uuid::new_v4())).unwrap());
+        tcp_roundtrip(store.clone(), store, async || {
+            Some(
+                std::fs::read_dir(root.path())
+                    .unwrap()
+                    .map(|entry| {
+                        std::fs::read_dir(entry.unwrap().path())
+                            .unwrap()
+                            .filter(|entry| {
+                                entry
+                                    .as_ref()
+                                    .unwrap()
+                                    .path()
+                                    .extension()
+                                    .is_some_and(|ext| ext == "claim")
+                            })
+                            .count()
+                    })
+                    .sum(),
+            )
         })
         .await;
     }
@@ -581,12 +585,13 @@ mod native {
         .unwrap();
         store.provision().await.unwrap();
         let count_sql = format!("SELECT count(*) FROM \"{schema}\".payloads");
-        tcp_roundtrip(Arc::new(store), async || {
+        let store = Arc::new(store);
+        tcp_roundtrip(store.clone(), store, async || {
             let count: i64 = sqlx::query_scalar(&count_sql)
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            usize::try_from(count).unwrap()
+            Some(usize::try_from(count).unwrap())
         })
         .await;
         sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
@@ -594,6 +599,62 @@ mod native {
             .await
             .unwrap();
         pool.close().await;
+    }
+
+    #[cfg(feature = "azure-blob")]
+    #[tokio::test]
+    #[ignore = "requires task-owned loopback Azurite"]
+    async fn azurite_independent_hosts_share_tcp_claim_custody() {
+        use raddle_azure_blob::{Container, Credentials};
+        use raddle_claim_check::AzureBlob;
+        use std::net::SocketAddr;
+
+        let address: SocketAddr = std::env::var("RADDLE_AZURITE_ADDR")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(address.ip().is_loopback());
+        let key = std::env::var("RADDLE_AZURITE_TEST_KEY").unwrap();
+        let scope = Uuid::new_v4();
+        let container = format!("claim-{}", scope.simple());
+        let client = || {
+            Container::new(
+                &format!("http://{address}/raddleblob"),
+                &container,
+                Credentials::shared_key("raddleblob", &key).unwrap(),
+                Duration::from_secs(5),
+                1_048_576,
+            )
+            .unwrap()
+        };
+        let first = Arc::new(AzureBlob::new(client(), super::authority(scope)));
+        let second = Arc::new(AzureBlob::new(client(), super::authority(scope)));
+        let tenant = Tenant::new("selected-tenant").unwrap();
+        let upload = Put {
+            id: Uuid::new_v4(),
+            bytes: &[0, 255, 17, 0, 98],
+            content_type: "application/pdf",
+            retain_until: Utc::now() + TimeDelta::days(1),
+        };
+        assert_eq!(first.put(&tenant, upload).await, Err(Error::Rejected));
+        client().create_container().await.unwrap();
+        let token = first.put(&tenant, upload).await.unwrap();
+        assert_eq!(second.put(&tenant, upload).await.unwrap(), token);
+        let payload = second.load(&tenant, &token).await.unwrap();
+        assert_eq!(payload.bytes, upload.bytes);
+        assert_eq!(payload.content_type, upload.content_type);
+        let other = Tenant::new("other-tenant").unwrap();
+        assert!(matches!(
+            second.load(&other, &token).await,
+            Err(Error::Token)
+        ));
+        second.delete(&tenant, &token).await.unwrap();
+        second.delete(&tenant, &token).await.unwrap();
+        assert!(matches!(
+            first.load(&tenant, &token).await,
+            Err(Error::Missing)
+        ));
+        tcp_roundtrip(first, second, async || None).await;
     }
 
     struct ReturnAfterExpiry(Arc<Filesystem>);
