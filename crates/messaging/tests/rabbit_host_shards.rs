@@ -20,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
+#[path = "rabbit_host_shards/process_loss.rs"]
+mod process_loss;
+
 const WAIT: Duration = Duration::from_secs(35);
 const TENANT: &str = "shard-fixture";
 
