@@ -35,14 +35,20 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 raddle-host.workspace = true
+raddle-postgres.workspace = true
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
 raddle-testkit = { workspace = true, features = ["fault-checkpoints", "host-fixtures"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
+uuid = { workspace = true, features = ["v5"] }
 
 [[test]]
 name = "model_callouts"
+required-features = ["model-callouts"]
+
+[[test]]
+name = "projection_callouts"
 required-features = ["model-callouts"]
 
 [lints]
