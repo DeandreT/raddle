@@ -31,6 +31,12 @@ confirmation after acceptance. Exhausting a script rejects subsequent sends;
 it never silently makes them successful. The shared custody contract checks
 deduplication, tenant separation, and immutable-content conflicts.
 
+With `fault-checkpoints`, `withhold_replies` wraps a real peer's reply
+publisher. The test can observe selected prepared replies and either release
+or cancel them. Other replies go directly to the ordinary publisher.
+`checkpoint` provides the same observe-and-release behavior at other
+application fixture boundaries; the caller sets the deadline.
+
 The opt-in `postgres-observations` feature provides `cluster::ClusterTrace`.
 Use it with the test's existing `raddle_postgres::Cluster` to record bounded,
 ordered leadership and assignment observations, including mismatches and

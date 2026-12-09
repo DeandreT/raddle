@@ -4586,6 +4586,7 @@ dependencies = [
  "raddle-serialization",
  "raddle-sqlite",
  "raddle-tcp",
+ "raddle-testkit",
  "rmp-serde",
  "serde",
  "serde_json",

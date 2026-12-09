@@ -2,6 +2,8 @@
 
 #[cfg(feature = "scenarios")]
 mod case_events;
+#[cfg(feature = "fault-checkpoints")]
+mod checkpoint;
 mod clock;
 #[cfg(feature = "postgres-observations")]
 pub mod cluster;
@@ -14,6 +16,8 @@ pub mod host_fixture;
 pub mod http;
 #[cfg(feature = "scenarios")]
 pub mod projection;
+#[cfg(feature = "fault-checkpoints")]
+mod reply;
 #[cfg(feature = "scripted-requests")]
 mod requests;
 #[cfg(feature = "scenarios")]
@@ -21,7 +25,11 @@ pub mod scenario;
 pub mod transaction;
 mod transport;
 
+#[cfg(feature = "fault-checkpoints")]
+pub use checkpoint::{Checkpoint, CheckpointClosed, CheckpointObservation, checkpoint};
 pub use clock::{ClockError, ManualClock};
+#[cfg(feature = "fault-checkpoints")]
+pub use reply::{HeldReply, ReplyWithholding, withhold_replies};
 #[cfg(feature = "scripted-requests")]
 pub use requests::{ExpectedReply, ScriptedRequests};
 pub use transport::{Observation, Receipt, ScriptError, ScriptedTransport, SendOutcome};
