@@ -3,9 +3,10 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use raddle::transport::TransportError;
+use raddle::transport::{Transport, TransportError};
+use raddle::wire::Envelope;
 use raddle_host::{ApplicationBuilder, RestartPolicy};
-use raddle_rabbitmq::ManagedResource;
+use raddle_rabbitmq::{EndpointDirection, EndpointStatus, ManagedResource, TransportHealth};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -139,6 +140,16 @@ fn keep_running(host: &mut Host) {
 #[tokio::test]
 #[ignore = "requires disposable numeric-loopback RabbitMQ via RADDLE_RABBITMQ_TEST_URI"]
 async fn typed_rabbitmq_startup_owns_channels_and_consumers_only_when_enabled() {
+    exercise_typed_startup(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable numeric-loopback RabbitMQ via RADDLE_RABBITMQ_TEST_URI"]
+async fn typed_rabbitmq_startup_composes_with_live_publisher_health() {
+    exercise_typed_startup(true).await;
+}
+
+async fn exercise_typed_startup(check_health: bool) {
     timeout(WAIT * 4, async {
         let uri = std::env::var("RADDLE_RABBITMQ_TEST_URI").unwrap();
         let broker = Connection::connect(&uri).await.unwrap();
@@ -271,7 +282,27 @@ async fn typed_rabbitmq_startup_owns_channels_and_consumers_only_when_enabled() 
             peer_task.await.unwrap().unwrap();
             app_task.await.unwrap().unwrap();
             assert!(address.active_route().is_none());
-            let caller_methods = caller.close().await;
+            let caller_methods = if check_health && normal_route.is_some() {
+                let startup = caller.startup();
+                let connection = caller.connection.with_identifier_prefix(&prefix).unwrap();
+                let publisher = connection.publisher([route("health", "observation")]).await.unwrap();
+                let health = publisher.health("health").unwrap();
+                assert_eq!(health.name, "health");
+                assert_eq!(health.direction, EndpointDirection::Sending);
+                assert_eq!(health.status, EndpointStatus::Available);
+                assert_eq!(health.in_flight_limit, None);
+                assert!(publisher.health("unknown").is_none());
+                publisher.publish("health", &Envelope::encode(&Query(2)).unwrap()).await.unwrap();
+                read_publication(&mut monitor, 2).await;
+                caller.close().await;
+                assert_eq!(connection.health(), TransportHealth::Disconnected);
+                assert_eq!(publisher.health("health").unwrap().status, EndpointStatus::Unavailable);
+                assert_eq!(broker.health(), TransportHealth::Connected);
+                println!("publisher_available_before_disconnect=true publisher_unavailable_after_disconnect=true independent_connection_healthy=true");
+                startup
+            } else {
+                caller.close().await
+            };
             let peer_methods = peer.close().await;
             if let Some(returned) = normal_route {
                 assert!(caller_methods.channel_open >= 2, "{caller_methods:?}");
