@@ -12,3 +12,29 @@ host lifecycle; this crate does not start a hidden receiving worker.
 
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for provisioning, scheduling, lease limits, security and interoperability bounds.
+
+## PostgreSQL scheduled-send fallback
+
+With the `postgres` feature, create a `PostgresScheduler` using a migrated
+`raddle_postgres::Store` and the application's trusted source and tenant.
+Create a `PostgresRoute` binding the configured JetStream destination alias to
+its expected stream. Call `schedule` with that route, the original envelope,
+and the due time. The native adapter decides eligibility:
+
+- `ScheduledSend::Native` carries the PubAck for the native scheduling entry.
+- `ScheduledSend::Postgres` carries a committed remote job ID. JetStream
+  definitely did not publish a control message on this call, and the bound
+  stream was verified to capture the target subject.
+- A native error, including `Error::Uncertain`, is returned without opening a
+  fallback transaction. Reconcile ambiguous custody before changing paths;
+  retrying after a routing or eligibility change can otherwise duplicate delivery.
+
+Run `raddle_postgres::OutboxWorker` with the matching `PostgresRoute` transport
+and call `run_once_for` with the route's alias. Keep the alias, subject, stream,
+and deduplication scope consistent across restarts. In a shared store, use
+distinct aliases for different broker or tenant routes. When due, the worker
+sends the original envelope and requires a PubAck from the expected stream
+before completing the durable job.
+Publication and PostgreSQL settlement are separate operations: a crash or an
+uncertain reply can lead to another publication attempt. Scoped JetStream
+deduplication is limited to the broker's configured window.
