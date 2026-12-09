@@ -8,6 +8,12 @@ durable sink handoff from native dead-letter subqueues. AMQP uses existing
 queues, topics, and subscriptions. Applications can explicitly opt into
 [startup topology over Atom HTTPS](https://github.com/DeandreT/raddle/blob/main/docs/servicebus.md#explicit-startup-topology).
 
+With `atom-topology`, use `SystemQueuePrefix` to resolve the physical names
+of application-owned response, retry, control, and dead-letter queues.
+Use the resolved names in both topology definitions and AMQP routes. An
+empty prefix preserves established names; explicit queue overrides keep
+their full names. Application queues and topics keep their existing names.
+
 Commit durable custody before completing an incoming delivery. Publisher success
 means broker acceptance, not business completion. Retries must retain stable
 message identities.
