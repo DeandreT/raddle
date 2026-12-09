@@ -979,9 +979,21 @@ impl MessageBus {
                 scope.commit(Utc::now()).await?;
             }
             Endpoint::Remote(transport) => {
-                let acknowledgement = self
-                    .1
-                    .observe_acknowledgement(destination, context.envelope());
+                if transport.discards() {
+                    if let Some(record) = self.1.observe_tracked_publication(
+                        destination,
+                        context.envelope(),
+                        crate::tracking::ActivityKind::Discarded,
+                    ) {
+                        record();
+                    }
+                    return Ok(());
+                }
+                let acknowledgement = self.1.observe_tracked_publication(
+                    destination,
+                    context.envelope(),
+                    crate::tracking::ActivityKind::Acknowledged,
+                );
                 let result = transport
                     .publish(
                         destination,
@@ -1149,7 +1161,8 @@ impl MessageBus {
             let kind = match &self.0.endpoints[&route.destination] {
                 Endpoint::Local(_) | Endpoint::Policy(_) => return Err(BusError::NonAtomicRoute),
                 Endpoint::Durable(_) => DeliveryKind::Local,
-                Endpoint::Remote(_) => DeliveryKind::Remote,
+                Endpoint::Remote(transport) if !transport.discards() => DeliveryKind::Remote,
+                Endpoint::Remote(_) => return Err(BusError::NonAtomicRoute),
             };
             let path = route.path_key();
             let index = if let Some(index) = prepared.get(&path) {
