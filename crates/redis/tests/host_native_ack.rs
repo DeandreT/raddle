@@ -18,6 +18,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+#[path = "host_native_ack/socket_loss.rs"]
+mod socket_loss;
+
 const WAIT: Duration = Duration::from_secs(12);
 const RECLAIM: Duration = Duration::from_millis(1800);
 const TENANT: &str = "configured-tenant";
