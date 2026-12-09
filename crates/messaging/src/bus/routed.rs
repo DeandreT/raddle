@@ -12,7 +12,10 @@ use sha2::{Digest, Sha256};
 use super::{BusBuilder, BusError, BusMode, CancelOnDrop, Endpoint, MessageBus, key};
 use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
-use crate::{Cancellation, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
+use crate::{
+    Cancellation, EndpointObservation, LocalQueue, MessageContext, ObservedOperation, QueueError,
+    QueueMode, TrustedOrigin,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum RemoteDispatch {
@@ -850,13 +853,22 @@ impl MessageBus {
                 scope.commit(Utc::now()).await?;
             }
             Endpoint::Remote(transport) => {
-                transport
+                let result = transport
                     .publish(
                         destination,
                         Some(context.origin().tenant()),
                         context.envelope(),
                     )
-                    .await?
+                    .await;
+                if let Some(tap) = self.0.endpoint_taps.get(destination) {
+                    EndpointObservation::new(
+                        destination,
+                        context.envelope(),
+                        ObservedOperation::Publish,
+                    )
+                    .record(tap, result.is_ok());
+                }
+                result?;
             }
         }
         Ok(())
