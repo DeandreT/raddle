@@ -25,6 +25,9 @@ pub enum Error {
     /// SQL failed. The underlying source is private diagnostic data.
     #[error("durable inbox database operation failed")]
     Database(#[from] sqlx::Error),
+    /// An outgoing envelope could not be staged in the handler transaction.
+    #[error("durable handler outbox staging failed")]
+    Outbox(#[from] crate::outbox::Error),
     /// A locked row or its required audit unexpectedly failed to transition.
     #[error("durable inbox state changed unexpectedly")]
     Conflict,
