@@ -2,8 +2,9 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle::SubscriptionName;
@@ -175,6 +176,8 @@ pub struct CalloutHandler<P> {
     provider: P,
     defaults: ModelDefaults,
     routes: HashMap<Option<ResponseContract>, ResultRoute>,
+    prompt_limit: Option<NonZeroUsize>,
+    provider_timeout: Duration,
     provider_failure: FailureDisposition,
 }
 
@@ -185,8 +188,30 @@ impl<P: ModelProvider> CalloutHandler<P> {
             provider,
             defaults,
             routes: HashMap::new(),
+            prompt_limit: None,
+            provider_timeout: Duration::from_secs(120),
             provider_failure: FailureDisposition::Retry,
         }
+    }
+
+    /// Rejects composed prompts longer than `limit` UTF-16 code units before
+    /// contacting the provider. Includes serialized context and its separator,
+    /// but excludes system instructions.
+    #[must_use]
+    pub fn with_prompt_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.prompt_limit = Some(limit);
+        self
+    }
+
+    /// Sets the one-shot provider deadline (default two minutes). The worker's
+    /// deadline still bounds the entire job. A provider timeout uses the
+    /// worker's retry backoff.
+    pub fn with_provider_timeout(mut self, timeout: Duration) -> Result<Self, Error> {
+        if timeout.is_zero() || timeout > Duration::from_secs(3600) {
+            return Err(Error::Invalid("invalid model provider timeout"));
+        }
+        self.provider_timeout = timeout;
+        Ok(self)
     }
 
     /// Uses a fixed retry cooldown in milliseconds when the provider returns
@@ -279,6 +304,11 @@ impl<P: ModelProvider> CalloutHandler<P> {
             Some(context) if !context.is_empty() => format!("{}\n\n{context}", callout.prompt),
             _ => callout.prompt.clone(),
         };
+        if let Some(limit) = self.prompt_limit
+            && prompt.encode_utf16().nth(limit.get()).is_some()
+        {
+            return Err(FailureDisposition::Reject);
+        }
         let request = ModelRequest {
             prompt,
             system_prompt: callout
@@ -295,10 +325,9 @@ impl<P: ModelProvider> CalloutHandler<P> {
             max_output_tokens: callout.options.max_output_tokens,
             response_schema: route.schema.clone(),
         };
-        let answer = self
-            .provider
-            .complete(request)
+        let answer = tokio::time::timeout(self.provider_timeout, self.provider.complete(request))
             .await
+            .map_err(|_| FailureDisposition::Retry)?
             .map_err(|_| self.provider_failure)?;
         let result = (route.bind)(callout, answer)
             .and_then(|envelope| {

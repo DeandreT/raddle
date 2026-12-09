@@ -1,7 +1,7 @@
 //! Real SQLite inbox and answer routing with only the model replaced.
 #![allow(clippy::unwrap_used)]
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -62,6 +62,74 @@ async fn record_result(route: &str, scope: &mut Scope<'_>) -> Result<(), Failure
         .await
         .unwrap();
     Ok(())
+}
+
+#[tokio::test]
+async fn prompt_limit_and_provider_deadline_preserve_durable_failure_disposition() {
+    let fixture = tempfile::tempdir().unwrap();
+    let store = Store::open(fixture.path().join("guardrails.sqlite"))
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let mut scope = store.begin().await.unwrap();
+    let requests = [
+        ModelCallout::ask_text("1234567🧪"),
+        ModelCallout::ask_text("tag").with_context(&["雪"]).unwrap(),
+        ModelCallout::ask_text("slow"),
+        ModelCallout::ask_text("123456🧪"),
+    ];
+    let mut jobs = Vec::new();
+    for callout in requests {
+        jobs.push(enqueue(&mut scope, &Envelope::encode(&callout).unwrap()).await);
+    }
+    scope.commit(Utc::now()).await.unwrap();
+
+    let provider = ScriptedProvider::new([
+        ScriptStep::Delayed {
+            delay: Duration::from_secs(10),
+            answer: "too late".into(),
+        },
+        ScriptStep::Answer("accepted at the limit".into()),
+    ]);
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    let mut callouts = CalloutHandler::new(provider.clone(), ModelDefaults::default())
+        .with_prompt_limit(NonZeroUsize::new(8).unwrap())
+        .with_provider_timeout(Duration::from_millis(30))
+        .unwrap();
+    callouts.route_text(TEXT_RESULTS).unwrap();
+    callouts.register(&mut worker).unwrap();
+    let mut results = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    results
+        .handle(
+            TEXT_RESULTS,
+            Codecs::default(),
+            |reply: ModelTextResult, _| {
+                Box::pin(async move {
+                    assert_eq!(reply.text, "accepted at the limit");
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+
+    for id in &jobs[..2] {
+        assert!(worker.run_once().await.unwrap());
+        assert_job(&store, *id, "dead", 1).await;
+    }
+    assert!(provider.take_requests().await.is_empty());
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, jobs[2], "ready", 1).await;
+    assert!(!results.run_once().await.unwrap());
+    assert_eq!(provider.take_requests().await[0].prompt, "slow");
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, jobs[3], "completed", 1).await;
+    let requests = provider.take_requests().await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].prompt, "123456🧪");
+    assert!(results.run_once().await.unwrap());
+    assert!(!results.run_once().await.unwrap());
+    store.close().await;
+    fixture.close().unwrap();
 }
 
 #[tokio::test]
