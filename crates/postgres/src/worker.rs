@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -10,9 +11,11 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::cluster::{Cluster, Lease};
+use crate::tracking::FaultObserver;
 use crate::{
-    Claim, Delivery, DeliveryKind, Error, FailureDisposition, LogicalDeduplicationMode,
-    LogicalDeduplicationScope, RetryPolicy, Scope, Store, logical_deduplication,
+    Claim, Delivery, DeliveryKind, Error, FailureDisposition, FaultFailure, HandlerFault,
+    LogicalDeduplicationMode, LogicalDeduplicationScope, RetryPolicy, Scope, Store, TrackedFaults,
+    fault, logical_deduplication,
 };
 
 mod durability_pass;
@@ -43,8 +46,37 @@ pub enum HandlerFailure {
 /// A borrowed transaction handler future, boxed only at the registry boundary.
 pub type HandlerFuture<'scope> =
     Pin<Box<dyn Future<Output = Result<(), HandlerFailure>> + Send + 'scope>>;
+
+/// A borrowed transaction handler future with a typed terminal-fault disposition.
+pub type FaultHandlerFuture<'scope, E> =
+    Pin<Box<dyn Future<Output = Result<(), FaultFailure<E>>> + Send + 'scope>>;
+
+type FaultBody = Box<dyn FnOnce() -> Result<serde_json::Value, serde_json::Error> + Send>;
+
+enum AttemptFailure {
+    Ordinary(HandlerFailure),
+    Typed {
+        disposition: FailureDisposition,
+        destination: Arc<str>,
+        error_type: &'static str,
+        message: FaultBody,
+    },
+}
+
+impl AttemptFailure {
+    fn disposition(&self) -> FailureDisposition {
+        match self {
+            Self::Ordinary(HandlerFailure::Reject) => FailureDisposition::Reject,
+            Self::Ordinary(HandlerFailure::Retry) => FailureDisposition::Retry,
+            Self::Typed { disposition, .. } => *disposition,
+        }
+    }
+}
+
+type AttemptFuture<'scope> =
+    Pin<Box<dyn Future<Output = Result<(), AttemptFailure>> + Send + 'scope>>;
 type Handler = Box<
-    dyn for<'scope> Fn(&'scope Envelope, &'scope mut Scope<'static>) -> HandlerFuture<'scope>
+    dyn for<'scope> Fn(&'scope Envelope, &'scope mut Scope<'static>) -> AttemptFuture<'scope>
         + Send
         + Sync,
 >;
@@ -65,17 +97,17 @@ impl Registration {
         envelope: &Envelope,
         scope: &mut Scope<'static>,
         mode: LogicalDeduplicationMode,
-    ) -> Result<Result<(), HandlerFailure>, Error> {
+    ) -> Result<Result<(), AttemptFailure>, Error> {
         if let Some(claim) = &self.logical_claim {
             let Some(id) = envelope
                 .headers()
                 .get("deduplication-id")
                 .filter(|id| !id.trim().is_empty() && !id.contains('\0'))
             else {
-                return Ok(Err(HandlerFailure::Reject));
+                return Ok(Err(AttemptFailure::Ordinary(HandlerFailure::Reject)));
             };
             if mode == LogicalDeduplicationMode::CompareByString && id.chars().count() > 250 {
-                return Ok(Err(HandlerFailure::Reject));
+                return Ok(Err(AttemptFailure::Ordinary(HandlerFailure::Reject)));
             }
             match logical_deduplication::try_claim(
                 scope,
@@ -93,7 +125,7 @@ impl Registration {
                     if error.code().as_deref() == Some("57014") =>
                 {
                     // The server's statement deadline can win the race with Tokio's.
-                    return Ok(Err(HandlerFailure::Retry));
+                    return Ok(Err(AttemptFailure::Ordinary(HandlerFailure::Retry)));
                 }
                 Err(error) => return Err(error),
             }
@@ -134,6 +166,56 @@ impl Worker {
             + 'static,
     {
         self.register(subscription, codecs, None, handler)
+    }
+
+    /// Registers an ordinary local handler with opt-in terminal fault delivery.
+    ///
+    /// After the handler rolls back and the fenced dead-letter transition
+    /// commits, a separate best-effort transaction stages a [`HandlerFault`]
+    /// for the configured remote alias. Authorize that alias to receive the
+    /// decoded application message. A fault-staging failure does not replay the
+    /// terminal handler. Nonterminal retries, decoding errors, timeouts and
+    /// grouped or dedicated inbox execution do not produce a fault.
+    pub fn handle_with_faults<M, E, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        fault_destination: &str,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        E: std::error::Error + Send + 'static,
+        F: for<'scope> Fn(&'scope M, &'scope mut Scope<'static>) -> FaultHandlerFuture<'scope, E>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if matches!(M::NAME, HandlerFault::NAME | "raddle.fault") {
+            return Err(Error::Invalid("recursive fault notification"));
+        }
+        raddle::SubscriptionName::try_new(fault_destination)
+            .map_err(|_| Error::Invalid("invalid fault destination"))?;
+        let destination: Arc<str> = fault_destination.into();
+        let handler = Arc::new(handler);
+        self.register_attempt::<M>(subscription, codecs, None, move |message, scope| {
+            let handler = Arc::clone(&handler);
+            let destination = Arc::clone(&destination);
+            Box::pin(async move {
+                match handler(&message, scope).await {
+                    Ok(()) => Ok(()),
+                    Err(failure) => {
+                        let (disposition, _error) = failure.parts();
+                        Err(AttemptFailure::Typed {
+                            disposition,
+                            destination,
+                            error_type: std::any::type_name::<E>(),
+                            message: Box::new(move || serde_json::to_value(message)),
+                        })
+                    }
+                }
+            })
+        })
     }
 
     /// Registers an ordinary typed handler requiring a `deduplication-id`
@@ -225,6 +307,27 @@ impl Worker {
             + Sync
             + 'static,
     {
+        self.register_attempt::<M>(
+            subscription,
+            codecs,
+            logical_claim,
+            move |message, scope| {
+                let attempt = handler(message, scope);
+                Box::pin(async move { attempt.await.map_err(AttemptFailure::Ordinary) })
+            },
+        )
+    }
+
+    fn register_attempt<M: WireMessage>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        logical_claim: Option<LogicalClaim>,
+        handler: impl for<'scope> Fn(M, &'scope mut Scope<'static>) -> AttemptFuture<'scope>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), Error> {
         raddle::SubscriptionName::try_new(subscription)
             .map_err(|_| Error::Invalid("invalid subscription"))?;
         let key = (subscription.to_owned(), M::NAME.to_owned());
@@ -244,7 +347,9 @@ impl Worker {
                     };
                     match message {
                         Ok(message) => handler(message, scope),
-                        Err(_) => Box::pin(async { Err(HandlerFailure::Reject) }),
+                        Err(_) => Box::pin(async {
+                            Err(AttemptFailure::Ordinary(HandlerFailure::Reject))
+                        }),
                     }
                 }),
                 logical_claim,
@@ -352,6 +457,8 @@ impl Worker {
                 .reject(&claim, transaction, "unregistered-contract", assignment)
                 .await;
         };
+        let ordinary =
+            transaction.is_none() && assignment.is_none() && claim.grouping_mode.is_none();
         let mut scope = match transaction {
             Some(mut transaction) => {
                 let now = sqlx::query_scalar("SELECT clock_timestamp()")
@@ -391,13 +498,48 @@ impl Worker {
             }
             outcome => {
                 scope.rollback().await?;
-                let permanent = matches!(outcome, Ok(Ok(Err(HandlerFailure::Reject))));
-                let (disposition, code) = if permanent {
-                    (FailureDisposition::Reject, "rejected")
-                } else {
-                    (FailureDisposition::Retry, "retry")
+                let failure = match outcome {
+                    Ok(Ok(Err(failure))) => failure,
+                    _ => AttemptFailure::Ordinary(HandlerFailure::Retry),
                 };
-                self.fail_claim(&claim, disposition, code, assignment).await
+                let disposition = failure.disposition();
+                let code = match disposition {
+                    FailureDisposition::Reject => "rejected",
+                    FailureDisposition::Retry => "retry",
+                };
+                if ordinary
+                    && claim.terminal(disposition)
+                    && let AttemptFailure::Typed {
+                        destination,
+                        error_type,
+                        message,
+                        ..
+                    } = failure
+                {
+                    let settled_at = self
+                        .store
+                        .settle_faulting_claim(&claim, disposition, self.policy, code)
+                        .await?;
+                    let enqueue = fault::enqueue(
+                        &self.store,
+                        &destination,
+                        &claim,
+                        &envelope,
+                        error_type,
+                        message,
+                        settled_at,
+                    );
+                    if !matches!(
+                        tokio::time::timeout(self.policy.timeout(), enqueue).await,
+                        Ok(Ok(()))
+                    ) {
+                        tracing::error!(job_id = %claim.id(), "terminal handler fault was not confirmed in the outbox");
+                    }
+                } else {
+                    self.fail_claim(&claim, disposition, code, assignment)
+                        .await?;
+                }
+                Ok(())
             }
         }
     }
@@ -469,6 +611,7 @@ pub struct OutboxWorker<T> {
     transport: T,
     policy: RetryPolicy,
     sending: Option<SendingPolicies>,
+    fault_observer: Option<FaultObserver>,
 }
 
 impl<T: Transport> OutboxWorker<T> {
@@ -479,6 +622,7 @@ impl<T: Transport> OutboxWorker<T> {
             transport,
             policy,
             sending: None,
+            fault_observer: None,
         }
     }
 
@@ -487,6 +631,18 @@ impl<T: Transport> OutboxWorker<T> {
     pub fn with_sending_policies(mut self, sending: SendingPolicies) -> Self {
         self.sending = Some(sending);
         self
+    }
+
+    /// Observes future confirmed fault sends for one tenant and original
+    /// envelope on the ordinary external transport path.
+    ///
+    /// Arm the observer before polling. A matching send is reported after
+    /// transport confirmation, before fenced completion of the outbox row.
+    /// Replacing the observer closes the previous receiver.
+    pub fn track_auto_faults(&mut self, tenant: &str, original: &Envelope) -> TrackedFaults {
+        let (observer, tracked) = FaultObserver::attach(tenant, original);
+        self.fault_observer = Some(observer);
+        tracked
     }
 
     /// Returns the owned transport for explicit shutdown after batch futures finish.
@@ -621,8 +777,7 @@ impl<T: Transport> OutboxWorker<T> {
             }
             match tokio::time::timeout(
                 self.policy.timeout(),
-                self.transport
-                    .publish_scoped(claim.destination(), Some(claim.tenant()), &envelope),
+                self.publish_confirmed(&claim, &envelope),
             )
             .await
             {
@@ -665,6 +820,20 @@ impl<T: Transport> OutboxWorker<T> {
         self.store
             .fail(&claim, disposition, self.policy, code, now)
             .await
+    }
+
+    async fn publish_confirmed(
+        &self,
+        claim: &Claim,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.transport
+            .publish_scoped(claim.destination(), Some(claim.tenant()), envelope)
+            .await?;
+        if let Some(observer) = &self.fault_observer {
+            observer.sent(claim.tenant(), envelope);
+        }
+        Ok(())
     }
 
     async fn outbox_clock(&self, database_clock: bool) -> Result<DateTime<Utc>, Error> {

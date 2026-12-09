@@ -129,8 +129,7 @@ impl<T: Transport> OutboxWorker<T> {
         let publish = async {
             tokio::time::timeout(
                 self.policy.timeout(),
-                self.transport
-                    .publish_scoped(claim.destination(), Some(claim.tenant()), &envelope),
+                self.publish_confirmed(claim, &envelope),
             )
             .await
             .unwrap_or(Err(TransportError::Transient))

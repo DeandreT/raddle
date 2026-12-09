@@ -33,6 +33,20 @@ the repository checkout:
 cargo run -p raddle-postgres --example postgres_durable
 ```
 
+### Terminal faults from ordinary workers
+
+Use `Worker::handle_with_faults` to opt a typed handler into sending a
+`HandlerFault` to a configured remote alias. The worker rolls back the handler
+and commits the terminal dead-letter decision before trying to stage the
+notification. A nonterminal retry or lost terminal claim stages nothing. If
+staging fails, the original stays dead-lettered for operator inspection. Route
+faults only to consumers authorized to see the decoded application message.
+The notification carries the Rust error type, with no error text or stack trace.
+
+`OutboxWorker::track_auto_faults` observes confirmed external sends for one tenant
+and original envelope. A confirmation can be observed even if PostgreSQL
+outbox completion loses its claim; recovery can publish the same bytes again.
+
 ### Logical deduplication for local handlers
 
 Logical deduplication is opt-in for the store and for each registered handler.

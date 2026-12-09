@@ -528,6 +528,34 @@ impl Store {
         Self::fail_on(&self.pool, claim, disposition, policy, code, now).await
     }
 
+    pub(crate) async fn settle_faulting_claim(
+        &self,
+        claim: &Claim,
+        disposition: FailureDisposition,
+        policy: RetryPolicy,
+        code: &'static str,
+    ) -> Result<DateTime<Utc>, Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM raddle_jobs
+             WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' FOR UPDATE",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::StaleClaim)?;
+        // Waiting for the row can consume the lease. Settle against the database
+        // clock only after taking the lock, then commit before staging any fault.
+        let now = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        Self::fail_on(&mut *tx, claim, disposition, policy, code, now).await?;
+        tx.commit().await?;
+        Ok(now)
+    }
+
     pub(crate) async fn fail_on<'e>(
         executor: impl sqlx::Executor<'e, Database = Postgres>,
         claim: &Claim,
@@ -541,8 +569,7 @@ impl Store {
                 "grouped policy job requires policy settlement",
             ));
         }
-        let terminal =
-            disposition == FailureDisposition::Reject || claim.attempts >= claim.max_attempts;
+        let terminal = claim.terminal(disposition);
         let due = if terminal {
             now
         } else {
