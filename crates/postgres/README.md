@@ -1,5 +1,16 @@
 # raddle-postgres
 
+## One-off local bookings
+
+`Scope::stage_scheduled` creates an explicit local booking in the application's
+transaction. Regular delayed deliveries and retries are not bookings. Use the
+authorized tenant with `Store::scheduled_messages` and
+`summarize_scheduled_messages` to inspect pending bookings, or use the scoped
+cancellation and rescheduling APIs to change them. Cancellation retains
+terminal custody and records the actor and reason. Repeating the original
+booking preserves its identity and any operator decision. An ordinary worker
+claims a due booking and retains its original envelope through execution.
+
 SQLx PostgreSQL persistence for raddle: transactional inbox/outbox, independently
 retried subscribers, scheduling, fenced claims, audited replay, versioned sagas,
 and durable request/reply. Application writes and messaging effects share the

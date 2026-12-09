@@ -6,7 +6,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgConnect
 use uuid::Uuid;
 
 use crate::grouping::{self, Prepared};
-use crate::{Claim, Delivery, Error};
+use crate::{Claim, Delivery, DeliveryKind, Error};
 
 struct GroupedStage<'a> {
     prepared: Prepared<'a>,
@@ -16,6 +16,7 @@ struct GroupedStage<'a> {
 }
 
 enum Admission<'a> {
+    Standard,
     Scheduled,
     Received(Option<&'a KafkaRecordCoordinates>),
     Grouped(GroupedStage<'a>),
@@ -230,6 +231,35 @@ impl<'connection> Scope<'connection> {
             let envelope = operation.scope.apply_saga_header(envelope)?;
             operation
                 .scope
+                .stage_inner(source, tenant, &envelope, deliveries, Admission::Standard)
+                .await
+        }
+        .await;
+        operation.finish(result)
+    }
+
+    /// Books local deliveries for one-off execution on the normal worker.
+    ///
+    /// New bookings must be in the future and precede any expiry. Each booking
+    /// retains the canonical wire contract and the authorized custody tenant.
+    /// Repeating the same booking returns its original delivery ID without
+    /// resetting an operator's reschedule or cancellation. Ordinary `stage`
+    /// calls, even with future eligibility, do not create managed bookings.
+    pub async fn stage_scheduled(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+    ) -> Result<Vec<Uuid>, Error> {
+        if self.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        let operation = StagingOperation::new(self);
+        let result = async {
+            let envelope = operation.scope.apply_saga_header(envelope)?;
+            operation
+                .scope
                 .stage_inner(source, tenant, &envelope, deliveries, Admission::Scheduled)
                 .await
         }
@@ -355,8 +385,10 @@ impl<'connection> Scope<'connection> {
         deliveries: &[Delivery],
         admission: Admission<'_>,
     ) -> Result<Vec<Uuid>, Error> {
+        let scheduled_contract =
+            matches!(admission, Admission::Scheduled).then(|| envelope.contract());
         let (received, coordinates, grouped) = match admission {
-            Admission::Scheduled => (false, None, None),
+            Admission::Standard | Admission::Scheduled => (false, None, None),
             Admission::Received(coordinates) => (true, coordinates, None),
             Admission::Grouped(grouped) => (true, None, Some(grouped)),
         };
@@ -413,15 +445,29 @@ impl<'connection> Scope<'connection> {
         let slot = grouped.as_ref().and_then(|grouped| grouped.prepared.slot);
         let group = grouped.as_ref().and_then(|grouped| grouped.prepared.group);
         let bytes = envelope.to_vec()?;
+        let booking_clock: Option<DateTime<Utc>> = if scheduled_contract.is_some() {
+            Some(
+                sqlx::query_scalar("SELECT statement_timestamp()")
+                    .fetch_one(&mut *self.transaction)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let mut ids = Vec::with_capacity(deliveries.len());
         let mut added = false;
         for delivery in deliveries {
             delivery.validate()?;
+            if scheduled_contract.is_some() && delivery.kind != DeliveryKind::Local {
+                return Err(Error::Invalid(
+                    "scheduled bookings require local deliveries",
+                ));
+            }
             // The tenant quota lock above serializes concurrent initial custody.
             // Compare canonical custody only after that lock, so a concurrent
             // nonce/key retry cannot race the first insert with another receipt time.
             let lookup = if received {
-                "SELECT id,fingerprint,COALESCE(admitted_envelope,envelope) AS envelope,expires_at,partition_key,max_attempts,grouping_domain,grouping_slot,grouping_group FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
+                "SELECT id,fingerprint,COALESCE(admitted_envelope,envelope) AS envelope,expires_at,partition_key,max_attempts,grouping_domain,grouping_slot,grouping_group,scheduled_contract FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
             } else {
                 "SELECT id,fingerprint FROM raddle_jobs WHERE source=$1 AND tenant=$2 AND destination=$3 AND kind=$4 AND message_id=$5"
             };
@@ -438,7 +484,10 @@ impl<'connection> Scope<'connection> {
                 // timestamps at microsecond precision, so rebuilding the original
                 // full fingerprint from its stored time could lose nanoseconds.
                 let expiry: Option<DateTime<Utc>> = existing.try_get("expires_at")?;
-                if existing.try_get::<Vec<u8>, _>("envelope")? != bytes
+                if existing
+                    .try_get::<Option<String>, _>("scheduled_contract")?
+                    .is_some()
+                    || existing.try_get::<Vec<u8>, _>("envelope")? != bytes
                     || expiry.map(|time| time.timestamp_micros())
                         != delivery.expires_at.map(|time| time.timestamp_micros())
                     || existing.try_get::<Option<String>, _>("partition_key")?
@@ -464,6 +513,9 @@ impl<'connection> Scope<'connection> {
                 ))
                 .map_err(raddle::wire::WireError::from)?,
             );
+            if scheduled_contract.is_some() {
+                digest.update(b"\0raddle-scheduled-delivery-v1");
+            }
             let fingerprint = digest.finalize().to_vec();
             // Fingerprints are immutable. Reading existing custody without a
             // row lock avoids a quota-lock/inbox-lock inversion with workers.
@@ -474,20 +526,48 @@ impl<'connection> Scope<'connection> {
                 ids.push(existing.try_get("id")?);
                 continue;
             }
-            if grouped.is_none() && delivery.kind == crate::DeliveryKind::Local {
+            if let Some(now) = booking_clock {
+                let due = delivery.available_at.timestamp_micros();
+                if due <= now.timestamp_micros()
+                    || delivery
+                        .expires_at
+                        .is_some_and(|expiry| expiry.timestamp_micros() <= due)
+                {
+                    return Err(Error::Invalid("booking must be future and precede expiry"));
+                }
+            }
+            if grouped.is_none() && delivery.kind == DeliveryKind::Local {
                 grouping::require_legacy_endpoint(&mut self.transaction, &delivery.destination)
                     .await?;
             }
             let id = Uuid::new_v4();
             let inserted: Option<Uuid> = sqlx::query_scalar(
-                "INSERT INTO raddle_jobs (id,source,tenant,destination,kind,message_id,envelope,fingerprint,partition_key,available_at,expires_at,max_attempts,grouping_domain,grouping_slots,grouping_slot,grouping_group,kafka_topic,kafka_partition,kafka_offset)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-                 ON CONFLICT (source,tenant,destination,kind,message_id) DO NOTHING RETURNING id"
-            ).bind(id).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id()).bind(&bytes).bind(&fingerprint).bind(&delivery.partition_key).bind(delivery.available_at).bind(delivery.expires_at).bind(delivery.max_attempts as i32).bind(domain).bind(count).bind(slot).bind(group)
-                .bind(coordinates.map(KafkaRecordCoordinates::topic))
-                .bind(coordinates.map(KafkaRecordCoordinates::partition))
-                .bind(coordinates.map(KafkaRecordCoordinates::offset))
-                .fetch_optional(&mut *self.transaction).await?;
+                "INSERT INTO raddle_jobs (id,source,tenant,destination,kind,message_id,envelope,fingerprint,partition_key,available_at,expires_at,max_attempts,grouping_domain,grouping_slots,grouping_slot,grouping_group,kafka_topic,kafka_partition,kafka_offset,scheduled_contract)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+                 ON CONFLICT (source,tenant,destination,kind,message_id) DO NOTHING RETURNING id",
+            )
+            .bind(id)
+            .bind(source)
+            .bind(tenant)
+            .bind(&delivery.destination)
+            .bind(delivery.kind.as_str())
+            .bind(envelope.id())
+            .bind(&bytes)
+            .bind(&fingerprint)
+            .bind(&delivery.partition_key)
+            .bind(delivery.available_at)
+            .bind(delivery.expires_at)
+            .bind(delivery.max_attempts as i32)
+            .bind(domain)
+            .bind(count)
+            .bind(slot)
+            .bind(group)
+            .bind(coordinates.map(KafkaRecordCoordinates::topic))
+            .bind(coordinates.map(KafkaRecordCoordinates::partition))
+            .bind(coordinates.map(KafkaRecordCoordinates::offset))
+            .bind(scheduled_contract)
+            .fetch_optional(&mut *self.transaction)
+            .await?;
             if let Some(id) = inserted {
                 added = true;
                 ids.push(id);
