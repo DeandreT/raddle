@@ -7,6 +7,8 @@ use tracing::Instrument;
 
 use crate::{Host, HostError, RestartPolicy, RuntimeMode, ServiceFailure};
 
+mod postgres;
+
 /// Controls one storeless timer registered on this host.
 pub struct LocalCronControl<F> {
     paused: watch::Sender<bool>,

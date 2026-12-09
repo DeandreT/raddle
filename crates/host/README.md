@@ -21,6 +21,12 @@ store. It waits for the invocation to finish and picks the next cron instant
 afterward. Missed ticks are not queued or replayed after restart. The callback
 can invoke a typed runtime handler directly and owns its error policy.
 
+`Host::postgres_startable_cron_timer` registers a Balanced agent on the
+ordinary START route. Its callback runs in the same PostgreSQL transaction as
+the assignment fence. Loss of that assignment ends the timer; the successor
+starts at its next future occurrence. The application supplies the
+coordination store and manages membership, renewals, and placement.
+
 See [application hosting](https://github.com/DeandreT/raddle/blob/main/docs/hosting.md) and the
 [PostgreSQL example](examples/postgres_host.rs). MIT licensed.
 
