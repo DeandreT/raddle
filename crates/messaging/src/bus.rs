@@ -1365,7 +1365,7 @@ impl MessageBus {
         let mut guard = CancelOnDrop(Some(context.cancellation().clone()));
         let cancellation = context.cancellation().clone();
         let job_cancellation = cancellation.clone();
-        let submit = queue.submit(async move {
+        let job: BoxFuture<'static, Result<(), QueueError>> = Box::pin(async move {
             if job_cancellation.is_cancelled() {
                 let _ = sender.send(Err(Failure::Cancelled));
                 return Err(QueueError::Cancelled);
@@ -1384,6 +1384,7 @@ impl MessageBus {
             let _ = sender.send(result);
             outcome
         });
+        let submit = queue.submit_boxed(job);
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(Failure::Cancelled),

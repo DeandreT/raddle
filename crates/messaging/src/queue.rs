@@ -340,10 +340,25 @@ impl LocalQueue {
         self.slots.as_ref()
     }
 
+    pub(crate) async fn submit_boxed(&self, job: Operation) -> Result<(), QueueError> {
+        if self.slots.is_some() {
+            return Err(QueueError::Invalid);
+        }
+        self.submit_boxed_class(None, job).await
+    }
+
     async fn submit_class<F>(&self, slot: Option<usize>, job: F) -> Result<(), QueueError>
     where
         F: Future<Output = Result<(), QueueError>> + Send + 'static,
     {
+        self.submit_boxed_class(slot, Box::pin(job)).await
+    }
+
+    async fn submit_boxed_class(
+        &self,
+        slot: Option<usize>,
+        job: Operation,
+    ) -> Result<(), QueueError> {
         if !self.state.accepting.load(Ordering::Acquire) {
             return Err(QueueError::Closed);
         }
@@ -352,7 +367,7 @@ impl LocalQueue {
         }
         let mut permit = self.reserve_buffered().await?;
         permit.slot = slot;
-        permit.send(Box::pin(job));
+        permit.send(job);
         Ok(())
     }
 
