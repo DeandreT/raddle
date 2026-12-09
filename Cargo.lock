@@ -4551,6 +4551,8 @@ dependencies = [
  "futures-util",
  "http 1.5.0",
  "http-body 1.1.0",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "prost 0.14.4",
  "prost-build 0.14.4",
  "prost-types 0.14.4",
