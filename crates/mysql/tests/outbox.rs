@@ -1,10 +1,12 @@
-//! Native MariaDB queue custody on a disposable local database.
+//! Native and remote outbox custody on a disposable MariaDB database.
 #![allow(clippy::unwrap_used)]
 
 #[path = "outbox/native.rs"]
 mod native;
 #[path = "outbox/recipient.rs"]
 mod recipient;
+#[path = "outbox/remote.rs"]
+mod remote;
 #[path = "outbox/scheduled.rs"]
 mod scheduled;
 
