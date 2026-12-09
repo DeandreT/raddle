@@ -10,7 +10,7 @@ readme = "README.md"
 
 [features]
 host = ["dep:raddle-host"]
-model-callouts = ["dep:schemars"]
+model-callouts = ["dep:futures-util", "dep:schemars", "tokio/macros"]
 model-callout-metrics = ["model-callouts", "dep:opentelemetry"]
 
 [[example]]
@@ -25,6 +25,7 @@ chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+futures-util = { workspace = true, optional = true }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
