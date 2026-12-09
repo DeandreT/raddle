@@ -436,6 +436,12 @@ impl Cluster {
         &self.options.namespace
     }
 
+    /// Checks that a store uses the coordinator's exact SQLx pool. Separate
+    /// pools can have different effective databases or schemas.
+    pub fn shares_store_pool(&self, store: &crate::Store) -> bool {
+        std::sync::Arc::ptr_eq(&self.pool.connect_options(), &store.pool.connect_options())
+    }
+
     /// The configured role required to take leadership.
     pub fn leadership_role(&self) -> Option<&str> {
         self.options.agents.get(LEADER_AGENT).map(String::as_str)
