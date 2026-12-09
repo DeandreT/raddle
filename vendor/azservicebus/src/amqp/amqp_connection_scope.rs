@@ -370,6 +370,7 @@ impl AmqpConnectionScope {
         let resource = endpoint.clone();
         let required_claims = vec![service_bus_claim::SEND.to_string()];
 
+        let accept_next = matches!(&receiver_type, ReceiverType::Session { session_id: None });
         let mut source_builder = Source::builder().address(endpoint.clone());
 
         source_builder = match receiver_type {
@@ -415,10 +416,19 @@ impl AmqpConnectionScope {
             builder = builder.credit_mode(CreditMode::Manual);
         }
 
-        let receiver = builder.attach(&mut self.session.handle).await?;
+        let receiver = builder.attach(&mut self.session.handle).await;
+        if accept_next && receiver.is_err() {
+            // Empty accepts can recur for the life of the listener. A refused
+            // link must not leave a CBS refresher behind.
+            let _ = self
+                .cbs_link
+                .command_sender()
+                .send(amqp_cbs_link::Command::RemoveAuthorizationRefresher(link_identifier))
+                .await;
+        }
         Ok((
             link_identifier,
-            receiver,
+            receiver?,
             self.cbs_link.command_sender().clone(),
         ))
     }

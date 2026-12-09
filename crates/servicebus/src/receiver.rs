@@ -242,7 +242,15 @@ impl Receiver {
                     Box::pin(client.accept_next_session_for_queue(entity, options)).await
                 }
             }
-            .map_err(|_| Error::Service)?;
+            .map_err(|error| {
+                if error.get_ref().is_some_and(|cause| {
+                    cause.is::<azservicebus::client::error::NoSessionAvailable>()
+                }) {
+                    Error::NoSessionAvailable
+                } else {
+                    Error::Service
+                }
+            })?;
             Link::Session(receiver)
         } else {
             let options = ServiceBusReceiverOptions {
