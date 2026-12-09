@@ -33,6 +33,9 @@ mod quorum;
 #[path = "broker/replay.rs"]
 mod replay;
 #[cfg(feature = "replay")]
+#[path = "broker/replay_command.rs"]
+mod replay_command;
+#[cfg(feature = "replay")]
 #[path = "broker/replay_durable.rs"]
 mod replay_durable;
 #[cfg(feature = "replay")]
