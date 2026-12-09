@@ -32,6 +32,8 @@ mod wiretap;
 
 #[cfg(feature = "rabbitmq-receive")]
 pub use bus::RabbitNativeAck;
+#[cfg(feature = "rabbitmq-hosted-system")]
+pub use bus::{RabbitHostError, RabbitReplyAddress, RabbitReplyRoute, RabbitReplySettings};
 pub use bus::ScopedRegistration;
 pub use bus::{
     BusBuilder, BusError, InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus,
