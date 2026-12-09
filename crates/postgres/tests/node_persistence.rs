@@ -1,8 +1,9 @@
 //! Native node and assignment records through independent coordinator pools.
 #![allow(clippy::unwrap_used)]
 
-use raddle_postgres::cluster::{AgentSpec, Cluster, ClusterError, ClusterOptions};
+use raddle_postgres::cluster::{AgentSpec, Cluster, ClusterError, ClusterOptions, NodeIdentity};
 use sqlx::{PgPool, postgres::PgPoolOptions};
+use uuid::Uuid;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
@@ -120,5 +121,124 @@ async fn persisted_members_and_assignments_are_visible_and_owner_scoped(pool: Pg
     reader_pool.close().await;
     eprintln!(
         "independent reader loaded byte-exact native bounds, live peer ownership survived another departure, and the same label re-registered only with a fresh fence"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn stable_node_profile_outlives_ejection_without_restoring_the_old_fence(pool: PgPool) {
+    let namespace = "identified-nodes";
+    let options = ClusterOptions::new(
+        namespace,
+        &["worker"],
+        vec![AgentSpec::new("projection", "worker").unwrap()],
+    )
+    .unwrap();
+    let independent = PgPoolOptions::new()
+        .max_connections(3)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let first = Cluster::connect(pool.clone(), options.clone())
+        .await
+        .unwrap();
+    let successor = Cluster::connect(independent.clone(), options)
+        .await
+        .unwrap();
+    let logical = Uuid::new_v4();
+    let prefix = "wolverinedb://postgresql/host/";
+    let full_uri = format!("{prefix}{}", "x".repeat(500 - prefix.len()));
+    assert!(NodeIdentity::new(logical, &format!("{full_uri}x"), "1.0").is_err());
+    assert!(NodeIdentity::new(logical, "https://user:secret@host/", "1.0").is_err());
+    let profile = NodeIdentity::new(logical, &full_uri, "1.0").unwrap();
+    assert!(successor.node_record(logical).await.unwrap().is_none());
+    let original = first
+        .register_identified(&profile, "original", &["worker"])
+        .await
+        .unwrap();
+    let lease = first
+        .acquire(&original, "projection")
+        .await
+        .unwrap()
+        .unwrap();
+    let recorded = successor.node_record(logical).await.unwrap().unwrap();
+    assert_eq!(recorded.control_uri, full_uri);
+    assert_eq!(recorded.version, "1.0");
+    assert_eq!(recorded.label, "original");
+    assert_eq!(recorded.roles, ["worker"]);
+    assert_eq!(recorded.active_instance, Some(original.instance()));
+    assert!(matches!(
+        successor
+            .register_identified(&profile, "duplicate", &["worker"])
+            .await,
+        Err(ClusterError::NodeAlreadyRegistered)
+    ));
+    assert_eq!(
+        successor.node_record(logical).await.unwrap(),
+        Some(recorded)
+    );
+
+    // Set only this fixture's deadline to the past instead of sleeping for a TTL.
+    sqlx::query(
+        "UPDATE raddle_cluster_members SET expires_at=clock_timestamp()-interval '1 second'
+         WHERE namespace=$1 AND instance=$2",
+    )
+    .bind(namespace)
+    .bind(original.instance())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(successor.expire_dead(1).await.unwrap(), 1);
+    let ejected = successor.node_record(logical).await.unwrap().unwrap();
+    assert_eq!(ejected.active_instance, None);
+    assert_eq!(ejected.control_uri, full_uri);
+    assert_eq!(ejected.label, "original");
+    assert!(matches!(
+        first.renew(&lease).await,
+        Err(ClusterError::StaleLease)
+    ));
+
+    let updated_uri = "wolverinedb://postgresql/replacement/projection";
+    let replacement = successor
+        .register_identified(
+            &NodeIdentity::new(logical, updated_uri, "2.0").unwrap(),
+            "replacement",
+            &["worker"],
+        )
+        .await
+        .unwrap();
+    let current = first.node_record(logical).await.unwrap().unwrap();
+    assert_eq!(current.number, ejected.number);
+    assert_eq!(
+        (current.label.as_str(), current.version.as_str()),
+        ("replacement", "2.0")
+    );
+    assert_eq!(current.control_uri, updated_uri);
+    assert_eq!(current.active_instance, Some(replacement.instance()));
+    assert_ne!(replacement.instance(), original.instance());
+    assert!(!first.assignments(1).await.unwrap()[0].live);
+    let fresh = successor
+        .acquire(&replacement, "projection")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.epoch(), lease.epoch() + 1);
+    assert!(matches!(
+        first.release(&lease).await,
+        Err(ClusterError::StaleLease)
+    ));
+    successor.leave(&replacement).await.unwrap();
+    assert_eq!(
+        first
+            .node_record(logical)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_instance,
+        None
+    );
+    independent.close().await;
+    eprintln!(
+        "round-tripped a 500-byte URI, retained the node number through ejection, and required a fresh incarnation and fence"
     );
 }
