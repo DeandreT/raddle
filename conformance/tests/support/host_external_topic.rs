@@ -125,3 +125,49 @@ async fn host_provisions_child_without_owning_its_topic() -> TestResult {
     })
     .await?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated Switchyard with a preconfigured SQL rule and a match-all sibling"]
+async fn existing_sql_rule_selects_messages_before_amqp_settlement() -> TestResult {
+    let origin: url::Url = std::env::var("RADDLE_TOPOLOGY_ATOM_URL")?.parse()?;
+    let amqp: SocketAddr = std::env::var("RADDLE_TOPOLOGY_AMQP")?.parse()?;
+    if origin.host_str() != Some("localhost") || !amqp.ip().is_loopback() {
+        return Err("conformance requires explicit loopback endpoints".into());
+    }
+    let root =
+        std::fs::read(std::env::var_os("RADDLE_TOPOLOGY_CA_FILE").ok_or("missing CA file")?)?;
+    let bearer = std::fs::read_to_string(
+        std::env::var_os("RADDLE_TOPOLOGY_BEARER_FILE").ok_or("missing bearer file")?,
+    )?;
+    let matching_id: Uuid = std::env::var("RADDLE_TOPOLOGY_MATCHING_ID")?.parse()?;
+    let miss = Envelope::encode(&Order)?;
+    let matching = Envelope::with_identity(matching_id, miss.created_at(), &Order)?;
+    let admin = Arc::new(AtomAdministration::new(origin, Some(&root))?);
+
+    tokio::time::timeout(Duration::from_secs(25), async {
+        // External fixture administration already installed and verified the rule
+        // on billing before startup. The Raddle host only checks its topology.
+        start_consumer(admin, bearer.trim(), TOPIC).await?;
+        let connection = Connection::emulator(CONNECTION, amqp).await?;
+        let publisher = connection
+            .publisher([("orders".into(), TOPIC.into())])
+            .await?;
+        publisher.publish("orders", &miss).await?;
+        publisher.publish("orders", &matching).await?;
+        // Observe the exact received bytes before completing either sibling copy.
+        settle(&connection, CHILD, &[&matching]).await?;
+        settle(&connection, SIBLING, &[&miss, &matching]).await?;
+        publisher.close().await?;
+        connection.close().await?;
+        println!(
+            "published_miss={} published_match={} filtered_settled=[{}] control_settled=[{},{}]",
+            miss.id(),
+            matching.id(),
+            matching.id(),
+            miss.id(),
+            matching.id(),
+        );
+        Ok(())
+    })
+    .await?
+}
