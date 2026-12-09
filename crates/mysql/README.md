@@ -163,6 +163,10 @@ and writes the replay audit using the stored operator details in a single
 transaction. The registered worker can then process the unchanged envelope.
 Immediate replay remains available; if it reopens a marked episode first, that
 request is cleared by the same commit and recovery will not reopen it again.
+`NativeQueue::pending_replays` lists only marked, active failures in the
+configured queue, without reading their envelope bodies. A Host can register
+recovery and recipient polls as supervised application services.
+
 ### Native archive and restore
 
 After `Store::migrate`, use the authorized `NativeQueue::dead_letter(id)` to
