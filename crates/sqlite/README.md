@@ -11,7 +11,21 @@ back the surrounding scope on a conflict. Load directly on the worker
 scope to include earlier, uncommitted writes in that transaction.
 
 SQLite has one active writer. Keep handlers short and free of network effects;
-use PostgreSQL when parallel writers or persisted sagas/conversations are needed.
+use PostgreSQL when parallel writers or its saga-dispatch features are needed.
+
+## Lightweight saga state
+
+Apply `Store::migrate`, implement `SagaState` with a stable kind, and register
+the typed handler with `Worker::handle`. `Scope::load_saga` and
+`Scope::insert_saga` use the inbox claim's tenant and an explicit string ID.
+Inserts start at revision one and refuse to overwrite an existing identity.
+`Scope::save_saga` checks the loaded revision and rejects a snapshot from
+another tenant. Saga writes, outgoing messages staged on the scope, and inbox
+completion share the transaction. Discard snapshots from rolled-back scopes.
+
+`Store::load_saga` reads committed state for an application-authorized tenant.
+The API provides load, insert and revision-checked update; the application
+owns correlation, lifecycle policy and database selection.
 
 ## Transactional event streams
 
