@@ -22,7 +22,7 @@ mod stale_nodes;
 pub use stale_nodes::StaleNodeObserver;
 
 mod identity;
-pub use identity::{NodeIdentity, NodeRecord};
+pub use identity::{NodeDiagnostic, NodeIdentity, NodeRecord};
 
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
