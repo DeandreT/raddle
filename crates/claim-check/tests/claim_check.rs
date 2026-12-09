@@ -657,6 +657,118 @@ mod native {
         tcp_roundtrip(first, second, async || None).await;
     }
 
+    #[cfg(feature = "gcs")]
+    fn fake_gcs_endpoint() -> String {
+        let address: std::net::SocketAddr = std::env::var("RADDLE_FAKE_GCS_ADDR")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(address.ip().is_loopback());
+        format!("http://{address}")
+    }
+
+    #[cfg(feature = "gcs")]
+    #[tokio::test]
+    #[ignore = "requires task-owned loopback fake-gcs-server"]
+    async fn fake_gcs_independent_hosts_share_tcp_claim_custody() {
+        use raddle_claim_check::Gcs;
+        let endpoint = fake_gcs_endpoint();
+        let scope = Uuid::new_v4();
+        let bucket = "raddle-claims";
+        let new_store = || {
+            Arc::new(
+                Gcs::new(
+                    &endpoint,
+                    bucket,
+                    None,
+                    super::authority(scope),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            )
+        };
+        let first = new_store();
+        let second = new_store();
+        let tenant = Tenant::new("selected-tenant").unwrap();
+        let upload = Put {
+            id: Uuid::new_v4(),
+            bytes: &[0, 255, 17, 0, 98],
+            content_type: "application/pdf",
+            retain_until: Utc::now() + TimeDelta::days(1),
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let objects = async || {
+            let response = client
+                .get(format!("{endpoint}/storage/v1/b/{bucket}/o"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let json: serde_json::Value =
+                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+            json["items"].as_array().cloned().unwrap_or_default()
+        };
+        let token = first.put(&tenant, upload).await.unwrap();
+        let before = objects().await;
+        assert_eq!(before.len(), 1);
+        assert!(before[0]["generation"].as_str().is_some());
+        assert_eq!(before[0]["contentType"], upload.content_type);
+        assert_eq!(second.put(&tenant, upload).await.unwrap(), token);
+        let after = objects().await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0]["generation"], before[0]["generation"]);
+        let payload = second.load(&tenant, &token).await.unwrap();
+        assert_eq!(payload.bytes, upload.bytes);
+        assert_eq!(payload.content_type, upload.content_type);
+        let other = Tenant::new("other-tenant").unwrap();
+        assert!(matches!(
+            second.load(&other, &token).await,
+            Err(Error::Token)
+        ));
+        second.delete(&tenant, &token).await.unwrap();
+        second.delete(&tenant, &token).await.unwrap();
+        assert!(matches!(
+            first.load(&tenant, &token).await,
+            Err(Error::Missing)
+        ));
+        tcp_roundtrip(first, second, async || Some(objects().await.len())).await;
+        assert!(objects().await.is_empty());
+    }
+
+    #[cfg(feature = "gcs")]
+    #[tokio::test]
+    #[ignore = "run after the task-owned fake-gcs-server has stopped"]
+    async fn stopped_fake_gcs_does_not_claim_custody() {
+        use raddle_claim_check::Gcs;
+        let store = Gcs::new(
+            &fake_gcs_endpoint(),
+            "raddle-claims",
+            None,
+            super::authority(Uuid::new_v4()),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let tenant = Tenant::new("selected-tenant").unwrap();
+        assert_eq!(
+            store
+                .put(
+                    &tenant,
+                    Put {
+                        id: Uuid::new_v4(),
+                        bytes: b"still held by the publisher",
+                        content_type: "application/octet-stream",
+                        retain_until: Utc::now() + TimeDelta::hours(1),
+                    }
+                )
+                .await,
+            Err(Error::Uncertain)
+        );
+    }
+
     struct ReturnAfterExpiry(Arc<Filesystem>);
 
     impl Store for ReturnAfterExpiry {

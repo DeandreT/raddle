@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 azure-blob = ["dep:raddle-azure-blob"]
+gcs = ["dep:reqwest", "dep:url"]
 hosted-expiry = ["dep:raddle-host", "dep:tracing", "tokio/macros", "tokio/time"]
 message-data = ["dep:flate2", "dep:percent-encoding", "dep:url"]
 nats = ["dep:async-nats", "dep:futures-util", "tokio/io-util", "tokio/time"]
@@ -21,6 +22,7 @@ tcp = ["dep:raddle-tcp", "tokio/time"]
 [dependencies]
 flate2 = { version = "1", optional = true }
 percent-encoding = { version = "2", optional = true }
+reqwest = { version = "0.12.28", optional = true, default-features = false, features = ["rustls-tls"] }
 url = { workspace = true, optional = true }
 async-nats = { version = "0.52", optional = true, default-features = false, features = ["jetstream", "object-store", "ring", "server_2_10"] }
 aws-sdk-s3 = { version = "1.163", optional = true, default-features = false, features = ["http-1x", "rt-tokio", "rustls", "default-https-client"] }
@@ -46,6 +48,7 @@ tracing = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
+axum.workspace = true
 raddle-postgres.workspace = true
 raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
 lapin = { version = "4.12.3", default-features = false, features = ["tokio"] }
