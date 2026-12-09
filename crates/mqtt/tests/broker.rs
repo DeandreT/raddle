@@ -15,6 +15,9 @@ use rumqttc::v5::mqttbytes::v5::Packet;
 use rumqttc::v5::{AsyncClient, Event, EventLoop};
 use serde::{Deserialize, Serialize};
 
+#[path = "broker/configured_fanout.rs"]
+mod configured_fanout;
+
 #[cfg(unix)]
 #[path = "broker/persisted_qos1.rs"]
 mod persisted_qos1;
