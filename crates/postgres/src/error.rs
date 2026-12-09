@@ -20,6 +20,9 @@ pub enum Error {
     /// The worker no longer owns the claimed generation.
     #[error("claim was lost or expired")]
     StaleClaim,
+    /// Renewal exceeded its deadline; a commit can have succeeded.
+    #[error("inbox heartbeat timed out")]
+    InboxHeartbeatTimeout,
     /// The maintenance deadline elapsed. A timed-out commit can have succeeded.
     #[error("stale inbox recovery timed out")]
     InboxRecoveryTimeout,

@@ -386,8 +386,9 @@ impl Store {
             .iter()
             .map(|row| {
                 let mut claim = Claim::from_row(row, None, None)?;
-                claim.same_store_queue =
-                    row.try_get::<&str, _>("kind")? == DeliveryKind::SameStoreQueue.as_str();
+                let kind: &str = row.try_get("kind")?;
+                claim.same_store_queue = kind == DeliveryKind::SameStoreQueue.as_str();
+                claim.ordinary_inbox = kind == DeliveryKind::Local.as_str();
                 Ok(claim)
             })
             .collect::<Result<Vec<_>, Error>>()?;
