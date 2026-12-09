@@ -3,6 +3,8 @@
 #[cfg(feature = "scenarios")]
 mod case_events;
 mod clock;
+#[cfg(feature = "postgres-observations")]
+pub mod cluster;
 pub mod conformance;
 #[cfg(feature = "event-model")]
 pub mod event_model;
