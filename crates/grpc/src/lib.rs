@@ -20,6 +20,7 @@ mod rpc_context;
 #[cfg(feature = "messaging")]
 mod scoped;
 mod server;
+mod telemetry;
 mod tenant;
 mod typed;
 mod typed_client;

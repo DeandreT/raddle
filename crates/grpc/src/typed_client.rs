@@ -9,8 +9,9 @@ use tokio::time::{Instant, Sleep, sleep_until, timeout_at};
 use tonic::metadata::{Ascii, MetadataMap, MetadataValue};
 use tonic::{CancellationHandle, Code, Request, Response, Status, Streaming};
 
-use crate::ClientError;
 use crate::server::deadline_status;
+use crate::telemetry::TRACEPARENT;
+use crate::{ClientError, RpcContext};
 
 /// Portable client classification. An unclassified code retains its original
 /// status and is never retried or reclassified based on its message text.
@@ -70,6 +71,7 @@ pub struct GrpcCall {
     deadline: Instant,
     classify: Option<Classify>,
     outgoing: CancelOutgoing,
+    traceparent: Option<MetadataValue<Ascii>>,
     #[cfg(feature = "messaging")]
     context_headers: Vec<(&'static str, MetadataValue<Ascii>)>,
 }
@@ -92,6 +94,7 @@ impl GrpcCall {
             deadline: Instant::now() + duration,
             classify: None,
             outgoing: CancelOutgoing(None),
+            traceparent: None,
             #[cfg(feature = "messaging")]
             context_headers: Vec::new(),
         })
@@ -103,6 +106,16 @@ impl GrpcCall {
         classify: impl Fn(&Status) -> Option<RpcFailureKind> + Send + Sync + 'static,
     ) -> Self {
         self.classify = Some(Arc::new(classify));
+        self
+    }
+
+    /// Continues an admitted typed RPC's diagnostic trace on an outgoing call.
+    /// Explicit `traceparent` metadata takes precedence. A context from the
+    /// legacy JSON dispatch has no native trace to forward.
+    pub fn with_trace_context(mut self, context: &RpcContext) -> Self {
+        self.traceparent = context
+            .trace
+            .and_then(|trace| trace.outbound().parse().ok());
         self
     }
 
@@ -138,6 +151,13 @@ impl GrpcCall {
         request
             .metadata_mut()
             .insert("authorization", self.credential.clone());
+        if let Some(traceparent) = &self.traceparent
+            && !request.metadata().contains_key(TRACEPARENT)
+        {
+            request
+                .metadata_mut()
+                .insert(TRACEPARENT, traceparent.clone());
+        }
         #[cfg(feature = "messaging")]
         for (name, value) in &self.context_headers {
             if !request.metadata().contains_key(*name) {

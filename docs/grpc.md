@@ -230,6 +230,25 @@ or flushing after the RPC ends. Keep enrolled routes unkeyed. A logical claim
 is separate from any business transaction; use stable business identities and
 application deduplication for work outside the adapter's lifetime.
 
+### Call tracing
+
+Mounted protobuf services emit a `grpc.server` span through the application's
+`tracing` subscriber once a call passes route and ingress admission. It records
+the protobuf method path, terminal gRPC status code, and trace and span IDs.
+Correlation is recorded if present; tenant is recorded only after verification
+and authorization. Credentials, bodies and status messages are not recorded.
+The span stays open through the response body, including terminal trailers,
+disconnects and deadline cleanup. The ordinary typed bridges run the existing
+`raddle.invoke` span under it and use `grpc.output` for streamed handler output.
+
+Typed services accept one valid W3C version `00` `traceparent`. Absent, invalid
+or duplicate values start a new local trace. To continue a call on a second
+endpoint, use `GrpcCall::with_trace_context(request.context())` with a generated
+client. An explicit outgoing `traceparent` wins. Trace context is independent of
+message correlation and tenant authorization. The application owns exporting
+spans and choosing sampling policy; this adapter does not configure an
+OpenTelemetry pipeline or propagate `tracestate`.
+
 ## Native gRPC peer transport
 
 [`raddle.peer.v1.Peer`](../crates/grpc/proto/raddle/v1/peer.proto) carries Raddle

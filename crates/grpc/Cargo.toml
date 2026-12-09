@@ -33,6 +33,7 @@ prost-types = "0.14"
 http = "1"
 http-body = "1"
 tower-service = "0.3"
+tracing.workspace = true
 uuid.workspace = true
 
 [build-dependencies]
@@ -46,6 +47,7 @@ sqlx.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "process", "io-util"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { version = "0.14.9", features = ["tls-ring"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [lints]
 workspace = true
