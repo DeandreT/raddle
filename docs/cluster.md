@@ -272,12 +272,13 @@ With `raddle-grpc` features `postgres-agent` and `messaging`, an application can
 call `raddle_grpc::postgres_agent::broadcast_to_nodes` with its host, message
 bus and prepared message context. A Balanced host with explicit authenticated
 node routes admits the event on self and live serving peers. A Balanced host
-without node routes, Solo, and plain Serverless stay local. The bus and host
-modes must match; MediatorOnly, ProjectionWarmup and ServerlessWithOutbox
-refuse. Configured local routes use the supplied trusted origin. Broadcast
-bypasses the ordinary remote publisher. A peer's acknowledgment confirms volatile inbox
-admission, even if no subscriber handles the event. An unconfirmed peer entry
-does not trigger an automatic resend.
+without node routes, Solo, and either serverless mode stay local. With a
+matching ServerlessWithOutbox bus, configured local routes are booked in its
+bound store for the explicit durability pass. The bus and host modes must match;
+MediatorOnly and ProjectionWarmup refuse. Configured local routes use the
+supplied trusted origin. Broadcast bypasses the ordinary remote publisher. A
+peer's acknowledgment confirms volatile inbox admission, even if no subscriber
+handles the event. An unconfirmed peer entry does not trigger an automatic resend.
 
 A transactional `raddle-messaging` handler can prepare a broadcast envelope
 in its scoped resources and call `broadcast_to_nodes` from
