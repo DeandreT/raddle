@@ -11,6 +11,7 @@ readme = "README.md"
 [features]
 default = []
 crypto-ingress = ["dep:raddle-crypto"]
+endpoint-metrics = ["dep:opentelemetry"]
 rabbitmq-hosted-system = ["dep:raddle-rabbitmq"]
 rabbitmq-postgres-recovery = ["dep:raddle-rabbitmq", "raddle-rabbitmq/postgres-recovery"]
 rabbitmq-receive = ["dep:raddle-rabbitmq"]
@@ -19,6 +20,7 @@ serialization-rpc = ["dep:raddle-serialization"]
 testkit = []
 
 [dependencies]
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 raddle-policies = { path = "../policies", version = "0.1.0" }
 raddle-crypto = { path = "../crypto", version = "0.1.0", optional = true }
 raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0", optional = true }
@@ -38,6 +40,7 @@ sqlx.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 raddle-batching = { path = "../batching", version = "0.1.0", features = ["postgres"] }
 raddle-tcp = { path = "../tcp", version = "0.1.0", features = ["serialization"] }
 prost = "0.14.4"

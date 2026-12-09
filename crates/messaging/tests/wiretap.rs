@@ -17,6 +17,72 @@ use raddle_tcp::{Consumer, Delivery, Endpoint, Limits, Peer, Publisher, Receiver
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "endpoint-metrics")]
+fn metric_fixture() -> (
+    opentelemetry_sdk::metrics::SdkMeterProvider,
+    opentelemetry_sdk::metrics::InMemoryMetricExporter,
+    raddle_messaging::EndpointMetrics,
+) {
+    use opentelemetry::metrics::MeterProvider;
+    use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
+
+    let exporter = InMemoryMetricExporter::default();
+    let reader = PeriodicReader::builder(exporter.clone())
+        .with_interval(Duration::from_secs(3600))
+        .build();
+    let provider = SdkMeterProvider::builder().with_reader(reader).build();
+    let metrics = raddle_messaging::EndpointMetrics::new(&provider.meter("wiretap-fixture"));
+    (provider, exporter, metrics)
+}
+
+#[cfg(feature = "endpoint-metrics")]
+fn assert_endpoint_metrics(
+    provider: &opentelemetry_sdk::metrics::SdkMeterProvider,
+    exporter: &opentelemetry_sdk::metrics::InMemoryMetricExporter,
+) {
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+    provider.force_flush().unwrap();
+    let snapshots = exporter.get_finished_metrics().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    let scope = snapshots[0].scope_metrics().next().unwrap();
+    let metric = scope.metrics().next().unwrap();
+    assert_eq!(metric.name(), "raddle.messaging.endpoint.outcomes");
+    assert_eq!(metric.unit(), "{operation}");
+    let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+        panic!("endpoint outcomes must be a counter");
+    };
+    let points: Vec<_> = sum.data_points().collect();
+    assert_eq!(points.len(), 4);
+    // The untapped sender's last successful publication still runs the tapped
+    // local handler through the receiver's configured route.
+    for (destination, operation, status, count) in [
+        ("remote", "publish", "success", 1),
+        ("remote", "publish", "failure", 1),
+        ("local", "handle", "success", 2),
+        ("local", "handle", "failure", 1),
+    ] {
+        let expected = [
+            KeyValue::new("destination", destination),
+            KeyValue::new("message.type", Notice::NAME),
+            KeyValue::new("message.version", 1_i64),
+            KeyValue::new("operation", operation),
+            KeyValue::new("outcome", status),
+        ];
+        let point = points
+            .iter()
+            .find(|point| {
+                let attributes: Vec<_> = point.attributes().collect();
+                attributes.len() == expected.len()
+                    && expected.iter().all(|item| attributes.contains(&item))
+            })
+            .unwrap();
+        assert_eq!(point.value(), count, "{destination} {operation} {status}");
+    }
+    provider.shutdown().unwrap();
+}
+
 #[derive(Deserialize, Serialize)]
 struct Notice(String);
 
@@ -55,6 +121,10 @@ impl Consumer for Inbox {
 
 #[tokio::test]
 async fn socket_outcomes_report_to_their_own_taps_and_never_include_payloads() {
+    #[cfg(feature = "endpoint-metrics")]
+    let (provider, exporter, metrics) = metric_fixture();
+    #[cfg(feature = "endpoint-metrics")]
+    let receiver_metrics = metrics.clone();
     let receiver_log = Arc::new(Mutex::new(Vec::<EndpointObservation>::new()));
     let sender_log = Arc::new(Mutex::new(Vec::<EndpointObservation>::new()));
     let (local, _) = LocalQueue::new(QueueSettings {
@@ -83,6 +153,8 @@ async fn socket_outcomes_report_to_their_own_taps_and_never_include_payloads() {
     assert!(inbox.wire_tap("unknown", |_| {}).is_err());
     inbox
         .wire_tap("local", move |outcome| {
+            #[cfg(feature = "endpoint-metrics")]
+            receiver_metrics.record(&outcome);
             let succeeded = outcome.succeeded;
             log.lock().unwrap().push(outcome);
             assert!(!succeeded, "fixture intentional tap panic");
@@ -121,6 +193,8 @@ async fn socket_outcomes_report_to_their_own_taps_and_never_include_payloads() {
     let log = sender_log.clone();
     sender
         .wire_tap("remote", move |event| {
+            #[cfg(feature = "endpoint-metrics")]
+            metrics.record(&event);
             let succeeded = event.succeeded;
             log.lock().unwrap().push(event);
             assert!(succeeded, "fixture intentional publisher tap panic");
@@ -195,4 +269,6 @@ async fn socket_outcomes_report_to_their_own_taps_and_never_include_payloads() {
         .unwrap()
         .unwrap()
         .unwrap();
+    #[cfg(feature = "endpoint-metrics")]
+    assert_endpoint_metrics(&provider, &exporter);
 }

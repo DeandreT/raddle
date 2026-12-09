@@ -12,6 +12,8 @@ mod context;
 mod durable;
 mod durable_policy;
 pub mod effects;
+#[cfg(feature = "endpoint-metrics")]
+mod endpoint_metrics;
 pub mod endpoint_policy;
 pub mod event_relay;
 mod exception_hooks;
@@ -47,6 +49,8 @@ pub use context::{
     Cancellation, HeaderError, MessageContext, TenantCase, TenantPolicy, TrustedOrigin,
 };
 pub use durable::{DurableControl, DurableEndpoint};
+#[cfg(feature = "endpoint-metrics")]
+pub use endpoint_metrics::EndpointMetrics;
 pub use exception_hooks::ExceptionHooks;
 pub use ingress::{IngressDecoder, IngressError, JsonIngress};
 pub use policy::EndpointPolicies;
