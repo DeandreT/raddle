@@ -125,9 +125,46 @@ impl ClientSettings {
         rdkafka::util::get_rdkafka_version()
     }
 
-    pub(crate) fn producer_config(&self) -> ClientConfig {
+    pub(crate) fn producer_config(&self) -> Result<ClientConfig, Error> {
         let mut native = self.native.clone();
-        native.set("acks", "all");
+        let idempotent = native.get("enable.idempotence").is_some_and(|value| {
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("t")
+        });
+        if idempotent {
+            // Validate each explicit alias through the SDK before applying
+            // our defaults, even if the caller set both forms of a property.
+            for (name, range) in [
+                ("acks", -1..=-1),
+                ("request.required.acks", -1..=-1),
+                ("topic.acks", -1..=-1),
+                ("topic.request.required.acks", -1..=-1),
+                ("retries", 1..=i32::MAX),
+                ("message.send.max.retries", 1..=i32::MAX),
+                ("max.in.flight", 1..=5),
+                ("max.in.flight.requests.per.connection", 1..=5),
+            ] {
+                if let Some(value) = native.get(name) {
+                    let value = ClientConfig::new()
+                        .set(name, value)
+                        .create_native_config()
+                        .and_then(|config| config.get(name.strip_prefix("topic.").unwrap_or(name)))
+                        .map_err(|_| Error::Configuration)?;
+                    let number = if value == "all" {
+                        Ok(-1)
+                    } else {
+                        value.parse::<i32>()
+                    };
+                    if !number.is_ok_and(|number| range.contains(&number)) {
+                        return Err(Error::Configuration);
+                    }
+                }
+            }
+        }
+        native
+            .remove("request.required.acks")
+            .remove("topic.acks")
+            .remove("topic.request.required.acks")
+            .set("acks", "all");
         if native.get("enable.idempotence").is_none() {
             native.set("enable.idempotence", "false");
         }
@@ -151,10 +188,11 @@ impl ClientSettings {
         if native
             .get("max.in.flight.requests.per.connection")
             .is_none()
+            && native.get("max.in.flight").is_none()
         {
             native.set("max.in.flight.requests.per.connection", "1");
         }
-        native
+        Ok(native)
     }
 }
 
@@ -170,7 +208,7 @@ impl std::fmt::Debug for ClientSettings {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{ClientSettings, Limits, Topic};
+    use super::{ClientSettings, Error, Limits, Topic};
     use rdkafka::config::ClientConfig;
 
     #[test]
@@ -187,9 +225,49 @@ mod tests {
             .set("sasl.password", "private-fixture-placeholder");
         let settings = ClientSettings::try_new(config, Limits::default()).unwrap();
         assert!(!format!("{settings:?}").contains("private-fixture-placeholder"));
-        let native = settings.producer_config();
+        let native = settings.producer_config().unwrap();
         assert_eq!(native.get("allow.auto.create.topics"), Some("false"));
         assert_eq!(native.get("acks"), Some("all"));
         assert_eq!(native.get("enable.idempotence"), Some("false"));
+    }
+
+    #[test]
+    fn opt_in_idempotence_rejects_incompatible_explicit_native_aliases() {
+        let mut config = ClientConfig::new();
+        config
+            .set("bootstrap.servers", "127.0.0.1:9092")
+            .set("security.protocol", "plaintext")
+            .set("enable.idempotence", "T");
+        for (name, value) in [
+            ("acks", "1"),
+            ("request.required.acks", "1"),
+            ("topic.acks", "1"),
+            ("topic.request.required.acks", "1"),
+            ("retries", "0"),
+            ("message.send.max.retries", "0"),
+            ("max.in.flight", "6"),
+            ("max.in.flight.requests.per.connection", "6"),
+        ] {
+            let mut invalid = config.clone();
+            invalid.set(name, value);
+            let settings = ClientSettings::try_new(invalid, Limits::default()).unwrap();
+            assert!(
+                matches!(settings.producer_config(), Err(Error::Configuration)),
+                "{name}"
+            );
+        }
+        config
+            .set("request.required.acks", "ALL")
+            .set("message.send.max.retries", "2")
+            .set("max.in.flight", "0x5");
+        let settings = ClientSettings::try_new(config, Limits::default()).unwrap();
+        let resolved = settings.producer_config().unwrap();
+        let native = resolved.create_native_config().unwrap();
+        assert_eq!(
+            native.get("max.in.flight.requests.per.connection").unwrap(),
+            "5"
+        );
+        assert_eq!(resolved.get("acks"), Some("all"));
+        assert_eq!(resolved.get("request.required.acks"), None);
     }
 }

@@ -17,6 +17,9 @@ opt-in and protects native producer retries, not separate application submission
 or new producer sessions. Retain the original message identity and use durable
 inbox duplicate protection where required. Admission and native queue bounds are
 separate so abandoned caller futures cannot build an unbounded native backlog.
+When idempotence is enabled, `Publisher::connect` refuses explicit settings
+that disable all-ISR acknowledgments or retries, or allow more than five
+in-flight requests. Both native names and their aliases are validated.
 
 ## Caller-polled receiving
 

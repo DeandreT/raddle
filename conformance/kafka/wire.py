@@ -1,4 +1,4 @@
-"""Bounded loopback Kafka CRC fixture, not a general Kafka protocol proxy.
+"""Bounded loopback Kafka fixture for CRC and delivery-report loss.
 
 Only named CRC clients negotiate Fetch v4. All other traffic is byte-transparent.
 Schemas: https://kafka.apache.org/41/design/protocol/ and
@@ -19,6 +19,7 @@ MAX_FRAME = 4 * 1024 * 1024
 MAX_CONNECTIONS = 48
 MAX_FRAMES = 100000
 PREFIX = 'raddle-crc-'
+PRODUCE_CLIENTS = ('raddle-idempotence-enabled', 'raddle-idempotence-disabled')
 
 
 class Cursor:
@@ -180,7 +181,7 @@ def corrupt_fetch(frame, target):
 class WireProxy:
     """One in-process run-owned proxy with authenticated, bounded control frames."""
 
-    def __init__(self):
+    def __init__(self, lose_produce_report=False):
         self.token = secrets.token_hex(32)
         self.backend = None
         self.arm = None
@@ -189,6 +190,8 @@ class WireProxy:
         self.fetches = 0
         self.frames = 0
         self.errors = []
+        self.lose_produce_report = lose_produce_report
+        self.produce_reports = []
         self.connections = set()
         self.tasks = set()
         self.closed = False
@@ -241,6 +244,7 @@ class WireProxy:
 
     def status(self):
         return {'receipts': self.receipts, 'negotiations': self.negotiations,
+                'produce_reports': self.produce_reports,
                 'fetches': self.fetches, 'frames': self.frames, 'errors': self.errors,
                 'armed': self.arm is not None}
 
@@ -344,6 +348,18 @@ class WireProxy:
                             receipt['client'] = client
                             self.receipts.append(receipt)
                             self.arm = None
+                    if self.lose_produce_report and key == 0 and client in PRODUCE_CLIENTS:
+                        dropped = not any(event['client'] == client for event in self.produce_reports)
+                        if len(self.produce_reports) >= 8:
+                            raise ValueError('produce report receipt bound')
+                        self.produce_reports.append({
+                            'client': client, 'version': version, 'correlation': correlation,
+                            'dropped': dropped, 'response_sha256': hashlib.sha256(frame).hexdigest(),
+                        })
+                        if dropped:
+                            # The real broker has answered this request. Close
+                            # the connection without delivering that response.
+                            return
                     await self._send(writer, frame)
 
             directions = [asyncio.create_task(requests()), asyncio.create_task(responses())]
