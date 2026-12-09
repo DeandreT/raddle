@@ -36,6 +36,29 @@ impl Transport for Publisher {
 }
 
 impl Publisher {
+    #[cfg(feature = "postgres-recovery")]
+    pub(crate) async fn publish_failed_original(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        diagnostics: &crate::DeadLetterDiagnostics<'_>,
+    ) -> Result<(), TransportError> {
+        let sender = self.sender(destination)?;
+        let mut message = make_message(envelope)?;
+        // The failure queue is not a receiving session. Preserve the original
+        // session metadata in the envelope without using it to route the copy.
+        message
+            .set_session_id(None)
+            .map_err(|_| TransportError::Rejected)?;
+        let properties = message.application_properties_mut().get_or_insert_default();
+        for (key, value) in diagnostics.properties() {
+            properties.insert(key, value.into());
+        }
+        Box::pin(sender.lock().await.send_message(message))
+            .await
+            .map_err(|_| TransportError::Transient)
+    }
+
     /// Publishes a message for native broker delivery at or after `enqueue_at`.
     ///
     /// The broker owns the schedule after accepting it, independently of the

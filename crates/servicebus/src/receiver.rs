@@ -87,6 +87,39 @@ pub struct DeadLetterDiagnostics<'a> {
     pub original_destination: &'a str,
 }
 
+impl DeadLetterDiagnostics<'_> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.exception_type.is_empty()
+            || self.exception_type.len() > 256
+            || self.exception_message.len() > 4096
+            || self.exception_stack.is_some_and(|stack| stack.len() > 8192)
+            || self.original_destination.is_empty()
+            || self.original_destination.len() > 260
+        {
+            return Err(Error::Invalid("invalid dead-letter diagnostics"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stable_properties(&self) -> impl Iterator<Item = (String, String)> {
+        [
+            (EXCEPTION_TYPE, Some(self.exception_type)),
+            (EXCEPTION_MESSAGE, Some(self.exception_message)),
+            (EXCEPTION_STACK, self.exception_stack),
+            (ORIGINAL_DESTINATION, Some(self.original_destination)),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.to_owned())))
+    }
+
+    pub(crate) fn properties(&self) -> impl Iterator<Item = (String, String)> {
+        self.stable_properties().chain(std::iter::once((
+            FAILED_AT.to_owned(),
+            date::to_rfc3339(&OffsetDateTime::now_utc()),
+        )))
+    }
+}
+
 /// Borrowed broker-native failure metadata. Treat values as untrusted.
 #[non_exhaustive]
 pub struct DeadLetterMetadata<'a> {
@@ -457,38 +490,16 @@ impl Receiver {
         message: &mut HeldMessage,
         diagnostics: DeadLetterDiagnostics<'_>,
     ) -> Result<(), Error> {
-        let DeadLetterDiagnostics {
-            exception_type,
-            exception_message,
-            exception_stack,
-            original_destination,
-        } = diagnostics;
-        if exception_type.is_empty()
-            || exception_type.len() > 256
-            || exception_message.len() > 4096
-            || exception_stack.is_some_and(|stack| stack.len() > 8192)
-            || original_destination.is_empty()
-            || original_destination.len() > 260
-        {
-            return Err(Error::Invalid("invalid dead-letter diagnostics"));
-        }
-        let properties = [
-            (EXCEPTION_TYPE, Some(exception_type)),
-            (EXCEPTION_MESSAGE, Some(exception_message)),
-            (EXCEPTION_STACK, exception_stack),
-            (ORIGINAL_DESTINATION, Some(original_destination)),
-        ];
-        let failed_at = date::to_rfc3339(&OffsetDateTime::now_utc());
-        let properties = properties
-            .into_iter()
-            .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value.into())))
-            .chain(std::iter::once((FAILED_AT.to_owned(), failed_at.into())))
+        diagnostics.validate()?;
+        let properties = diagnostics
+            .properties()
+            .map(|(key, value)| (key, value.into()))
             .collect();
         self.dead_letter_with_options(
             message,
             DeadLetterOptions {
-                dead_letter_reason: Some(exception_type.to_owned()),
-                dead_letter_error_description: Some(exception_message.to_owned()),
+                dead_letter_reason: Some(diagnostics.exception_type.to_owned()),
+                dead_letter_error_description: Some(diagnostics.exception_message.to_owned()),
                 properties_to_modify: Some(properties),
             },
         )
