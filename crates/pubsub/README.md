@@ -47,7 +47,7 @@ The native profile covers the durable intake boundary of Wolverine V6.62.0's
 [`ListenToPubsubSubscription`][listening] with `UseDurableInbox()`. Wolverine uses
 the Google SDK's StreamingPull subscriber; Raddle also exposes a bounded native
 `open_stream` on the [Subscriber API][api]. This profile is separate from HTTP push and uses its own receipt
-namespace. It does not implement StreamingPull lease extension, broker ordering,
+namespace. It does not implement StreamingPull lease extension, managed broker ordering guarantees,
 literal Wolverine envelopes or batches, or managed authentication.
 For this bounded poll the pull timeout is 15 seconds, each custody timeout is
 5 seconds, and each settlement timeout is 3 seconds. Size the subscription's
@@ -69,6 +69,14 @@ permissions or makes provider-managed DLQ guarantees.
 Drop it to stop, or reopen the same `Subscriber` after EOF or disconnect with
 current credentials. No background lease renewal or automatic stream reconnect
 is performed.
+
+Configure `Publisher::with_ordering_key_selector` to project the canonical
+logical group, then the configured selector or caller fallback, to the native
+ordering key. `Subscriber::with_ordered_custody` sequences a key within each
+response and defers its followers after an unconfirmed predecessor. Other keys
+can proceed. The subscription must also enable broker ordering for guarantees
+across responses. Grouped PostgreSQL custody keeps its independent local
+admission rules. Intake order is not worker execution order.
 
 [listening]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/gcp-pubsub/listening.md
 [api]: https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
