@@ -1012,6 +1012,29 @@ impl MessageBus {
         self.envelope_intents(envelope, context, required)
     }
 
+    pub(crate) fn returned_remote_intent<M: WireMessage>(
+        &self,
+        destination: &raddle::routing::EndpointAlias,
+        message: &M,
+        context: &MessageContext,
+    ) -> Result<Outgoing, BusError> {
+        self.0.require_managed_durability()?;
+        let endpoint = destination.as_str();
+        match self.0.endpoints.get(endpoint) {
+            Some(Endpoint::Remote(_)) => {}
+            Some(_) => {
+                return Err(BusError::Invalid(
+                    "returned destination must be a remote alias",
+                ));
+            }
+            None => return Err(BusError::NoRoute),
+        }
+        let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
+        let route = Route::direct(endpoint.to_owned(), key::<M>()?, "direct");
+        let mut intents = self.prepare_intents(&envelope, context, &[route], true)?;
+        intents.pop().ok_or(BusError::NoRoute)
+    }
+
     /// Resolves returned branches for enrolled local PostgreSQL subscriptions.
     /// The effect refuses a different store at execution; it never publishes
     /// before the parent commits.

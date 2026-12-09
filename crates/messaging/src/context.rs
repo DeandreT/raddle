@@ -305,6 +305,20 @@ impl MessageContext {
             .intent(message, self, required)
     }
 
+    /// Returns a child to an explicitly configured remote alias, such as an
+    /// alias bound to a broker topic. The child's destination is fixed before
+    /// commit while the executing transaction retains ownership of the outbox.
+    pub fn returned_to<M: raddle::wire::WireMessage>(
+        &self,
+        destination: &raddle::routing::EndpointAlias,
+        message: &M,
+    ) -> Result<crate::effects::Outgoing, crate::BusError> {
+        self.bus
+            .as_ref()
+            .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
+            .returned_remote_intent(destination, message, self)
+    }
+
     /// Resolves every payload branch of returned work without sending before
     /// commit. Wrap each intent in `Effect::Outgoing` in the normal effect budget.
     pub fn returned_many<M: raddle::wire::WireMessage>(
