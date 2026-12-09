@@ -10,6 +10,7 @@ mod error;
 mod json;
 #[cfg(feature = "messaging")]
 mod logical;
+mod middleware;
 pub mod peer;
 #[cfg(feature = "postgres-agent")]
 pub mod postgres_agent;
@@ -34,6 +35,7 @@ pub use client::GrpcClient;
 pub use error::{ClientError, ConfigurationError};
 #[cfg(feature = "messaging")]
 pub use logical::LogicalRpcStore;
+pub use middleware::{UnaryMethod, UnaryMiddleware};
 pub use principal::{AuthenticationError, AuthenticationFuture, Authenticator, Principal};
 pub use registry::GrpcBuilder;
 pub use rich_status::{ErrorPolicy, Rejection, RichDetail, google_rpc};

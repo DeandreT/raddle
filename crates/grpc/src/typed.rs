@@ -124,12 +124,27 @@ impl TypedGrpc {
         let request = authenticated(request)?;
         let principal = request.principal().clone();
         let context = request.context().clone();
+        self.invoke_unary(request, &principal, &context)
+            .await
+            .map(Response::new)
+    }
+
+    pub(crate) async fn invoke_unary<M>(
+        &self,
+        request: Authenticated<M>,
+        principal: &Principal,
+        context: &RpcContext,
+    ) -> Result<M::Reply, Status>
+    where
+        M: Message + Request,
+        M::Reply: Message,
+    {
         let reply = self
             .runtime
             .invoke(request)
             .await
-            .map_err(|error| self.errors.execution(error, &principal, &context))?;
-        Ok(Response::new(bounded_message(reply)?))
+            .map_err(|error| self.errors.execution(error, principal, context))?;
+        bounded_message(reply)
     }
 
     /// Invokes the registered handler for one request and pulls its typed output
