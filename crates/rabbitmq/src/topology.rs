@@ -121,6 +121,7 @@ pub struct Topology {
     queues: Vec<Queue>,
     bindings: Vec<Binding>,
     options: TopologyOptions,
+    single_active: bool,
 }
 
 /// One explicitly selected resource from a topology's managed declarations.
@@ -280,7 +281,22 @@ impl Topology {
             queues,
             bindings,
             options,
+            single_active: false,
         })
+    }
+
+    pub(crate) fn native_ack_shards(names: &[String]) -> Result<Self, Error> {
+        let queues = names.iter().cloned().map(|name| Queue {
+            name,
+            durable: true,
+        });
+        let options = TopologyOptions {
+            default_queue_kind: Some(QueueKind::Classic),
+            ..Default::default()
+        };
+        let mut topology = Self::new_with_options([], queues, [], options)?;
+        topology.single_active = true;
+        Ok(topology)
     }
 
     pub(crate) fn in_prefix(&self, prefix: Option<&str>) -> Result<Cow<'_, Self>, Error> {
@@ -328,7 +344,10 @@ impl Topology {
             topology.bindings,
             topology.options,
         )
-        .map(Cow::Owned)
+        .map(|mut physical| {
+            physical.single_active = self.single_active;
+            Cow::Owned(physical)
+        })
     }
 
     pub(crate) async fn declare(&self, channel: &Channel) -> Result<(), Error> {
@@ -352,10 +371,13 @@ impl Topology {
                 .map_err(|_| Error::Broker)?;
         }
         for queue in &self.queues {
-            let args = queue_arguments(
+            let mut args = queue_arguments(
                 self.options.queues.get(&queue.name),
                 self.options.default_queue_kind,
             );
+            if self.single_active {
+                args.insert("x-single-active-consumer".into(), AMQPValue::Boolean(true));
+            }
             channel
                 .queue_declare(
                     queue.name.clone().into(),

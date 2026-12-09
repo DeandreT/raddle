@@ -37,8 +37,8 @@ mod wiretap;
 
 #[cfg(feature = "rabbitmq-receive")]
 pub use bus::RabbitNativeAck;
-#[cfg(feature = "rabbitmq-hosted-system")]
-pub use bus::{RabbitHostError, RabbitReplyAddress, RabbitReplyRoute, RabbitReplySettings};
+#[cfg(feature = "rabbitmq-native-ack")]
+pub use bus::RabbitShardListener;
 pub use bus::ScopedRegistration;
 pub use bus::{
     BusBuilder, BusError, InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus,
@@ -46,6 +46,8 @@ pub use bus::{
     ReturnedMessages,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
+#[cfg(feature = "rabbitmq-hosted-system")]
+pub use bus::{RabbitHostError, RabbitReplyAddress, RabbitReplyRoute, RabbitReplySettings};
 #[cfg(feature = "serialization-rpc")]
 pub use codec_rpc::SelectedRpc;
 pub use context::{
