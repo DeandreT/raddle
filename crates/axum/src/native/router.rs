@@ -145,6 +145,7 @@ impl NativeApiBuilder {
         }
         if let Some(cache) = &self.response_cache
             && contract.response_cache.is_none()
+            && !contract.conditional_json
         {
             Arc::make_mut(&mut contract).response_cache = Some(cache.clone());
         }
@@ -735,6 +736,17 @@ fn operation<E: Endpoint>(
     for (code, metadata) in &contract.response_metadata {
         responses.insert(code.clone(), metadata.clone());
     }
+    if contract.conditional_json {
+        responses
+            .entry("304")
+            .or_insert_with(|| json!({"description":"Current JSON representation is unchanged"}));
+        for code in ["200", "304"] {
+            let response = &mut responses[code];
+            response["headers"]["ETag"] = json!({"schema":{"type":"string"}});
+            response["headers"]["Cache-Control"] = json!({"schema":{"type":"string"}});
+            response["headers"]["Vary"] = json!({"schema":{"type":"string"}});
+        }
+    }
     if let Some(cache) = &contract.response_cache {
         for response in responses.values_mut() {
             if !response["headers"].is_object() {
@@ -761,6 +773,14 @@ fn operation<E: Endpoint>(
             metadata
         })
         .collect();
+    if contract.conditional_json
+        && !contract.parameters.iter().any(|parameter| {
+            parameter.source == super::ParameterSource::Header
+                && parameter.name.eq_ignore_ascii_case("if-none-match")
+        })
+    {
+        parameters.push(json!({"name":"If-None-Match","in":"header","required":false,"schema":{"type":"string"}}));
+    }
     if contract.replay.is_some() {
         parameters.push(json!({"name":"Idempotency-Key","in":"header","required":contract.replay.as_ref().is_some_and(|policy|policy.required),"schema":{"type":"string","minLength":1,"maxLength":128}}));
     }
