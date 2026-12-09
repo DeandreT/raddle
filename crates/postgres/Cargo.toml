@@ -35,8 +35,11 @@ tracing.workspace = true
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
-raddle-testkit = { workspace = true, features = ["scenarios"] }
+raddle-host.workspace = true
+raddle-sqlite = { path = "../sqlite", version = "0.1.0" }
+raddle-testkit = { workspace = true, features = ["host-fixtures", "scenarios"] }
 serde.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread"] }
 
 [lints]
