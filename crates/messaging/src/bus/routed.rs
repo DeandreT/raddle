@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use chrono::Utc;
 use raddle::transport::{ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveSettlement};
 use raddle::wire::{Envelope, WireMessage};
-use raddle::{Event, PublishReport};
+use raddle::{Event, KafkaRecordCoordinates, PublishReport};
 use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -68,11 +68,31 @@ impl ReceivingEndpoint {
         self.dispatch_delivery(envelope).await.map(|_| ())
     }
 
+    /// Admits Kafka ingress with coordinates supplied by the native consumer.
+    /// The configured endpoint and origin still determine custody.
+    pub async fn dispatch_kafka(
+        &self,
+        envelope: Envelope,
+        coordinates: KafkaRecordCoordinates,
+    ) -> Result<(), BusError> {
+        self.dispatch_ingress(envelope, Some(coordinates))
+            .await
+            .map(|_| ())
+    }
+
     /// Dispatches a validated envelope or identifies an already settled ID.
     /// Admission does not update the guard; the transport still owns settlement.
     pub async fn dispatch_delivery(
         &self,
         envelope: Envelope,
+    ) -> Result<ReceiveAdmission, BusError> {
+        self.dispatch_ingress(envelope, None).await
+    }
+
+    async fn dispatch_ingress(
+        &self,
+        envelope: Envelope,
+        coordinates: Option<KafkaRecordCoordinates>,
     ) -> Result<ReceiveAdmission, BusError> {
         envelope.require_legacy_dispatch()?;
         self.bus
@@ -81,6 +101,7 @@ impl ReceivingEndpoint {
             return Ok(ReceiveAdmission::Duplicate);
         }
         let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
+            .with_kafka_coordinates(coordinates)
             .with_bus(self.bus.clone());
         self.bus
             .admit(&self.destination, context, None, None, &[], None)
@@ -916,14 +937,28 @@ impl MessageBus {
                     return Ok(());
                 }
                 let mut scope = store.begin().await?;
-                scope
-                    .stage_received(
-                        context.origin().source(),
-                        context.origin().tenant(),
-                        context.envelope(),
-                        &[delivery],
-                    )
-                    .await?;
+                let origin = context.origin();
+                let deliveries = [delivery];
+                if let Some(coordinates) = context.kafka_coordinates() {
+                    scope
+                        .stage_received_kafka(
+                            origin.source(),
+                            origin.tenant(),
+                            context.envelope(),
+                            &deliveries,
+                            coordinates,
+                        )
+                        .await?;
+                } else {
+                    scope
+                        .stage_received(
+                            origin.source(),
+                            origin.tenant(),
+                            context.envelope(),
+                            &deliveries,
+                        )
+                        .await?;
+                }
                 scope.commit(Utc::now()).await?;
             }
             Endpoint::Remote(transport) => {

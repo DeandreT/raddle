@@ -315,7 +315,8 @@ impl ExclusiveInbox {
                  last_error=COALESCE(c.terminal,j.last_error)
              FROM candidate c WHERE j.id=c.id
              RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,
-                       j.attempts,j.max_attempts,j.status='active' AS claimed",
+                       j.attempts,j.max_attempts,j.kafka_topic,j.kafka_partition,j.kafka_offset,
+                       j.status='active' AS claimed",
         )
         .bind(&self.tenant)
         .bind(&self.destination)

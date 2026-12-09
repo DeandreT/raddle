@@ -99,7 +99,7 @@ async fn interrupted_exclusive_handler_leaves_a_claim_that_only_its_listener_can
         .await
         .unwrap();
     assert_eq!(row.get::<&str, _>("status"), "active");
-    let old = Claim::from_row(&row).unwrap();
+    let old = Claim::from_row(&row, None, None).unwrap();
     let deadline: DateTime<Utc> = row.get("lease_until");
     assert_eq!((old.generation, old.attempts), (1, 1));
     let mut next_worker = Worker::new(successor.clone(), RetryPolicy::default());
