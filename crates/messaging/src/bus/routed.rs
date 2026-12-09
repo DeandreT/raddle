@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use chrono::Utc;
+use raddle::transport::{ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveSettlement};
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Event, PublishReport};
 use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use super::{BusBuilder, BusError, BusMode, CancelOnDrop, Endpoint, MessageBus, key};
 use crate::effects::{Outgoing, PreparedOutgoing};
@@ -29,21 +31,67 @@ pub struct ReceivingEndpoint {
     bus: MessageBus,
     destination: String,
     origin: TrustedOrigin,
+    mode: ReceiveEndpointMode,
+    admitted: ReceiveAdmission,
+    guard: Arc<ReceiveGuard>,
+}
+
+/// Admission to an authenticated receiver. The transport still owns settlement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ReceiveAdmission {
+    /// A previously settled message was not dispatched again.
+    Duplicate,
+    /// The inline handler finished successfully.
+    InlineCompleted,
+    /// The volatile queue took custody; the handler may not have run yet.
+    BufferedAdmitted,
+    /// The durable store took custody; the in-memory option does not apply.
+    DurableAdmitted,
 }
 
 impl ReceivingEndpoint {
+    /// Returns the configured receiving endpoint name.
+    pub fn endpoint(&self) -> &str {
+        &self.destination
+    }
+
+    /// Returns the actual bound handling mode.
+    pub fn mode(&self) -> ReceiveEndpointMode {
+        self.mode
+    }
+
     /// Admits an existing envelope through the endpoint's normal handling or
     /// custody path. Admission to a buffered or durable endpoint is not handler
     /// completion. The envelope is preserved and publication routes are bypassed.
     pub async fn dispatch(&self, envelope: Envelope) -> Result<(), BusError> {
+        self.dispatch_delivery(envelope).await.map(|_| ())
+    }
+
+    /// Dispatches a validated envelope or identifies an already settled ID.
+    /// Admission does not update the guard; the transport still owns settlement.
+    pub async fn dispatch_delivery(
+        &self,
+        envelope: Envelope,
+    ) -> Result<ReceiveAdmission, BusError> {
         envelope.require_legacy_dispatch()?;
         self.bus
             .require_durable_for_rate_limited_ingress(&self.destination, envelope.contract())?;
+        if self.guard.contains(envelope.id()) {
+            return Ok(ReceiveAdmission::Duplicate);
+        }
         let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
             .with_bus(self.bus.clone());
         self.bus
             .admit(&self.destination, context, None, None, &[], None)
-            .await
+            .await?;
+        Ok(self.admitted)
+    }
+
+    /// Reports the original delivery's native settlement. Retry, uncertain
+    /// and durable outcomes leave the guard unchanged.
+    pub fn settled(&self, id: Uuid, settlement: ReceiveSettlement) {
+        self.guard.settled(id, settlement);
     }
 }
 
@@ -68,6 +116,7 @@ impl InlineIngress {
             bus,
             destination,
             origin,
+            ..
         } = &self.endpoint;
         let context = MessageContext::new(origin.clone(), envelope, Utc::now())
             .with_cancellation(cancellation.child())
@@ -263,22 +312,47 @@ impl MessageBus {
         destination: &str,
         origin: TrustedOrigin,
     ) -> Result<ReceivingEndpoint, BusError> {
+        self.receiving_endpoint_with_idempotency(destination, origin, None)
+    }
+
+    /// Binds one authenticated receiver and resolves its optional process-local
+    /// guard from the actual endpoint. Keep the binding across reconnects.
+    /// Durable custody is unchanged and warns if given an in-memory option.
+    pub fn receiving_endpoint_with_idempotency(
+        &self,
+        destination: &str,
+        origin: TrustedOrigin,
+        settings: Option<ReceiveIdempotency>,
+    ) -> Result<ReceivingEndpoint, BusError> {
         self.0.require_messaging()?;
         if self.0.is_partitioned(destination) {
             return Err(BusError::Invalid(
                 "grouped ingress requires a resolved publication route",
             ));
         }
-        if !matches!(
-            self.0.endpoints.get(destination),
-            Some(Endpoint::Local(_) | Endpoint::Policy(_) | Endpoint::Durable(_))
-        ) {
-            return Err(BusError::Invalid("not a receiving endpoint"));
-        }
+        let (mode, admitted) = match self.0.endpoints.get(destination) {
+            Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Inline => (
+                ReceiveEndpointMode::Inline,
+                ReceiveAdmission::InlineCompleted,
+            ),
+            Some(Endpoint::Local(_) | Endpoint::Policy(_)) => (
+                ReceiveEndpointMode::Buffered,
+                ReceiveAdmission::BufferedAdmitted,
+            ),
+            Some(Endpoint::Durable(_)) => (
+                ReceiveEndpointMode::Durable,
+                ReceiveAdmission::DurableAdmitted,
+            ),
+            _ => return Err(BusError::Invalid("not a receiving endpoint")),
+        };
+        let guard = ReceiveGuard::new(destination, mode, settings)?;
         Ok(ReceivingEndpoint {
             bus: self.clone(),
             destination: destination.to_owned(),
             origin,
+            mode,
+            admitted,
+            guard: Arc::new(guard),
         })
     }
 

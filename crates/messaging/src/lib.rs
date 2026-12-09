@@ -33,7 +33,8 @@ mod wiretap;
 pub use bus::ScopedRegistration;
 pub use bus::{
     BusBuilder, BusError, InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus,
-    MissingResponse, OutboxTransport, ReceivingEndpoint, RemoteInvoker, ReturnedMessages,
+    MissingResponse, OutboxTransport, ReceiveAdmission, ReceivingEndpoint, RemoteInvoker,
+    ReturnedMessages,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
 #[cfg(feature = "serialization-rpc")]
@@ -49,6 +50,7 @@ pub use policy_queue::{PolicyQueue, PolicyQueueBuilder, PolicyQueueRunner, Polic
 pub use queue::{LocalQueue, QueueError, QueueMode, QueueRunner, QueueSettings, QueueSnapshot};
 #[cfg(feature = "rabbitmq-postgres-recovery")]
 pub use rabbit_recovery::attach_rabbit_dead_letter_recovery;
+pub use raddle::transport::ReceiveIdempotency;
 pub use request_reply::{RemoteResponder, ReplyHubInvoker};
 pub use shared_rate_limits::SharedRateLimits;
 pub use start_audit::MessageStartAudit;
