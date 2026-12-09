@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 host = ["dep:raddle-host"]
+model-callouts = ["dep:schemars"]
 
 [[example]]
 name = "sqlite_durable"
@@ -23,6 +24,7 @@ chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
@@ -32,6 +34,10 @@ raddle-host.workspace = true
 raddle-testkit = { workspace = true, features = ["host-fixtures"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 tempfile = "3"
+
+[[test]]
+name = "model_callouts"
+required-features = ["model-callouts"]
 
 [lints]
 workspace = true

@@ -1,0 +1,258 @@
+//! Real SQLite inbox and answer routing with only the model replaced.
+#![allow(clippy::unwrap_used)]
+
+use std::time::Duration;
+
+use chrono::Utc;
+use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle_sqlite::callouts::testing::{ScriptStep, ScriptedProvider};
+use raddle_sqlite::callouts::{
+    CalloutHandler, ModelCallout, ModelDefaults, ModelOptions, ModelTextResult,
+};
+use raddle_sqlite::{FailureDisposition, Scope, Store, Worker};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+const TENANT: &str = "incident-ops";
+const TYPED_RESULTS: &str = "incident-triage";
+const TEXT_RESULTS: &str = "operator-notes";
+
+#[derive(Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+struct Triage {
+    severity: u32,
+}
+
+impl WireMessage for Triage {
+    const NAME: &'static str = "fixture.triage";
+    const VERSION: u32 = 2;
+}
+
+#[derive(Deserialize, JsonSchema, Serialize)]
+struct EarlierTriage;
+
+impl WireMessage for EarlierTriage {
+    const NAME: &'static str = Triage::NAME;
+    const VERSION: u32 = 1;
+}
+
+async fn enqueue(scope: &mut Scope<'_>, envelope: &Envelope) -> Uuid {
+    let mut delivery = ModelCallout::delivery(Utc::now());
+    delivery.max_attempts = 2;
+    scope
+        .stage("incident-ingress", TENANT, envelope, &[delivery])
+        .await
+        .unwrap()[0]
+}
+
+async fn assert_job(store: &Store, id: Uuid, status: &str, attempts: u32) {
+    let job = store.inspect(TENANT, id).await.unwrap().unwrap();
+    assert_eq!((job.status.as_str(), job.attempts), (status, attempts));
+}
+
+async fn record_result(route: &str, scope: &mut Scope<'_>) -> Result<(), FailureDisposition> {
+    let tenant = scope.tenant().unwrap().to_owned();
+    let bytes = scope.envelope().unwrap().unwrap().to_vec().unwrap();
+    sqlx::query("INSERT INTO results (route, tenant, envelope) VALUES (?, ?, ?)")
+        .bind(route)
+        .bind(tenant)
+        .bind(bytes)
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_callout_reopens_and_routes_only_successful_results() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("callouts.sqlite");
+    let producer = Store::open(&path).await.unwrap();
+    producer.migrate().await.unwrap();
+    let mut scope = producer.begin().await.unwrap();
+    sqlx::query("CREATE TABLE results (route TEXT, tenant TEXT, envelope BLOB)")
+        .execute(scope.connection())
+        .await
+        .unwrap();
+
+    let correlation = Uuid::new_v4();
+    let mut context = vec!["before enqueue"];
+    let mut request = ModelCallout::ask::<Triage>("Triage the incident")
+        .unwrap()
+        .with_context(&context)
+        .unwrap();
+    context[0] = "changed before enqueue";
+    request.tag = Some("triage".into());
+    request.options = ModelOptions {
+        system_prompt: Some("Use severity codes".into()),
+        model_id: Some("triage-specialist".into()),
+        temperature: Some(0.25),
+        max_output_tokens: Some(128),
+    };
+    let structured = Envelope::encode(&request)
+        .unwrap()
+        .correlated(correlation, Uuid::new_v4())
+        .unwrap()
+        .with_header("tenant".into(), "other-team".into())
+        .unwrap();
+    let retry = Envelope::encode(&ModelCallout::ask::<Triage>("Retry me").unwrap()).unwrap();
+    let malformed = Envelope::encode(&ModelCallout::ask::<Triage>("Malformed").unwrap()).unwrap();
+    let unregistered =
+        Envelope::encode(&ModelCallout::ask::<EarlierTriage>("No registered version").unwrap())
+            .unwrap();
+    let mut text_callout = ModelCallout::ask_text("Write an operator note");
+    text_callout.tag = Some("incident-note".into());
+    let text = Envelope::encode(&text_callout).unwrap();
+
+    let structured_job = enqueue(&mut scope, &structured).await;
+    let malformed_job = enqueue(&mut scope, &malformed).await;
+    let unregistered_job = enqueue(&mut scope, &unregistered).await;
+    let text_job = enqueue(&mut scope, &text).await;
+    let retry_job = enqueue(&mut scope, &retry).await;
+    scope.commit(Utc::now()).await.unwrap();
+
+    let mut rolled_back = producer.begin().await.unwrap();
+    let cancelled =
+        Envelope::encode(&ModelCallout::ask::<Triage>("Must not execute").unwrap()).unwrap();
+    let cancelled_job = enqueue(&mut rolled_back, &cancelled).await;
+    rolled_back.rollback().await.unwrap();
+    producer.close().await;
+
+    let store = Store::open(&path).await.unwrap();
+    assert_job(&store, structured_job, "ready", 0).await;
+    assert!(
+        store
+            .inspect(TENANT, cancelled_job)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let provider = ScriptedProvider::new([
+        ScriptStep::json(&Triage { severity: 3 }).unwrap(),
+        ScriptStep::Answer("not JSON".into()),
+        ScriptStep::Answer("Check the log".into()),
+        ScriptStep::Fail,
+        ScriptStep::json(&Triage { severity: 1 }).unwrap(),
+    ]);
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    let mut callouts = CalloutHandler::new(
+        provider.clone(),
+        ModelDefaults {
+            system_prompt: Some("Worker default instructions".into()),
+            model_id: Some("worker-default-model".into()),
+        },
+    );
+    callouts.route::<Triage>(TYPED_RESULTS).unwrap();
+    callouts.route_text(TEXT_RESULTS).unwrap();
+    callouts.register(&mut worker).unwrap();
+
+    let mut results = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    results
+        .handle(TYPED_RESULTS, Codecs::default(), |_: Triage, scope| {
+            Box::pin(record_result(TYPED_RESULTS, scope))
+        })
+        .unwrap();
+    results
+        .handle(
+            TEXT_RESULTS,
+            Codecs::default(),
+            |_: ModelTextResult, scope| Box::pin(record_result(TEXT_RESULTS, scope)),
+        )
+        .unwrap();
+    assert!(!results.run_once().await.unwrap());
+
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, structured_job, "completed", 1).await;
+    assert!(results.run_once().await.unwrap());
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, malformed_job, "dead", 1).await;
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, unregistered_job, "dead", 1).await;
+    assert!(!results.run_once().await.unwrap());
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, text_job, "completed", 1).await;
+    assert!(results.run_once().await.unwrap());
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, retry_job, "ready", 1).await;
+    assert!(!results.run_once().await.unwrap());
+
+    // The ordinary SQLite worker schedules the first retry one second later.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(worker.run_once().await.unwrap());
+    assert_job(&store, retry_job, "completed", 2).await;
+    assert!(results.run_once().await.unwrap());
+    assert!(!results.run_once().await.unwrap());
+    assert!(!worker.run_once().await.unwrap());
+
+    let requests = provider.take_requests().await;
+    assert_eq!(requests.len(), 5);
+    let first = &requests[0];
+    assert_eq!(first.prompt, "Triage the incident\n\n[\"before enqueue\"]");
+    assert_eq!(first.model_id.as_deref(), Some("triage-specialist"));
+    assert_eq!(first.system_prompt.as_deref(), Some("Use severity codes"));
+    assert_eq!(first.temperature, Some(0.25));
+    assert_eq!(first.max_output_tokens, Some(128));
+    assert_eq!(
+        first.response_schema.as_ref(),
+        Some(&schemars::schema_for!(Triage))
+    );
+    for request in &requests[1..] {
+        assert_eq!(request.model_id.as_deref(), Some("worker-default-model"));
+        assert_eq!(
+            request.system_prompt.as_deref(),
+            Some("Worker default instructions")
+        );
+    }
+    assert_eq!(requests[1].prompt, "Malformed");
+    assert_eq!(requests[2].prompt, "Write an operator note");
+    assert!(requests[2].response_schema.is_none());
+    assert_eq!(requests[3].prompt, "Retry me");
+    assert_eq!(requests[4].prompt, requests[3].prompt);
+
+    drop((worker, results));
+    store.close().await;
+    let reopened = Store::open(&path).await.unwrap();
+    let mut scope = reopened.begin().await.unwrap();
+    let rows: Vec<(String, String, Vec<u8>)> =
+        sqlx::query_as("SELECT route, tenant, envelope FROM results ORDER BY rowid")
+            .fetch_all(scope.connection())
+            .await
+            .unwrap();
+    scope.rollback().await.unwrap();
+    assert_eq!(rows.len(), 3);
+    for ((route, tenant, bytes), (expected_route, parent, expected_correlation)) in
+        rows.iter().zip([
+            (TYPED_RESULTS, structured.id(), correlation),
+            (TEXT_RESULTS, text.id(), text.id()),
+            (TYPED_RESULTS, retry.id(), retry.id()),
+        ])
+    {
+        let result = Envelope::from_slice(bytes, Default::default()).unwrap();
+        assert_eq!(route, expected_route);
+        assert_eq!(tenant, TENANT);
+        assert!(!result.headers().contains_key("tenant"));
+        assert_ne!(result.id(), parent);
+        assert_eq!(result.causation_id(), Some(parent));
+        assert_eq!(result.correlation_id(), Some(expected_correlation));
+    }
+    let typed = |index: usize| {
+        Envelope::from_slice(&rows[index].2, Default::default())
+            .unwrap()
+            .decode::<Triage>()
+            .unwrap()
+    };
+    assert_eq!(typed(0), Triage { severity: 3 });
+    assert_eq!(typed(2), Triage { severity: 1 });
+    let note = Envelope::from_slice(&rows[1].2, Default::default())
+        .unwrap()
+        .decode::<ModelTextResult>()
+        .unwrap();
+    assert_eq!(note.text, "Check the log");
+    assert_eq!(note.callout.tag.as_deref(), Some("incident-note"));
+    assert_eq!(note.callout.prompt, "Write an operator note");
+    assert!(note.callout.options.model_id.is_none());
+    assert_job(&reopened, retry_job, "completed", 2).await;
+    assert_job(&reopened, malformed_job, "dead", 1).await;
+    reopened.close().await;
+    fixture.close().unwrap();
+}
