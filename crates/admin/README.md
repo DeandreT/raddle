@@ -1,5 +1,14 @@
 # raddle-admin
 
+Applications can opt into `application-diagnostics` and call
+`application::write_command` before starting their host. `describe` and
+`capabilities` write one JSON report from the prepared message bus, mounted
+HTTP registrations, and gRPC descriptors. `describe-route` accepts a wire
+contract or unambiguous short name, optionally followed by `@version`.
+Rejected routing candidates and ambiguous names have structured output.
+The `describe_application` example shows how to collect that report without
+starting listeners or connecting to providers.
+
 Payload-free PostgreSQL diagnostics and maintenance for raddle. Supply connection
 URLs through an authorized child-process environment; never put credentials in
 command arguments.
