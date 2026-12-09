@@ -2,16 +2,15 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
-use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_host::{Host, PollSettings, RestartPolicy};
 use raddle_postgres::{
     Delivery, DeliveryKind, JobStatus, OutboxWorker, RetryPolicy, Store, Worker,
 };
+use raddle_testkit::{Receipt, ScriptedTransport, SendOutcome};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Notify;
@@ -23,18 +22,6 @@ impl WireMessage for Probe {
     const VERSION: u32 = 1;
 }
 
-struct Confirmed(Arc<AtomicUsize>);
-impl Transport for Confirmed {
-    async fn publish(
-        &self,
-        _destination: &str,
-        _envelope: &Envelope,
-    ) -> Result<(), TransportError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(pool: PgPool) {
@@ -44,12 +31,13 @@ async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(
         .unwrap();
     let store = Store::new(pool.clone());
     let now = Utc::now();
+    let envelope = Envelope::encode(&Probe).unwrap();
     let mut scope = store.begin().await.unwrap();
     let jobs = scope
         .stage(
             "test",
             "tenant",
-            &Envelope::encode(&Probe).unwrap(),
+            &envelope,
             &[
                 Delivery::new(DeliveryKind::Local, "local", now),
                 Delivery::new(DeliveryKind::Remote, "remote", now),
@@ -79,10 +67,10 @@ async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(
         })
         .unwrap();
     let local = Arc::new(local);
-    let publications = Arc::new(AtomicUsize::new(0));
+    let transport = ScriptedTransport::new([SendOutcome::Accept]).unwrap();
     let outbox = Arc::new(OutboxWorker::new(
         store.clone(),
-        Confirmed(Arc::clone(&publications)),
+        transport.clone(),
         RetryPolicy::default(),
     ));
     let settings = PollSettings::new(16, Duration::from_millis(5)).unwrap();
@@ -117,7 +105,13 @@ async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(
         "an uncommitted first batch is not ready"
     );
     ready.unwrap();
-    assert_eq!(publications.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        transport.receipts().unwrap(),
+        [Receipt {
+            message_id: envelope.id(),
+            destination: "remote".to_owned(),
+        }]
+    );
     let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM host_effect")
         .fetch_one(&pool)
         .await
