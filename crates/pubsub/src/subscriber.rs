@@ -23,6 +23,7 @@ use crate::protocol::{
     AcknowledgeRequest, ModifyAckDeadlineRequest, PubsubMessage, PullRequest, ReceivedMessage,
     StreamingPullRequest, StreamingPullResponse,
 };
+use crate::{InlineDisposition, InlineOutcome, InlineReport, NativeDeadLetter};
 
 const MAX_PULL: i32 = 8;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -165,10 +166,72 @@ impl<M: WireMessage> Subscriber<M> {
         &mut self,
         authorization: Option<&AsciiMetadataValue>,
     ) -> Result<Vec<DeliveryReport>, Error> {
+        let received = self.pull(MAX_PULL, authorization).await?;
+        self.process_batch(received, authorization).await
+    }
+
+    /// Holds one unary Pull delivery during application processing. This
+    /// explicit inline mode does not stage an inbox job. An application
+    /// terminal failure publishes to the configured topic first and only a
+    /// complete publication receipt permits the original ACK.
+    ///
+    /// This is a separate binding from grouped or ordered inbox custody.
+    /// For a canonical message, the configured subscription must trust the
+    /// producer's envelope identity; raw JSON retains provider-scoped identity.
+    /// Keep processing within the broker lease. A failed or unconfirmed copy
+    /// requests redelivery. An uncertain send or ACK may result in a duplicate.
+    pub async fn receive_inline_once(
+        &mut self,
+        authorization: Option<&AsciiMetadataValue>,
+        dead_letter: &NativeDeadLetter,
+        handler: impl AsyncFnOnce(&Envelope) -> InlineDisposition,
+    ) -> Result<Option<InlineReport>, Error> {
+        if self.grouping.is_some() || self.ordered_custody {
+            return Err(Error::Configuration);
+        }
+        let Some(item) = self.pull(1, authorization).await?.pop() else {
+            return Ok(None);
+        };
+        if item.ack_id.is_empty() {
+            return Err(Error::InvalidResponse);
+        }
+        let outcome = match item
+            .message
+            .and_then(|message| self.envelope(message, true))
+        {
+            Some(envelope) => match handler(&envelope).await {
+                InlineDisposition::Complete => InlineOutcome::Complete,
+                InlineDisposition::Retry => InlineOutcome::Retry,
+                InlineDisposition::DeadLetter(failure) => InlineOutcome::DeadLetter(
+                    dead_letter
+                        .forward(&self.tenant, &self.subscription, &envelope, failure)
+                        .await,
+                ),
+            },
+            None => InlineOutcome::Invalid,
+        };
+        let complete = matches!(
+            outcome,
+            InlineOutcome::Complete | InlineOutcome::DeadLetter(Ok(_))
+        );
+        let settlement = self
+            .settle_handle(item.ack_id, complete, authorization)
+            .await;
+        Ok(Some(InlineReport {
+            outcome,
+            settlement,
+        }))
+    }
+
+    async fn pull(
+        &mut self,
+        max_messages: i32,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<Vec<ReceivedMessage>, Error> {
         let pull = self.request(
             PullRequest {
                 subscription: self.subscription.clone(),
-                max_messages: MAX_PULL,
+                max_messages,
             },
             authorization,
             Some(PULL_TIMEOUT),
@@ -178,11 +241,10 @@ impl<M: WireMessage> Subscriber<M> {
             .map_err(|_| Error::Pull(Code::DeadlineExceeded))?
             .map_err(|status| Error::Pull(status.code()))?
             .into_inner();
-        if response.received_messages.len() > MAX_PULL as usize {
+        if response.received_messages.len() > max_messages as usize {
             return Err(Error::InvalidResponse);
         }
-        self.process_batch(response.received_messages, authorization)
-            .await
+        Ok(response.received_messages)
     }
 
     /// Opens one bounded, at-least-once StreamingPull session on this binding.
@@ -314,7 +376,10 @@ impl<M: WireMessage> Subscriber<M> {
 
     async fn admit(&self, item: ReceivedMessage) -> (String, Option<String>, Custody) {
         let message_id = delivery_message_id(&item);
-        let custody = match item.message.and_then(|message| self.envelope(message)) {
+        let custody = match item
+            .message
+            .and_then(|message| self.envelope(message, false))
+        {
             Some(envelope) => match timeout(STORE_TIMEOUT, self.commit(&envelope)).await {
                 Ok(Ok(())) => Custody::Committed,
                 Ok(Err(StoreError::IdentityConflict)) => Custody::Conflict,
@@ -332,9 +397,25 @@ impl<M: WireMessage> Subscriber<M> {
         custody: Custody,
         authorization: Option<&AsciiMetadataValue>,
     ) -> DeliveryReport {
+        let settlement = self
+            .settle_handle(ack_id, custody == Custody::Committed, authorization)
+            .await;
+        DeliveryReport {
+            message_id,
+            custody,
+            settlement,
+        }
+    }
+
+    async fn settle_handle(
+        &self,
+        ack_id: String,
+        complete: bool,
+        authorization: Option<&AsciiMetadataValue>,
+    ) -> Result<(), Code> {
         let mut client = self.client.clone();
-        let settlement = timeout(SETTLE_TIMEOUT, async {
-            if custody == Custody::Committed {
+        timeout(SETTLE_TIMEOUT, async {
+            if complete {
                 client
                     .acknowledge(self.request(
                         AcknowledgeRequest {
@@ -361,15 +442,10 @@ impl<M: WireMessage> Subscriber<M> {
         })
         .await
         .map_err(|_| Code::DeadlineExceeded)
-        .and_then(|response| response.map(|_| ()).map_err(|status| status.code()));
-        DeliveryReport {
-            message_id,
-            custody,
-            settlement,
-        }
+        .and_then(|response| response.map(|_| ()).map_err(|status| status.code()))
     }
 
-    fn envelope(&self, message: PubsubMessage) -> Option<Envelope> {
+    fn envelope(&self, message: PubsubMessage, inline: bool) -> Option<Envelope> {
         if !bounded_id(&message.message_id)
             || message.data.len() > EnvelopeLimits::default().max_bytes
         {
@@ -381,16 +457,21 @@ impl<M: WireMessage> Subscriber<M> {
             return None;
         }
         let created_at = DateTime::from_timestamp(timestamp.seconds, nanos)?;
-        if self.grouping.is_some() {
+        let native = message
+            .attributes
+            .get("content-type")
+            .is_some_and(|value| value == NATIVE_CONTENT_TYPE);
+        if self.grouping.is_some() || (inline && native) {
             if message.attributes.get("content-type")?.as_str() != NATIVE_CONTENT_TYPE {
                 return None;
             }
             let envelope = Envelope::from_slice(&message.data, EnvelopeLimits::default()).ok()?;
             if message.attributes.get("id")? != &envelope.id().to_string()
                 || message.attributes.get("message-type")?.as_str() != envelope.contract()
-                || !envelope
-                    .dispatch()
-                    .is_some_and(|dispatch| dispatch.is_resolved())
+                || (self.grouping.is_some()
+                    && !envelope
+                        .dispatch()
+                        .is_some_and(|dispatch| dispatch.is_resolved()))
             {
                 return None;
             }

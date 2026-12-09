@@ -78,5 +78,11 @@ can proceed. The subscription must also enable broker ordering for guarantees
 across responses. Grouped PostgreSQL custody keeps its independent local
 admission rules. Intake order is not worker execution order.
 
+`receive_inline_once` is an explicit separate binding without an inbox write.
+The caller owns processing within the broker lease. If a terminal decision has
+an explicitly configured separate publish target, the original is acknowledged
+only after Pub/Sub returns a valid copy receipt. Refused or uncertain copies
+request original redelivery; a lost reply can still cause duplicate copies.
+
 [listening]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/docs/guide/messaging/transports/gcp-pubsub/listening.md
 [api]: https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
