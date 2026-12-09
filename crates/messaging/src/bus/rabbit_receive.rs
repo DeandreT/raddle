@@ -6,8 +6,10 @@ use raddle::transport::ReceiveSettlement;
 use raddle::wire::EnvelopeLimits;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
 use raddle_rabbitmq::{Connection, Error, HeldMessage, Receiver, Requeue};
+use tracing::Instrument;
 
 use super::{BusError, MessageBus, ReceiveAdmission, ReceivingEndpoint};
+use crate::receive_telemetry::ReceiveTrace;
 use crate::{IngressDecoder, ReceiveIdempotency, TrustedOrigin};
 
 /// An ordinary RabbitMQ receiving endpoint with bounded native settlements.
@@ -20,6 +22,7 @@ pub struct RabbitNativeAck<D, F> {
     decoder: D,
     handler_failure: F,
     parallelism: usize,
+    trace_receive: bool,
 }
 
 impl MessageBus {
@@ -55,6 +58,7 @@ impl MessageBus {
             decoder,
             handler_failure,
             parallelism: usize::from(parallelism),
+            trace_receive: false,
         })
     }
 }
@@ -64,6 +68,16 @@ where
     D: IngressDecoder,
     F: Fn(&BusError) -> Requeue + Send + Sync,
 {
+    /// Enables payload-free receive diagnostics for this registration.
+    ///
+    /// Reports creation-to-receipt lag, the raw native body byte count at
+    /// decode, and receipt-to-start dwell for ordinary local handlers. Dwell
+    /// is process-local and is not inferred for later durable attempts.
+    pub fn trace_receive(mut self, enabled: bool) -> Self {
+        self.trace_receive = enabled;
+        self
+    }
+
     /// Registers ordinary broker intake under the Host external service lifecycle.
     /// The queue must exist. Only the consumer channel starts with the Host;
     /// the application retains its supplied connection.
@@ -115,7 +129,8 @@ where
                 Some(result) = active.next(), if !active.is_empty() => result?,
                 delivery = receiver.receive(Duration::from_secs(1)), if active.len() < self.parallelism => {
                     if let Some(delivery) = delivery? {
-                        active.push(self.handle(delivery));
+                        let trace = self.trace_receive.then(|| ReceiveTrace::rabbitmq(self.target.endpoint()));
+                        active.push(self.handle(delivery, trace));
                     }
                 }
             }
@@ -127,17 +142,39 @@ where
         Ok(())
     }
 
-    async fn handle(&self, mut delivery: HeldMessage) -> Result<(), Error> {
+    async fn handle(
+        &self,
+        mut delivery: HeldMessage,
+        trace: Option<ReceiveTrace>,
+    ) -> Result<(), Error> {
         let Ok((body, _)) = delivery.native() else {
             return delivery.reject(Requeue::No).await;
         };
-        let envelope = match self.decoder.decode(body, &self.origin).await {
+        let decode = self.decoder.decode(body, &self.origin);
+        let decoded = match trace.as_ref() {
+            Some(trace) => decode.instrument(trace.decode_span(body.len())).await,
+            None => decode.await,
+        };
+        let envelope = match decoded {
             Ok(envelope) if envelope.validate(EnvelopeLimits::default()).is_ok() => envelope,
             // No handler ran. Its retry policy cannot repair failed decoding.
             _ => return delivery.reject(Requeue::No).await,
         };
+        if let Some(trace) = &trace {
+            trace.record_lag(envelope.created_at());
+        }
         let id = envelope.id();
-        match self.target.dispatch_delivery(envelope).await {
+        let admission = self
+            .target
+            .dispatch_delivery_with(envelope, |context| {
+                if let Some(trace) = trace {
+                    context.with_local_data(trace)
+                } else {
+                    context
+                }
+            })
+            .await;
+        match admission {
             Ok(ReceiveAdmission::Duplicate | ReceiveAdmission::DurableAdmitted) => {
                 delivery.complete().await
             }

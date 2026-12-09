@@ -805,7 +805,15 @@ impl BusBuilder {
                             cancellation.cancel();
                             Err(QueueError::Handler)
                         }
-                        result = handler(message, context) => {
+                        result = async {
+                            #[cfg(feature = "rabbitmq-receive")]
+                            if let Some(trace) =
+                                context.local_data::<crate::receive_telemetry::ReceiveTrace>()
+                            {
+                                trace.record_handler_start();
+                            }
+                            handler(message, context).await
+                        } => {
                             if let Some((tap, event)) = tap {
                                 event.record(&tap, result.is_ok());
                             }

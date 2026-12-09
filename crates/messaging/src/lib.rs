@@ -24,6 +24,8 @@ mod policy_queue;
 mod queue;
 #[cfg(feature = "rabbitmq-postgres-recovery")]
 mod rabbit_recovery;
+#[cfg(feature = "rabbitmq-receive")]
+mod receive_telemetry;
 mod request_reply;
 pub mod routing;
 pub mod scoped;

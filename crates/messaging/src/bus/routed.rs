@@ -88,9 +88,11 @@ impl ReceivingEndpoint {
         envelope: Envelope,
         coordinates: KafkaRecordCoordinates,
     ) -> Result<(), BusError> {
-        self.dispatch_ingress(envelope, Some(coordinates))
-            .await
-            .map(|_| ())
+        self.dispatch_delivery_with(envelope, |context| {
+            context.with_kafka_coordinates(Some(coordinates))
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Dispatches a validated envelope or identifies an already settled ID.
@@ -99,13 +101,14 @@ impl ReceivingEndpoint {
         &self,
         envelope: Envelope,
     ) -> Result<ReceiveAdmission, BusError> {
-        self.dispatch_ingress(envelope, None).await
+        self.dispatch_delivery_with(envelope, std::convert::identity)
+            .await
     }
 
-    async fn dispatch_ingress(
+    pub(super) async fn dispatch_delivery_with(
         &self,
         envelope: Envelope,
-        coordinates: Option<KafkaRecordCoordinates>,
+        attach: impl FnOnce(MessageContext) -> MessageContext,
     ) -> Result<ReceiveAdmission, BusError> {
         envelope.require_legacy_dispatch()?;
         self.bus
@@ -113,9 +116,10 @@ impl ReceivingEndpoint {
         if self.guard.contains(envelope.id()) {
             return Ok(ReceiveAdmission::Duplicate);
         }
-        let context = MessageContext::new(self.origin.clone(), envelope, Utc::now())
-            .with_kafka_coordinates(coordinates)
-            .with_bus(self.bus.clone());
+        let context = attach(
+            MessageContext::new(self.origin.clone(), envelope, Utc::now())
+                .with_bus(self.bus.clone()),
+        );
         self.bus
             .admit(&self.destination, context, None, None, &[], None)
             .await?;
