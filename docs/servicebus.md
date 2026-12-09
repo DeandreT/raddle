@@ -123,6 +123,17 @@ driver. Treat the resulting work as at-least-once and keep handlers
 cancellation-safe and duplicate-safe. Keep driving successive batches until stop,
 or close the receiver explicitly.
 
+### Receiver activity and depth
+
+Call `NativeAckReceiver::observe` before driving a batch to read local activity
+and the number of tracked deliveries waiting for a lane, in a handler lane,
+or awaiting settlement. The snapshot includes the configured batch and handler
+limits. An observer can await a change without polling or keeping the receive
+link open. Changes can be coalesced, and stopping or dropping the batch clears
+the local counts. Use the batch shutdown result to check whether link retirement
+was confirmed. These counts describe one receiver; they do not report broker
+queue depth or health for other consumers.
+
 ### Scheduled retries
 
 Enable `Connection::native_ack_queue_with_scheduled_retry` for an ordinary

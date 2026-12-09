@@ -9,7 +9,8 @@ use std::time::Duration;
 use raddle::transport::Transport;
 use raddle::wire::Envelope;
 use raddle_servicebus::{
-    AckDisposition, AckOutcome, AckShutdown, Connection, Error, NativeAckOptions, Source,
+    AckDisposition, AckOutcome, AckShutdown, Connection, Error, NativeAckOptions, NativeAckPhase,
+    Source,
 };
 use sw_domain::{BrokerError, CommandKind, CommandOutcome, EntityPath, NamespaceName, QueueConfig};
 use sw_protocol::BrokerRejection;
@@ -176,6 +177,10 @@ async fn renews_queued_and_running_receipts_before_confirmed_completion() -> Tes
         let mut receiver = connection
             .native_ack_receiver(Source::Queue("orders".into()), options(1))
             .await?;
+        let observer = receiver.observe();
+        let idle = observer.snapshot();
+        assert_eq!(idle.phase, NativeAckPhase::Idle);
+        assert_eq!((idle.batch_limit, idle.handler_limit), (2, 1));
         let started = Notify::new();
         let finish_active = Notify::new();
         let queued_started = AtomicBool::new(false);
@@ -197,6 +202,9 @@ async fn renews_queued_and_running_receipts_before_confirmed_completion() -> Tes
         });
         let inspect_broker = async {
             started.notified().await;
+            let active = observer.snapshot();
+            assert_eq!(active.phase, NativeAckPhase::Processing);
+            assert_eq!((active.queued, active.handling, active.settling), (1, 1, 0));
             loop {
                 if events.renewed.lock().expect("renewal events").len() == 2 {
                     break;
@@ -230,7 +238,9 @@ async fn renews_queued_and_running_receipts_before_confirmed_completion() -> Tes
             assert_eq!(receipt.id, Some(envelope.id()));
             assert_eq!(receipt.outcome, AckOutcome::Completed);
         }
+        assert_eq!(observer.snapshot(), idle);
         receiver.close().await?;
+        assert_eq!(observer.snapshot().phase, NativeAckPhase::Closed);
         assert_ready(&connection, &[]).await?;
         connection.close().await?;
         Ok(())
@@ -290,11 +300,18 @@ async fn stopping_during_settlement_never_reports_an_unconfirmed_complete() -> T
         let mut receiver = connection
             .native_ack_receiver(Source::Queue("orders".into()), options(1))
             .await?;
+        let observer = receiver.observe();
         let second_started = AtomicBool::new(false);
         let second_dropped = Arc::new(AtomicBool::new(false));
+        let stop = async {
+            events.committed.notified().await;
+            let during = observer.snapshot();
+            assert_eq!(during.phase, NativeAckPhase::Processing);
+            assert_eq!((during.queued, during.handling, during.settling), (0, 1, 1));
+        };
         let batch = tokio::time::timeout(
             Duration::from_secs(5),
-            receiver.process_batch(events.committed.notified(), |envelope| {
+            receiver.process_batch(stop, |envelope| {
                 let second_started = &second_started;
                 let second_dropped = Arc::clone(&second_dropped);
                 async move {
@@ -309,6 +326,9 @@ async fn stopping_during_settlement_never_reports_an_unconfirmed_complete() -> T
         )
         .await??;
         assert_ne!(batch.shutdown, AckShutdown::Running);
+        let closed = observer.snapshot();
+        assert_eq!(closed.phase, NativeAckPhase::Closed);
+        assert_eq!((closed.queued, closed.handling, closed.settling), (0, 0, 0));
         assert_eq!(batch.receipts.len(), 2);
         assert_eq!(batch.receipts[0].outcome, AckOutcome::SettlementUnconfirmed);
         assert_eq!(batch.receipts[1].outcome, AckOutcome::Stopped);
@@ -330,6 +350,61 @@ async fn stopping_during_settlement_never_reports_an_unconfirmed_complete() -> T
     })
     .await;
     events.send_confirmation.notify_one();
+    node.close().await;
+    result?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_batch_closes_observation_without_keeping_the_receiver_alive() -> TestResult {
+    let (node, _) = fixture(Fault::None).await?;
+    let result = tokio::time::timeout(WATCHDOG, async {
+        let connection = Connection::emulator(CONNECTION, node.address).await?;
+        let sent = publish_orders(&connection, 1).await?;
+        let mut receiver = connection
+            .native_ack_receiver(Source::Queue("orders".into()), options(1))
+            .await?;
+        let mut observer = receiver.observe();
+        let started = Notify::new();
+        let mut batch = Box::pin(receiver.process_batch(future::pending(), |_| {
+            let started = &started;
+            async move {
+                started.notify_one();
+                future::pending::<AckDisposition>().await
+            }
+        }));
+        tokio::select! {
+            () = started.notified() => {},
+            result = &mut batch => panic!("batch finished before cancellation: {result:?}"),
+        }
+        assert_eq!(observer.snapshot().handling, 1);
+        drop(batch);
+        let terminal = observer
+            .changed()
+            .await
+            .ok_or("missing terminal observation")?;
+        assert_eq!(terminal.phase, NativeAckPhase::Closed);
+        assert_eq!(
+            (terminal.queued, terminal.handling, terminal.settling),
+            (0, 0, 0)
+        );
+        assert!(matches!(
+            receiver
+                .process_batch(future::pending(), |_| async { AckDisposition::Complete })
+                .await,
+            Err(Error::Closed)
+        ));
+        drop(receiver);
+        assert!(observer.changed().await.is_none());
+        drop(connection);
+        tokio::time::sleep(LEASE).await;
+        let broker = node.broker.handle();
+        TimerWorker::new(&broker).sweep_once()?;
+        let restarted = Connection::emulator(CONNECTION, node.address).await?;
+        assert_ready(&restarted, &sent).await?;
+        restarted.close().await?;
+        Ok(())
+    })
+    .await;
     node.close().await;
     result?
 }

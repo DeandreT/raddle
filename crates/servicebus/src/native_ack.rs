@@ -1,5 +1,9 @@
 //! Bounded parallel execution over ordinary Service Bus peek-lock deliveries.
 
+mod observer;
+
+pub use observer::{NativeAckObserver, NativeAckPhase, NativeAckSnapshot};
+
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::{Pin, pin};
@@ -10,10 +14,12 @@ use futures_util::future::{AbortHandle, Abortable, Aborted};
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 use raddle::transport::TransportError;
 use raddle::wire::Envelope;
+use tokio::sync::watch;
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
 use crate::{Connection, Error, HeldMessage, Publisher, Receiver, Source};
+use observer::{BatchObservation, publish_phase};
 
 const RETRY_ROUTE: &str = "retry";
 
@@ -164,6 +170,7 @@ pub struct NativeAckReceiver {
     links: Option<Links>,
     options: NativeAckOptions,
     capacity: u32,
+    observation: Option<watch::Sender<NativeAckSnapshot>>,
 }
 
 struct Links {
@@ -199,6 +206,7 @@ impl Connection {
             }),
             options,
             capacity,
+            observation: None,
         })
     }
 
@@ -233,6 +241,27 @@ impl Connection {
 }
 
 impl NativeAckReceiver {
+    /// Enables or subscribes to local activity and depth observations.
+    /// Observers do not drive the receiver or keep its links open.
+    pub fn observe(&mut self) -> NativeAckObserver {
+        let sender = self.observation.get_or_insert_with(|| {
+            let phase = if self.links.is_some() {
+                NativeAckPhase::Idle
+            } else {
+                NativeAckPhase::Closed
+            };
+            watch::channel(NativeAckSnapshot::initial(
+                phase,
+                self.capacity,
+                self.options.parallelism,
+            ))
+            .0
+        });
+        NativeAckObserver {
+            receiver: sender.subscribe(),
+        }
+    }
+
     /// Receives and processes one bounded batch with automatic receipt renewal.
     ///
     /// The handler must be cancellation safe and return `Complete` only after
@@ -248,6 +277,8 @@ impl NativeAckReceiver {
         S: Future<Output = ()> + Send,
     {
         let mut links = self.links.take().ok_or(Error::Closed)?;
+        let observation = BatchObservation(self.observation.as_ref());
+        observation.phase(NativeAckPhase::Receiving);
         let mut stop = pin!(stop);
         let received = tokio::select! {
             biased;
@@ -255,17 +286,32 @@ impl NativeAckReceiver {
             result = links.receiver.receive(self.capacity, self.options.receive_wait) => Some(result),
         };
         let (receipts, stopped) = match received {
-            Some(Ok(messages)) => process(&mut links, messages, self.options, stop, &handle).await,
+            Some(Ok(messages)) => {
+                process(
+                    &mut links,
+                    messages,
+                    self.options,
+                    stop,
+                    &handle,
+                    &observation,
+                )
+                .await
+            }
             Some(Err(error)) => {
                 self.links = Some(links);
+                observation.finish(NativeAckPhase::ReceiveFailed);
                 return Err(error);
             }
             None => (Vec::new(), true),
         };
         let shutdown = if stopped {
-            retire(links, self.options.operation_timeout).await
+            observation.phase(NativeAckPhase::Retiring);
+            let shutdown = retire(links, self.options.operation_timeout).await;
+            observation.finish(NativeAckPhase::Closed);
+            shutdown
         } else {
             self.links = Some(links);
+            observation.finish(NativeAckPhase::Idle);
             AckShutdown::Running
         };
         Ok(AckBatch { receipts, shutdown })
@@ -273,13 +319,20 @@ impl NativeAckReceiver {
 
     /// Retires the links within the configured operation timeout.
     /// Unsettled deliveries remain eligible for broker redelivery.
-    pub async fn close(self) -> Result<(), Error> {
-        let links = self.links.ok_or(Error::Closed)?;
+    pub async fn close(mut self) -> Result<(), Error> {
+        let links = self.links.take().ok_or(Error::Closed)?;
+        publish_phase(self.observation.as_ref(), NativeAckPhase::Retiring);
         if retire(links, self.options.operation_timeout).await == AckShutdown::Retired {
             Ok(())
         } else {
             Err(Error::Service)
         }
+    }
+}
+
+impl Drop for NativeAckReceiver {
+    fn drop(&mut self) {
+        publish_phase(self.observation.as_ref(), NativeAckPhase::Closed);
     }
 }
 
@@ -442,6 +495,7 @@ async fn process<H, F, S>(
     options: NativeAckOptions,
     mut stop: Pin<&mut S>,
     handle: &H,
+    observation: &BatchObservation<'_>,
 ) -> (Vec<AckReceipt>, bool)
 where
     H: Fn(Envelope) -> F + Sync,
@@ -488,6 +542,7 @@ where
         else {
             break stop.as_mut().now_or_never().is_some();
         };
+        observation.processing(&slots);
         if let Some((index, action)) = next_action(&slots, now) {
             if run_action(
                 links,
@@ -498,6 +553,7 @@ where
                 index,
                 action,
                 options,
+                observation,
             )
             .await
             {
@@ -536,6 +592,7 @@ async fn run_action<S, T>(
     index: usize,
     action: Action,
     options: NativeAckOptions,
+    observation: &BatchObservation<'_>,
 ) -> bool
 where
     S: Future<Output = ()>,
@@ -567,8 +624,14 @@ where
                 biased;
                 () = &mut stop => break None,
                 result = &mut request => break Some(result.unwrap_or(Err(Error::Service))),
-                () = time::sleep_until(other_expiry) => expire(slots, Some(index)),
-                Some(result) = tasks.next() => finish_handler(slots, result),
+                () = time::sleep_until(other_expiry) => {
+                    expire(slots, Some(index));
+                    observation.processing(slots);
+                }
+                Some(result) = tasks.next() => {
+                    finish_handler(slots, result);
+                    observation.processing(slots);
+                }
             }
         }
     };

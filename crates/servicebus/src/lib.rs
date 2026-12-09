@@ -23,8 +23,8 @@ pub use error::Error;
 #[cfg(feature = "host")]
 pub use host::PinnedSubscription;
 pub use native_ack::{
-    AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckOptions,
-    NativeAckReceiver,
+    AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckObserver,
+    NativeAckOptions, NativeAckPhase, NativeAckReceiver, NativeAckSnapshot,
 };
 #[cfg(feature = "postgres-recovery")]
 pub use postgres_recovery::PostgresRecoveryBinding;
