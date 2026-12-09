@@ -116,6 +116,11 @@ impl Runtime {
             .execution_metrics
             .as_ref()
             .map(|metrics| (metrics, std::time::Instant::now()));
+        let span = tracing::debug_span!(
+            "raddle.invoke",
+            message = any::type_name::<M>(),
+            otel.status_code = tracing::field::Empty,
+        );
         let result = self
             .registry
             .policies
@@ -128,10 +133,7 @@ impl Runtime {
                 context,
                 handler.call(Box::new(message), context),
             )
-            .instrument(tracing::debug_span!(
-                "raddle.invoke",
-                message = any::type_name::<M>()
-            ))
+            .instrument(span.clone())
             .await;
         let result = handler::typed_result(result);
         #[cfg(feature = "execution-metrics")]
@@ -141,6 +143,10 @@ impl Runtime {
                 matches!(&result, Err(ExecutionError::Handler(_))),
             );
         }
+        span.record(
+            "otel.status_code",
+            if result.is_ok() { "OK" } else { "ERROR" },
+        );
         result
     }
 
