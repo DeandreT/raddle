@@ -16,6 +16,15 @@ No listener is started automatically, and payloads are not logged by default.
 Durable acceptance requires an idempotency key scoped to the authenticated tenant
 and route. A 202 response means custody committed, not handler completion.
 
+## Read-only administration
+
+Use `ApiBuilder::admin_diagnostics` to mount the JSON node snapshot at
+`/_wolverine/api/nodes` and the HTML node and message-storage view at
+`/_wolverine/views/nodes`. Both require `Inspect` and an application policy
+that approves the selected cluster and every configured store or tenant.
+`admin_diagnostics_at` mounts the same views at an application-chosen prefix.
+The routes use application-owned PostgreSQL pools and do not start workers.
+
 - [HTTP setup, identity, idempotency, and operations](https://github.com/DeandreT/raddle/blob/main/docs/http.md)
 - [Runnable-router contract tests](https://github.com/DeandreT/raddle/blob/main/crates/axum/tests/contracts.rs)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)

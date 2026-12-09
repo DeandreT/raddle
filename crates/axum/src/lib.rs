@@ -1,5 +1,6 @@
 //! Authenticated HTTP ingress over the existing executor and SQLx durable store.
 
+pub mod admin_diagnostics;
 mod api;
 mod authentication;
 mod binding;
