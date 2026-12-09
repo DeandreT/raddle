@@ -11,6 +11,7 @@ readme = "README.md"
 [features]
 host = ["dep:raddle-host"]
 model-callouts = ["dep:schemars"]
+model-callout-metrics = ["model-callouts", "dep:opentelemetry"]
 
 [[example]]
 name = "sqlite_durable"
@@ -24,12 +25,14 @@ chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 raddle-host.workspace = true
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
 raddle-testkit = { workspace = true, features = ["fault-checkpoints", "host-fixtures"] }

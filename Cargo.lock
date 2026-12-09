@@ -4962,6 +4962,8 @@ name = "raddle-sqlite"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "raddle",
  "raddle-host",
  "raddle-tcp",
