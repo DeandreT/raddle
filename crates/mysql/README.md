@@ -216,3 +216,14 @@ failure code, independently of preview paging. One transaction changes the
 group and returns the number of transitions. Already archived rows are
 excluded from archive; active rows are excluded from restore. Raddle's
 failure code is a native classification, not a Wolverine exception fingerprint.
+
+## Native saga handlers
+
+After `Store::migrate`, register a typed handler with `Worker::handle_saga`.
+Supply a stable `SagaState::NAME` and a correlation UUID from each decoded
+message. The trusted worker tenant, saga kind, and UUID identify the state.
+
+`SagaTransition::Save` persists the returned state; `Complete` removes it.
+The application decides whether a missing correlation starts a saga. Saga
+state and handler SQL commit with inbox settlement; a refusal rolls them
+back and leaves the message in terminal custody.

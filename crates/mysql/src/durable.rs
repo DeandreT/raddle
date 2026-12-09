@@ -2,6 +2,7 @@
 
 mod dead_letters;
 mod native;
+mod saga;
 mod worker;
 
 pub use dead_letters::{
@@ -9,6 +10,7 @@ pub use dead_letters::{
     DiagnosticText, FailureGroup, NativeDeadLetterPage, ReplayRecord,
 };
 pub use native::NativeDeliveryState;
+pub use saga::{SagaFuture, SagaState, SagaTransition};
 pub use worker::{HandlerFailure, HandlerFuture, Outcome, Scope, Worker};
 
 use sqlx::MySqlConnection;

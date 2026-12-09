@@ -43,16 +43,16 @@ async fn create_effects(pool: &MySqlPool) {
     .unwrap();
 }
 
-type Journal = Vec<(i64, bool, Vec<u8>)>;
+pub(super) type Journal = Vec<(i64, bool, Vec<u8>)>;
 
-async fn installed_migrations(pool: &MySqlPool) -> Journal {
+pub(super) async fn installed_migrations(pool: &MySqlPool) -> Journal {
     sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version")
         .fetch_all(pool)
         .await
         .unwrap()
 }
 
-async fn install_predecessor(pool: &MySqlPool, incoming: &[i64]) -> Journal {
+pub(super) async fn install_predecessor(pool: &MySqlPool, incoming: &[i64]) -> Journal {
     let mut predecessor = sqlx::migrate!();
     let expected: Journal = predecessor
         .iter()
