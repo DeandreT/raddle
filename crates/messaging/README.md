@@ -105,6 +105,14 @@ It polls bounded pages, retries transient failures and pauses the affected
 binding on a permanent error. Restart a repaired binding with the same
 projection name and stream to resume from the committed checkpoint.
 
+## Application heartbeats
+
+Route `ApplicationHeartbeat` with the normal bus builder and opt in through
+`MessageBus::attach_heartbeats`. The default interval is 30 seconds. Each
+message reports the configured service and node, UTC send time, and elapsed
+uptime. With no subscriber, the heartbeat is a no-op. Set
+`HeartbeatPolicy::enabled` to `false` to disable it per environment.
+
 ## PostgreSQL documents
 
 Configure `effects::PostgresDocuments` with a collection name and a typed
