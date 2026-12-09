@@ -11,6 +11,8 @@ mod consumer_config;
 mod context;
 mod error;
 mod failure;
+#[cfg(feature = "listener")]
+mod listener;
 mod offsets;
 mod publisher;
 mod receiver;
@@ -29,6 +31,8 @@ pub use consumer_config::{
 };
 pub use error::Error;
 pub use failure::{Failure, FailureHandoff};
+#[cfg(feature = "listener")]
+pub use listener::{Listener, ListenerError};
 pub use publisher::{Publication, Publisher};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
