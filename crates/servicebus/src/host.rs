@@ -25,9 +25,10 @@ pub struct PinnedSubscription {
 }
 
 impl PinnedSubscription {
-    /// Registers a normal host service. Each attempt acquires a fresh named
+    /// Registers an external host service. Each attempt acquires a fresh named
     /// receiver and reports ready only after the requested grant. Use a
     /// separate registration for each session that should run concurrently.
+    /// Suppressed hosts skip the receiver entirely; the connection stays caller-owned.
     ///
     /// Bind the endpoint and trusted origin in `dispatch`. Return success only
     /// after inline handling or durable admission. On dispatch failure the
@@ -59,7 +60,7 @@ impl PinnedSubscription {
         }
         let service = Arc::new(self);
         let dispatch = Arc::new(dispatch);
-        host.service(name, policy, move |context| {
+        host.external_service(name, policy, move |context| {
             let (service, dispatch, connection) =
                 (service.clone(), dispatch.clone(), connection.clone());
             async move { service.run(context, &connection, &*dispatch).await }
