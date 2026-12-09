@@ -26,6 +26,8 @@ pub mod saga_dispatch;
 mod scheduled;
 mod scope;
 mod store;
+#[cfg(feature = "store-metrics")]
+mod store_metrics;
 pub mod tenancy;
 mod tracking;
 mod worker;

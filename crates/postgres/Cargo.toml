@@ -12,6 +12,9 @@ readme = "README.md"
 name = "postgres_durable"
 test = true
 
+[features]
+store-metrics = ["dep:opentelemetry"]
+
 [dependencies]
 raddle.workspace = true
 raddle-policies = { path = "../policies", version = "0.1.0" }
@@ -25,11 +28,13 @@ serde_json.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 futures-util.workspace = true
 tokio = { workspace = true, features = ["time", "macros", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 raddle-testkit.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread"] }

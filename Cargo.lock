@@ -4672,6 +4672,8 @@ dependencies = [
  "chrono-tz",
  "croner",
  "futures-util",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "raddle",
  "raddle-policies",
  "raddle-testkit",

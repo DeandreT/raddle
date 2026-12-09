@@ -575,6 +575,8 @@ impl Worker {
                 .await?;
             Store::fail_on(&mut *tx, claim, disposition, self.policy, code, now).await?;
             tx.commit().await?;
+            #[cfg(feature = "store-metrics")]
+            self.store.record_failure_settlement(claim, disposition);
             return Ok(());
         }
         self.store

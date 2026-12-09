@@ -39,6 +39,8 @@ enum ClaimMode<'a> {
 pub struct Store {
     pub(crate) pool: PgPool,
     pub(crate) logical_deduplication_mode: LogicalDeduplicationMode,
+    #[cfg(feature = "store-metrics")]
+    pub(crate) metrics: Option<crate::store_metrics::StoreMetrics>,
 }
 
 impl Scope<'_> {
@@ -74,6 +76,8 @@ impl Store {
         Self {
             pool,
             logical_deduplication_mode: LogicalDeduplicationMode::CompareByHash,
+            #[cfg(feature = "store-metrics")]
+            metrics: None,
         }
     }
     /// Whether two stores share the exact same SQLx pool. Distinct pools can
@@ -447,6 +451,8 @@ impl Store {
             return Err(Error::StaleClaim);
         }
         let scope = Scope::enroll(transaction).with_claim(claim.clone());
+        #[cfg(feature = "store-metrics")]
+        let scope = scope.with_store_metrics(self.metrics.clone());
         Ok(if claim.grouping_mode.is_some() {
             scope.with_grouped_pool(self.pool.clone(), true)
         } else {
@@ -462,6 +468,10 @@ impl Store {
         let changed = sqlx::query("UPDATE raddle_jobs SET status='completed',completed_at=$4,owner=NULL,lease_until=NULL,last_error=NULL WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).execute(&self.pool).await?;
         if changed.rows_affected() == 1 {
+            #[cfg(feature = "store-metrics")]
+            if let Some(metrics) = &self.metrics {
+                metrics.record_settlement("completed");
+            }
             Ok(())
         } else {
             Err(Error::StaleClaim)
@@ -525,7 +535,21 @@ impl Store {
         } else {
             now
         };
-        Self::fail_on(&self.pool, claim, disposition, policy, code, now).await
+        Self::fail_on(&self.pool, claim, disposition, policy, code, now).await?;
+        #[cfg(feature = "store-metrics")]
+        self.record_failure_settlement(claim, disposition);
+        Ok(())
+    }
+
+    #[cfg(feature = "store-metrics")]
+    pub(crate) fn record_failure_settlement(&self, claim: &Claim, disposition: FailureDisposition) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_settlement(if claim.terminal(disposition) {
+                "dead_lettered"
+            } else {
+                "retry_scheduled"
+            });
+        }
     }
 
     pub(crate) async fn settle_faulting_claim(
@@ -553,6 +577,8 @@ impl Store {
             .await?;
         Self::fail_on(&mut *tx, claim, disposition, policy, code, now).await?;
         tx.commit().await?;
+        #[cfg(feature = "store-metrics")]
+        self.record_failure_settlement(claim, disposition);
         Ok(now)
     }
 
