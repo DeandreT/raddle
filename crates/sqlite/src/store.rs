@@ -22,6 +22,8 @@ pub use clear::ClearedCustody;
 pub use scheduled::{Schedule, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector};
 pub use state::{CustodyCounts, DeliveryStatus};
 
+static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
+
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]
 pub struct Store {
@@ -59,7 +61,11 @@ impl Store {
     }
     /// Applies versioned checksummed migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
-        Ok(sqlx::migrate!().run(&self.pool).await?)
+        Ok(MIGRATIONS.run(&self.pool).await?)
+    }
+    /// Versioned migrations used by this store, in SQLx order.
+    pub fn migration_catalog() -> &'static [sqlx::migrate::Migration] {
+        &MIGRATIONS.migrations
     }
     /// Reads committed saga state for an application-authorized tenant without
     /// creating state or starting a write transaction.

@@ -10,6 +10,7 @@ use crate::{
     RetryPolicy, Scope,
 };
 
+static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 const OUTBOX_KINDS: &[&str] = &[
     DeliveryKind::Remote.as_str(),
     DeliveryKind::SameStoreQueue.as_str(),
@@ -94,7 +95,11 @@ impl Store {
     }
     /// Applies checksummed versioned migrations explicitly.
     pub async fn migrate(&self) -> Result<(), Error> {
-        Ok(sqlx::migrate!().run(&self.pool).await?)
+        Ok(MIGRATIONS.run(&self.pool).await?)
+    }
+    /// Versioned migrations used by this store, in SQLx order.
+    pub fn migration_catalog() -> &'static [sqlx::migrate::Migration] {
+        &MIGRATIONS.migrations
     }
     /// Starts a runtime-owned application transaction.
     pub async fn begin(&self) -> Result<Scope<'static>, Error> {

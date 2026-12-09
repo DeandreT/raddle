@@ -22,6 +22,11 @@ pub struct Store {
 }
 
 impl Store {
+    /// Versioned migrations used by this store, in SQLx order.
+    pub fn migration_catalog() -> &'static [sqlx::migrate::Migration] {
+        &MIGRATIONS.migrations
+    }
+
     /// Uses the pool's configured default database for custody tables.
     pub fn new(pool: MySqlPool) -> Self {
         Self { pool }

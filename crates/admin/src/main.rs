@@ -11,6 +11,8 @@ use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use url::Url;
 
+mod schema;
+
 const USAGE: &str = "usage:
   raddle-admin check | stats TENANT | inspect TENANT JOB | failures TENANT JOB [AFTER]
   raddle-admin setup --confirm-setup
@@ -19,7 +21,10 @@ const USAGE: &str = "usage:
   raddle-admin archive TENANT CLASSIFIER ACTOR REASON --confirm-archive [AFTER]
   raddle-admin restore TENANT CLASSIFIER ACTOR REASON --confirm-restore [AFTER]
   raddle-admin expire-archives TENANT BEFORE_RFC3339 LIMIT ACTOR REASON --confirm-expire-archives
-  raddle-admin storage rebuild DATABASE SCHEMA [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild";
+  raddle-admin storage rebuild DATABASE SCHEMA [--logical-deduplication-mode hash|string|disabled] --confirm-rebuild
+  raddle-admin storage schema shape PROVIDER TARGET
+  raddle-admin storage schema diff PROVIDER TARGET EXPECTED.json
+  raddle-admin storage schema export PROVIDER";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -56,6 +61,7 @@ enum Command {
         schema: String,
         logical_mode: Option<LogicalDeduplicationMode>,
     },
+    Schema(schema::Command),
 }
 
 fn bounded(value: &str, max: usize) -> bool {
@@ -75,6 +81,9 @@ fn cursor(after: &[String]) -> Result<i64, &'static str> {
 
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     match args {
+        [storage, schema, options @ ..] if storage == "storage" && schema == "schema" => {
+            schema::Command::parse(options).map(Command::Schema)
+        }
         [command] if command == "check" => Ok(Command::Check),
         [command, confirm] if command == "setup" && confirm == "--confirm-setup" => {
             Ok(Command::Setup)
@@ -268,6 +277,9 @@ async fn rebuild(
 }
 
 async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
+    if let Command::Schema(command) = command {
+        return command.execute().await;
+    }
     if let Command::Rebuild {
         database,
         schema,
@@ -431,7 +443,7 @@ async fn execute(command: Command) -> Result<serde_json::Value, &'static str> {
             }
             Ok(serde_json::json!({"replayed":true,"id":job}))
         }
-        Command::Rebuild { .. } => unreachable!(),
+        Command::Rebuild { .. } | Command::Schema(_) => unreachable!(),
     };
     pool.close().await;
     result
@@ -456,8 +468,10 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    let schema_diff = matches!(&command, Command::Schema(schema::Command::Diff { .. }));
     let (budget, timeout_message) = match command {
         Command::Setup => (300, "operation timed out; schema setup may be incomplete"),
+        Command::Schema(_) => (20, "schema operation timed out"),
         Command::Rebuild { .. } => (
             20,
             "rebuild timed out; migration or clear may have committed",
@@ -471,7 +485,11 @@ async fn main() -> std::process::ExitCode {
     match tokio::time::timeout(Duration::from_secs(budget), execute(command)).await {
         Ok(Ok(value)) => {
             println!("{value}");
-            std::process::ExitCode::SUCCESS
+            if schema_diff && value["matches"].as_bool() == Some(false) {
+                std::process::ExitCode::from(3)
+            } else {
+                std::process::ExitCode::SUCCESS
+            }
         }
         Ok(Err(error)) => {
             eprintln!("{error}");

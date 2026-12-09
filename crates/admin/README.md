@@ -81,3 +81,36 @@ when its table exists. The default is `hash`, matching `Store::new`. Pass
 application is not using logical deduplication. Put the option before
 `--confirm-rebuild`. Rebuild does not provision claim tables or clear the
 other mode's claims.
+
+## Inspect, compare and export storage schema
+
+```sh
+raddle-admin storage schema shape postgres public > expected.json
+raddle-admin storage schema diff postgres public expected.json
+raddle-admin storage schema shape sqlite /path/to/existing.sqlite
+raddle-admin storage schema shape mariadb raddle_database
+raddle-admin storage schema export postgres > migrations.json
+```
+
+Use `postgres` with `DATABASE_URL` and an explicit schema, `sqlite` with an
+existing file, or `mariadb` with `RADDLE_MARIADB_DATABASE_URL` and its exact
+database name. Inspection uses read-only connections or transactions and
+the `raddle_` table namespace. It reads catalog structure, including indexes
+and constraints, without querying table rows. Unrelated application objects
+and the shared SQLx migration journal are outside this namespace. Capture
+snapshots with an account that can see the selected storage catalog, while
+no schema changes are running. Catalog definitions can include names and
+SQL defaults from those storage objects.
+
+`shape` emits a versioned JSON snapshot. An empty `entries` array means no
+visible storage objects; it does not mean the connection failed. Capture
+expected shape from a known migration state on the same provider. `diff`
+reports added, missing and changed entries; exit status 3 means the catalog
+differs, and status 1 means the check could not complete. It never repairs
+drift.
+
+`export` works offline for all three providers. It writes the exact upward
+migration SQL, version, SHA-384 and transaction flag from the provider's
+compiled migration catalog. It does not run migrations or generate SQL to
+transform a live snapshot. Opt-in runtime-created objects appear in shape
+when present; they are not in the versioned migration export.
