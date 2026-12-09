@@ -8,6 +8,192 @@ use sha2::{Digest, Sha256};
 
 use super::{Envelope, Order, Store, Uuid, WAIT, database};
 
+const OWNER_KEY: &str = "Invoice|José";
+const OWNER: Uuid = Uuid::from_u128(1);
+
+fn mode(name: &str) -> Mode {
+    match name {
+        "hash" => Mode::Hash,
+        "string" => Mode::String,
+        _ => panic!("unknown fixture mode"),
+    }
+}
+
+fn recovery_worker(queue: &raddle_mysql::outbox::NativeQueue, mode: Mode, stop: bool) -> Worker {
+    let mut worker = Worker::for_native_queue(queue, WAIT).unwrap();
+    worker
+        .handle::<Order, _>(Codecs::default(), move |order, mut scope| {
+            Box::pin(async move {
+                let key = if order.0 == 3 { "ownerless" } else { OWNER_KEY };
+                if scope
+                    .claim_logical(mode, "orders", key, Utc::now() + TimeDelta::minutes(1))
+                    .await?
+                {
+                    sqlx::query("INSERT INTO logical_effects VALUES(?)")
+                        .bind(order.0)
+                        .execute(scope.connection())
+                        .await?;
+                    if stop {
+                        std::process::exit(63);
+                    }
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    worker
+}
+
+#[tokio::test]
+async fn logical_owner_subprocess() {
+    let Ok(database) = std::env::var("RADDLE_MARIA_LOGICAL_CRASH_DATABASE") else {
+        return;
+    };
+    let options = super::MySqlConnectOptions::new()
+        .socket(std::env::var("RADDLE_MARIADB_SOCKET").unwrap())
+        .username(&std::env::var("USER").unwrap())
+        .database(&database);
+    let pool = super::MySqlPool::connect_with(options).await.unwrap();
+    let store = Store::new(pool);
+    let name = std::env::var("RADDLE_MARIA_LOGICAL_CRASH_MODE").unwrap();
+    let mode = mode(&name);
+    assert!(
+        store
+            .logical_claims(mode)
+            .claim(
+                ClaimKey::new("tenant-a", "orders", OWNER_KEY).unwrap(),
+                Some(OWNER),
+                Utc::now() + TimeDelta::seconds(30),
+            )
+            .await
+            .unwrap()
+    );
+    let queue = store.native_queue("tenant-a", "owner").unwrap();
+    recovery_worker(&queue, mode, true)
+        .run_once()
+        .await
+        .unwrap();
+    panic!("owner did not reach the registered handler");
+}
+
+async fn admit(store: &Store, destination: &'static str, id: Uuid, value: u32) {
+    let envelope =
+        Envelope::with_identity(id, chrono::DateTime::UNIX_EPOCH, &Order(value)).unwrap();
+    store
+        .outbox_transaction("tenant-a", |mut scope| {
+            Box::pin(async move { scope.stage_native(destination, &envelope).await })
+        })
+        .await
+        .unwrap();
+    let queue = store.native_queue("tenant-a", destination).unwrap();
+    assert_eq!(queue.handoff_once().await.unwrap(), Some(id));
+    assert_eq!(queue.admit_once().await.unwrap(), Some(id));
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn registered_worker_recovers_an_abandoned_reservation_after_process_exit() {
+    for name in ["hash", "string"] {
+        let pool = database().await;
+        let mode = mode(name);
+        sqlx::query("ALTER DATABASE CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let store = Store::new(pool.clone());
+        store.migrate().await.unwrap();
+        sqlx::query("CREATE TABLE logical_effects(value INT NOT NULL) ENGINE=InnoDB")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let claims = store.logical_claims(mode);
+        claims.provision().await.unwrap();
+        assert!(
+            claims
+                .claim(
+                    ClaimKey::new("tenant-a", "orders", "ownerless").unwrap(),
+                    None,
+                    Utc::now() + TimeDelta::minutes(5),
+                )
+                .await
+                .unwrap()
+        );
+        let owner = store.native_queue("tenant-a", "owner").unwrap();
+        let duplicates = store.native_queue("tenant-a", "duplicates").unwrap();
+        owner.provision().await.unwrap();
+        duplicates.provision().await.unwrap();
+        admit(&store, "owner", OWNER, 1).await;
+
+        let database = pool.connect_options();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logical_claims::logical_owner_subprocess",
+                "--nocapture",
+            ])
+            .env(
+                "RADDLE_MARIA_LOGICAL_CRASH_DATABASE",
+                database.get_database().unwrap(),
+            )
+            .env("RADDLE_MARIA_LOGICAL_CRASH_MODE", name)
+            .output()
+            .unwrap();
+        assert_eq!(
+            child.status.code(),
+            Some(63),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let effects = || async {
+            sqlx::query_scalar::<_, i32>("SELECT value FROM logical_effects")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        assert!(effects().await.is_empty());
+        assert!(
+            claims
+                .contains(ClaimKey::new("tenant-a", "orders", OWNER_KEY).unwrap())
+                .await
+                .unwrap()
+        );
+
+        let duplicate = recovery_worker(&duplicates, mode, false);
+        for value in [2, 3] {
+            let id = Uuid::from_u128(u128::from(value));
+            admit(&store, "duplicates", id, value).await;
+            assert_eq!(duplicate.run_once().await.unwrap(), Outcome::Completed(id));
+            assert!(effects().await.is_empty());
+        }
+        let retry = recovery_worker(&owner, mode, false);
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match retry.run_once().await.unwrap() {
+                    Outcome::Idle => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                    outcome => {
+                        assert_eq!(outcome, Outcome::Completed(OWNER));
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(effects().await, [1]);
+        admit(&store, "duplicates", OWNER, 1).await;
+        assert_eq!(
+            duplicate.run_once().await.unwrap(),
+            Outcome::Completed(OWNER)
+        );
+        assert_eq!(effects().await, [1]);
+        assert_eq!(retry.run_once().await.unwrap(), Outcome::Idle);
+        println!(
+            "{name}: disconnected owner rolled back its effect; independent worker recovered the exact envelope once"
+        );
+        pool.close().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn claims_respect_comparison_mode_and_guard_owner_under_contention() {
