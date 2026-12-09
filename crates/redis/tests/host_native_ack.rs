@@ -1,4 +1,4 @@
-//! Database-free Host NativeAck against an owned real Redis Streams broker.
+//! Host NativeAck against an owned Redis Streams broker, with opt-in durable fallback coverage.
 #![cfg(feature = "host-native-ack")]
 #![allow(clippy::unwrap_used)]
 
@@ -18,6 +18,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+#[path = "host_native_ack/inbox.rs"]
+mod inbox;
 #[path = "host_native_ack/socket_loss.rs"]
 mod socket_loss;
 
