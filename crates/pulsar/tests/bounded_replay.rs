@@ -22,6 +22,10 @@ mod handlers;
 #[path = "hot_tail/live.rs"]
 mod hot_tail;
 
+#[cfg(feature = "hosted-tail")]
+#[path = "hot_tail/policy.rs"]
+mod hot_tail_policy;
+
 const WAIT: Duration = Duration::from_secs(10);
 const LIVE: &str = "durable-live";
 
