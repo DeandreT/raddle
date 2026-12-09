@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{CONTENT_TYPE, IF_MATCH};
 use reqwest::{Method, Response, StatusCode};
 use roxmltree::{Document, Node, ParsingOptions};
 use url::Url;
@@ -58,6 +58,16 @@ pub enum Definition {
         /// Trusted configuration text in the broker's supported SQL grammar.
         expression: String,
     },
+    /// An application-owned subscription with a sole actionless `$Default` SQL
+    /// filter. Setup may replace a different SQL expression on that rule.
+    OwnedSubscriptionWithSqlRule {
+        /// The topic, declared in the same plan. Ownership of the child does not extend to the topic.
+        topic: String,
+        /// The application-owned subscription name.
+        name: String,
+        /// Trusted configuration text in the broker's supported SQL grammar.
+        expression: String,
+    },
 }
 
 impl Definition {
@@ -67,22 +77,24 @@ impl Definition {
             | Self::Topic { name, .. }
             | Self::ExternalTopic { name }
             | Self::Subscription { name, .. }
-            | Self::SubscriptionWithSqlRule { name, .. } => name,
+            | Self::SubscriptionWithSqlRule { name, .. }
+            | Self::OwnedSubscriptionWithSqlRule { name, .. } => name,
         }
     }
 
     fn topic(&self) -> Option<&str> {
         match self {
-            Self::Subscription { topic, .. } | Self::SubscriptionWithSqlRule { topic, .. } => {
-                Some(topic)
-            }
+            Self::Subscription { topic, .. }
+            | Self::SubscriptionWithSqlRule { topic, .. }
+            | Self::OwnedSubscriptionWithSqlRule { topic, .. } => Some(topic),
             _ => None,
         }
     }
 
     fn initial_sql(&self) -> Option<&str> {
         match self {
-            Self::SubscriptionWithSqlRule { expression, .. } => Some(expression),
+            Self::SubscriptionWithSqlRule { expression, .. }
+            | Self::OwnedSubscriptionWithSqlRule { expression, .. } => Some(expression),
             _ => None,
         }
     }
@@ -99,6 +111,7 @@ impl Definition {
             } => *duplicate_history_seconds,
             Self::Subscription { .. }
             | Self::SubscriptionWithSqlRule { .. }
+            | Self::OwnedSubscriptionWithSqlRule { .. }
             | Self::ExternalTopic { .. } => None,
         }
     }
@@ -107,9 +120,9 @@ impl Definition {
         match self {
             Self::Queue { .. } => "QueueDescription",
             Self::Topic { .. } | Self::ExternalTopic { .. } => "TopicDescription",
-            Self::Subscription { .. } | Self::SubscriptionWithSqlRule { .. } => {
-                "SubscriptionDescription"
-            }
+            Self::Subscription { .. }
+            | Self::SubscriptionWithSqlRule { .. }
+            | Self::OwnedSubscriptionWithSqlRule { .. } => "SubscriptionDescription",
         }
     }
 
@@ -129,15 +142,9 @@ impl Definition {
                  </DeadLetteringOnFilterEvaluationExceptions>",
             );
             if let Some(expression) = self.initial_sql() {
-                fields.push_str(&format!(
-                    "<DefaultRuleDescription><Filter xmlns:i=\"{XSI}\" i:type=\"SqlFilter\">\
-                     <SqlExpression>"
-                ));
-                push_xml_text(&mut fields, expression);
-                fields.push_str(
-                    "</SqlExpression><Parameters /></Filter><Name>$Default</Name>\
-                     </DefaultRuleDescription>",
-                );
+                fields.push_str("<DefaultRuleDescription>");
+                push_sql_rule_fields(&mut fields, expression);
+                fields.push_str("</DefaultRuleDescription>");
             }
         } else if let Some(seconds) = self.history() {
             fields.push_str(&format!(
@@ -212,7 +219,9 @@ impl Topology {
         definitions.sort_by_key(|entity| match entity {
             Definition::ExternalTopic { .. } => 0,
             Definition::Topic { .. } | Definition::Queue { .. } => 1,
-            Definition::Subscription { .. } | Definition::SubscriptionWithSqlRule { .. } => 2,
+            Definition::Subscription { .. }
+            | Definition::SubscriptionWithSqlRule { .. }
+            | Definition::OwnedSubscriptionWithSqlRule { .. } => 2,
         });
         Ok(Self(definitions))
     }
@@ -240,6 +249,14 @@ fn push_xml_text(output: &mut String, text: &str) {
             _ => output.push(ch),
         }
     }
+}
+
+fn push_sql_rule_fields(output: &mut String, expression: &str) {
+    output.push_str(&format!(
+        "<Filter xmlns:i=\"{XSI}\" i:type=\"SqlFilter\"><SqlExpression>"
+    ));
+    push_xml_text(output, expression);
+    output.push_str("</SqlExpression><Parameters /></Filter><Name>$Default</Name>");
 }
 
 fn validate_name(name: &str, limit: usize) -> Result<(), TopologyError> {
@@ -323,9 +340,10 @@ impl AtomAdministration {
 
     /// Creates missing definitions and checks existing ones using the supplied
     /// management bearer credential. Call during startup before opening AMQP
-    /// links and reporting readiness. External topics are read only. Does not
-    /// update, delete, or purge. A configured initial SQL rule is checked on
-    /// both new and existing subscriptions; rule drift is a definition mismatch.
+    /// links and reporting readiness. External topics are read only. For
+    /// `OwnedSubscriptionWithSqlRule` only, an existing sole SQL `$Default`
+    /// with a different expression may be updated. Other definitions only
+    /// check existing state and never update, delete, or purge.
     ///
     /// An error can leave a partially applied plan. A later call can inspect
     /// and resume it; callers must keep concurrent changes out of their topology.
@@ -370,7 +388,12 @@ impl AtomAdministration {
         };
         let response = read().send().await.map_err(|_| TopologyError::Request)?;
         match response.status() {
-            StatusCode::OK => return self.check_definition(response, entity, url, bearer).await,
+            StatusCode::OK => {
+                let update = matches!(entity, Definition::OwnedSubscriptionWithSqlRule { .. });
+                return self
+                    .check_definition(response, entity, url, bearer, update)
+                    .await;
+            }
             StatusCode::NOT_FOUND if let Definition::ExternalTopic { name } = entity => {
                 return Err(TopologyError::MissingExternalTopic { name: name.clone() });
             }
@@ -387,14 +410,18 @@ impl AtomAdministration {
             .await
             .map_err(|_| TopologyError::Request)?;
         match created.status() {
-            StatusCode::CREATED => self.check_definition(created, entity, url, bearer).await,
+            StatusCode::CREATED => {
+                self.check_definition(created, entity, url, bearer, false)
+                    .await
+            }
             StatusCode::CONFLICT => {
                 // Another startup may have created it between our GET and PUT.
                 let existing = read().send().await.map_err(|_| TopologyError::Request)?;
                 if existing.status() != StatusCode::OK {
                     return Err(TopologyError::Status(existing.status().as_u16()));
                 }
-                self.check_definition(existing, entity, url, bearer).await
+                self.check_definition(existing, entity, url, bearer, false)
+                    .await
             }
             status => Err(TopologyError::Status(status.as_u16())),
         }
@@ -404,30 +431,78 @@ impl AtomAdministration {
         &self,
         response: Response,
         entity: &Definition,
-        mut url: Url,
+        url: Url,
         bearer: &str,
+        update: bool,
     ) -> Result<(), TopologyError> {
         check_response(response, entity).await?;
-        if let Some(expression) = entity.initial_sql() {
-            url.path_segments_mut()
-                .map_err(|_| TopologyError::Request)?
-                .push("rules");
-            url.query_pairs_mut()
-                .append_pair("enrich", "False")
-                .append_pair("$skip", "0")
-                .append_pair("$top", "2");
-            let rules = self
-                .client
-                .get(url)
-                .bearer_auth(bearer)
-                .send()
-                .await
-                .map_err(|_| TopologyError::Request)?;
-            if rules.status() != StatusCode::OK {
-                return Err(TopologyError::Status(rules.status().as_u16()));
-            }
-            let body = read_xml(rules).await?;
-            check_sql_rule(parse_xml(&body)?.root_element(), expression)?;
+        let Some(expression) = entity.initial_sql() else {
+            return Ok(());
+        };
+        if self.read_sql_rule(url.clone(), bearer).await? == expression {
+            return Ok(());
+        }
+        if !update {
+            return Err(TopologyError::DefinitionMismatch);
+        }
+        self.update_sql_rule(url.clone(), bearer, expression)
+            .await?;
+        if self.read_sql_rule(url, bearer).await? != expression {
+            return Err(TopologyError::DefinitionMismatch);
+        }
+        Ok(())
+    }
+
+    async fn read_sql_rule(&self, mut url: Url, bearer: &str) -> Result<String, TopologyError> {
+        url.path_segments_mut()
+            .map_err(|_| TopologyError::Request)?
+            .push("rules");
+        url.query_pairs_mut()
+            .append_pair("enrich", "False")
+            .append_pair("$skip", "0")
+            .append_pair("$top", "2");
+        let rules = self
+            .client
+            .get(url)
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .map_err(|_| TopologyError::Request)?;
+        if rules.status() != StatusCode::OK {
+            return Err(TopologyError::Status(rules.status().as_u16()));
+        }
+        let body = read_xml(rules).await?;
+        Ok(sql_rule_expression(parse_xml(&body)?.root_element())?.to_owned())
+    }
+
+    async fn update_sql_rule(
+        &self,
+        mut url: Url,
+        bearer: &str,
+        expression: &str,
+    ) -> Result<(), TopologyError> {
+        url.path_segments_mut()
+            .map_err(|_| TopologyError::Request)?
+            .push("rules")
+            .push("$Default");
+        let mut body = format!(
+            "<entry xmlns=\"{ATOM}\"><content type=\"application/xml\">\
+             <RuleDescription xmlns=\"{CONNECT}\">"
+        );
+        push_sql_rule_fields(&mut body, expression);
+        body.push_str("</RuleDescription></content></entry>");
+        let updated = self
+            .client
+            .put(url)
+            .bearer_auth(bearer)
+            .header(CONTENT_TYPE, MEDIA)
+            .header(IF_MATCH, "*")
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| TopologyError::Request)?;
+        if updated.status() != StatusCode::OK {
+            return Err(TopologyError::Status(updated.status().as_u16()));
         }
         Ok(())
     }
@@ -456,7 +531,7 @@ fn parse_xml(body: &[u8]) -> Result<Document<'_>, TopologyError> {
     .map_err(|_| TopologyError::DefinitionMismatch)
 }
 
-fn check_sql_rule(feed: Node<'_, '_>, expression: &str) -> Result<(), TopologyError> {
+fn sql_rule_expression<'a>(feed: Node<'a, '_>) -> Result<&'a str, TopologyError> {
     if !feed.has_tag_name((ATOM, "feed")) {
         return Err(TopologyError::DefinitionMismatch);
     }
@@ -466,7 +541,6 @@ fn check_sql_rule(feed: Node<'_, '_>, expression: &str) -> Result<(), TopologyEr
     let parameters = child(filter, CONNECT, "Parameters")?;
     if child(rule, CONNECT, "Name")?.text() != Some("$Default")
         || filter.attribute((XSI, "type")) != Some("SqlFilter")
-        || child(filter, CONNECT, "SqlExpression")?.text() != Some(expression)
         || rule
             .children()
             .any(|node| node.has_tag_name((CONNECT, "Action")))
@@ -476,7 +550,9 @@ fn check_sql_rule(feed: Node<'_, '_>, expression: &str) -> Result<(), TopologyEr
     {
         return Err(TopologyError::DefinitionMismatch);
     }
-    Ok(())
+    child(filter, CONNECT, "SqlExpression")?
+        .text()
+        .ok_or(TopologyError::DefinitionMismatch)
 }
 
 async fn check_response(response: Response, entity: &Definition) -> Result<(), TopologyError> {

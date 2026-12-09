@@ -279,15 +279,34 @@ settings. The SQL option also reads back the rule collection and requires that
 the configured `$Default` SQL filter is the only rule, on both creation and
 reuse. A mismatch returns `TopologyError::DefinitionMismatch` before startup
 opens AMQP links. The client does not update, delete, or reconcile existing
-settings or rules. An interrupted run can leave some definitions created;
-rerunning the same configuration checks and reuses them.
+settings or rules in this mode. An interrupted run can leave some definitions
+created; rerunning the same configuration checks and reuses them.
 
 The create operation corresponds to Wolverine V6.62.0
 [`ConfigureSubscriptionRule`][initial-sql-wolverine] for a single `$Default`
-SQL filter. Wolverine can also reconcile existing rules; this startup plan
-only checks them.
+SQL filter. In Wolverine, `AutoProvision()` and resource setup can reconcile
+an existing child: setup compares the configured same-name rule's filter and
+action, updates a difference and deletes other rules on that child.
+`CheckAsync` only checks existence.
+
+Use `Definition::OwnedSubscriptionWithSqlRule` only when the application owns
+the subscription's rule. It uses the same initial creation as the check-only
+option. On an existing subscription it verifies that the sole rule is an
+actionless `$Default` SQL filter with no parameters. Exact expression matches
+are no-ops. A change sends `PUT /{topic}/Subscriptions/{name}/rules/$Default`
+with `api-version=2024-05` and `If-Match: *`, then reads the collection back
+before reporting success. Other rule kinds, actions and extra rules fail the
+check without mutation. Neither mode deletes rules. Keep concurrent writers
+out of the owned rule; `If-Match: *` guards existence, not the previous text.
+
+On Switchyard, configure the standalone Atom HTTPS control plane with
+`RuleWrites` over `RuleReads` and `SubscriptionDefinitions` for this option.
+[Switchyard #553][atom-rule-update] replaces the existing SQL default in one
+local commit. The operator still owns any `ExternalTopic` and sibling
+subscriptions are outside the owned rule's scope.
 
 [initial-sql-wolverine]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Azure/Wolverine.AzureServiceBus/Internal/AzureServiceBusSubscription.cs#L119-L149
+[atom-rule-update]: https://github.com/DeandreT/switchyard/pull/553
 
 A subscriber can declare `Definition::ExternalTopic { name: "events".into() }`
 instead of `Definition::Topic` in that plan and still declare its own
