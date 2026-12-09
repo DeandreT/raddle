@@ -14,7 +14,7 @@ import subprocess
 import sys
 import uuid
 
-from wire import WireProxy
+from wire import PRODUCE_CLIENTS, WireProxy
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path('/mnt/perok/build/raddle/parity-native/kafka-fixtures')
@@ -116,10 +116,11 @@ def up(proxy=None):
     compose_file = directory / 'compose.json'
     compose_file.write_text(json.dumps(config, indent=2) + '\n')
     state = {'schema': 1, 'run': run, 'project': 'raddle-kafka-' + run,
-             'compose': str(compose_file), 'image': image, 'bootstrap': f'127.0.0.1:{advertised}',
-             'directory': str(directory), 'containers': []}
+              'compose': str(compose_file), 'image': image, 'bootstrap': f'127.0.0.1:{advertised}',
+              'directory': str(directory), 'containers': []}
     if proxy is not None:
-        state.update(mode='crc', proxy=proxy.descriptor())
+        mode = 'idempotence' if proxy.lose_produce_report else 'crc'
+        state.update(mode=mode, proxy=proxy.descriptor())
     state_file = directory / 'state.json'
     state_file.write_text(json.dumps(state, indent=2) + '\n')
     try:
@@ -174,16 +175,16 @@ def build_inputs(target, mode='broker'):
     for key in ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'CARGO_BUILD_JOBS', 'CARGO_INCREMENTAL']:
         env.pop(key, None)
     env['TMPDIR'] = '/mnt/perok/build/scratch/raddle'
-    test_target = 'crc_wire' if mode == 'crc' else 'broker'
+    test_target = {'crc': 'crc_wire', 'idempotence': 'idempotent_wire'}.get(mode, 'broker')
     command = ['cargo', 'test', '-p', 'raddle-kafka', '--test', test_target, '--locked', '-j1', '--target-dir', str(target), '--config', 'profile.dev.debug=0']
     return command, env
 
 
 def test(path, command, env, proxy=None):
     state = load(path)
-    mode = 'crc' if proxy is not None else 'broker'
+    mode = ('idempotence' if proxy.lose_produce_report else 'crc') if proxy is not None else 'broker'
     if state.get('mode', 'broker') != mode:
-        raise RuntimeError('CRC tests require the explicit live one-shot CRC fixture mode')
+        raise RuntimeError('Wire tests require the matching live one-shot fixture')
     if len(state['containers']) != 1:
         raise RuntimeError('Expected one owned Kafka fixture container for broker diagnostics')
     env = env.copy()
@@ -193,7 +194,7 @@ def test(path, command, env, proxy=None):
         env.pop(key, None)
     if proxy is not None:
         if state['proxy'] != proxy.descriptor() or state['bootstrap'] != proxy.descriptor()['bootstrap']:
-            raise RuntimeError('Live CRC proxy ownership/routing mismatch')
+            raise RuntimeError('Live wire proxy ownership/routing mismatch')
         env['RADDLE_KAFKA_CRC_CONTROL'] = proxy.descriptor()['control']
         env['RADDLE_KAFKA_CRC_TOKEN'] = proxy.token
     return subprocess.run([*command, '--', '--ignored', '--test-threads=1', '--show-output'], cwd=ROOT, env=env).returncode
@@ -203,12 +204,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['up', 'down', 'test'])
     parser.add_argument('--state', type=Path)
-    parser.add_argument('--mode', choices=['broker', 'crc'], default='broker')
+    parser.add_argument('--mode', choices=['broker', 'crc', 'idempotence'], default='broker')
     checkout = hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]
     parser.add_argument('--target-dir', type=Path, default=Path('/mnt/perok/build/raddle/kafka') / checkout / 'target')
     args = parser.parse_args()
-    if args.mode == 'crc' and (args.action != 'test' or args.state is not None):
-        parser.error('CRC mode requires one-shot test without --state')
+    if args.mode != 'broker' and (args.action != 'test' or args.state is not None):
+        parser.error('Wire modes require a one-shot test without --state')
     if args.action == 'up':
         print(up(), flush=True)
         return 0
@@ -228,13 +229,22 @@ def main():
         if built.returncode:
             return built.returncode
         owned = args.state is None
-        proxy = WireProxy().start() if args.mode == 'crc' else None
+        proxy = WireProxy(lose_produce_report=args.mode == 'idempotence').start() if args.mode != 'broker' else None
         state = None
         try:
             state = (up() if proxy is None else up(proxy)) if owned else args.state
             result = test(state, command, env) if proxy is None else test(state, command, env, proxy)
-            if proxy is not None and (proxy.errors or len(proxy.receipts) != 3 or proxy.arm is not None):
-                return result or 1
+            if proxy is not None:
+                if proxy.errors or proxy.arm is not None:
+                    return result or 1
+                if args.mode == 'crc' and len(proxy.receipts) != 3:
+                    return result or 1
+                if args.mode == 'idempotence':
+                    for client in PRODUCE_CLIENTS:
+                        events = [entry['dropped'] for entry in proxy.produce_reports if entry['client'] == client]
+                        expected = [True, False, False] if client.endswith('-enabled') else [True, False]
+                        if events != expected:
+                            return result or 1
             return result
         finally:
             try:
