@@ -1,0 +1,306 @@
+//! Opt-in one-shot model calls and ordinary answer messages on SQLite workers.
+
+use std::collections::{HashMap, hash_map::Entry};
+use std::future::Future;
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use raddle::SubscriptionName;
+use raddle::wire::{Codecs, Envelope, WireError, WireMessage};
+use schemars::{JsonSchema, Schema};
+use serde::{Deserialize, Serialize};
+
+use crate::{Delivery, DeliveryKind, Error, FailureDisposition, Scope, Worker};
+
+pub mod testing;
+
+/// Dedicated local queue for all model callouts.
+pub const CALLOUT_QUEUE: &str = "llm-callouts";
+
+#[derive(Deserialize, Eq, Hash, PartialEq, Serialize)]
+struct ResponseContract {
+    name: String,
+    version: u32,
+}
+
+impl ResponseContract {
+    fn of<R: WireMessage>() -> Result<Self, WireError> {
+        SubscriptionName::try_new(R::NAME)
+            .map_err(|_| WireError::Invalid("invalid model response contract"))?;
+        if R::VERSION == 0 {
+            return Err(WireError::Invalid("zero model response version"));
+        }
+        Ok(Self {
+            name: R::NAME.into(),
+            version: R::VERSION,
+        })
+    }
+}
+
+/// Optional settings persisted on a callout. The model ID selects a model on
+/// the registered provider; it never selects a provider or credentials.
+#[derive(Default, Deserialize, Serialize)]
+pub struct ModelOptions {
+    /// Override the worker's default system prompt.
+    pub system_prompt: Option<String>,
+    /// Override the worker's default model ID.
+    pub model_id: Option<String>,
+    /// Provider sampling temperature, if requested.
+    pub temperature: Option<f32>,
+    /// Maximum generated tokens requested from the provider.
+    pub max_output_tokens: Option<u32>,
+}
+
+/// A durable one-shot request. Encode it as an ordinary [`Envelope`] and stage
+/// it with [`Self::delivery`] on a [`Scope`].
+#[derive(Deserialize, Serialize)]
+pub struct ModelCallout {
+    /// Application-rendered user prompt.
+    pub prompt: String,
+    context: Option<String>,
+    /// Application label carried through to a plain-text result.
+    pub tag: Option<String>,
+    /// Per-call options, captured in the durable message body.
+    pub options: ModelOptions,
+    response: Option<ResponseContract>,
+}
+
+impl WireMessage for ModelCallout {
+    const NAME: &'static str = "raddle.model-callout";
+    const VERSION: u32 = 1;
+}
+
+impl ModelCallout {
+    /// Requests a structured answer with `R`'s exact wire contract and version.
+    pub fn ask<R: WireMessage + JsonSchema>(prompt: impl Into<String>) -> Result<Self, WireError> {
+        Ok(Self {
+            response: Some(ResponseContract::of::<R>()?),
+            ..Self::ask_text(prompt)
+        })
+    }
+
+    /// Requests a plain-text [`ModelTextResult`].
+    pub fn ask_text(prompt: impl Into<String>) -> Self {
+        Self {
+            prompt: prompt.into(),
+            context: None,
+            tag: None,
+            options: ModelOptions::default(),
+            response: None,
+        }
+    }
+
+    /// Serializes context now. The worker appends this snapshot to the prompt.
+    pub fn with_context(mut self, context: &impl Serialize) -> Result<Self, WireError> {
+        self.context = Some(serde_json::to_string(context)?);
+        Ok(self)
+    }
+
+    /// The captured JSON context, if supplied.
+    pub fn context(&self) -> Option<&str> {
+        self.context.as_deref()
+    }
+
+    /// The normal durable local delivery. Its schedule, expiry and attempt
+    /// limit can be configured like any other delivery.
+    pub fn delivery(now: DateTime<Utc>) -> Delivery {
+        Delivery::new(DeliveryKind::Local, CALLOUT_QUEUE, now)
+    }
+}
+
+/// Plain-text answer and the original callout body, including its optional tag.
+#[derive(Deserialize, Serialize)]
+pub struct ModelTextResult {
+    /// The provider's answer.
+    pub text: String,
+    /// The request as persisted, without execution-time defaults.
+    pub callout: ModelCallout,
+}
+
+impl WireMessage for ModelTextResult {
+    const NAME: &'static str = "raddle.model-text-result";
+    const VERSION: u32 = 1;
+}
+
+/// Defaults held by the registered worker, never serialized on the callout.
+#[derive(Default)]
+pub struct ModelDefaults {
+    /// System prompt used without a per-call override.
+    pub system_prompt: Option<String>,
+    /// Model ID used without a per-call override.
+    pub model_id: Option<String>,
+}
+
+/// One invocation of the configured provider.
+#[non_exhaustive]
+pub struct ModelRequest {
+    /// User prompt with its saved JSON context appended, if any.
+    pub prompt: String,
+    /// Resolved system prompt.
+    pub system_prompt: Option<String>,
+    /// Resolved model ID.
+    pub model_id: Option<String>,
+    /// Optional sampling temperature.
+    pub temperature: Option<f32>,
+    /// Optional requested output token cap.
+    pub max_output_tokens: Option<u32>,
+    /// JSON schema for the registered response type; absent for text.
+    pub response_schema: Option<Schema>,
+}
+
+/// Application-owned adapter for a single model completion. Return plain text
+/// or the structured answer as JSON text. Provider errors follow the worker's
+/// retry policy. The future must yield cooperatively and may be dropped on
+/// timeout; dropping it does not guarantee the provider stopped processing.
+pub trait ModelProvider: Send + Sync + 'static {
+    /// Provider failure. Its details are not written into the durable job.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Makes one request with no streaming or automatic tool execution.
+    fn complete(
+        &self,
+        request: ModelRequest,
+    ) -> impl Future<Output = Result<String, Self::Error>> + Send;
+}
+
+struct ResultRoute {
+    destination: SubscriptionName,
+    schema: Option<Schema>,
+    bind: fn(ModelCallout, String) -> Result<Envelope, WireError>,
+}
+
+/// Application configuration for the ordinary callout worker handler.
+pub struct CalloutHandler<P> {
+    provider: P,
+    defaults: ModelDefaults,
+    routes: HashMap<Option<ResponseContract>, ResultRoute>,
+}
+
+impl<P: ModelProvider> CalloutHandler<P> {
+    /// Selects the provider and defaults for this worker.
+    pub fn new(provider: P, defaults: ModelDefaults) -> Self {
+        Self {
+            provider,
+            defaults,
+            routes: HashMap::new(),
+        }
+    }
+
+    /// Binds a structured response type and its JSON schema to a separate
+    /// application-configured local result destination.
+    pub fn route<R: WireMessage + JsonSchema>(&mut self, destination: &str) -> Result<(), Error> {
+        self.add_route(
+            Some(ResponseContract::of::<R>()?),
+            destination,
+            Some(schemars::schema_for!(R)),
+            |_, text| {
+                let answer = serde_json::from_str::<Option<R>>(&text)?
+                    .ok_or(WireError::Invalid("null model response"))?;
+                Envelope::encode(&answer)
+            },
+        )
+    }
+
+    /// Binds plain-text results to a separate local destination.
+    pub fn route_text(&mut self, destination: &str) -> Result<(), Error> {
+        self.add_route(None, destination, None, |callout, text| {
+            Envelope::encode(&ModelTextResult { text, callout })
+        })
+    }
+
+    fn add_route(
+        &mut self,
+        contract: Option<ResponseContract>,
+        destination: &str,
+        schema: Option<Schema>,
+        bind: fn(ModelCallout, String) -> Result<Envelope, WireError>,
+    ) -> Result<(), Error> {
+        let destination = SubscriptionName::try_new(destination)
+            .map_err(|_| Error::Invalid("invalid model result destination"))?;
+        if destination.as_str() == CALLOUT_QUEUE {
+            return Err(Error::Invalid(
+                "model results require a separate destination",
+            ));
+        }
+        match self.routes.entry(contract) {
+            Entry::Occupied(_) => Err(Error::Invalid("duplicate model response route")),
+            Entry::Vacant(entry) => {
+                entry.insert(ResultRoute {
+                    destination,
+                    schema,
+                    bind,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Registers on the existing worker. Configure the worker's timeout and
+    /// the incoming delivery's attempt limit as for other durable jobs. This
+    /// SQLite worker holds its write transaction while awaiting the provider.
+    pub fn register(self, worker: &mut Worker) -> Result<(), Error> {
+        if self.routes.is_empty() {
+            return Err(Error::Invalid("no model response routes configured"));
+        }
+        let handler = Arc::new(self);
+        worker.handle(CALLOUT_QUEUE, Codecs::default(), move |callout, scope| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler.execute(callout, scope).await })
+        })
+    }
+
+    async fn execute(
+        &self,
+        callout: ModelCallout,
+        scope: &mut Scope<'_>,
+    ) -> Result<(), FailureDisposition> {
+        let route = self
+            .routes
+            .get(&callout.response)
+            .ok_or(FailureDisposition::Reject)?;
+        let tenant = scope.tenant().ok_or(FailureDisposition::Reject)?.to_owned();
+        let incoming = scope
+            .envelope()
+            .map_err(|_| FailureDisposition::Reject)?
+            .ok_or(FailureDisposition::Reject)?;
+        let prompt = match callout.context() {
+            Some(context) if !context.is_empty() => format!("{}\n\n{context}", callout.prompt),
+            _ => callout.prompt.clone(),
+        };
+        let request = ModelRequest {
+            prompt,
+            system_prompt: callout
+                .options
+                .system_prompt
+                .clone()
+                .or_else(|| self.defaults.system_prompt.clone()),
+            model_id: callout
+                .options
+                .model_id
+                .clone()
+                .or_else(|| self.defaults.model_id.clone()),
+            temperature: callout.options.temperature,
+            max_output_tokens: callout.options.max_output_tokens,
+            response_schema: route.schema.clone(),
+        };
+        let answer = self
+            .provider
+            .complete(request)
+            .await
+            .map_err(|_| FailureDisposition::Retry)?;
+        let result = (route.bind)(callout, answer)
+            .and_then(|envelope| {
+                envelope.correlated(
+                    incoming.correlation_id().unwrap_or(incoming.id()),
+                    incoming.id(),
+                )
+            })
+            .map_err(|_| FailureDisposition::Reject)?;
+        let delivery = Delivery::new(DeliveryKind::Local, route.destination.as_str(), Utc::now());
+        scope
+            .stage(CALLOUT_QUEUE, &tenant, &result, &[delivery])
+            .await
+            .map_err(|_| FailureDisposition::Retry)?;
+        Ok(())
+    }
+}

@@ -3,6 +3,8 @@
 //! SQLite serializes writers. Execution transactions use `BEGIN IMMEDIATE`,
 //! rather than pretending to have PostgreSQL's independent row-level locks.
 
+#[cfg(feature = "model-callouts")]
+pub mod callouts;
 mod clock;
 pub mod dead_letters;
 pub mod events;

@@ -120,6 +120,41 @@ changes with business writes, outgoing messages, and inbox completion. A worker
 scope enforces its custody tenant. `StorageAction::Store` updates an existing
 document; use `Upsert` to allow insertion.
 
+## Durable model callouts
+
+Enable the `model-callouts` feature to queue one-shot model calls. Build a
+`callouts::ModelCallout::ask::<Answer>(prompt)` for a structured answer
+(`WireMessage + schemars::JsonSchema`), or `ModelCallout::ask_text(prompt)` for
+a `ModelTextResult`. `with_context(&snapshot)` serializes context immediately.
+Encode the callout as an ordinary `Envelope` and stage it with
+`Scope::stage` and `ModelCallout::delivery(now)`. The delivery uses the durable
+local `llm-callouts` queue. A producer can stage the callout in the same commit
+as its own application changes.
+
+At worker startup, use `CalloutHandler::new(provider, defaults)`, configure
+`route::<Answer>("answer-subscription")` and/or `route_text("text-subscription")`,
+then `register(&mut worker)`. Registration associates the exact answer contract
+and version with a schema and a local destination. Results go to
+ordinary registered handlers on those destinations. There is no reply waiter.
+
+The callout body retains the prompt, JSON context, tag, per-call options, and
+expected answer contract/version. Provider, default model/instructions, schema,
+and answer destinations come from worker configuration at execution. A model ID
+override stays on the same provider. The result uses the callout's trusted job
+tenant and correlation (or the callout ID if absent), with the callout ID as its
+cause. Text results also include the original callout body.
+
+The worker commits the result delivery and completes the callout together.
+Provider errors and timeouts follow the existing SQLite retry policy; an
+unregistered response type or malformed structured answer dead-letters
+without a result. A provider request is an external effect: if execution
+times out or fails before commit, a retry can call the provider again. The
+producer's transaction has already committed, but the worker holds SQLite's
+single writer while it awaits the provider. Configure a bounded worker timeout
+and use a provider that yields cooperatively and does not re-enter that store.
+`callouts::testing::ScriptedProvider` supplies FIFO answers or failures for
+tests without replacing the worker or store.
+
 ## Dead-letter management
 
 Dead-letter metadata searches support tenant-scoped paging, exact filters and
