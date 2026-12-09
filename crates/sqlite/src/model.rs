@@ -21,6 +21,9 @@ pub enum Error {
     /// Existing identity has different immutable content.
     #[error("message identity conflict")]
     IdentityConflict,
+    /// A required document did not exist in the authorized tenant and collection.
+    #[error("required SQLite document not found")]
+    MissingDocument,
     /// Transaction encountered a staging failure.
     #[error("transaction is rollback-only")]
     RollbackOnly,
