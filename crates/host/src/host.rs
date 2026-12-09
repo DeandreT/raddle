@@ -321,14 +321,7 @@ impl Host {
         F: Fn(ServiceContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<(), ServiceFailure>> + Send + 'static,
     {
-        raddle::SubscriptionName::try_new(name)
-            .map_err(|_| HostError::Invalid("invalid service name"))?;
-        if self.services.len() >= 256 {
-            return Err(HostError::Invalid("too many services"));
-        }
-        if self.services.iter().any(|s| s.status.borrow().name == name) {
-            return Err(HostError::Invalid("duplicate service name"));
-        }
+        self.validate_service_names(&[name])?;
         let status = Status {
             name: name.to_owned(),
             state: ServiceState::Registered,
@@ -346,6 +339,26 @@ impl Host {
             control,
             external,
         });
+        Ok(())
+    }
+
+    // Family callers supply unique names and validate the full batch before
+    // exposing any new service observer.
+    pub(crate) fn validate_service_names(&self, names: &[&str]) -> Result<(), HostError> {
+        for &name in names {
+            raddle::SubscriptionName::try_new(name)
+                .map_err(|_| HostError::Invalid("invalid service name"))?;
+        }
+        if self.services.len() + names.len() > 256 {
+            return Err(HostError::Invalid("too many services"));
+        }
+        if self
+            .services
+            .iter()
+            .any(|service| names.contains(&service.status.borrow().name.as_str()))
+        {
+            return Err(HostError::Invalid("duplicate service name"));
+        }
         Ok(())
     }
 
