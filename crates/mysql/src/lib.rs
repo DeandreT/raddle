@@ -2,6 +2,7 @@
 
 pub mod durable;
 pub mod external_tables;
+pub mod listener_registry;
 pub mod operations;
 pub mod outbox;
 mod queue_rebuild;

@@ -1,6 +1,8 @@
 //! Native and remote outbox custody on a disposable MariaDB database.
 #![allow(clippy::unwrap_used)]
 
+#[path = "outbox/listener_registry.rs"]
+mod listener_registry;
 #[path = "outbox/native.rs"]
 mod native;
 #[path = "outbox/recipient.rs"]
