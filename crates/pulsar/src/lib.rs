@@ -9,6 +9,8 @@ mod raw_json;
 mod replay;
 mod retry_letters;
 mod tail;
+#[cfg(feature = "hosted-tail")]
+mod tail_policy;
 
 pub use connection::{
     Connection, DeadLetterPolicy, Error, InitialPosition, Publisher, RetrySubscription, Topic,
@@ -24,3 +26,5 @@ pub use retry_letters::{Failure, RetryDelivery, RetryHandoff, RetryLetters, Retr
 #[cfg(feature = "handler-tail")]
 pub use tail::TailHandlerError;
 pub use tail::{Tail, TailMessage};
+#[cfg(feature = "hosted-tail")]
+pub use tail_policy::{DurableTailPolicy, TailPolicies, TailPolicyError};

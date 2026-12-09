@@ -28,7 +28,7 @@ impl Tail {
         }
     }
 
-    async fn next(&mut self) -> Result<TailMessage, Error> {
+    pub(crate) async fn next(&mut self) -> Result<TailMessage, Error> {
         self.0
             .next()
             .await
