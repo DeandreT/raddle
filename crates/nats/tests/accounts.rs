@@ -3,12 +3,15 @@
 
 use std::time::Duration;
 
+use async_nats::jetstream::message::PublishMessage;
+use futures_util::StreamExt;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_nats::{
     Bounds, Clients, ConnectOptions, ConsumerConfig, Core, Error, JetStream, Provision,
     PublishOptions, Route, Source, StreamConfig,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const WAIT: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_millis(100);
@@ -71,6 +74,140 @@ fn consumer(name: &str, filter: &str) -> ConsumerConfig {
         max_ack_pending: 8,
         ..ConsumerConfig::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable NATS broker with authenticated JetStream accounts"]
+async fn jetstream_raw_native_round_trips_with_explicit_identity_and_bound_headers() {
+    let stream = format!("raw_{}", uuid::Uuid::new_v4().simple());
+    let subject = format!("{stream}.orders");
+    let configured = core(options("north"), &subject, 8).await;
+    let jet = JetStream::new(configured.clone(), Some(DOMAIN))
+        .unwrap()
+        .with_dedup_scope(source("north"))
+        .unwrap();
+    jet.provision_stream(
+        StreamConfig {
+            name: stream.clone(),
+            subjects: vec![subject.clone()],
+            ..Default::default()
+        },
+        Provision::Create,
+    )
+    .await
+    .unwrap();
+    let mut inbound = jet
+        .receiver(
+            &stream,
+            consumer("native", &subject),
+            Provision::Create,
+            source("north"),
+            LEASE_BUDGET,
+        )
+        .await
+        .unwrap();
+    let raw_client = options("north")
+        .connect(std::env::var("RADDLE_NATS_URL").unwrap())
+        .await
+        .unwrap();
+    let raw_jet = async_nats::jetstream::with_domain(raw_client.clone(), DOMAIN);
+    let mut observer = raw_client.subscribe(subject.clone()).await.unwrap();
+    raw_client.flush().await.unwrap();
+    let body = b"73";
+    let mut outgoing = PublishOptions {
+        expected_stream: Some(stream.clone()),
+        deduplication_id: Some("order-73".into()),
+        ..Default::default()
+    };
+    outgoing.headers.insert("content-type", "application/json");
+    outgoing.headers.append("flavor", "one");
+    outgoing.headers.append("flavor", "two");
+    let mut forbidden = outgoing.clone();
+    forbidden.headers.insert("nAtS-sChEdUlE", "@every 1s");
+    assert!(matches!(
+        jet.send_native("orders", body, forbidden).await,
+        Err(Error::Invalid("native JetStream control header"))
+    ));
+    let published = jet
+        .send_native("orders", body, outgoing.clone())
+        .await
+        .unwrap();
+    assert!(!published.duplicate);
+    let received = tokio::time::timeout(WAIT, observer.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.payload.as_ref(), body);
+    let headers = received.headers.unwrap();
+    assert_eq!(
+        headers.get("content-type").unwrap().as_str(),
+        "application/json"
+    );
+    assert_eq!(
+        headers
+            .get_all("flavor")
+            .map(|value| value.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+    assert!(
+        headers
+            .get("Nats-Msg-Id")
+            .unwrap()
+            .as_str()
+            .starts_with("raddle-")
+    );
+    let repeat = jet.send_native("orders", body, outgoing).await.unwrap();
+    assert!(repeat.duplicate);
+    assert_eq!(repeat.sequence, published.sequence);
+
+    let foreign = raw_jet
+        .send_publish(
+            subject,
+            PublishMessage::build()
+                .header("content-type", "application/json")
+                .header("tenant-id", "south")
+                .header("foreign-id", "external-74")
+                .payload(b"74".as_slice().into()),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let mut sent = inbound.receive(1, WAIT).await.unwrap().pop().unwrap();
+    assert_eq!(sent.position().sequence, published.sequence);
+    sent.complete().await.unwrap();
+    let mut held = inbound.receive(1, WAIT).await.unwrap().pop().unwrap();
+    assert_eq!(held.position().sequence, foreign.sequence);
+    assert_eq!(held.source().tenant, "north");
+    assert_eq!(
+        held.headers().unwrap().get("tenant-id").unwrap().as_str(),
+        "south"
+    );
+    assert_eq!(
+        held.headers().unwrap().get("foreign-id").unwrap().as_str(),
+        "external-74"
+    );
+    assert!(held.decode().is_err());
+    let scope = format!("north:{stream}:{}", held.position().sequence);
+    let digest = Sha256::digest(scope.as_bytes());
+    let id = uuid::Uuid::from_slice(&digest[..16]).unwrap();
+    let published_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let map = |bytes: &[u8]| {
+        Envelope::with_identity(id, published_at, &Order(serde_json::from_slice(bytes)?))
+    };
+    let mapped = held.decode_with(map).unwrap();
+    assert_eq!(held.decode_with(map).unwrap().id(), mapped.id());
+    assert_eq!(mapped.decode::<Order>().unwrap().0, 74);
+    assert!(!mapped.headers().contains_key("tenant-id"));
+    held.complete().await.unwrap();
+    assert!(inbound.receive(1, IDLE).await.unwrap().is_empty());
+    drop(observer);
+    raw_client.drain().await.unwrap();
+    configured.close().await.unwrap();
+    println!(
+        "foreign peer saw raw bytes, ordered repeated headers and scoped dedup; Raddle mapped a foreign raw publication without trusting its tenant claim"
+    );
 }
 
 #[tokio::test]
