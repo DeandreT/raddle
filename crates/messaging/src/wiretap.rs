@@ -12,6 +12,8 @@ pub(crate) type WireTap = Arc<dyn Fn(EndpointObservation) + Send + Sync>;
 pub enum ObservedOperation {
     /// Local handler finished with a result.
     Handle,
+    /// A durable handler attempt reported its transaction outcome before settlement/retry.
+    DurableHandle,
     /// Remote publisher finished with a confirmation or failure.
     Publish,
 }

@@ -1,6 +1,9 @@
 //! Real PostgreSQL returned cascades and native TCP failed-destination recovery.
 #![allow(clippy::unwrap_used)]
 
+#[path = "routing_durable/attempt_telemetry.rs"]
+mod attempt_telemetry;
+
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;

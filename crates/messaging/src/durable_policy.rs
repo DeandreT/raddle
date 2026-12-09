@@ -8,6 +8,7 @@ use raddle_policies::{
 use raddle_postgres::endpoint_policies::PolicySettlement;
 use raddle_postgres::{Claim, Error, Store};
 use tokio::sync::watch;
+use tracing::Instrument;
 
 use crate::durable::ClaimOutcome;
 use crate::policy::{AttemptFailure, Permit};
@@ -210,6 +211,11 @@ impl DurableEndpoint {
             if let Some(bus) = &self.bus {
                 context = context.with_bus(bus.clone());
             }
+            let span = self.attempt_span(&mut context);
+            let tap = self
+                .bus
+                .as_ref()
+                .and_then(|bus| bus.durable_attempt_tap(&self.name, &context));
             let mut observation = None;
             // Never drop this future on shutdown: it owns rollback and Finally.
             let result = (registration.handler)(scope, context, deadline, &claim, &mut |context| {
@@ -218,8 +224,12 @@ impl DurableEndpoint {
                         .received(&self.name, context, Some(claim.id()))
                 });
             })
+            .instrument(span)
             .await;
             drop(permit);
+            if let Some((event, tap)) = tap {
+                event.record(&tap, result.is_ok());
+            }
             if matches!(&result, Err(AttemptFailure::Cancelled))
                 && matches!(
                     replay,
