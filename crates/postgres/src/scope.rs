@@ -23,6 +23,8 @@ pub struct Scope<'connection> {
     transaction: Transaction<'connection, Postgres>,
     poisoned: bool,
     claim: Option<Claim>,
+    #[cfg(feature = "store-metrics")]
+    metrics: Option<crate::store_metrics::StoreMetrics>,
     saga_id: Option<String>,
     store_options: Option<Arc<PgConnectOptions>>,
     grouped_pool: Option<PgPool>,
@@ -70,6 +72,8 @@ impl<'connection> Scope<'connection> {
             transaction,
             poisoned: false,
             claim: None,
+            #[cfg(feature = "store-metrics")]
+            metrics: None,
             saga_id: None,
             store_options: None,
             grouped_pool: None,
@@ -132,6 +136,15 @@ impl<'connection> Scope<'connection> {
     /// Producer-owned scopes have no incoming envelope.
     pub fn envelope(&self) -> Result<Option<Envelope>, Error> {
         self.claim.as_ref().map(Claim::envelope).transpose()
+    }
+
+    #[cfg(feature = "store-metrics")]
+    pub(crate) fn with_store_metrics(
+        mut self,
+        metrics: Option<crate::store_metrics::StoreMetrics>,
+    ) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     pub(crate) fn with_claim(mut self, claim: Claim) -> Self {
@@ -510,6 +523,12 @@ impl<'connection> Scope<'connection> {
             }
         }
         self.transaction.commit().await?;
+        #[cfg(feature = "store-metrics")]
+        if let Some(metrics) = self.metrics
+            && self.claim.is_some()
+        {
+            metrics.record_settlement("completed");
+        }
         Ok(())
     }
 
