@@ -12,7 +12,7 @@ mod protocol {
 }
 
 pub use publisher::{PublishError, PublishReceipt, Publisher};
-pub use subscriber::{Custody, DeliveryReport, Error, Subscriber};
+pub use subscriber::{Custody, DeliveryReport, Error, StreamingPull, Subscriber};
 pub use tonic::Code;
 pub use tonic::metadata::AsciiMetadataValue;
 pub use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
