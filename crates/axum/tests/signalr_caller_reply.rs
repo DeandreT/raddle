@@ -34,6 +34,8 @@ use uuid::Uuid;
 
 #[path = "signalr_caller_reply/coalesced_operation.rs"]
 mod coalesced_operation;
+#[path = "signalr_caller_reply/post_flush.rs"]
+mod post_flush;
 
 const WAIT: Duration = Duration::from_secs(15);
 
