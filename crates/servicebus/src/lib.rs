@@ -6,6 +6,8 @@
 mod connection;
 mod dead_letter_recovery;
 mod error;
+#[cfg(feature = "postgres-recovery")]
+mod failed_delivery;
 #[cfg(feature = "host")]
 mod host;
 mod native_ack;
@@ -20,6 +22,10 @@ pub mod topology;
 pub use connection::{Connection, NetworkTransport};
 pub use dead_letter_recovery::{DeadLetterRecovery, RecoveryOutcome};
 pub use error::Error;
+#[cfg(feature = "postgres-recovery")]
+pub use failed_delivery::{
+    DeadLetterDefaults, FailedDelivery, FailedDeliveryMode, FailedDeliveryReceiver,
+};
 #[cfg(feature = "host")]
 pub use host::{NextSessionSubscription, PinnedSubscription};
 pub use native_ack::{

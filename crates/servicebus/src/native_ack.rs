@@ -85,6 +85,14 @@ pub enum AckDisposition {
     Abandon,
     /// Move the delivery to its native dead-letter subqueue with a redacted reason.
     DeadLetter(String),
+    /// Move the original to its native subqueue with redacted diagnostics.
+    #[cfg(feature = "postgres-recovery")]
+    DeadLetterWithDiagnostics {
+        /// Sanitized terminal handler failure.
+        failure: crate::FailedDelivery,
+        /// Configured source entity.
+        original_destination: String,
+    },
     /// Schedule this message on the same queue after a positive delay, then
     /// complete the original. Requires an opt-in scheduled-retry receiver.
     RetryAfter(Duration),
@@ -664,6 +672,8 @@ where
                 AckDisposition::Complete => AckOutcome::Completed,
                 AckDisposition::Abandon => AckOutcome::Abandoned,
                 AckDisposition::DeadLetter(_) => AckOutcome::DeadLettered,
+                #[cfg(feature = "postgres-recovery")]
+                AckDisposition::DeadLetterWithDiagnostics { .. } => AckOutcome::DeadLettered,
                 _ => AckOutcome::InvalidDisposition,
             }
         } else {
@@ -703,6 +713,16 @@ async fn apply(
         Action::Settle(AckDisposition::Abandon) => links.receiver.abandon(message).await,
         Action::Settle(AckDisposition::DeadLetter(reason)) => {
             links.receiver.dead_letter(message, reason).await
+        }
+        #[cfg(feature = "postgres-recovery")]
+        Action::Settle(AckDisposition::DeadLetterWithDiagnostics {
+            failure,
+            original_destination,
+        }) => {
+            links
+                .receiver
+                .dead_letter_with_diagnostics(message, failure.diagnostics(original_destination))
+                .await
         }
         Action::Schedule(delay) => {
             let publisher = links

@@ -3,6 +3,8 @@
 mod common;
 #[path = "support/dead_letter_recovery.rs"]
 mod dead_letter_recovery;
+#[path = "support/failed_delivery_policy.rs"]
+mod failed_delivery_policy;
 #[path = "switchyard/independent_endpoints.rs"]
 mod independent_endpoints;
 #[path = "support/native_ack.rs"]
