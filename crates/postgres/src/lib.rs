@@ -18,6 +18,7 @@ pub mod inbox_recovery;
 mod job;
 pub mod listener_registry;
 mod logical_deduplication;
+pub mod native_queue;
 pub mod operations;
 mod outgoing_maintenance;
 pub mod rate_limits;
