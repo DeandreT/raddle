@@ -7,13 +7,20 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::Mutex;
 
-use super::{ModelProvider, ModelRequest};
+use super::{ModelCompletion, ModelProvider, ModelRequest};
 
 /// An outcome consumed by exactly one provider attempt.
 #[non_exhaustive]
 pub enum ScriptStep {
     /// Raw provider text, also suitable for malformed JSON controls.
     Answer(String),
+    /// Raw provider text with the reported total usage.
+    AnswerWithUsage {
+        /// Raw plain text or structured JSON.
+        answer: String,
+        /// Total tokens reported by this scripted attempt.
+        total_tokens: u64,
+    },
     /// A transient provider failure.
     Fail,
     /// A reply after a cancellable delay.
@@ -77,17 +84,30 @@ impl ModelProvider for ScriptedProvider {
     type Error = ScriptError;
 
     async fn complete(&self, request: ModelRequest) -> Result<String, Self::Error> {
+        self.complete_with_usage(request)
+            .await
+            .map(|answer| answer.text)
+    }
+
+    async fn complete_with_usage(
+        &self,
+        request: ModelRequest,
+    ) -> Result<ModelCompletion, Self::Error> {
         let step = {
             let mut script = self.script.lock().await;
             script.requests.push(request);
             script.steps.pop_front().ok_or(ScriptError::Exhausted)?
         };
         match step {
-            ScriptStep::Answer(answer) => Ok(answer),
+            ScriptStep::Answer(answer) => Ok(ModelCompletion::new(answer, None)),
+            ScriptStep::AnswerWithUsage {
+                answer,
+                total_tokens,
+            } => Ok(ModelCompletion::new(answer, Some(total_tokens))),
             ScriptStep::Fail => Err(ScriptError::Failed),
             ScriptStep::Delayed { delay, answer } => {
                 tokio::time::sleep(delay).await;
-                Ok(answer)
+                Ok(ModelCompletion::new(answer, None))
             }
         }
     }
