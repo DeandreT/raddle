@@ -47,6 +47,10 @@ impl HttpMethod {
     pub(crate) fn matches(self, method: &Method) -> bool {
         self.as_str() == method.as_str()
     }
+
+    pub(crate) fn supports_empty_missing(self) -> bool {
+        matches!(self, Self::Get | Self::Query)
+    }
 }
 
 /// Multipart bounds enforced incrementally by the shared reader.
@@ -148,7 +152,8 @@ pub struct EndpointContract {
     pub responses: Vec<ResponseKind>,
     /// Additional/overridden OpenAPI responses, required for arbitrary started responses.
     pub response_metadata: std::collections::BTreeMap<String, serde_json::Value>,
-    /// Missing resource policy, legal only on GET/QUERY when 204 is selected.
+    /// Missing resource policy. Inherited by default; explicit 204 is only
+    /// legal on GET/QUERY.
     pub missing: MissingResponse,
     /// Configured resource writer negotiation behavior.
     pub negotiation: Negotiation,
@@ -228,7 +233,7 @@ impl EndpointContract {
             route_failure: RouteParseFailure::NotFound,
             responses: vec![ResponseKind::Json],
             response_metadata: std::collections::BTreeMap::new(),
-            missing: MissingResponse::NotFound,
+            missing: MissingResponse::Inherit,
             negotiation: Negotiation::Loose,
             accepts: None,
             anonymous: false,
@@ -346,9 +351,7 @@ impl EndpointContract {
         {
             return Err(Problem::invalid("GET/HEAD body reader"));
         }
-        if self.missing == MissingResponse::NoContent
-            && !matches!(self.method, HttpMethod::Get | HttpMethod::Query)
-        {
+        if self.missing == MissingResponse::NoContent && !self.method.supports_empty_missing() {
             return Err(Problem::invalid("missing response policy"));
         }
         match self.body {
