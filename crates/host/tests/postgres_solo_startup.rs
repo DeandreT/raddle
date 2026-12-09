@@ -1,6 +1,7 @@
 //! Explicit PostgreSQL retirement through ordinary Solo Host startup.
 #![allow(clippy::unwrap_used)]
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -8,13 +9,16 @@ use std::time::Duration;
 use chrono::Utc;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::{Host, HostError, RestartPolicy, RuntimeMode};
-use raddle_postgres::cluster::{AgentSpec, Cluster, ClusterError, ClusterOptions, NodeIdentity};
+use raddle_postgres::cluster::{
+    AgentSpec, Cluster, ClusterError, ClusterOptions, MemberMode, NodeEventKind, NodeIdentity,
+};
 use raddle_postgres::{Delivery, DeliveryKind, Store};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 const GRACE: Duration = Duration::from_secs(10);
+const NODE_PROFILES: i64 = 20261205230000;
 
 #[derive(Serialize, Deserialize)]
 struct Work;
@@ -34,23 +38,54 @@ async fn cluster(pool: &PgPool, namespace: &str) -> Cluster {
     Cluster::connect(pool.clone(), options).await.unwrap()
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+async fn cluster_rows(pool: &PgPool) -> String {
+    sqlx::query_scalar(
+        "SELECT jsonb_build_array(
+            (SELECT jsonb_agg(to_jsonb(member)-'node_id' ORDER BY namespace,instance)
+                FROM raddle_cluster_members member),
+            (SELECT jsonb_agg(to_jsonb(agent) ORDER BY namespace,name)
+                FROM raddle_cluster_agents agent),
+            (SELECT jsonb_agg(to_jsonb(event) ORDER BY namespace,instance,kind,recorded_at)
+                FROM raddle_cluster_node_events event)
+         )::text",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn configured_solo_retires_only_the_inactive_namespace_before_services_start(pool: PgPool) {
+    let mut predecessor = sqlx::migrate!("../postgres/migrations");
+    predecessor.migrations = Cow::Owned(
+        predecessor
+            .iter()
+            .filter(|migration| migration.version != NODE_PROFILES)
+            .cloned()
+            .collect(),
+    );
+    predecessor.run(&pool).await.unwrap();
+    let installed_sql = "SELECT version,checksum FROM _sqlx_migrations ORDER BY version";
+    let installed: Vec<(i64, Vec<u8>)> = sqlx::query_as(installed_sql)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
     let retired = cluster(&pool, "retiring").await;
     let neighbor = cluster(&pool, "neighbor").await;
-    let id = Uuid::new_v4();
-    let profile = NodeIdentity::new(id, "dbcontrol://retiring", "1.0").unwrap();
-    let old = retired
-        .register_identified(&profile, "retiring", &["worker"])
+    let legacy = retired.register("legacy", &["worker"]).await.unwrap();
+    let old_lease = retired.acquire(&legacy, "work").await.unwrap().unwrap();
+    let legacy_peer = neighbor.register("legacy-peer", &["worker"]).await.unwrap();
+    let peer_lease = neighbor
+        .acquire(&legacy_peer, "work")
+        .await
+        .unwrap()
+        .unwrap();
+    let warm_peer = neighbor
+        .register_with_mode("warm-peer", &["worker"], MemberMode::Warmup)
         .await
         .unwrap();
-    let peer = neighbor
-        .register_identified(&profile, "neighbor", &["worker"])
-        .await
-        .unwrap();
-    let old_lease = retired.acquire(&old, "work").await.unwrap().unwrap();
-    let peer_lease = neighbor.acquire(&peer, "work").await.unwrap().unwrap();
+    let persisted_cluster = cluster_rows(&pool).await;
 
     // Both ordinary message kinds share the database and are deliberately
     // outside of the cluster membership/assignment retirement.
@@ -81,14 +116,67 @@ async fn configured_solo_retires_only_the_inactive_namespace_before_services_sta
         );
     }
     let snapshot_jobs = || {
-        sqlx::query_as::<_, (Uuid, Uuid, i64)>(
-            "SELECT id,owner,generation FROM raddle_jobs WHERE id=ANY($1) ORDER BY id",
+        sqlx::query_as::<_, (Uuid, Uuid, i64, Vec<u8>)>(
+            "SELECT id,owner,generation,envelope FROM raddle_jobs WHERE id=ANY($1) ORDER BY id",
         )
         .bind(&jobs)
         .fetch_all(&pool)
     };
     let original_jobs = snapshot_jobs().await.unwrap();
     assert_eq!(original_jobs.len(), 2);
+
+    store.migrate().await.unwrap();
+    let upgraded: Vec<(i64, Vec<u8>)> = sqlx::query_as(installed_sql)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(upgraded.len(), installed.len() + 1);
+    assert!(
+        upgraded
+            .iter()
+            .any(|(version, _)| *version == NODE_PROFILES)
+    );
+    assert!(
+        upgraded
+            .iter()
+            .filter(|(version, _)| *version != NODE_PROFILES)
+            .eq(&installed)
+    );
+    assert_eq!(cluster_rows(&pool).await, persisted_cluster);
+    assert_eq!(snapshot_jobs().await.unwrap(), original_jobs);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS(SELECT 1 FROM raddle_cluster_node_profiles)
+                 AND NOT EXISTS(SELECT 1 FROM raddle_cluster_members WHERE node_id IS NOT NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    );
+
+    let id = Uuid::new_v4();
+    let profile = NodeIdentity::new(id, "dbcontrol://retiring", "1.0").unwrap();
+    let old = retired
+        .register_identified(&profile, "retiring", &["worker"])
+        .await
+        .unwrap();
+    let peer = neighbor
+        .register_identified(&profile, "neighbor", &["worker"])
+        .await
+        .unwrap();
+    assert!(
+        retired
+            .recent_node_events(8)
+            .await
+            .unwrap()
+            .iter()
+            .any(
+                |event| event.instance == old.instance() && event.kind == NodeEventKind::Registered
+            )
+    );
+    eprintln!(
+        "populated public schema upgraded; migration checksums, custody and node audit unchanged"
+    );
 
     let starts = Arc::new(AtomicUsize::new(0));
     let mut unconfigured = Host::with_mode(RuntimeMode::Solo, GRACE).unwrap();
@@ -123,7 +211,7 @@ async fn configured_solo_retires_only_the_inactive_namespace_before_services_sta
     let ownership = retired.assignments(1).await.unwrap().remove(0);
     assert_eq!(
         (ownership.owner, ownership.epoch),
-        (Some(old.instance()), old_lease.epoch())
+        (Some(legacy.instance()), old_lease.epoch())
     );
     assert_eq!(snapshot_jobs().await.unwrap(), original_jobs);
 
@@ -132,15 +220,15 @@ async fn configured_solo_retires_only_the_inactive_namespace_before_services_sta
     assert_eq!(
         sqlx::query(
             "UPDATE raddle_cluster_members SET expires_at=clock_timestamp()-interval '1 second'
-             WHERE namespace=$1 AND instance=$2",
+             WHERE namespace=$1 AND instance=ANY($2)",
         )
         .bind(retired.namespace())
-        .bind(old.instance())
+        .bind([old.instance(), legacy.instance()].as_slice())
         .execute(&pool)
         .await
         .unwrap()
         .rows_affected(),
-        1
+        2
     );
     assert!(retired.node_record(id).await.unwrap().is_some());
     let epoch = old_lease.epoch();
@@ -191,6 +279,21 @@ async fn configured_solo_retires_only_the_inactive_namespace_before_services_sta
         Some(peer.instance())
     );
     neighbor.renew(&peer_lease).await.unwrap();
+    assert!(
+        neighbor
+            .members(8)
+            .await
+            .unwrap()
+            .iter()
+            .any(|member| member.instance == warm_peer.instance()
+                && member.mode == MemberMode::Warmup)
+    );
+    let audit = retired.recent_node_events(8).await.unwrap();
+    for incarnation in [old.instance(), legacy.instance()] {
+        assert!(audit.iter().any(|event| {
+            event.instance == incarnation && event.kind == NodeEventKind::Registered
+        }));
+    }
     let replacement = retired
         .register_identified(&profile, "replacement", &["worker"])
         .await
