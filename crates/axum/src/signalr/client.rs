@@ -1,6 +1,8 @@
 //! Configured SignalR client sessions for application messaging.
 
 use std::sync::Arc;
+#[cfg(feature = "transport-messaging")]
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use raddle::wire::Envelope;
@@ -11,6 +13,8 @@ use raddle_messaging::{MessageBus, TrustedOrigin};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+#[cfg(feature = "transport-messaging")]
+use tokio::time::sleep;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes, protocol::WebSocketConfig};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
@@ -70,6 +74,8 @@ pub struct ClientEndpoint {
     http: reqwest::Client,
     #[cfg(feature = "transport-messaging")]
     receive_operation: Arc<str>,
+    #[cfg(feature = "transport-messaging")]
+    automatic_reconnect: bool,
 }
 
 impl ClientEndpoint {
@@ -100,6 +106,8 @@ impl ClientEndpoint {
             http,
             #[cfg(feature = "transport-messaging")]
             receive_operation: DEFAULT_PUBLICATION_OPERATION.into(),
+            #[cfg(feature = "transport-messaging")]
+            automatic_reconnect: false,
         })
     }
 
@@ -113,19 +121,28 @@ impl ClientEndpoint {
         Ok(self)
     }
 
+    /// Lets a registered client's [`Client::receive`] recover after an
+    /// established connection drops. It negotiates a new connection at the
+    /// configured URL, with delays of 0, 2, 10 and 30 seconds between attempts.
+    /// Initial startup still makes one attempt, and recovery never resends an
+    /// invocation. A hub close without `allowReconnect` stops recovery.
+    #[cfg(feature = "transport-messaging")]
+    #[must_use]
+    pub fn with_automatic_reconnect(mut self) -> Self {
+        self.automatic_reconnect = true;
+        self
+    }
+
     /// Starts the connection with HTTP negotiation v1, WebSocket text and the
     /// JSON Hub Protocol v1 handshake. The caller owns the connected session.
     pub async fn connect(&self) -> Result<Client, ClientError> {
-        let connection = timeout(IO_TIMEOUT, self.open())
-            .await
-            .map_err(|_| ClientError::TimedOut)??;
         Ok(Client {
-            source: Arc::clone(&self.source),
-            connection: Some(connection),
+            connection: Some(self.open_with_deadline().await?),
+            endpoint: self.clone(),
             #[cfg(feature = "transport-messaging")]
             receiver: None,
             #[cfg(feature = "transport-messaging")]
-            receive_operation: Arc::clone(&self.receive_operation),
+            reconnect_pending: false,
         })
     }
 
@@ -142,6 +159,12 @@ impl ClientEndpoint {
         let mut client = self.connect().await?;
         client.receiver = Some(Receiver::for_contract::<M>(bus, origin));
         Ok(client)
+    }
+
+    async fn open_with_deadline(&self) -> Result<Connection, ClientError> {
+        timeout(IO_TIMEOUT, self.open())
+            .await
+            .map_err(|_| ClientError::TimedOut)?
     }
 
     async fn open(&self) -> Result<Connection, ClientError> {
@@ -236,14 +259,57 @@ struct Offer {
 }
 
 /// A caller-driven connection. Drive `receive` for inbound delivery between
-/// sends when a receiver is configured. The session does not reconnect or retry.
+/// sends when a receiver is configured. Automatic recovery is opt-in.
 pub struct Client {
-    source: Arc<str>,
+    endpoint: ClientEndpoint,
     connection: Option<Connection>,
     #[cfg(feature = "transport-messaging")]
     receiver: Option<Receiver>,
     #[cfg(feature = "transport-messaging")]
-    receive_operation: Arc<str>,
+    reconnect_pending: bool,
+}
+
+enum SessionError {
+    Client(ClientError),
+    HubClose {
+        #[cfg(feature = "transport-messaging")]
+        allow_reconnect: bool,
+    },
+}
+
+impl SessionError {
+    fn hub_close(message: &Value) -> Self {
+        #[cfg(not(feature = "transport-messaging"))]
+        let _ = message;
+        Self::HubClose {
+            #[cfg(feature = "transport-messaging")]
+            allow_reconnect: message["allowReconnect"].as_bool() == Some(true),
+        }
+    }
+
+    fn into_client_error(self) -> ClientError {
+        match self {
+            Self::Client(error) => error,
+            Self::HubClose { .. } => ClientError::Closed,
+        }
+    }
+
+    #[cfg(feature = "transport-messaging")]
+    fn permits_reconnect(&self) -> bool {
+        matches!(
+            self,
+            Self::Client(ClientError::Closed | ClientError::Connection | ClientError::TimedOut)
+                | Self::HubClose {
+                    allow_reconnect: true
+                }
+        )
+    }
+}
+
+impl From<ClientError> for SessionError {
+    fn from(error: ClientError) -> Self {
+        Self::Client(error)
+    }
 }
 
 impl Client {
@@ -253,13 +319,15 @@ impl Client {
     /// It does not acknowledge remote handler success or durable custody.
     /// A configured receiver dispatches inbound publications while waiting.
     /// An interrupted send discards the connection; it is never retried here.
+    /// With a registered receiver and reconnect enabled, `receive` can recover
+    /// from a connection loss reported by this call.
     pub async fn publish(&mut self, envelope: &Envelope) -> Result<(), ClientError> {
         let invocation_id = Uuid::new_v4().to_string();
         let mut frame = json!({
             "type": 1,
             "invocationId": invocation_id,
             "target": DEFAULT_PUBLICATION_OPERATION,
-            "arguments": [event_json(&self.source, envelope)?],
+            "arguments": [event_json(&self.endpoint.source, envelope)?],
         })
         .to_string();
         frame.push(SEPARATOR);
@@ -275,24 +343,74 @@ impl Client {
             self.await_completion(&mut connection, &invocation_id).await
         })
         .await
-        .map_err(|_| ClientError::TimedOut)?;
-        if matches!(result, Ok(()) | Err(ClientError::HubRejected)) {
+        .unwrap_or(Err(ClientError::TimedOut.into()));
+        if matches!(
+            result,
+            Ok(()) | Err(SessionError::Client(ClientError::HubRejected))
+        ) {
             self.connection = Some(connection);
         }
-        result
+        #[cfg(feature = "transport-messaging")]
+        if let Err(error) = &result {
+            self.reconnect_pending = self.can_reconnect(error);
+        }
+        result.map_err(SessionError::into_client_error)
     }
 
     /// Waits for a hub publication accepted by the configured bus. A coalesced
     /// invocation dispatches all its individual publications in wire order
     /// before returning. Invalid or unregistered events are ignored. No reply
     /// goes to the hub.
-    /// The connection is driven while waiting; cancelling this call closes it.
+    /// With reconnect enabled, this call also drives recovery after a
+    /// connection loss. Cancelling the call closes the socket and stops any
+    /// recovery it was driving. No background retry task is spawned.
     #[cfg(feature = "transport-messaging")]
     pub async fn receive(&mut self) -> Result<(), ClientError> {
         if self.receiver.is_none() {
             return Err(ClientError::ReceiveDisabled);
         }
-        let mut connection = self.connection.take().ok_or(ClientError::Closed)?;
+        let mut connection = match self.connection.take() {
+            Some(connection) => connection,
+            None if std::mem::take(&mut self.reconnect_pending) => self.reconnect().await?,
+            None => return Err(ClientError::Closed),
+        };
+        loop {
+            match self.receive_publication(&mut connection).await {
+                Ok(()) => {
+                    self.connection = Some(connection);
+                    return Ok(());
+                }
+                Err(error) if self.can_reconnect(&error) => {
+                    drop(connection);
+                    connection = self.reconnect().await?;
+                }
+                Err(error) => return Err(error.into_client_error()),
+            }
+        }
+    }
+
+    #[cfg(feature = "transport-messaging")]
+    fn can_reconnect(&self, error: &SessionError) -> bool {
+        self.endpoint.automatic_reconnect && self.receiver.is_some() && error.permits_reconnect()
+    }
+
+    #[cfg(feature = "transport-messaging")]
+    async fn reconnect(&self) -> Result<Connection, ClientError> {
+        let mut failure = ClientError::Closed;
+        for seconds in [0, 2, 10, 30] {
+            if seconds != 0 {
+                sleep(Duration::from_secs(seconds)).await;
+            }
+            match self.endpoint.open_with_deadline().await {
+                Ok(connection) => return Ok(connection),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
+    }
+
+    #[cfg(feature = "transport-messaging")]
+    async fn receive_publication(&self, connection: &mut Connection) -> Result<(), SessionError> {
         loop {
             let keep_alive_at = connection.keep_alive_at;
             let message = tokio::select! {
@@ -305,13 +423,10 @@ impl Client {
                 }
             };
             match message["type"].as_u64() {
-                Some(1) if self.dispatch_publication(&message).await => {
-                    self.connection = Some(connection);
-                    return Ok(());
-                }
+                Some(1) if self.dispatch_publication(&message).await => return Ok(()),
                 Some(1 | 3 | 6) => {}
-                Some(7) => return Err(ClientError::Closed),
-                _ => return Err(ClientError::Protocol),
+                Some(7) => return Err(SessionError::hub_close(&message)),
+                _ => return Err(ClientError::Protocol.into()),
             }
         }
     }
@@ -331,26 +446,26 @@ impl Client {
         &self,
         connection: &mut Connection,
         id: &str,
-    ) -> Result<(), ClientError> {
+    ) -> Result<(), SessionError> {
         loop {
             let message = connection.next_record().await?;
             match message["type"].as_u64() {
                 Some(3) if message["invocationId"].as_str() == Some(id) => {
                     if message.get("error").and_then(Value::as_str).is_some() {
-                        return Err(ClientError::HubRejected);
+                        return Err(ClientError::HubRejected.into());
                     }
                     if message.get("result").is_some() || message.get("error").is_some() {
-                        return Err(ClientError::Protocol);
+                        return Err(ClientError::Protocol.into());
                     }
                     return Ok(());
                 }
-                Some(7) => return Err(ClientError::Closed),
+                Some(7) => return Err(SessionError::hub_close(&message)),
                 Some(1) => {
                     #[cfg(feature = "transport-messaging")]
                     self.dispatch_publication(&message).await;
                 }
                 Some(3 | 6) => {}
-                _ => return Err(ClientError::Protocol),
+                _ => return Err(ClientError::Protocol.into()),
             }
         }
     }
@@ -370,8 +485,8 @@ impl Client {
         ) else {
             return false;
         };
-        let matches = target == self.receive_operation.as_ref()
-            || (self.receive_operation.as_ref() == DEFAULT_PUBLICATION_OPERATION
+        let matches = target == self.endpoint.receive_operation.as_ref()
+            || (self.endpoint.receive_operation.as_ref() == DEFAULT_PUBLICATION_OPERATION
                 && target.eq_ignore_ascii_case(DEFAULT_PUBLICATION_OPERATION));
         if matches {
             return receiver.dispatch(payload, None).await;

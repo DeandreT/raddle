@@ -178,6 +178,10 @@ async fn registered_client_publishes_typed_envelope_to_the_configured_hub() {
 #[cfg(feature = "transport-messaging")]
 mod receive {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::http::StatusCode;
     use chrono::{DateTime, Utc};
     use raddle::RuntimeBuilder;
     use raddle_messaging::{
@@ -190,6 +194,7 @@ mod receive {
     const INITIAL: Uuid = Uuid::from_u128(0x123);
     const INTERLEAVED: Uuid = Uuid::from_u128(0x234);
     const AFTER_COMPLETION: Uuid = Uuid::from_u128(0x345);
+    const AFTER_RECONNECT: Uuid = Uuid::from_u128(0x456);
 
     type CompletionGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
@@ -279,6 +284,195 @@ mod receive {
         );
         assert_eq!(envelope.correlation_id(), Some(CORRELATION));
         assert!(envelope.headers().is_empty());
+    }
+
+    #[derive(Clone)]
+    struct ReconnectPeer {
+        negotiations: Arc<AtomicUsize>,
+        connected: mpsc::Sender<PeerConnection>,
+        reject_retry: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    struct PeerConnection {
+        number: usize,
+        publications: mpsc::Sender<String>,
+        ended: oneshot::Receiver<bool>,
+    }
+
+    async fn negotiate_new_connection(
+        Query(query): Query<NegotiateQuery>,
+        State(peer): State<ReconnectPeer>,
+    ) -> impl IntoResponse {
+        assert_eq!(query.negotiate_version, 1);
+        let number = peer.negotiations.fetch_add(1, Ordering::SeqCst) + 1;
+        if number > 1
+            && let Some(rejected) = peer.reject_retry
+        {
+            rejected.notify_one();
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Json(json!({
+            "negotiateVersion": 1,
+            "connectionId": format!("connection-{number}"),
+            "connectionToken": format!("token-{number}"),
+            "availableTransports": [{"transport": "WebSockets", "transferFormats": ["Text"]}],
+        }))
+        .into_response()
+    }
+
+    async fn upgrade_new_connection(
+        Query(query): Query<UpgradeQuery>,
+        State(peer): State<ReconnectPeer>,
+        socket: WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        let number = peer.negotiations.load(Ordering::SeqCst);
+        assert_eq!(query.id, format!("token-{number}"));
+        socket.on_upgrade(move |mut socket| async move {
+            assert_eq!(
+                text_record(&mut socket).await,
+                json!({"protocol": "json", "version": 1})
+            );
+            socket.send(Message::Text("{}\x1e".into())).await.unwrap();
+            let (publications, mut send) = mpsc::channel::<String>(1);
+            let (report_end, ended) = oneshot::channel();
+            peer.connected
+                .send(PeerConnection {
+                    number,
+                    publications,
+                    ended,
+                })
+                .await
+                .unwrap();
+            let graceful = loop {
+                tokio::select! {
+                    publication = send.recv() => {
+                        let Some(publication) = publication else { break false };
+                        socket.send(Message::Text(publication.into())).await.unwrap();
+                    }
+                    inbound = socket.recv() => {
+                        match inbound {
+                            Some(Ok(Message::Close(_))) => break true,
+                            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                            other => panic!("unexpected reconnect fixture frame: {other:?}"),
+                        }
+                    }
+                }
+            };
+            drop(socket);
+            report_end.send(graceful).unwrap();
+        })
+    }
+
+    #[tokio::test]
+    async fn registered_client_reconnects_and_dispatches_a_fresh_publication() {
+        exercise_reconnect(None).await;
+    }
+
+    #[tokio::test]
+    async fn stopping_receive_cancels_pending_reconnect() {
+        exercise_reconnect(Some(Arc::new(tokio::sync::Notify::new()))).await;
+    }
+
+    async fn exercise_reconnect(reject_retry: Option<Arc<tokio::sync::Notify>>) {
+        timeout(Duration::from_secs(10), async {
+            let negotiations = Arc::new(AtomicUsize::new(0));
+            let (connected, mut peers) = mpsc::channel(2);
+            let router = Router::new()
+                .route(HUB_PATH, get(upgrade_new_connection))
+                .route(&format!("{HUB_PATH}/negotiate"), post(negotiate_new_connection))
+                .with_state(ReconnectPeer {
+                    negotiations: negotiations.clone(),
+                    connected,
+                    reject_retry: reject_retry.clone(),
+                });
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async { let _ = stopped.await; })
+                    .await
+            });
+
+            let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+            let (queue, _) = LocalQueue::new(QueueSettings {
+                mode: QueueMode::Inline,
+                capacity: 1,
+                parallelism: 1,
+            }).unwrap();
+            let (observe, mut deliveries) = mpsc::channel(2);
+            bus.local("hub-orders", queue).unwrap();
+            bus.route::<OrderNotice>("hub-orders").unwrap();
+            bus.handle("hub-orders", move |notice: OrderNotice, context| {
+                let observe = observe.clone();
+                async move { observe.try_send((notice, context)).map_err(|_| QueueError::Handler) }
+            }).unwrap();
+            let origin = TrustedOrigin::authenticated("host-tenant", "configured-hub", None).unwrap();
+            let endpoint = ClientEndpoint::new(&format!("http://{address}{HUB_PATH}"), "orders-application")
+                .unwrap()
+                .with_automatic_reconnect();
+            let mut client = endpoint.connect_with_ingress::<OrderNotice>(bus.build(), origin.clone())
+                .await.unwrap();
+            let first = peers.recv().await.unwrap();
+            assert_eq!(first.number, 1);
+            first.publications.send(publication(OrderNotice::NAME, INITIAL, "before drop")).await.unwrap();
+            client.receive().await.unwrap();
+            assert_delivery(deliveries.try_recv().unwrap(), INITIAL, "before drop", &origin);
+
+            // End only this established socket, without a SignalR or WebSocket
+            // close record. The same listener remains open for negotiation.
+            drop(first.publications);
+            assert!(!first.ended.await.unwrap());
+            println!("connection-1 dropped after dispatching {INITIAL}");
+
+            if let Some(rejected) = reject_retry {
+                {
+                    let receive = client.receive();
+                    tokio::pin!(receive);
+                    tokio::select! {
+                        result = &mut receive => panic!("receive finished before recovery: {result:?}"),
+                        () = rejected.notified() => {}
+                    }
+                    // Shutdown drops the receive that owns recovery.
+                }
+                assert!(matches!(client.receive().await, Err(ClientError::Closed)));
+                client.close().await.unwrap();
+                // Wait past the next scheduled delay, not the entire retry policy.
+                assert!(timeout(Duration::from_millis(2150), rejected.notified()).await.is_err());
+                assert_eq!(negotiations.load(Ordering::SeqCst), 2);
+                println!("shutdown during recovery prevented another negotiation after the refused retry");
+                stop.send(()).unwrap();
+                server.await.unwrap().unwrap();
+                drop(TcpListener::bind(address).await.unwrap());
+                return;
+            }
+
+            let replacement = {
+                let receive = client.receive();
+                tokio::pin!(receive);
+                let replacement = tokio::select! {
+                    result = &mut receive => panic!("receive finished before reconnecting: {result:?}"),
+                    seen = peers.recv() => seen.unwrap(),
+                };
+                assert_eq!(replacement.number, 2);
+                assert_eq!(negotiations.load(Ordering::SeqCst), 2);
+                assert!(deliveries.try_recv().is_err());
+                replacement.publications.send(publication(OrderNotice::NAME, AFTER_RECONNECT, "fresh after reconnect")).await.unwrap();
+                receive.await.unwrap();
+                replacement
+            };
+            assert_delivery(deliveries.try_recv().unwrap(), AFTER_RECONNECT, "fresh after reconnect", &origin);
+            println!("connection-2 negotiated and dispatched fresh {AFTER_RECONNECT} through the original client registration");
+
+            client.close().await.unwrap();
+            assert!(replacement.ended.await.unwrap());
+            assert!(timeout(Duration::from_millis(150), peers.recv()).await.is_err());
+            assert_eq!(negotiations.load(Ordering::SeqCst), 2);
+            println!("explicit close reached connection-2; no further negotiation");
+            stop.send(()).unwrap();
+            server.await.unwrap().unwrap();
+            drop(TcpListener::bind(address).await.unwrap());
+        }).await.unwrap();
     }
 
     #[tokio::test]
