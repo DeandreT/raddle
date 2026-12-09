@@ -1,0 +1,227 @@
+//! Explicitly enabled process-local storage for typed documents and events.
+
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+};
+
+use raddle::{
+    storage::StorageAction,
+    wire::{Codecs, Envelope, WireError, WireMessage},
+};
+use uuid::Uuid;
+
+/// Whether an application allows volatile prototype storage.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Mode {
+    /// Refuse to open a volatile store.
+    #[default]
+    Disabled,
+    /// Allow data to live only until the process or last store handle exits.
+    Prototype,
+}
+
+/// A typed storage operation could not be completed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The application did not enable prototype storage.
+    #[error("in-memory prototype storage is disabled")]
+    Disabled,
+    /// Invalid tenant, identity, decision or bounded page.
+    #[error("invalid in-memory storage operation")]
+    Invalid,
+    /// An insert found an existing document.
+    #[error("document already exists")]
+    Exists,
+    /// A required document was missing.
+    #[error("required document is missing")]
+    Missing,
+    /// Another append changed the stream or the event contract differs.
+    #[error("in-memory event stream conflict")]
+    Conflict,
+    /// The configured maximum number of documents and events was reached.
+    #[error("in-memory record capacity reached")]
+    Capacity,
+    /// A previous panic made the shared store unavailable.
+    #[error("in-memory store is unavailable")]
+    Unavailable,
+    /// Encoding or typed decoding failed.
+    #[error("in-memory storage wire error")]
+    Wire(#[from] WireError),
+}
+
+#[derive(Default)]
+struct State {
+    documents: HashMap<(String, &'static str, String), Envelope>,
+    streams: HashMap<(String, Uuid), Vec<Envelope>>,
+    count: usize,
+}
+
+/// Documents and streams shared only by clones of one opened instance.
+#[derive(Clone)]
+pub struct Store {
+    state: Arc<Mutex<State>>,
+    capacity: NonZeroUsize,
+}
+
+impl Store {
+    /// Opens empty storage only when the caller explicitly selects prototype mode.
+    pub fn open(mode: Mode, capacity: NonZeroUsize) -> Result<Self, Error> {
+        if mode != Mode::Prototype {
+            return Err(Error::Disabled);
+        }
+        Ok(Self {
+            state: Arc::new(Mutex::new(State::default())),
+            capacity,
+        })
+    }
+
+    /// Applies the common typed storage decision to a trusted tenant and
+    /// application-selected document ID. Returns whether a change committed.
+    pub fn apply<T: WireMessage>(
+        &self,
+        tenant: &str,
+        id: &str,
+        action: StorageAction<T>,
+    ) -> Result<bool, Error> {
+        if matches!(action, StorageAction::Nothing) {
+            return Ok(false);
+        }
+        let key = document_key::<T>(tenant, id)?;
+        let (allow_insert, allow_replace, envelope) = match action {
+            StorageAction::Insert(value) => (true, false, Envelope::encode(&value)?),
+            StorageAction::Update(value) | StorageAction::Store(value) => {
+                (false, true, Envelope::encode(&value)?)
+            }
+            StorageAction::Upsert(value) => (true, true, Envelope::encode(&value)?),
+            StorageAction::Delete(_) => {
+                let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+                let removed = state.documents.remove(&key).is_some();
+                state.count -= usize::from(removed);
+                return Ok(removed);
+            }
+            _ => return Err(Error::Invalid),
+        };
+        let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+        let full = state.count == self.capacity.get();
+        match state.documents.entry(key) {
+            Entry::Occupied(mut entry) if allow_replace => {
+                entry.insert(envelope);
+            }
+            Entry::Occupied(_) => return Err(Error::Exists),
+            Entry::Vacant(_) if !allow_insert => return Err(Error::Missing),
+            Entry::Vacant(_) if full => return Err(Error::Capacity),
+            Entry::Vacant(entry) => {
+                entry.insert(envelope);
+                state.count += 1;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads a typed snapshot without holding the lock while decoding it.
+    pub fn document<T: WireMessage>(
+        &self,
+        tenant: &str,
+        id: &str,
+        codecs: &Codecs,
+    ) -> Result<Option<T>, Error> {
+        let key = document_key::<T>(tenant, id)?;
+        let value = self
+            .state
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .documents
+            .get(&key)
+            .cloned();
+        value
+            .map(|value| codecs.decode(&value).map_err(Error::from))
+            .transpose()
+    }
+
+    /// Appends one bounded typed batch at exactly `expected` prior events.
+    /// Revision zero creates the stream. Returns the new revision.
+    pub fn append<T: WireMessage>(
+        &self,
+        tenant: &str,
+        stream: Uuid,
+        expected: usize,
+        events: &[T],
+    ) -> Result<usize, Error> {
+        let key = stream_key(tenant, stream)?;
+        if !(1..=256).contains(&events.len()) {
+            return Err(Error::Invalid);
+        }
+        let encoded = events
+            .iter()
+            .map(Envelope::encode)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+        if state.count + encoded.len() > self.capacity.get() {
+            return Err(Error::Capacity);
+        }
+        let stream = state.streams.get(&key);
+        if stream.map_or(0, Vec::len) != expected
+            || stream
+                .and_then(|events| events.first())
+                .is_some_and(|event| event.contract() != T::NAME)
+        {
+            return Err(Error::Conflict);
+        }
+        let added = encoded.len();
+        state.streams.entry(key).or_default().extend(encoded);
+        state.count += added;
+        Ok(expected + added)
+    }
+
+    /// Reads a bounded page after an exclusive revision. Missing streams are empty.
+    pub fn events<T: WireMessage>(
+        &self,
+        tenant: &str,
+        stream: Uuid,
+        after: usize,
+        limit: usize,
+        codecs: &Codecs,
+    ) -> Result<Vec<T>, Error> {
+        let key = stream_key(tenant, stream)?;
+        if !(1..=256).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        let page: Vec<_> = {
+            let state = self.state.lock().map_err(|_| Error::Unavailable)?;
+            let Some(stream) = state.streams.get(&key) else {
+                return Ok(Vec::new());
+            };
+            if stream[0].contract() != T::NAME {
+                return Err(Error::Conflict);
+            }
+            stream.iter().skip(after).take(limit).cloned().collect()
+        };
+        page.iter()
+            .map(|event| codecs.decode(event).map_err(Error::from))
+            .collect()
+    }
+}
+
+fn document_key<T: WireMessage>(
+    tenant: &str,
+    id: &str,
+) -> Result<(String, &'static str, String), Error> {
+    if !valid_key(tenant) || !valid_key(id) {
+        return Err(Error::Invalid);
+    }
+    Ok((tenant.to_owned(), T::NAME, id.to_owned()))
+}
+
+fn stream_key(tenant: &str, stream: Uuid) -> Result<(String, Uuid), Error> {
+    if !valid_key(tenant) || stream.is_nil() {
+        return Err(Error::Invalid);
+    }
+    Ok((tenant.to_owned(), stream))
+}
+
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 128 && !key.chars().any(char::is_control)
+}
