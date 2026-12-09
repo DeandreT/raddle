@@ -81,23 +81,58 @@ pub struct QueueSnapshot {
     pub cancelled: u64,
 }
 
+/// Payload-free depths sampled from one partitioned local queue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartitionWaitingDepth {
+    /// Configured slots, excluding exempt work.
+    pub lane_count: usize,
+    /// Accepted waiting jobs across all slots and the exempt lane.
+    pub waiting: usize,
+    /// Most waiting jobs in any one slot, excluding exempt work.
+    pub busiest_lane: usize,
+    /// Accepted waiting jobs that do not acquire an execution slot.
+    pub exempt_waiting: usize,
+    /// Jobs currently executing, separately from all waiting depths.
+    pub active: usize,
+}
+
+struct WaitingDepth {
+    counts: Arc<[AtomicUsize]>,
+    lane: usize,
+}
+
+impl Drop for WaitingDepth {
+    fn drop(&mut self) {
+        self.counts[self.lane].fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 type Operation = BoxFuture<'static, Result<(), QueueError>>;
 struct Job {
     operation: Operation,
     slot: Option<usize>,
     waiting: OwnedSemaphorePermit,
+    depth: Option<WaitingDepth>,
 }
 struct BufferedPermit {
     channel: mpsc::OwnedPermit<Job>,
     waiting: OwnedSemaphorePermit,
     slot: Option<usize>,
+    depths: Option<Arc<[AtomicUsize]>>,
 }
 impl BufferedPermit {
     fn send(self, operation: Operation) {
+        // Only jobs handed to the runner count, not senders reserving admission.
+        let depth = self.depths.map(|counts| {
+            let lane = self.slot.unwrap_or(counts.len() - 1);
+            counts[lane].fetch_add(1, Ordering::Relaxed);
+            WaitingDepth { counts, lane }
+        });
         self.channel.send(Job {
             operation,
             slot: self.slot,
             waiting: self.waiting,
+            depth,
         });
     }
 }
@@ -111,6 +146,7 @@ pub struct LocalQueue {
     inline_admission: Arc<Semaphore>,
     waiting: Arc<Semaphore>,
     slots: Option<Arc<SlotSet>>,
+    depths: Option<Arc<[AtomicUsize]>>,
 }
 
 /// Single ownership of the receiving block prevents simultaneous/double starts.
@@ -148,6 +184,9 @@ impl LocalQueue {
         }
         let (sender, receiver) = mpsc::channel(settings.capacity);
         let waiting = Arc::new(Semaphore::new(settings.capacity));
+        let depths = slots
+            .as_ref()
+            .map(|slots| (0..=slots.len()).map(|_| AtomicUsize::new(0)).collect());
         let state = Arc::new(State {
             accepting: AtomicBool::new(true),
             active: AtomicUsize::new(0),
@@ -164,6 +203,7 @@ impl LocalQueue {
                 inline_admission: Arc::new(Semaphore::new(settings.parallelism)),
                 waiting: Arc::clone(&waiting),
                 slots: slots.clone(),
+                depths,
             },
             QueueRunner {
                 receiver,
@@ -228,6 +268,29 @@ impl LocalQueue {
             failed: self.state.failed.load(Ordering::Relaxed),
             cancelled: self.state.cancelled.load(Ordering::Relaxed),
         }
+    }
+
+    /// Samples accepted waiting jobs across this partitioned queue, including
+    /// its exempt lane. Returns `None` for an unpartitioned queue; an empty
+    /// partitioned queue reports zero. Counts are observational, not atomic
+    /// across lanes or with the existing active-handler count.
+    pub fn partition_waiting_depth(&self) -> Option<PartitionWaitingDepth> {
+        let (exempt, lanes) = self.depths.as_deref()?.split_last()?;
+        let exempt_waiting = exempt.load(Ordering::Relaxed);
+        let mut waiting = exempt_waiting;
+        let mut busiest_lane = 0;
+        for lane in lanes {
+            let depth = lane.load(Ordering::Relaxed);
+            waiting += depth;
+            busiest_lane = busiest_lane.max(depth);
+        }
+        Some(PartitionWaitingDepth {
+            lane_count: lanes.len(),
+            waiting,
+            busiest_lane,
+            exempt_waiting,
+            active: self.state.active.load(Ordering::Acquire),
+        })
     }
 
     /// Waits for bounded admission, not handler completion in buffered mode.
@@ -342,6 +405,7 @@ impl LocalQueue {
             channel,
             waiting,
             slot: None,
+            depths: None,
         }
         .send(Box::pin(job));
         Ok(())
@@ -365,6 +429,7 @@ impl LocalQueue {
             channel: permit,
             waiting,
             slot: None,
+            depths: self.depths.clone(),
         })
     }
 }
@@ -461,6 +526,7 @@ impl QueueRunner {
                 break;
             };
             drop(job.waiting);
+            drop(job.depth);
             let state = Arc::clone(&self.state);
             active.push(Box::pin(async move {
                 let _lease = lease;
@@ -684,6 +750,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(queue.snapshot().buffered, 2);
+        let depth = queue.partition_waiting_depth().unwrap();
+        assert_eq!((depth.waiting, depth.busiest_lane, depth.active), (1, 1, 1));
         let executed = Arc::new(AtomicBool::new(false));
         let ran = executed.clone();
         {
@@ -695,12 +763,14 @@ mod tests {
             assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         }
         assert_eq!(queue.snapshot().buffered, 2);
+        assert_eq!(queue.partition_waiting_depth().unwrap().waiting, 1);
         queue.pause().unwrap();
         shutdown.shutdown();
         tokio::time::timeout(Duration::from_secs(5), queue.sender.closed())
             .await
             .unwrap();
         reserved.send(Box::pin(async { Ok(()) }));
+        assert_eq!(queue.partition_waiting_depth().unwrap().waiting, 2);
         gate.add_permits(1);
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -710,6 +780,7 @@ mod tests {
         assert!(!executed.load(Ordering::SeqCst));
         assert_eq!(queue.snapshot().completed, 3);
         assert_eq!(queue.snapshot().buffered, 0);
+        assert_eq!(queue.partition_waiting_depth().unwrap().waiting, 0);
     }
 
     #[tokio::test]
