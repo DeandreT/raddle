@@ -25,17 +25,7 @@ use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-#[derive(Serialize, Deserialize)]
-struct Work(u32);
-
-impl WireMessage for Work {
-    const NAME: &'static str = "test.rabbit-ordinary-receive";
-    const VERSION: u32 = 1;
-}
-
-#[tokio::test]
-#[ignore = "requires a disposable numeric-loopback RADDLE_RABBITMQ_TEST_URI"]
-async fn ordinary_rabbit_receive_guards_inline_and_buffered_bindings() {
+fn loopback_broker_uri() -> String {
     let uri = std::env::var("RADDLE_RABBITMQ_TEST_URI").unwrap();
     let address = uri.strip_prefix("amqp://").unwrap();
     let authority = address.split('/').next().unwrap();
@@ -47,6 +37,21 @@ async fn ordinary_rabbit_receive_guards_inline_and_buffered_bindings() {
         .next()
         .unwrap();
     assert!(host.parse::<std::net::Ipv4Addr>().unwrap().is_loopback());
+    uri
+}
+
+#[derive(Serialize, Deserialize)]
+struct Work(u32);
+
+impl WireMessage for Work {
+    const NAME: &'static str = "test.rabbit-ordinary-receive";
+    const VERSION: u32 = 1;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable numeric-loopback RADDLE_RABBITMQ_TEST_URI"]
+async fn ordinary_rabbit_receive_guards_inline_and_buffered_bindings() {
+    let uri = loopback_broker_uri();
     let connection = Connection::connect(&uri).await.unwrap();
     let inspector = lapin::Connection::connect(&uri, lapin::ConnectionProperties::default())
         .await
@@ -213,6 +218,167 @@ async fn ordinary_rabbit_receive_guards_inline_and_buffered_bindings() {
         .close(200, "fixture complete".into())
         .await
         .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL and numeric-loopback RADDLE_RABBITMQ_TEST_URI"]
+async fn ordinary_rabbit_receive_settles_after_postgres_inbox_commit(pool: sqlx::PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION wait_for_test_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN PERFORM pg_advisory_xact_lock(5669); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER wait_for_test_commit AFTER INSERT ON raddle_jobs
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_for_test_commit();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut commit_gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(5669)")
+        .execute(&mut *commit_gate)
+        .await
+        .unwrap();
+
+    let uri = loopback_broker_uri();
+    let connection = Connection::connect(&uri).await.unwrap();
+    let inspector = lapin::Connection::connect(&uri, lapin::ConnectionProperties::default())
+        .await
+        .unwrap();
+    let inspector_channel = inspector.create_channel().await.unwrap();
+    let queue = format!("ordinary-postgres-{}", Uuid::new_v4());
+    let topology = Topology::new(
+        [],
+        [Queue {
+            name: queue.clone(),
+            durable: true,
+        }],
+        [],
+    )
+    .unwrap();
+    connection.declare_topology(&topology).await.unwrap();
+    let publisher = connection
+        .publisher([Route {
+            alias: "orders".into(),
+            exchange: String::new(),
+            routing_key: queue.clone(),
+        }])
+        .await
+        .unwrap();
+
+    let mut host = Host::new(WAIT).unwrap();
+    let handle = host.handle();
+    let rejected = Arc::new(AtomicBool::new(false));
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder
+        .durable("orders", raddle_postgres::Store::new(pool.clone()))
+        .unwrap();
+    builder
+        .build()
+        .rabbit_receive(
+            "orders",
+            TrustedOrigin::authenticated("shop", "broker", None).unwrap(),
+            JsonIngress::new(Default::default()),
+            1,
+            Some(ReceiveIdempotency::default()),
+            {
+                let rejected = Arc::clone(&rejected);
+                move |_| {
+                    rejected.store(true, Ordering::Relaxed);
+                    Requeue::No
+                }
+            },
+        )
+        .unwrap()
+        .attach(&mut host, "durable-orders", connection.clone(), &queue, 1)
+        .unwrap();
+    let hosted = tokio::spawn(host.run());
+    let first = Envelope::encode(&Work(1)).unwrap();
+    let neighbor = Envelope::encode(&Work(2)).unwrap();
+    publisher.publish("orders", &first).await.unwrap();
+    publisher.publish("orders", &first).await.unwrap();
+    publisher.publish("orders", &neighbor).await.unwrap();
+
+    // The first delivery is inside COMMIT. With prefetch one, RabbitMQ
+    // cannot hand out the duplicate or neighbor before that delivery is ACKed.
+    time::timeout(WAIT, async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database
+                 WHERE datname = current_database()) AND classid = 0
+                 AND objid = 5669 AND objsubid = 1 AND NOT granted)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let queued = inspector_channel
+        .queue_declare(
+            queue.as_str().into(),
+            QueueDeclareOptions {
+                passive: true,
+                durable: true,
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!((queued.message_count(), queued.consumer_count()), (2, 1));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_jobs")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    commit_gate.commit().await.unwrap();
+
+    let stored: Vec<Vec<u8>> = time::timeout(WAIT, async {
+        loop {
+            let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT envelope FROM raddle_jobs
+                 WHERE tenant = 'shop' AND destination = 'orders' AND status = 'ready'
+                 AND attempts = 0 ORDER BY sequence",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            if rows.len() >= 2 {
+                break rows;
+            }
+            time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        [first.to_vec().unwrap(), neighbor.to_vec().unwrap()]
+    );
+    assert!(!rejected.load(Ordering::Relaxed));
+
+    handle.shutdown();
+    time::timeout(WAIT, hosted).await.unwrap().unwrap().unwrap();
+    let mut remaining = connection.receiver(&queue, 1).await.unwrap();
+    assert!(
+        remaining
+            .receive(Duration::from_millis(150))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    remaining.close().await.unwrap();
+    inspector
+        .close(200, "fixture complete".into())
+        .await
+        .unwrap();
+    publisher.close().await.unwrap();
     connection.close().await.unwrap();
 }
 
