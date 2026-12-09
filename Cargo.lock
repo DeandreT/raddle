@@ -4554,6 +4554,8 @@ dependencies = [
  "chrono",
  "futures-util",
  "lapin",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "prost 0.14.4",
  "raddle",
  "raddle-batching",
