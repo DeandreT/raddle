@@ -144,12 +144,17 @@ override stays on the same provider. The result uses the callout's trusted job
 tenant and correlation (or the callout ID if absent), with the callout ID as its
 cause. Text results also include the original callout body.
 
+`with_prompt_limit` bounds the composed user prompt, including serialized
+context, in UTF-16 code units. Oversized prompts fail before calling the model.
+`with_provider_timeout` bounds the call itself (two minutes by default); the
+worker deadline still bounds the entire delivery.
+
 The worker commits the result delivery and completes the callout together.
 `with_provider_retry_cooldown` sets a fixed delay for errors returned by the
 provider. Delivery attempt and expiry limits still apply. Without a cooldown,
-provider errors use the existing SQLite backoff; worker timeouts and storage
-errors always use that backoff. An unregistered response type or malformed
-structured answer dead-letters without a result. A provider request is an
+provider errors use the existing SQLite backoff; provider timeouts, worker
+timeouts and storage errors always use that backoff. An unregistered response
+type or malformed structured answer dead-letters without a result. A provider request is an
 external effect: if execution times out or fails before commit, a retry can
 call the provider again. The
 producer's transaction has already committed, but the worker holds SQLite's
