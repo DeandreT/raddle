@@ -1,5 +1,6 @@
 //! Deterministic clocks, custody checks, fault injection, and application test helpers.
 
+mod attempts;
 #[cfg(feature = "scenarios")]
 mod case_events;
 #[cfg(feature = "fault-checkpoints")]
@@ -10,6 +11,7 @@ pub mod cluster;
 pub mod conformance;
 #[cfg(feature = "event-model")]
 pub mod event_model;
+pub mod fixture;
 #[cfg(feature = "host-fixtures")]
 pub mod host_fixture;
 #[cfg(feature = "tracked-http")]
@@ -27,6 +29,7 @@ pub mod scenario;
 pub mod transaction;
 mod transport;
 
+pub use attempts::{AttemptScript, AttemptScriptError, AttemptSummary};
 #[cfg(feature = "fault-checkpoints")]
 pub use checkpoint::{Checkpoint, CheckpointClosed, CheckpointObservation, checkpoint};
 pub use clock::{ClockError, ManualClock};
