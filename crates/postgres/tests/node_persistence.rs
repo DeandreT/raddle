@@ -7,6 +7,124 @@ use uuid::Uuid;
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn previous_live_owner_cannot_release_its_peers_assignment(pool: PgPool) {
+    let options = ClusterOptions::new(
+        "release-ownership",
+        &["worker"],
+        vec![AgentSpec::new("work", "worker").unwrap()],
+    )
+    .unwrap();
+    let previous = Cluster::connect(pool.clone(), options.clone())
+        .await
+        .unwrap();
+    let peer_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let peer = Cluster::connect(peer_pool.clone(), options).await.unwrap();
+    let previous_member = previous.register("previous", &["worker"]).await.unwrap();
+    let peer_member = peer.register("peer", &["worker"]).await.unwrap();
+    let old = previous
+        .acquire(&previous_member, "work")
+        .await
+        .unwrap()
+        .unwrap();
+    previous.release(&old).await.unwrap();
+    let current = peer.acquire(&peer_member, "work").await.unwrap().unwrap();
+
+    let before = peer.assignments(1).await.unwrap().remove(0);
+    assert_eq!(before.owner, Some(peer_member.instance()));
+    assert_eq!(before.epoch, old.epoch() + 1);
+    assert!(before.live);
+    previous.heartbeat(&previous_member).await.unwrap();
+    assert!(matches!(
+        previous.release(&old).await,
+        Err(ClusterError::StaleLease)
+    ));
+
+    let after = peer.assignments(1).await.unwrap().remove(0);
+    assert_eq!(
+        (
+            after.agent,
+            after.owner,
+            after.epoch,
+            after.lease_until,
+            after.live
+        ),
+        (
+            before.agent,
+            before.owner,
+            before.epoch,
+            before.lease_until,
+            before.live
+        )
+    );
+    peer.renew(&current).await.unwrap();
+    previous.leave(&previous_member).await.unwrap();
+    peer.leave(&peer_member).await.unwrap();
+    peer_pool.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn node_record_health_reports_profile_presence_without_requiring_live_membership(
+    pool: PgPool,
+) {
+    let options = |namespace| {
+        ClusterOptions::new(
+            namespace,
+            &["worker"],
+            vec![AgentSpec::new("work", "worker").unwrap()],
+        )
+        .unwrap()
+    };
+    let writer = Cluster::connect(pool.clone(), options("health"))
+        .await
+        .unwrap();
+    let reader_pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let reader = Cluster::connect(reader_pool.clone(), options("health"))
+        .await
+        .unwrap();
+    let neighbor = Cluster::connect(pool.clone(), options("neighbor"))
+        .await
+        .unwrap();
+    let logical = Uuid::new_v4();
+    let identity = NodeIdentity::new(logical, "dbcontrol://node-health", "1.0").unwrap();
+    let present_in_neighbor = neighbor
+        .register_identified(&identity, "neighbor", &["worker"])
+        .await
+        .unwrap();
+
+    assert!(reader.node_record(logical).await.unwrap().is_none());
+    let member = writer
+        .register_identified(&identity, "health", &["worker"])
+        .await
+        .unwrap();
+    let live = reader.node_record(logical).await.unwrap().unwrap();
+    assert_eq!(
+        (live.id, live.active_instance),
+        (logical, Some(member.instance()))
+    );
+    assert!(reader.node_record(Uuid::new_v4()).await.unwrap().is_none());
+
+    writer.leave(&member).await.unwrap();
+    assert!(reader.members(1).await.unwrap().is_empty());
+    let retained = reader.node_record(logical).await.unwrap().unwrap();
+    assert_eq!(
+        (retained.number, retained.active_instance),
+        (live.number, None)
+    );
+    neighbor.leave(&present_in_neighbor).await.unwrap();
+    reader_pool.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn persisted_members_and_assignments_are_visible_and_owner_scoped(pool: PgPool) {
     let full_name = "a".repeat(64);
     let label = "é".repeat(64);

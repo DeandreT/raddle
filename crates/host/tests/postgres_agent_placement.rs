@@ -28,6 +28,8 @@ const WAIT: Duration = Duration::from_secs(10);
 mod cohort;
 #[path = "postgres_agent_placement/database_groups.rs"]
 mod database_groups;
+#[path = "postgres_agent_placement/node_restart.rs"]
+mod node_restart;
 #[path = "postgres_agent_placement/projection_warmup.rs"]
 mod projection_warmup;
 
