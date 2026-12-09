@@ -30,6 +30,9 @@ mod quorum;
 #[path = "broker/replay.rs"]
 mod replay;
 #[cfg(feature = "replay")]
+#[path = "broker/replay_durable.rs"]
+mod replay_durable;
+#[cfg(feature = "replay")]
 #[path = "broker/replay_topic.rs"]
 mod replay_topic;
 #[path = "broker/retry_tiers.rs"]
