@@ -10,6 +10,15 @@ them before acknowledging custody. Delayed scheduling and release are caller-own
 passes, not hidden background workers. Redis scripts do not roll back earlier
 writes when a later command fails, so partial-state and corrected retries matter.
 
+With `host-native-ack`, use `Broker::native_ack(...).attach(...)` to register
+an external Streams service on a Host. Supply a caller-opened dedicated read
+connection. `Host::suppress_external_startup()` skips the service, including
+group setup. The service renews queued and running entries in bounded,
+process-local lanes. It acknowledges `Complete` only if the pending generation
+still belongs to it; `Retry` leaves the original pending for reclaim. Shutdown
+drains admitted work. Use one active registration per stream/group if logical
+groups must never run concurrently across hosts.
+
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for durability, scheduling format, ownership, lease and interoperability limits.
 

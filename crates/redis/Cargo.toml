@@ -8,8 +8,13 @@ repository.workspace = true
 readme = "README.md"
 description = "Redis Streams transport, typed documents, and saga state for raddle"
 
+[features]
+host-native-ack = ["dep:futures-util", "dep:raddle-host"]
+
 [dependencies]
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 redis = { version = "0.32", default-features = false, features = ["tokio-rustls-comp", "script", "streams"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 serde.workspace = true
