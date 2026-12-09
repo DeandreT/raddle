@@ -15,6 +15,7 @@ message-data = ["dep:flate2", "dep:percent-encoding", "dep:url"]
 nats = ["dep:async-nats", "dep:futures-util", "tokio/io-util", "tokio/time"]
 postgres = ["dep:sqlx", "tokio/time"]
 s3 = ["dep:aws-sdk-s3", "tokio/io-util", "tokio/time"]
+sqlserver = ["dep:futures-util", "dep:tiberius", "futures-util/io", "tokio/time"]
 tcp = ["dep:raddle-tcp", "tokio/time"]
 
 [dependencies]
@@ -39,6 +40,7 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
+tiberius = { version = "0.13", optional = true, default-features = false, features = ["tds80", "rustls"] }
 tokio = { workspace = true, features = ["rt"] }
 tracing = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v5"] }
@@ -50,7 +52,7 @@ lapin = { version = "4.12.3", default-features = false, features = ["tokio"] }
 raddle-crypto = { path = "../crypto", version = "0.1.0" }
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["compat", "rt"] }
 url.workspace = true
 
 [lints]
