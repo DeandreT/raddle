@@ -1,3 +1,4 @@
+//! Offline unit tests for the opt-in Amazon SNS Wolverine V6.62.0 wire adapter.
 #![cfg(feature = "wolverine-interop")]
 
 use std::collections::BTreeMap;

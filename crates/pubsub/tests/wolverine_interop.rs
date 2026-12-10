@@ -1,3 +1,4 @@
+//! Offline unit tests for the opt-in Google Pub/Sub Wolverine V6.62.0 wire adapter.
 #![cfg(feature = "wolverine-interop")]
 
 use std::collections::BTreeMap;
@@ -76,7 +77,10 @@ fn sample_envelope(group: Option<&str>) -> Envelope {
         Err(err) => panic!("envelope creation failed: {err}"),
     };
     if let Some(g) = group {
-        env.with_dispatch(Dispatch::resolved(Some(GroupId::new(g)), None))
+        match env.with_dispatch(Dispatch::resolved(Some(GroupId::new(g)), None)) {
+            Ok(dispatched) => dispatched,
+            Err(err) => panic!("dispatch attachment failed: {err}"),
+        }
     } else {
         env
     }
