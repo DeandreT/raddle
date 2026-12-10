@@ -16,6 +16,8 @@ use fe2o3_amqp_types::{
     primitives::Value,
 };
 use raddle::wire::{Envelope, EnvelopeLimits, WireError, WireMessage};
+#[cfg(feature = "wolverine-interop")]
+use raddle_serialization::wolverine::{WolverineDecoded, WolverineEndpointBinding, WolverineError};
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
@@ -160,6 +162,20 @@ impl HeldMessage {
         Envelope::from_slice(self.data_body()?, EnvelopeLimits::default())
     }
 
+    /// Decodes ordinary Wolverine JSON under a caller-configured binding.
+    ///
+    /// The native `Subject`, `MessageId`, `ContentType` and `CorrelationId` are
+    /// authoritative for wire projection. Correlation stays in the untrusted
+    /// Wolverine metadata sidecar. Decoding does not settle the broker lock.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn decode_wolverine(
+        &self,
+        binding: &WolverineEndpointBinding,
+    ) -> Result<WolverineDecoded, WolverineError> {
+        let body = self.data_body().map_err(|_| WolverineError::Malformed)?;
+        crate::wolverine::decode(&self.message, binding, body)
+    }
+
     /// Adapts a single native JSON data section to the caller-selected contract `M`.
     ///
     /// An AMQP UUID or a compact, hyphenated, braced, or parenthesized UUID
@@ -249,7 +265,7 @@ impl HeldMessage {
     }
 }
 
-fn parse_native_uuid(id: &str) -> Option<Uuid> {
+pub(super) fn parse_native_uuid(id: &str) -> Option<Uuid> {
     let id = id.trim();
     match id.as_bytes() {
         [b'(', inner @ .., b')'] if inner.len() == 36 => Uuid::try_parse_ascii(inner).ok(),
