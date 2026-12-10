@@ -230,9 +230,9 @@ impl WolverineMySqlQueue {
                 body LONGBLOB NOT NULL,
                 message_type VARCHAR(500) NOT NULL,
                 keep_until DATETIME(6) NULL,
-                timestamp DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)){ready_order_col},
+                timestamp DATETIME NULL DEFAULT (UTC_TIMESTAMP(6)){ready_order_col},
                 PRIMARY KEY (id)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            ) ENGINE=InnoDB"
         ))
         .execute(pool)
         .await?;
@@ -244,9 +244,9 @@ impl WolverineMySqlQueue {
                 message_type VARCHAR(500) NOT NULL,
                 execution_time DATETIME(6) NOT NULL,
                 keep_until DATETIME(6) NULL,
-                timestamp DATETIME(6) NOT NULL DEFAULT (UTC_TIMESTAMP(6)){scheduled_order_col},
+                timestamp DATETIME NULL DEFAULT (UTC_TIMESTAMP(6)){scheduled_order_col},
                 PRIMARY KEY (id)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            ) ENGINE=InnoDB"
         ))
         .execute(pool)
         .await?;

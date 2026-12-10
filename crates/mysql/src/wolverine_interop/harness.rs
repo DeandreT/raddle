@@ -176,7 +176,7 @@ pub async fn wolverine_mysql_ensure_witness_table(
             note TEXT NULL,
             attempts INT NOT NULL,
             handled_at DATETIME(6) NOT NULL
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+        ) ENGINE=InnoDB"
     ))
     .execute(pool)
     .await?;
