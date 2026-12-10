@@ -33,6 +33,8 @@ mod store;
 mod store_metrics;
 pub mod tenancy;
 mod tracking;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine_interop;
 mod worker;
 
 pub use conversation::{

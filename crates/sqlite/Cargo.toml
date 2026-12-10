@@ -9,9 +9,11 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+default = []
 host = ["dep:raddle-host"]
 model-callouts = ["dep:futures-util", "dep:schemars", "tokio/macros"]
 model-callout-metrics = ["model-callouts", "dep:opentelemetry"]
+wolverine-interop = ["dep:raddle-serialization"]
 
 [[example]]
 name = "sqlite_durable"
@@ -20,6 +22,7 @@ test = true
 [dependencies]
 raddle.workspace = true
 raddle-host = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true, features = ["wolverine-interop"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 chrono.workspace = true
 uuid.workspace = true
@@ -50,6 +53,10 @@ required-features = ["model-callouts"]
 [[test]]
 name = "projection_callouts"
 required-features = ["model-callouts"]
+
+[[test]]
+name = "wolverine_interop"
+required-features = ["wolverine-interop"]
 
 [lints]
 workspace = true

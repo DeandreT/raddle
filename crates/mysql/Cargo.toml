@@ -8,8 +8,13 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+default = []
+wolverine-interop = ["dep:raddle-serialization"]
+
 [dependencies]
 raddle.workspace = true
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true, features = ["wolverine-interop"] }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +28,10 @@ uuid.workspace = true
 [dev-dependencies]
 raddle-host.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[test]]
+name = "wolverine_interop"
+required-features = ["wolverine-interop"]
 
 [lints]
 workspace = true
