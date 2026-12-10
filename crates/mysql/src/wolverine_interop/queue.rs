@@ -251,6 +251,34 @@ impl WolverineMySqlQueue {
         .execute(pool)
         .await?;
 
+        if self.config.deterministic_ordering {
+            for (table_name, qualified_table) in [
+                (self.ready_table.as_str(), ready_q.as_str()),
+                (self.scheduled_table.as_str(), scheduled_q.as_str()),
+            ] {
+                let has_col: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = 'queue_order'",
+                )
+                .bind(&self.config.transport_database)
+                .bind(table_name)
+                .fetch_one(pool)
+                .await?;
+                if has_col == 0 {
+                    let uq_name = quote_mysql_ident(&wolverine_mysql_shorten_identifier(
+                        &format!("uq_{table_name}_queue_order"),
+                    ))?;
+                    sqlx::query(&format!(
+                        "ALTER TABLE {qualified_table}
+                         ADD COLUMN queue_order BIGINT NOT NULL AUTO_INCREMENT,
+                         ADD UNIQUE KEY {uq_name} (queue_order)"
+                    ))
+                    .execute(pool)
+                    .await?;
+                }
+            }
+        }
+
         Ok(())
     }
 
