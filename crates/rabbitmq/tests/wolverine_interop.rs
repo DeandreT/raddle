@@ -328,3 +328,29 @@ fn rabbit_interop_friendly_dlq_preserves_type_and_stamps_flat_headers_and_parses
     ));
     Ok(())
 }
+
+#[test]
+fn normalize_wolverine_amqp_uri_maps_trailing_slash_to_default_vhost() {
+    use raddle_rabbitmq::wolverine::normalize_wolverine_amqp_uri;
+
+    assert_eq!(
+        normalize_wolverine_amqp_uri("amqp://phase2:phase2_local@127.0.0.1:5672/"),
+        "amqp://phase2:phase2_local@127.0.0.1:5672/%2f"
+    );
+    assert_eq!(
+        normalize_wolverine_amqp_uri("amqps://u:p@127.0.0.1:5671/"),
+        "amqps://u:p@127.0.0.1:5671/%2f"
+    );
+    assert_eq!(
+        normalize_wolverine_amqp_uri("amqp://phase2:phase2_local@127.0.0.1:5672/%2f"),
+        "amqp://phase2:phase2_local@127.0.0.1:5672/%2f"
+    );
+    assert_eq!(
+        normalize_wolverine_amqp_uri("amqp://phase2:phase2_local@127.0.0.1:5672/custom"),
+        "amqp://phase2:phase2_local@127.0.0.1:5672/custom"
+    );
+    assert_eq!(
+        normalize_wolverine_amqp_uri("amqp://phase2:phase2_local@127.0.0.1:5672"),
+        "amqp://phase2:phase2_local@127.0.0.1:5672"
+    );
+}

@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use futures_util::{Stream, stream};
-use raddle::wire::WireMessage;
+use raddle::wire::{Envelope, WireMessage};
 use raddle_pubsub::wolverine::{BATCHED_ATTRIBUTE, WolverinePubSubCodec};
 use raddle_serialization::wolverine::uri::ReplyUriPrefix;
 use raddle_serialization::wolverine::{
     ReplyUriAllowlist, WolverineAliasRegistry, WolverineDecoded, WolverineEndpointBinding,
-    WolverineLimits,
+    WolverineLimits, WolverineMetadata,
 };
 use raddle_serialization::{EndpointCodecs, Limits, Registry};
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,7 @@ mod protocol {
     tonic::include_proto!("google.pubsub.v1");
 }
 
+use protocol::publisher_client::PublisherClient;
 use protocol::publisher_server::{Publisher, PublisherServer};
 use protocol::subscriber_server::{Subscriber, SubscriberServer};
 use protocol::{
@@ -104,24 +105,69 @@ impl WireMessage for ReadingV0Control {
 }
 
 struct Args {
+    mode: String,
     port: u16,
     project: String,
+    broker_uri: String,
+    outbound: String,
+    tenant: String,
+    shape: String,
+    sensor: String,
+    sequence: u32,
+    note: String,
 }
 
 fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
     let mut args = Args {
+        mode: "serve".to_owned(),
         port: 0,
         project: "interop-local".to_owned(),
+        broker_uri: String::new(),
+        outbound: "interop-ps-in".to_owned(),
+        tenant: "tenant-a".to_owned(),
+        shape: "single".to_owned(),
+        sensor: "sensor-7".to_owned(),
+        sequence: 42,
+        note: "München 🌐".to_owned(),
     };
     let mut iter = std::env::args().skip(1);
     while let Some(flag) = iter.next() {
         match flag.as_str() {
+            "--mode" => args.mode = iter.next().ok_or("--mode requires a value")?,
+            "--profile" => {
+                let value = iter.next().ok_or("--profile requires a value")?;
+                if !matches!(value.as_str(), "pubsub" | "gcp-pubsub") {
+                    return Err(format!("unsupported profile for Pub/Sub peer: {value}").into());
+                }
+            }
             "--port" => {
                 let raw = iter.next().ok_or("--port requires a value")?;
                 args.port = raw.parse()?;
             }
             "--project" => {
                 args.project = iter.next().ok_or("--project requires a value")?;
+            }
+            "--broker-uri" => {
+                args.broker_uri = iter.next().ok_or("--broker-uri requires a value")?;
+            }
+            "--outbound" => {
+                args.outbound = iter.next().ok_or("--outbound requires a value")?;
+            }
+            "--tenant" => {
+                args.tenant = iter.next().ok_or("--tenant requires a value")?;
+            }
+            "--shape" => {
+                args.shape = iter.next().ok_or("--shape requires a value")?;
+            }
+            "--sensor" => {
+                args.sensor = iter.next().ok_or("--sensor requires a value")?;
+            }
+            "--sequence" => {
+                let raw = iter.next().ok_or("--sequence requires a value")?;
+                args.sequence = raw.parse()?;
+            }
+            "--note" => {
+                args.note = iter.next().ok_or("--note requires a value")?;
             }
             other => return Err(format!("unknown argument: {other}").into()),
         }
@@ -521,6 +567,66 @@ impl Subscriber for LoopbackBroker {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let codec = build_codec(&args.project)?;
+
+    if args.mode == "send" {
+        if args.broker_uri.is_empty() {
+            return Err("--broker-uri is required for --mode send".into());
+        }
+        let endpoint = if args.broker_uri.starts_with("http://") {
+            args.broker_uri.clone()
+        } else {
+            format!("http://{}", args.broker_uri)
+        };
+        let topic_path = format!("projects/{}/topics/{}", args.project, args.outbound);
+        let reading = PutReading {
+            sensor: args.sensor.clone(),
+            sequence: args.sequence,
+            note: Some(args.note.clone()),
+        };
+        let envelope = Envelope::encode(&reading)?;
+        let meta = WolverineMetadata {
+            source: Some("raddle://pubsub-peer".to_owned()),
+            correlation_id: Some("raddle-pubsub-corr-1".to_owned()),
+            ..WolverineMetadata::default()
+        };
+        let encoded = match args.shape.as_str() {
+            "single" => codec.encode_single(&envelope, &meta, None, None)?,
+            "batched" => {
+                codec.encode_batch(&args.project, &args.outbound, &[(&envelope, &meta)])?
+            }
+            other => return Err(format!("unsupported Pub/Sub shape: {other}").into()),
+        };
+        let mut client = PublisherClient::connect(endpoint).await?;
+        let response = client
+            .publish(PublishRequest {
+                topic: topic_path.clone(),
+                messages: vec![PubsubMessage {
+                    data: encoded.data,
+                    attributes: encoded.attributes.into_iter().collect(),
+                    message_id: String::new(),
+                    publish_time: None,
+                    ordering_key: encoded.ordering_key,
+                }],
+            })
+            .await?
+            .into_inner();
+        LoopbackBroker::log_json(serde_json::json!({
+            "ok": true,
+            "profile": "pubsub",
+            "mode": "send",
+            "shape": args.shape,
+            "tenant": args.tenant,
+            "topic": topic_path,
+            "id": envelope.id().to_string(),
+            "messageIds": response.message_ids,
+        }));
+        return Ok(());
+    }
+
+    if args.mode != "serve" {
+        return Err(format!("unsupported mode: {}", args.mode).into());
+    }
+
     let broker = LoopbackBroker::new(args.project.clone(), codec);
     let listener = TcpListener::bind(("127.0.0.1", args.port)).await?;
     let addr = listener.local_addr()?;

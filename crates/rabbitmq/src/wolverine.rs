@@ -541,6 +541,23 @@ impl WolverineRabbitMqPeer {
     }
 }
 
+/// Normalizes a `.NET RabbitMQ.Client`-style AMQP URI whose trailing `"/"`
+/// path represents the default `"/"` vhost so `lapin` / `amq-protocol-uri`
+/// selects `"/"` rather than an empty vhost name (`""`).
+///
+/// Explicit vhost paths (such as `"/%2f"` or `"/tenant-a"`) and URIs without a
+/// path segment are returned unchanged.
+pub fn normalize_wolverine_amqp_uri(uri: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(uri) else {
+        return uri.to_owned();
+    };
+    if matches!(parsed.scheme(), "amqp" | "amqps") && parsed.path() == "/" {
+        parsed.set_path("/%2f");
+        return parsed.into();
+    }
+    uri.to_owned()
+}
+
 fn decode_amqp_header_value(value: &AMQPValue) -> Result<Option<String>, WolverineError> {
     match value {
         AMQPValue::Void => Ok(None),

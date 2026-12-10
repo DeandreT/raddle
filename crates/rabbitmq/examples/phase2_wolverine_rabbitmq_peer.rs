@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use raddle::wire::{Envelope, WireMessage};
-use raddle_rabbitmq::wolverine::{WolverineRabbitMqCodec, WolverineRabbitMqPeer};
+use raddle_rabbitmq::wolverine::{
+    WolverineRabbitMqCodec, WolverineRabbitMqPeer, normalize_wolverine_amqp_uri,
+};
 use raddle_rabbitmq::{Connection, Route};
 use raddle_serialization::wolverine::uri::ReplyUriPrefix;
 use raddle_serialization::wolverine::{
@@ -208,7 +210,8 @@ async fn receive_reading(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let peer = build_peer()?;
-    let connection = Connection::connect(&args.broker_uri).await?;
+    let amqp_uri = normalize_wolverine_amqp_uri(&args.broker_uri);
+    let connection = Connection::connect(&amqp_uri).await?;
     let timeout = Duration::from_secs(args.timeout_seconds);
 
     let mut received_from_dotnet = Vec::new();
