@@ -45,3 +45,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_pubsub_peer"
+required-features = ["wolverine-interop"]

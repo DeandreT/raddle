@@ -35,3 +35,7 @@ sqlx.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_redis_peer"
+required-features = ["wolverine-interop"]

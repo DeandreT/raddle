@@ -35,3 +35,7 @@ url.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_sns_peer"
+required-features = ["wolverine-interop"]
