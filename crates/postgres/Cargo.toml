@@ -12,12 +12,23 @@ readme = "README.md"
 name = "postgres_durable"
 test = true
 
+[[example]]
+name = "phase2_wolverine_pg_peer"
+required-features = ["wolverine-interop"]
+
+[[test]]
+name = "wolverine_interop"
+required-features = ["wolverine-interop"]
+
 [features]
+default = []
 store-metrics = ["dep:opentelemetry"]
+wolverine-interop = ["dep:raddle-serialization"]
 
 [dependencies]
 raddle.workspace = true
 raddle-policies = { path = "../policies", version = "0.1.0" }
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true, features = ["wolverine-interop"] }
 sqlx.workspace = true
 chrono.workspace = true
 chrono-tz = "=0.10.4"

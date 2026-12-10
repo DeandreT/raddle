@@ -20,6 +20,8 @@ mod saga_handler;
 mod scope;
 mod sender;
 mod store;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine_interop;
 mod worker;
 
 pub use logical_deduplication::{LogicalDeduplication, LogicalDeduplicationMode};
