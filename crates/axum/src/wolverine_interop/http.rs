@@ -148,7 +148,7 @@ async fn handle_h1_required(
     request: Request,
 ) -> Response {
     if let Err(resp) = enforce_tenant_and_accept(request.headers(), &state.tenant) {
-        return resp;
+        return *resp;
     }
     if !is_json_content_type(request.headers()) {
         return problem_response(
@@ -210,7 +210,7 @@ async fn handle_h1_optional(
     request: Request,
 ) -> Response {
     if let Err(resp) = enforce_tenant_and_accept(request.headers(), &state.tenant) {
-        return resp;
+        return *resp;
     }
     let has_json_ct = is_json_content_type(request.headers());
     let request_id = extract_request_id(request.headers());
@@ -362,7 +362,7 @@ async fn handle_h2_newtonsoft(
     request: Request,
 ) -> Response {
     if let Err(resp) = enforce_tenant_and_accept(request.headers(), &state.tenant) {
-        return resp;
+        return *resp;
     }
     if !is_json_content_type(request.headers()) {
         return problem_response(
@@ -674,32 +674,35 @@ async fn send_raw_post(
     })
 }
 
-fn enforce_tenant_and_accept(headers: &HeaderMap, expected_tenant: &str) -> Result<(), Response> {
+fn enforce_tenant_and_accept(
+    headers: &HeaderMap,
+    expected_tenant: &str,
+) -> Result<(), Box<Response>> {
     let supplied = headers
         .get(TENANT_HEADER)
         .and_then(|value| value.to_str().ok());
     if supplied != Some(expected_tenant) {
-        return Err(problem_response(
+        return Err(Box::new(problem_response(
             StatusCode::FORBIDDEN,
             "Tenant mismatch",
             "Header 'X-Interop-Tenant' does not match the configured tenant.",
-        ));
+        )));
     }
 
     if let Some(accept_raw) = headers.get(header::ACCEPT) {
         let Ok(accept) = accept_raw.to_str() else {
-            return Err(problem_response(
+            return Err(Box::new(problem_response(
                 StatusCode::NOT_ACCEPTABLE,
                 "Not Acceptable",
                 "Invalid Accept header.",
-            ));
+            )));
         };
         if !accept.trim().is_empty() && !accepts_strict_json(accept) {
-            return Err(problem_response(
+            return Err(Box::new(problem_response(
                 StatusCode::NOT_ACCEPTABLE,
                 "Not Acceptable",
                 "Strict JSON interop requires Accept: application/json.",
-            ));
+            )));
         }
     }
     Ok(())
@@ -744,7 +747,9 @@ async fn read_bounded_body(body: Body, max_bytes: usize) -> Result<Vec<u8>, Resp
         })
 }
 
-fn decode_strict_stj_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ()> {
+fn decode_strict_stj_json<T: Serialize + serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, ()> {
     let trimmed = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     raddle_serialization::BodyCodec::<T>::decode(
         &raddle_serialization::Json,

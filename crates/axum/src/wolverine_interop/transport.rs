@@ -909,7 +909,7 @@ async fn handle_wolverine_batch(
         match decode_and_authorize_raw_frame(&state.binding, &state.tenant, raw, false) {
             Ok(Some(env)) => validated.push(env),
             Ok(None) => {}
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         }
     }
 
@@ -993,7 +993,7 @@ async fn handle_wolverine_invoke(
         if let Err(resp) =
             authorize_metadata(&state.binding, &state.tenant, &decoded.metadata, true)
         {
-            return resp;
+            return *resp;
         }
         decoded
     } else {
@@ -1010,7 +1010,7 @@ async fn handle_wolverine_invoke(
         match decode_and_authorize_raw_frame(&state.binding, &state.tenant, raw, true) {
             Ok(Some(env)) => env,
             Ok(None) => return StatusCode::OK.into_response(),
-            Err(resp) => return resp,
+            Err(resp) => return *resp,
         }
     };
 
@@ -1098,14 +1098,14 @@ fn decode_and_authorize_raw_frame(
     configured_tenant: &str,
     raw: binary::RawBinaryEnvelope,
     check_reply_requested: bool,
-) -> Result<Option<WolverineEnvelope>, Response> {
+) -> Result<Option<WolverineEnvelope>, Box<Response>> {
     let limits = binding.limits();
     let meta = WolverineMetadata::from_binary_envelope(&raw, limits).map_err(|_| {
-        problem_response(
+        Box::new(problem_response(
             StatusCode::BAD_REQUEST,
             "Malformed binary metadata",
             "Envelope headers failed validation.",
-        )
+        ))
     })?;
 
     if meta
@@ -1122,11 +1122,11 @@ fn decode_and_authorize_raw_frame(
         .aliases()
         .resolve_incoming(meta.message_type.as_deref())
         .map_err(|_| {
-            problem_response(
+            Box::new(problem_response(
                 StatusCode::BAD_REQUEST,
                 "Unknown message type",
                 "Envelope message-type alias is not registered on this endpoint.",
-            )
+            ))
         })?;
 
     let raw_media = meta
@@ -1143,31 +1143,31 @@ fn decode_and_authorize_raw_frame(
             .codecs()
             .supports(&media, contract_key.contract.as_str(), contract_key.version)
     {
-        return Err(problem_response(
+        return Err(Box::new(problem_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Unsupported inner codec",
             "Inner envelope content-type is not supported for the declared contract.",
-        ));
+        )));
     }
 
     match binding.decode_wire_parts(meta, None, &raw.body, None, Some(raw.sent_at)) {
         Ok(WolverineDecoded::Message(env)) => Ok(Some(env)),
         Ok(WolverineDecoded::Control { .. }) => Ok(None),
-        Ok(_) => Err(problem_response(
+        Ok(_) => Err(Box::new(problem_response(
             StatusCode::BAD_REQUEST,
             "Unexpected response envelope",
             "Request route cannot dispatch an acknowledgement or response envelope.",
-        )),
-        Err(WolverineError::Unsupported) => Err(problem_response(
+        ))),
+        Err(WolverineError::Unsupported) => Err(Box::new(problem_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Unsupported inner codec",
             "Inner body codec refused payload.",
-        )),
-        Err(_) => Err(problem_response(
+        ))),
+        Err(_) => Err(Box::new(problem_response(
             StatusCode::BAD_REQUEST,
             "Malformed envelope body",
             "Envelope body failed typed decoding or validation.",
-        )),
+        ))),
     }
 }
 
@@ -1176,24 +1176,24 @@ fn authorize_metadata(
     configured_tenant: &str,
     meta: &WolverineMetadata,
     check_reply_requested: bool,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     if let Some(claimed_tenant) = meta.tenant_id.as_deref().filter(|s| !s.trim().is_empty())
         && claimed_tenant != configured_tenant
     {
-        return Err(problem_response(
+        return Err(Box::new(problem_response(
             StatusCode::FORBIDDEN,
             "Tenant mismatch",
             "Envelope tenant-id does not match the configured endpoint tenant.",
-        ));
+        )));
     }
     if let Some(reply_uri) = meta.reply_uri.as_deref().filter(|s| !s.is_empty())
         && binding.validate_reply_uri(reply_uri).is_err()
     {
-        return Err(problem_response(
+        return Err(Box::new(problem_response(
             StatusCode::BAD_REQUEST,
             "Unallowlisted reply-uri",
             "Envelope reply-uri is not permitted by this endpoint's allowlist.",
-        ));
+        )));
     }
     if check_reply_requested
         && let Some(reply_alias) = meta.reply_requested.as_deref().filter(|s| !s.is_empty())
@@ -1202,11 +1202,11 @@ fn authorize_metadata(
             .resolve_incoming(Some(reply_alias))
             .is_err()
     {
-        return Err(problem_response(
+        return Err(Box::new(problem_response(
             StatusCode::BAD_REQUEST,
             "Unknown requested reply",
             "Envelope reply-requested alias is not registered on this endpoint.",
-        ));
+        )));
     }
     Ok(())
 }

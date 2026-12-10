@@ -7,7 +7,12 @@ use serde::{Deserialize, Serialize};
 use super::GrpcInteropError;
 
 /// Generated `wolverine_grpc.WolverineTransport` client and server types (`wolverine.proto`).
-#[allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
+#[allow(
+    missing_docs,
+    rustdoc::invalid_html_tags,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 pub mod wolverine_grpc {
     tonic::include_proto!("wolverine_grpc");
 }

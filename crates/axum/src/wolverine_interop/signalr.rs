@@ -84,9 +84,9 @@ pub enum SignalRIngressReply {
     /// Reply addressed strictly to the originating live WebSocket connection.
     CallerOnly {
         /// Canonical reply envelope.
-        envelope: Envelope,
+        envelope: Box<Envelope>,
         /// Wolverine sidecar metadata for the CloudEvents reply.
-        metadata: WolverineMetadata,
+        metadata: Box<WolverineMetadata>,
         /// Target hub client method name (defaults to `ReceiveMessage`).
         operation: String,
     },
@@ -166,8 +166,8 @@ impl WolverineSignalRHandler for DefaultInteropSignalRHandler {
             );
             reply_meta.tenant_id = Some(tenant.to_owned());
             Ok(SignalRIngressReply::CallerOnly {
-                envelope: reply_env,
-                metadata: reply_meta,
+                envelope: Box::new(reply_env),
+                metadata: Box::new(reply_meta),
                 operation: SIGNALR_DEFAULT_OP.to_owned(),
             })
         })
@@ -833,7 +833,7 @@ pub enum InboundSignalRDelivery {
         /// Exact target operation name from the SignalR frame.
         operation: String,
         /// Validated Wolverine envelope decoded from the single CloudEvents string argument.
-        envelope: WolverineEnvelope,
+        envelope: Box<WolverineEnvelope>,
     },
     /// One coalesced batch invocation (`ReceiveCoalescedMessages`) decoded in arrival order.
     Coalesced {
@@ -1269,7 +1269,7 @@ impl WolverineSignalRClient {
         }
         Some(InboundSignalRDelivery::Single {
             operation: target.to_owned(),
-            envelope: env,
+            envelope: Box::new(env),
         })
     }
 

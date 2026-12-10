@@ -538,7 +538,7 @@ async fn g1_codecs_c1_through_c5_and_memorypack_fail_closed_gate() {
 
     // C5 Protobuf refuses empty reads while encoding all-default to zero bytes.
     assert_eq!(
-        Protobuf.decode::<TestProtobufMessage>(&[], Limits::default()),
+        BodyCodec::<TestProtobufMessage>::decode(&Protobuf, &[], Limits::default()),
         Err(SerializationError::Malformed)
     );
 
