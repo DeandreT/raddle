@@ -1,5 +1,6 @@
-//! Opt-in bounded Newtonsoft.Json reference-graph codec (`H2`/`C2`) and gated
-//! MemoryPack media marker (`C4`).
+//! Opt-in bounded Newtonsoft.Json reference-graph codec (`H2`/`C2`) and
+//! `MemoryPack 1.21.3` media marker (`C4`, typed wire framing in
+//! [`super::memorypack`]).
 //!
 //! Native `raddle_serialization::Json` intentionally forbids `$type`, `$id`,
 //! and `$ref` graph semantics. Endpoints explicitly opting into Wolverine's
@@ -7,9 +8,6 @@
 //! [`NewtonsoftGraphPolicy`] with an explicit `$type` allowlist and strict DAG,
 //! depth, and node expansion limits. Cyclic graphs and unallowlisted `$type`
 //! strings are always rejected before model construction.
-//!
-//! `binary/memorypack` (`C4`) remains gated until pinned `MemoryPack 1.21.3`
-//! golden wire vectors are captured in Stage P2-B.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,8 +19,7 @@ use crate::{BodyCodec, Error, Json, Limits};
 
 use super::WolverineError;
 
-/// Media type declared by `WolverineFx.MemoryPack` (`C4`, gated pending
-/// `MemoryPack 1.21.3` golden wire vector capture).
+/// Media type declared by `WolverineFx.MemoryPack` (`C4`).
 pub const MEMORYPACK_CONTENT_TYPE: &str = "binary/memorypack";
 
 /// Default maximum nesting depth for bounded Newtonsoft graph normalization.

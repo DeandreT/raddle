@@ -11,6 +11,7 @@ pub mod binary;
 pub mod cloudevents;
 pub mod codecs;
 pub mod identity;
+pub mod memorypack;
 pub mod metadata;
 pub mod timestamp;
 pub mod uri;
@@ -31,6 +32,11 @@ pub use cloudevents::{
     CoalescedSignalRBatch, WolverineCloudEventsMapper, WolverineCloudEventsOptions,
 };
 pub use codecs::{MEMORYPACK_CONTENT_TYPE, NewtonsoftGraphCodec, NewtonsoftGraphPolicy};
+pub use memorypack::{
+    MEMORYPACK_MAX_PROTOCOL_MEMBERS, MEMORYPACK_NULL_COLLECTION, MEMORYPACK_NULL_OBJECT,
+    MemoryPackCodec, MemoryPackDecode, MemoryPackEncode, MemoryPackLimits, MemoryPackReader,
+    MemoryPackWriter,
+};
 pub use metadata::{
     DEFAULT_DLQ_NAME, DuplicateHeaderPolicy, MAX_EXCEPTION_STACK_CHARS, PROTOCOL_VERSION_KEY,
     PROTOCOL_VERSION_VALUE, RESERVED_BINARY_HEADERS, WireTimestampMode, WolverineDlqHeaders,
@@ -187,3 +193,6 @@ pub enum WolverineDecoded {
 
 /// Alias matching the blueprint wire-disposition vocabulary.
 pub type WolverineWireDisposition = WolverineDecoded;
+
+/// Alias matching the blueprint wire-limits vocabulary.
+pub type WolverineWireLimits = WolverineLimits;

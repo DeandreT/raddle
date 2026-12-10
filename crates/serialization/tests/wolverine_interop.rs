@@ -1257,3 +1257,261 @@ fn newtonsoft_graph_policy_resolves_shared_dag_and_rejects_unsafe_graphs() {
         Err(WolverineError::Limits)
     );
 }
+
+#[test]
+fn memorypack_1_21_3_matches_all_live_dotnet10_request_and_reply_golden_vectors() {
+    use raddle_serialization::BodyCodec;
+    use raddle_serialization::wolverine::memorypack::{
+        MEMORYPACK_NULL_OBJECT, MemoryPackCodec, MemoryPackDecode, MemoryPackEncode,
+        MemoryPackLimits, MemoryPackReader, MemoryPackWriter, decode_nullable_string_and_bool,
+        decode_single_nullable_string, encode_nullable_string_and_bool,
+        encode_single_nullable_string,
+    };
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let s = std::str::from_utf8(pair).unwrap();
+                u8::from_str_radix(s, 16).unwrap()
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct MpNameMessage {
+        name: Option<String>,
+    }
+
+    impl MemoryPackEncode for MpNameMessage {
+        fn encode_memorypack(&self, writer: &mut MemoryPackWriter) -> Result<(), WolverineError> {
+            writer.write_object_header(1)?;
+            writer.write_string(self.name.as_deref())
+        }
+    }
+
+    impl MemoryPackDecode for MpNameMessage {
+        fn decode_memorypack(reader: &mut MemoryPackReader<'_>) -> Result<Self, WolverineError> {
+            reader.expect_object_header(1)?;
+            Ok(Self {
+                name: reader.read_string()?,
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct MpNameReply {
+        name: Option<String>,
+        accepted: bool,
+    }
+
+    impl MemoryPackEncode for MpNameReply {
+        fn encode_memorypack(&self, writer: &mut MemoryPackWriter) -> Result<(), WolverineError> {
+            writer.write_object_header(2)?;
+            writer.write_string(self.name.as_deref())?;
+            writer.write_bool(self.accepted)
+        }
+    }
+
+    impl MemoryPackDecode for MpNameReply {
+        fn decode_memorypack(reader: &mut MemoryPackReader<'_>) -> Result<Self, WolverineError> {
+            reader.expect_object_header(2)?;
+            let name = reader.read_string()?;
+            let accepted = reader.read_bool()?;
+            Ok(Self { name, accepted })
+        }
+    }
+
+    // Exact live .NET 10 (SDK 10.0.114, MemoryPack 1.21.3, MemoryPackSerializerOptions.Default)
+    // request vectors from Wave P2-B capture (SHA-256 1649a258...).
+    let request_vectors: [(&str, Option<&str>, &str); 4] = [
+        (
+            "non_ascii_emoji",
+            Some("München \u{1f310}"),
+            "01f2ffffff0a0000004dc3bc6e6368656e20f09f8c90",
+        ),
+        ("empty_string", Some(""), "0100000000"),
+        ("null_value", None, "01ffffffff"),
+        (
+            "ascii_sensor",
+            Some("sensor-7"),
+            "01f7ffffff0800000073656e736f722d37",
+        ),
+    ];
+
+    let mp_limits = MemoryPackLimits::from_wolverine_limits(WolverineLimits::default());
+    let req_codec = MemoryPackCodec::<MpNameMessage>::new();
+    assert_eq!(req_codec.content_type(), "binary/memorypack");
+
+    for (label, value, expected_hex) in request_vectors {
+        let expected = from_hex(expected_hex);
+        let encoded = encode_single_nullable_string(value, mp_limits).unwrap();
+        assert_eq!(encoded, expected, "request encode mismatch for {label}");
+
+        let decoded = decode_single_nullable_string(&expected, mp_limits).unwrap();
+        assert_eq!(
+            decoded.as_deref(),
+            value,
+            "request decode mismatch for {label}"
+        );
+
+        let msg = MpNameMessage {
+            name: value.map(str::to_owned),
+        };
+        let codec_bytes = req_codec.encode(&msg, Limits::default()).unwrap();
+        assert_eq!(
+            codec_bytes, expected,
+            "BodyCodec encode mismatch for {label}"
+        );
+        let codec_decoded = req_codec.decode(&expected, Limits::default()).unwrap();
+        assert_eq!(codec_decoded, msg, "BodyCodec decode mismatch for {label}");
+    }
+
+    // Exact live .NET 10 MemoryPack 1.21.3 MemoryPackNameReply vectors (accepted: true & false).
+    let reply_vectors: [(&str, Option<&str>, bool, &str); 8] = [
+        (
+            "non_ascii_emoji_accepted",
+            Some("München \u{1f310}"),
+            true,
+            "02f2ffffff0a0000004dc3bc6e6368656e20f09f8c9001",
+        ),
+        (
+            "non_ascii_emoji_rejected",
+            Some("München \u{1f310}"),
+            false,
+            "02f2ffffff0a0000004dc3bc6e6368656e20f09f8c9000",
+        ),
+        ("empty_string_accepted", Some(""), true, "020000000001"),
+        ("empty_string_rejected", Some(""), false, "020000000000"),
+        ("null_value_accepted", None, true, "02ffffffff01"),
+        ("null_value_rejected", None, false, "02ffffffff00"),
+        (
+            "ascii_sensor_accepted",
+            Some("sensor-7"),
+            true,
+            "02f7ffffff0800000073656e736f722d3701",
+        ),
+        (
+            "ascii_sensor_rejected",
+            Some("sensor-7"),
+            false,
+            "02f7ffffff0800000073656e736f722d3700",
+        ),
+    ];
+
+    let reply_codec = MemoryPackCodec::<MpNameReply>::new();
+    for (label, name, accepted, expected_hex) in reply_vectors {
+        let expected = from_hex(expected_hex);
+        let encoded = encode_nullable_string_and_bool(name, accepted, mp_limits).unwrap();
+        assert_eq!(encoded, expected, "reply encode mismatch for {label}");
+
+        let decoded = decode_nullable_string_and_bool(&expected, mp_limits).unwrap();
+        assert_eq!(
+            (decoded.0.as_deref(), decoded.1),
+            (name, accepted),
+            "reply decode mismatch for {label}"
+        );
+
+        let reply = MpNameReply {
+            name: name.map(str::to_owned),
+            accepted,
+        };
+        let codec_bytes = reply_codec.encode(&reply, Limits::default()).unwrap();
+        assert_eq!(
+            codec_bytes, expected,
+            "reply BodyCodec encode mismatch for {label}"
+        );
+        let codec_decoded = reply_codec.decode(&expected, Limits::default()).unwrap();
+        assert_eq!(
+            codec_decoded, reply,
+            "reply BodyCodec decode mismatch for {label}"
+        );
+    }
+
+    // UTF-16LE decode interoperability (StringEncoding.Utf16, positive header = code unit count).
+    let utf16_sample = "München \u{1f310}";
+    let utf16_units: Vec<u16> = utf16_sample.encode_utf16().collect();
+    let mut utf16_frame = vec![1u8];
+    utf16_frame.extend_from_slice(&(utf16_units.len() as i32).to_le_bytes());
+    for unit in utf16_units {
+        utf16_frame.extend_from_slice(&unit.to_le_bytes());
+    }
+    assert_eq!(
+        decode_single_nullable_string(&utf16_frame, mp_limits).unwrap(),
+        Some(utf16_sample.to_owned())
+    );
+
+    // Fixed-width integer endianness + NullObject header.
+    let mut num_writer =
+        MemoryPackWriter::with_wolverine_limits(WolverineLimits::default()).unwrap();
+    num_writer.write_object_header(4).unwrap();
+    num_writer.write_i32(-42).unwrap();
+    num_writer.write_u32(0x1122_3344).unwrap();
+    num_writer.write_i64(-0x0102_0304_0506_0708).unwrap();
+    num_writer.write_u64(0x8877_6655_4433_2211).unwrap();
+    let num_bytes = num_writer.into_bytes();
+    let mut num_reader =
+        MemoryPackReader::with_wolverine_limits(&num_bytes, WolverineLimits::default()).unwrap();
+    num_reader.expect_object_header(4).unwrap();
+    assert_eq!(num_reader.read_i32().unwrap(), -42);
+    assert_eq!(num_reader.read_u32().unwrap(), 0x1122_3344);
+    assert_eq!(num_reader.read_i64().unwrap(), -0x0102_0304_0506_0708);
+    assert_eq!(num_reader.read_u64().unwrap(), 0x8877_6655_4433_2211);
+    num_reader.finish().unwrap();
+
+    let mut null_obj_reader = MemoryPackReader::new(&[MEMORYPACK_NULL_OBJECT], mp_limits).unwrap();
+    assert_eq!(null_obj_reader.read_object_header().unwrap(), None);
+    null_obj_reader.finish().unwrap();
+
+    // Negative & bounds controls: empty, trailing byte, truncated UTF-8, invalid UTF-8,
+    // mismatched UTF-16 length, unpaired UTF-16 surrogate, non-boolean byte, string/frame limits.
+    assert_eq!(
+        decode_single_nullable_string(&[], mp_limits),
+        Err(WolverineError::Malformed)
+    );
+    assert_eq!(
+        decode_single_nullable_string(&from_hex("0100000000ff"), mp_limits),
+        Err(WolverineError::Malformed)
+    );
+    assert_eq!(
+        decode_single_nullable_string(&from_hex("01f7ffffff080000007365"), mp_limits),
+        Err(WolverineError::Malformed)
+    );
+    // Invalid UTF-8 bytes (0xff 0xfe) with utf8_len = 2 (~2 = -3 = fdffffff), utf16_len = 2.
+    assert_eq!(
+        decode_single_nullable_string(&from_hex("01fdffffff02000000fffe"), mp_limits),
+        Err(WolverineError::Malformed)
+    );
+    // Mismatched declared UTF-16 code unit count (9 instead of 10 for "München 🌐").
+    assert_eq!(
+        decode_single_nullable_string(
+            &from_hex("01f2ffffff090000004dc3bc6e6368656e20f09f8c90"),
+            mp_limits
+        ),
+        Err(WolverineError::Malformed)
+    );
+    // Unpaired UTF-16 high surrogate (0xd800).
+    assert_eq!(
+        decode_single_nullable_string(&from_hex("010100000000d8"), mp_limits),
+        Err(WolverineError::Malformed)
+    );
+    // Invalid bool byte (0x02 instead of 0x00/0x01).
+    assert_eq!(
+        decode_nullable_string_and_bool(&from_hex("020000000002"), mp_limits),
+        Err(WolverineError::Malformed)
+    );
+    // Tight string bound enforced before reading payload.
+    let tiny = MemoryPackLimits {
+        max_bytes: 32,
+        max_string_bytes: 4,
+        max_members: 4,
+    };
+    assert_eq!(
+        encode_single_nullable_string(Some("sensor-7"), tiny),
+        Err(WolverineError::Limits)
+    );
+    assert_eq!(
+        decode_single_nullable_string(&from_hex("01f7ffffff0800000073656e736f722d37"), tiny),
+        Err(WolverineError::Limits)
+    );
+}
