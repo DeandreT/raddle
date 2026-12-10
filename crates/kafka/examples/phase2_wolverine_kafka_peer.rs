@@ -289,7 +289,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             sequence: args.sequence + 1,
             note: Some(args.note.clone()),
         };
-        let envelope = Envelope::new(&reading)?;
+        let envelope = Envelope::encode(&reading)?;
         let meta = WolverineMetadata {
             source: Some("raddle://kafka-peer".to_owned()),
             correlation_id: Some("raddle-kafka-corr-1".to_owned()),

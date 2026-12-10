@@ -71,7 +71,7 @@ fn sample_envelope(group: Option<&str>) -> Envelope {
         value: 42,
         note: "München 🌐".to_owned(),
     };
-    let env = match Envelope::new(&reading) {
+    let env = match Envelope::encode(&reading) {
         Ok(e) => e,
         Err(err) => panic!("envelope creation failed: {err}"),
     };

@@ -59,7 +59,7 @@ fn sample_envelope() -> Envelope {
         value: 42,
         note: "München 🌐".to_owned(),
     };
-    match Envelope::new(&reading) {
+    match Envelope::encode(&reading) {
         Ok(e) => e,
         Err(err) => panic!("envelope construction failed: {err}"),
     }

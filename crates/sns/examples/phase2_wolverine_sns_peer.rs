@@ -341,7 +341,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sequence: args.sequence + 1,
         note: Some(args.note.clone()),
     };
-    let envelope = Envelope::new(&probe)?;
+    let envelope = Envelope::encode(&probe)?;
     let publication = sns_peer
         .publish_standard(&sns_pub, "topic", &envelope, None)
         .await?;

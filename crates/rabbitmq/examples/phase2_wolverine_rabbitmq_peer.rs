@@ -241,7 +241,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sequence: args.sequence,
                 note: Some(args.note.clone()),
             };
-            let envelope = Envelope::new(&reading)?;
+            let envelope = Envelope::encode(&reading)?;
             let meta = WolverineMetadata {
                 source: Some("raddle://rabbitmq-peer".to_owned()),
                 correlation_id: Some("raddle-rmq-corr-1".to_owned()),
@@ -281,7 +281,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sequence: args.sequence + 1,
                 note: Some(args.note.clone()),
             };
-            let envelope = Envelope::new(&probe)?;
+            let envelope = Envelope::encode(&probe)?;
             let reply_uri = format!("rabbitmq://queue/{}", reply_rx.queue_name);
             let send_meta = WolverineMetadata {
                 source: Some("raddle://rabbitmq-peer".to_owned()),
