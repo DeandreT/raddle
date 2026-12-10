@@ -25,6 +25,11 @@ use crate::protocol::{
 };
 use crate::{InlineDisposition, InlineOutcome, InlineReport, NativeDeadLetter};
 
+#[cfg(feature = "wolverine-interop")]
+use crate::wolverine::{BATCHED_ATTRIBUTE, WolverinePubSubCodec};
+#[cfg(feature = "wolverine-interop")]
+use raddle_serialization::wolverine::WolverineDecoded;
+
 const MAX_PULL: i32 = 8;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const PULL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -79,7 +84,15 @@ pub struct DeliveryReport {
     pub settlement: Result<(), Code>,
 }
 
-/// Pulls typed JSON or opt-in grouped canonical envelopes for one subscription.
+enum CustodyBinding {
+    Json,
+    Grouped(Grouping),
+    #[cfg(feature = "wolverine-interop")]
+    Wolverine(WolverinePubSubCodec),
+}
+
+/// Pulls typed JSON, opt-in grouped canonical envelopes, or opt-in Wolverine
+/// single-message envelopes for one subscription.
 ///
 /// The constructor pins the exact subscription, trusted local tenant, durable
 /// destination and store. No values in the broker message change that binding.
@@ -93,7 +106,7 @@ pub struct Subscriber<M> {
     client_id: String,
     ordered_custody: bool,
     store: Store,
-    grouping: Option<Grouping>,
+    binding: CustodyBinding,
     contract: PhantomData<fn() -> M>,
 }
 
@@ -127,7 +140,7 @@ impl<M: WireMessage> Subscriber<M> {
             client_id: Uuid::new_v4().to_string(),
             ordered_custody: false,
             store,
-            grouping: None,
+            binding: CustodyBinding::Json,
             contract: PhantomData,
         })
     }
@@ -137,9 +150,22 @@ impl<M: WireMessage> Subscriber<M> {
     /// Use a fresh subscription and worker destination with trusted producers
     /// that send resolved canonical envelopes. Grouped custody uses a different
     /// receipt format from raw JSON. Pub/Sub ordering keys do not select local
-    /// execution groups.
+    /// execution groups. This selects grouped custody in place of other modes.
     pub fn with_grouped_custody(mut self, grouping: Grouping) -> Self {
-        self.grouping = Some(grouping);
+        self.binding = CustodyBinding::Grouped(grouping);
+        self
+    }
+
+    /// Admits Wolverine Shape 1 single-message deliveries into the ordinary
+    /// PostgreSQL inbox, preserving the original wire UUID and typed payload.
+    ///
+    /// Use a fresh subscription and destination with trusted producers. The
+    /// configured tenant and destination still govern custody. Control frames,
+    /// batches, and deliveries without an original UUID are returned for
+    /// redelivery. This selects Wolverine custody in place of other modes.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn with_wolverine_custody(mut self, codec: WolverinePubSubCodec) -> Self {
+        self.binding = CustodyBinding::Wolverine(codec);
         self
     }
 
@@ -186,7 +212,7 @@ impl<M: WireMessage> Subscriber<M> {
         dead_letter: &NativeDeadLetter,
         handler: impl AsyncFnOnce(&Envelope) -> InlineDisposition,
     ) -> Result<Option<InlineReport>, Error> {
-        if self.grouping.is_some() || self.ordered_custody {
+        if !matches!(self.binding, CustodyBinding::Json) || self.ordered_custody {
             return Err(Error::Configuration);
         }
         let Some(item) = self.pull(1, authorization).await?.pop() else {
@@ -294,7 +320,7 @@ impl<M: WireMessage> Subscriber<M> {
         {
             return Err(Error::InvalidResponse);
         }
-        if self.grouping.is_some() {
+        if matches!(self.binding, CustodyBinding::Grouped(_)) {
             // Preserve local admission order within a pull without making
             // later commits wait on earlier settlement RPCs.
             return Ok(stream::iter(received)
@@ -461,14 +487,15 @@ impl<M: WireMessage> Subscriber<M> {
             .attributes
             .get("content-type")
             .is_some_and(|value| value == NATIVE_CONTENT_TYPE);
-        if self.grouping.is_some() || (inline && native) {
+        let grouped = matches!(self.binding, CustodyBinding::Grouped(_));
+        if grouped || (inline && native) {
             if message.attributes.get("content-type")?.as_str() != NATIVE_CONTENT_TYPE {
                 return None;
             }
             let envelope = Envelope::from_slice(&message.data, EnvelopeLimits::default()).ok()?;
             if message.attributes.get("id")? != &envelope.id().to_string()
                 || message.attributes.get("message-type")?.as_str() != envelope.contract()
-                || (self.grouping.is_some()
+                || (grouped
                     && !envelope
                         .dispatch()
                         .is_some_and(|dispatch| dispatch.is_resolved()))
@@ -477,6 +504,35 @@ impl<M: WireMessage> Subscriber<M> {
             }
             envelope.decode::<M>().ok()?;
             return Some(envelope);
+        }
+        #[cfg(feature = "wolverine-interop")]
+        if let CustodyBinding::Wolverine(codec) = &self.binding {
+            if message.attributes.contains_key(BATCHED_ATTRIBUTE)
+                || !message.attributes.contains_key("id")
+            {
+                return None;
+            }
+            let decoded = codec
+                .decode(
+                    &self.subscription,
+                    &message.message_id,
+                    &message.data,
+                    &message.attributes,
+                    Some(created_at),
+                )
+                .ok()?;
+            let [WolverineDecoded::Message(decoded)]: [_; 1] = decoded.try_into().ok()? else {
+                return None;
+            };
+            decoded.envelope.decode::<M>().ok()?;
+            decoded.envelope.require_legacy_dispatch().ok()?;
+            let fingerprint = content_fingerprint(&message, created_at)?;
+            return decoded
+                .envelope
+                .with_header("pubsub-message-id".into(), message.message_id)
+                .ok()?
+                .with_header("pubsub-content-sha256".into(), fingerprint)
+                .ok();
         }
         let decoded: M = serde_json::from_slice(&message.data).ok()?;
         let mut identity = Sha256::new();
@@ -488,13 +544,7 @@ impl<M: WireMessage> Subscriber<M> {
         id[6] = (id[6] & 0x0f) | 0x80;
         id[8] = (id[8] & 0x3f) | 0x80;
 
-        // Fingerprint all immutable input, even fields ignored by the typed JSON
-        // decoder. Never include the mutable receipt token or delivery attempt.
-        let mut content = Sha256::new();
-        content.update(Sha256::digest(&message.data));
-        content.update(
-            serde_json::to_vec(&(created_at, message.attributes, message.ordering_key)).ok()?,
-        );
+        let fingerprint = content_fingerprint(&message, created_at)?;
         Envelope::from_parts(
             EnvelopeMetadata {
                 id: Uuid::from_bytes(id),
@@ -505,10 +555,7 @@ impl<M: WireMessage> Subscriber<M> {
                 causation_id: None,
                 headers: BTreeMap::from([
                     ("pubsub-message-id".into(), message.message_id),
-                    (
-                        "pubsub-content-sha256".into(),
-                        format!("{:x}", content.finalize()),
-                    ),
+                    ("pubsub-content-sha256".into(), fingerprint),
                 ]),
             },
             serde_json::to_value(decoded).ok()?,
@@ -521,7 +568,7 @@ impl<M: WireMessage> Subscriber<M> {
         let now = Utc::now();
         let mut scope = self.store.begin().await?;
         let delivery = Delivery::new(DeliveryKind::Local, &self.destination, now);
-        if let Some(grouping) = &self.grouping {
+        if let CustodyBinding::Grouped(grouping) = &self.binding {
             let prepared = grouping.prepare(&self.tenant, envelope, &delivery, false)?;
             scope
                 .stage_grouped(&self.source, envelope, &[], prepared)
@@ -563,6 +610,17 @@ impl<M: WireMessage> Subscriber<M> {
         }
         request
     }
+}
+
+fn content_fingerprint(message: &PubsubMessage, created_at: DateTime<Utc>) -> Option<String> {
+    // Include fields ignored by typed decoding, but not the mutable
+    // acknowledgment handle or delivery attempt.
+    let mut content = Sha256::new();
+    content.update(Sha256::digest(&message.data));
+    content.update(
+        serde_json::to_vec(&(created_at, &message.attributes, &message.ordering_key)).ok()?,
+    );
+    Some(format!("{:x}", content.finalize()))
 }
 
 /// A single StreamingPull session with no detached processing tasks.

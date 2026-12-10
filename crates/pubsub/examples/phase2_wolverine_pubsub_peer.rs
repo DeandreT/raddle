@@ -29,6 +29,9 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
+#[path = "phase2_wolverine_pubsub_peer/custody.rs"]
+mod custody;
+
 #[allow(dead_code, missing_docs, clippy::all)]
 mod protocol {
     tonic::include_proto!("google.pubsub.v1");
@@ -231,6 +234,7 @@ struct LoopbackBroker {
     notify: Arc<Notify>,
     codec: WolverinePubSubCodec,
     project: String,
+    custody: Option<Arc<custody::Observer>>,
 }
 
 impl LoopbackBroker {
@@ -240,6 +244,7 @@ impl LoopbackBroker {
             notify: Arc::new(Notify::new()),
             codec,
             project,
+            custody: None,
         }
     }
 
@@ -279,6 +284,32 @@ impl LoopbackBroker {
     fn log_json(value: serde_json::Value) {
         println!("{value}");
         let _ = std::io::stdout().flush();
+    }
+
+    async fn observe_settlement(
+        &self,
+        subscription: &str,
+        ack_ids: &[String],
+        acknowledge: bool,
+    ) -> Result<(), Status> {
+        if let Some(observer) = &self.custody {
+            let [ack] = ack_ids else {
+                return Err(Status::invalid_argument("expected one settlement handle"));
+            };
+            let entry = self
+                .state
+                .lock()
+                .map_err(|_| Status::internal("broker state lock poisoned"))?
+                .in_flight
+                .get(ack)
+                .filter(|(owner, _)| owner == subscription)
+                .map(|(_, queued)| queued.clone())
+                .ok_or_else(|| Status::failed_precondition("unknown settlement handle"))?;
+            observer
+                .verify(subscription, ack, &entry, acknowledge)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -530,6 +561,8 @@ impl Subscriber for LoopbackBroker {
         request: Request<AcknowledgeRequest>,
     ) -> Result<Response<()>, Status> {
         let req = request.into_inner();
+        self.observe_settlement(&req.subscription, &req.ack_ids, true)
+            .await?;
         let mut state = self
             .state
             .lock()
@@ -546,6 +579,8 @@ impl Subscriber for LoopbackBroker {
     ) -> Result<Response<()>, Status> {
         let req = request.into_inner();
         if req.ack_deadline_seconds == 0 {
+            self.observe_settlement(&req.subscription, &req.ack_ids, false)
+                .await?;
             let mut state = self
                 .state
                 .lock()
@@ -568,6 +603,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let codec = build_codec(&args.project)?;
 
+    if args.mode == "custody" {
+        return custody::run(args, codec).await;
+    }
     if args.mode == "send" {
         if args.broker_uri.is_empty() {
             return Err("--broker-uri is required for --mode send".into());

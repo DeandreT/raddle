@@ -37,8 +37,9 @@ credential refresh, poll backoff and a normal
   the broker may redeliver. A failed acknowledgment never undoes local custody.
 - The receipt is scoped to the exact subscription, trusted tenant and Pub/Sub
   message ID. The provider's acknowledgment handle and delivery-attempt count
-  can change on redelivery. Publisher data and attributes cannot select the
-  tenant, contract, local destination or message ID. Keep the existing PostgreSQL
+   can change on redelivery. In the default JSON binding, publisher data and
+   attributes cannot select the tenant, contract, local destination or message ID.
+   Keep the existing PostgreSQL
   idempotency receipts through the broker's redelivery/replay window. Keep the
   destination binding stable for that window; matching duplicates retain their
   original custody and are not moved to a new destination.
@@ -47,11 +48,22 @@ The native profile covers the durable intake boundary of Wolverine V6.62.0's
 [`ListenToPubsubSubscription`][listening] with `UseDurableInbox()`. Wolverine uses
 the Google SDK's StreamingPull subscriber; Raddle also exposes a bounded native
 `open_stream` on the [Subscriber API][api]. This profile is separate from HTTP push and uses its own receipt
-namespace. It does not implement StreamingPull lease extension, managed broker ordering guarantees,
-literal Wolverine envelopes or batches, or managed authentication.
+namespace. The default JSON binding does not parse Wolverine envelope metadata.
+Neither binding implements StreamingPull lease extension, managed broker
+ordering guarantees, or managed authentication.
 For this bounded poll the pull timeout is 15 seconds, each custody timeout is
 5 seconds, and each settlement timeout is 3 seconds. Size the subscription's
 ack deadline for custody and settlement; this adapter never extends it.
+
+With `wolverine-interop`, opt in on a fresh subscription with
+`Subscriber::with_wolverine_custody(codec)` to receive Wolverine Shape 1
+messages on the same custody and settlement path. The codec validates a single
+typed message and preserves the original Wolverine UUID. The local tenant,
+destination and expected wire type remain fixed by the subscriber binding.
+The broker message ID and immutable frame fingerprint fence retries; controls,
+messages without an original UUID and Shape 2 batches do not enter this inbox.
+`WolverinePubSubPeer` remains the separate wire helper for Shape 2 and for
+caller-controlled settlement.
 
 For outbound messages, bind `Publisher` to an existing topic, authenticated
 channel, application-supplied bearer value and trusted tenant. `publish` and
