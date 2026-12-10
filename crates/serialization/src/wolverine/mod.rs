@@ -81,7 +81,6 @@ impl From<crate::Error> for WolverineError {
             crate::Error::Projection => Self::Projection,
             crate::Error::UnsupportedProtection => Self::UnsupportedProtection,
             crate::Error::Reserved => Self::Reserved,
-            _ => Self::Malformed,
         }
     }
 }
