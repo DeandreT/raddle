@@ -39,6 +39,25 @@ impl HeldMessage {
         }
         Ok((body, properties))
     }
+    /// Returns the original payload and native AMQP properties under the
+    /// opt-in Wolverine interop header field budget (up to 64 fields, preserving
+    /// the 64 KiB header and 1 MiB body limits).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn native_interop(&self) -> Result<(&[u8], &BasicProperties), WireError> {
+        let body = &self.delivery.data;
+        let properties = &self.delivery.properties;
+        if !native::within_interop_limits(body, properties) {
+            return Err(WireError::Invalid(
+                "AMQP message exceeds interop native limits",
+            ));
+        }
+        Ok((body, properties))
+    }
+    /// Configured source queue name on which this delivery was consumed.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn source_queue(&self) -> &str {
+        &self.source_queue
+    }
     /// Maps a foreign payload using native metadata, without settling it.
     pub fn decode_with(
         &self,

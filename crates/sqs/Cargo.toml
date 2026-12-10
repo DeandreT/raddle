@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 postgres-recovery = ["dep:raddle-host", "dep:raddle-postgres"]
+wolverine-interop = ["raddle-serialization/wolverine-interop"]
 
 [dependencies]
 aws-sdk-sqs.workspace = true
@@ -33,3 +34,7 @@ tokio = { workspace = true, features = ["rt", "test-util"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_sqs_peer"
+required-features = ["wolverine-interop"]

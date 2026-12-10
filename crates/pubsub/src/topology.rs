@@ -72,7 +72,7 @@ pub struct Topology {
     channel: Channel,
     project: String,
     prefix: String,
-    authorization: AsciiMetadataValue,
+    authorization: Option<AsciiMetadataValue>,
 }
 
 impl Topology {
@@ -100,7 +100,34 @@ impl Topology {
             channel,
             project: project.into(),
             prefix: prefix.into(),
-            authorization,
+            authorization: Some(authorization),
+        })
+    }
+
+    /// Pins an unauthenticated project/prefix topology manager for numeric
+    /// loopback v1 gRPC peers or local emulators in opt-in Wolverine
+    /// interoperability profiles.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn new_unauthenticated_interop(
+        channel: Channel,
+        project: &str,
+        prefix: &str,
+    ) -> Result<Self, TopologyError> {
+        if !valid_project(project)
+            || prefix.is_empty()
+            || prefix.len() > 64
+            || !valid_resource(
+                &format!("projects/{project}/topics/{prefix}-scope"),
+                "topics",
+            )
+        {
+            return Err(TopologyError::Invalid);
+        }
+        Ok(Self {
+            channel,
+            project: project.into(),
+            prefix: prefix.into(),
+            authorization: None,
         })
     }
 
@@ -208,9 +235,11 @@ impl Topology {
     fn request<T>(&self, field: &str, name: &str, body: T) -> Result<Request<T>, TopologyError> {
         let mut request = Request::new(body);
         request.set_timeout(TIMEOUT);
-        request
-            .metadata_mut()
-            .insert("authorization", self.authorization.clone());
+        if let Some(authorization) = &self.authorization {
+            request
+                .metadata_mut()
+                .insert("authorization", authorization.clone());
+        }
         let routing = routing_metadata(field, name).ok_or(TopologyError::Invalid)?;
         request
             .metadata_mut()

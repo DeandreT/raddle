@@ -142,6 +142,44 @@ impl HeldMessage {
             self.broker.config.envelope.max_bytes,
         )
     }
+    /// Borrows a foreign entry's explicit body field under the opt-in Wolverine
+    /// interop budget (up to 64 fields and 16 KiB metadata values).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn native_interop_fields(&self, body_field: &str) -> Result<NativeFields<'_>, WireError> {
+        self.check()
+            .map_err(|_| WireError::Invalid("settled Redis receipt"))?;
+        NativeFields::new_interop(
+            &self.entry.map,
+            body_field,
+            self.broker.config.envelope.max_bytes,
+        )
+    }
+    /// Appends a Wolverine DLQ copy (`"payload"` + `"wolverine-*"` or binary
+    /// `"envelope"`) to a different configured DLQ route alias before settling
+    /// this delivery with fenced `XACK`/`XACKDEL`.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn dead_letter_wolverine(
+        &mut self,
+        alias: &str,
+        body_field: &str,
+        fields: &[(&str, &[u8])],
+    ) -> Result<String, Error> {
+        self.check()?;
+        let target = self
+            .broker
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("DLQ alias"))?;
+        if target == &self.stream {
+            return Err(Error::Invalid("DLQ must differ from source"));
+        }
+        let receipt = self
+            .broker
+            .send_wolverine_fields(alias, body_field, fields)
+            .await?;
+        self.complete().await?;
+        Ok(receipt.id)
+    }
     /// Physical stream identity for caller-owned native/foreign mapper scoping.
     pub fn stream(&self) -> &str {
         &self.stream

@@ -10,10 +10,13 @@ description = "Redis Streams transport, typed documents, and saga state for radd
 
 [features]
 host-native-ack = ["dep:futures-util", "dep:raddle-host"]
+wolverine-interop = ["dep:chrono", "dep:raddle-serialization"]
 
 [dependencies]
+chrono = { workspace = true, optional = true }
 raddle.workspace = true
 raddle-host = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", features = ["wolverine-interop"], optional = true }
 futures-util = { workspace = true, optional = true }
 redis = { version = "0.32", default-features = false, features = ["tokio-rustls-comp", "script", "streams"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
@@ -32,3 +35,7 @@ sqlx.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_redis_peer"
+required-features = ["wolverine-interop"]

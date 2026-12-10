@@ -10,12 +10,15 @@ description = "Caller-polled MQTT 5 protocol acceptance for raddle"
 
 [features]
 enhanced-auth = ["dep:bytes", "dep:mercurio-core", "dep:mercurio-packets", "dep:rustls-native-certs", "dep:tokio-rustls", "tokio/net", "tokio/io-util"]
+wolverine-interop = ["dep:chrono", "dep:raddle-serialization"]
 
 [dependencies]
 bytes = { version = "1", optional = true }
+chrono = { workspace = true, optional = true }
 mercurio-core = { version = "=0.3.0", optional = true }
 mercurio-packets = { version = "=0.3.0", optional = true }
 raddle.workspace = true
+raddle-serialization = { path = "../serialization", version = "0.1.0", features = ["wolverine-interop"], optional = true }
 rumqttc = { version = "0.25", default-features = false, features = ["websocket", "use-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = { version = "0.8", optional = true }
@@ -35,3 +38,7 @@ tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_mqtt_peer"
+required-features = ["wolverine-interop"]

@@ -15,6 +15,8 @@ mod postgres_recovery;
 mod recovery;
 mod shards;
 mod topology;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use connection::{Connection, Publisher, Receiver, Route, SystemQueue, SystemReceiver};
 pub use delivery::{DeadLetterFailure, DeadLetterReport, HeldMessage, Requeue};

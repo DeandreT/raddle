@@ -279,6 +279,71 @@ impl Connection {
         })
     }
 
+    /// Opens a durable, non-auto-delete reply queue (with no `x-expires`
+    /// argument) for Wolverine V6.62.0 `AutoProvision` interoperability.
+    ///
+    /// Declaring a `wolverine.response.*` or durable non-auto-delete queue
+    /// prevents AMQP 406 `PRECONDITION_FAILED` mismatches when a Wolverine
+    /// peer declares the reply destination before publishing a response.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn wolverine_reply_receiver(
+        &self,
+        logical_name: &str,
+        prefetch: u16,
+    ) -> Result<SystemReceiver, Error> {
+        if logical_name.is_empty()
+            || logical_name.len() > 255
+            || logical_name.bytes().any(|b| b <= 0x20 || b == 0x7F)
+            || !(1..=256).contains(&prefetch)
+        {
+            return Err(Error::Invalid("invalid wolverine reply queue bounds"));
+        }
+        let queue_name = self.resource_name(logical_name)?.into_owned();
+        let channel = self
+            .inner
+            .create_channel()
+            .await
+            .map_err(|_| Error::Broker)?;
+        channel
+            .queue_declare(
+                queue_name.clone().into(),
+                QueueDeclareOptions {
+                    durable: true,
+                    auto_delete: false,
+                    exclusive: false,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .map_err(|_| Error::Broker)?;
+        channel
+            .basic_qos(prefetch, BasicQosOptions::default())
+            .await
+            .map_err(|_| Error::Broker)?;
+        let tag = format!("raddle-wv-{}", uuid::Uuid::new_v4());
+        let consumer = channel
+            .basic_consume(
+                queue_name.clone().into(),
+                tag.clone().into(),
+                BasicConsumeOptions::default(),
+                FieldTable::default(),
+            )
+            .await
+            .map_err(|_| Error::Broker)?;
+        Ok(SystemReceiver {
+            logical_name: logical_name.to_owned(),
+            queue_name: queue_name.clone(),
+            receiver: Receiver {
+                channel,
+                consumer,
+                tag,
+                queue: Arc::from(queue_name),
+                _connection: Arc::clone(&self.inner),
+            },
+        })
+    }
+
     async fn open_receiver(
         &self,
         queue: &str,
@@ -465,6 +530,135 @@ impl Publisher {
             .await
     }
 
+    /// Publishes a Wolverine-mapped payload under the 64-field interop header
+    /// budget with explicit routing-key override and opt-in `mandatory: false`
+    /// permitted strictly on non-default exchange routes.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn publish_wolverine_native(
+        &self,
+        destination: &str,
+        topic: Option<&str>,
+        mandatory: bool,
+        body: &[u8],
+        properties: &BasicProperties,
+    ) -> Result<(), TransportError> {
+        let route = self
+            .routes
+            .get(destination)
+            .ok_or(TransportError::Rejected)?;
+        if !mandatory && route.exchange.is_empty() {
+            return Err(TransportError::Rejected);
+        }
+        if !native::within_interop_limits(body, properties) {
+            return Err(TransportError::Rejected);
+        }
+        let confirm = self
+            .channel
+            .basic_publish(
+                route.exchange.clone().into(),
+                topic.unwrap_or(&route.routing_key).into(),
+                BasicPublishOptions {
+                    mandatory,
+                    ..Default::default()
+                },
+                body,
+                properties.clone(),
+            )
+            .await
+            .map_err(|_| TransportError::Transient)?
+            .await
+            .map_err(|_| TransportError::Transient)?;
+        match confirm {
+            Confirmation::Ack(None) => Ok(()),
+            Confirmation::Ack(Some(_)) => Err(TransportError::Rejected),
+            Confirmation::Nack(_) => Err(TransportError::Transient),
+            Confirmation::NotRequested => Err(TransportError::Rejected),
+        }
+    }
+
+    /// Publishes a reply directly to a queue name that has ALREADY passed
+    /// `WolverineEndpointBinding::validate_reply_uri` against an explicit
+    /// `ReplyUriAllowlist`.
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) async fn publish_wolverine_reply_queue(
+        &self,
+        queue: &str,
+        body: &[u8],
+        properties: &BasicProperties,
+    ) -> Result<(), TransportError> {
+        if queue.is_empty()
+            || queue.len() > 255
+            || queue.bytes().any(|b| b <= 0x20 || b == 0x7F)
+            || !native::within_interop_limits(body, properties)
+        {
+            return Err(TransportError::Rejected);
+        }
+        let confirm = self
+            .channel
+            .basic_publish(
+                "".into(),
+                queue.into(),
+                BasicPublishOptions {
+                    mandatory: true,
+                    ..Default::default()
+                },
+                body,
+                properties.clone(),
+            )
+            .await
+            .map_err(|_| TransportError::Transient)?
+            .await
+            .map_err(|_| TransportError::Transient)?;
+        match confirm {
+            Confirmation::Ack(None) => Ok(()),
+            Confirmation::Ack(Some(_)) => Err(TransportError::Rejected),
+            Confirmation::Nack(_) => Err(TransportError::Transient),
+            Confirmation::NotRequested => Err(TransportError::Rejected),
+        }
+    }
+
+    /// Publishes an `InteropFriendly` Wolverine dead-letter copy to a
+    /// configured DLQ alias on the same connection before acknowledging the
+    /// original delivery.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn dead_letter_wolverine(
+        &self,
+        destination: &str,
+        original: &mut HeldMessage,
+        body: &[u8],
+        properties: &BasicProperties,
+    ) -> Result<DeadLetterReport, TransportError> {
+        let route = self
+            .routes
+            .get(destination)
+            .ok_or(TransportError::Rejected)?;
+        if !Arc::ptr_eq(&self._connection, &original.connection)
+            || route.exchange.is_empty() && route.routing_key == original.source_queue.as_ref()
+            || route.exchange == original.delivery.exchange.as_str()
+                && route.routing_key == original.delivery.routing_key.as_str()
+        {
+            return Err(TransportError::Rejected);
+        }
+        if let Some(confirmed) = &original.failure_route {
+            if confirmed != route {
+                return Err(TransportError::Rejected);
+            }
+        } else {
+            if original.settled || !original.delivery.acker.usable() {
+                return Err(TransportError::Rejected);
+            }
+            self.publish_wolverine_native(destination, None, true, body, properties)
+                .await?;
+            original.failure_route = Some(route.clone());
+        }
+        let source_settlement = if original.settled {
+            Ok(())
+        } else {
+            original.complete().await
+        };
+        Ok(DeadLetterReport { source_settlement })
+    }
+
     async fn publish_native_to(
         &self,
         destination: &str,
@@ -604,6 +798,9 @@ fn failure_properties(
     }
     if let Some(id) = original.correlation_id() {
         properties = properties.with_correlation_id(id.clone());
+    }
+    if let Some(kind) = original.kind() {
+        properties = properties.with_type(kind.clone());
     }
     Ok(properties)
 }

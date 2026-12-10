@@ -6,6 +6,8 @@ mod publisher;
 mod subscriber;
 mod topology;
 mod transport;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 #[allow(dead_code, missing_docs, clippy::all)]
 mod protocol {

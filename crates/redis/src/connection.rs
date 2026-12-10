@@ -170,6 +170,85 @@ impl Broker {
             id,
         })
     }
+
+    /// Publishes Wolverine interop stream fields (`"payload"` + `"wolverine-*"`
+    /// or `"envelope"` DLQ) to a configured route alias under the 64-field /
+    /// 16 KiB metadata interop budget.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn send_wolverine_fields(
+        &self,
+        alias: &str,
+        body_field: &str,
+        fields: &[(&str, &[u8])],
+    ) -> Result<Receipt, Error> {
+        let stream = self
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        self.send_wolverine_stream_fields(stream, body_field, fields)
+            .await
+    }
+
+    /// Publishes Wolverine interop stream fields to a concrete stream key that
+    /// has ALREADY been validated against an explicit allowlist.
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) async fn send_wolverine_stream_fields(
+        &self,
+        stream: &str,
+        body_field: &str,
+        fields: &[(&str, &[u8])],
+    ) -> Result<Receipt, Error> {
+        config::key(stream)?;
+        if fields.len() > native::INTEROP_MAX_FIELDS {
+            return Err(Error::Invalid("stream fields"));
+        }
+        let mut names = BTreeSet::new();
+        for &(key, value) in fields {
+            if !native::valid_interop_field(key, value, body_field, self.config.envelope.max_bytes)
+            {
+                return Err(Error::Invalid("stream metadata limit"));
+            }
+            if !names.insert(key) {
+                return Err(Error::Invalid("duplicate stream field"));
+            }
+        }
+        if !names.contains(body_field) {
+            return Err(Error::Invalid("missing stream body"));
+        }
+        let mut command = redis::cmd("XADD");
+        command.arg(stream).arg("*");
+        for (key, value) in fields {
+            command.arg(*key).arg(*value);
+        }
+        let id = self.query(&command).await?;
+        Ok(Receipt {
+            stream: stream.to_owned(),
+            id,
+        })
+    }
+
+    /// Writes a Wolverine binary `EnvelopeSerializer` single-frame entry into
+    /// `{stream}:scheduled` sorted set (`ZADD`) scored by Unix milliseconds.
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) async fn schedule_wolverine_zset(
+        &self,
+        alias: &str,
+        due_unix_ms: i64,
+        binary_envelope: &[u8],
+    ) -> Result<(), Error> {
+        let stream = self
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        if binary_envelope.is_empty() || binary_envelope.len() > self.config.envelope.max_bytes {
+            return Err(Error::Invalid("scheduled binary envelope limit"));
+        }
+        let zset_key = format!("{stream}:scheduled");
+        let mut command = redis::cmd("ZADD");
+        command.arg(&zset_key).arg(due_unix_ms).arg(binary_envelope);
+        let _: i64 = self.query(&command).await?;
+        Ok(())
+    }
     pub(crate) async fn query<T: FromRedisValue>(&self, cmd: &redis::Cmd) -> Result<T, Error> {
         tokio::time::timeout(
             self.config.timeout,

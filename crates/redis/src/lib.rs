@@ -11,6 +11,8 @@ mod native_ack;
 mod receiver;
 mod saga;
 mod schedule;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use clients::Clients;
 pub use config::{AckMode, Config, Durability, Error, Ownership, Route, Source};

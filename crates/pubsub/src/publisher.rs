@@ -62,7 +62,7 @@ pub struct Publisher {
     topic: String,
     tenant: String,
     routing: AsciiMetadataValue,
-    authorization: AsciiMetadataValue,
+    authorization: Option<AsciiMetadataValue>,
     ordering: Option<Arc<OrderingSelector>>,
 }
 
@@ -90,9 +90,61 @@ impl Publisher {
             topic: topic.into(),
             tenant: tenant.into(),
             routing,
-            authorization,
+            authorization: Some(authorization),
             ordering: None,
         })
+    }
+
+    /// Pins an unauthenticated `projects/{project}/topics/{name}` binding for
+    /// numeric loopback v1 gRPC peers or local emulators in opt-in Wolverine
+    /// interoperability profiles.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn new_unauthenticated_interop(
+        channel: Channel,
+        topic: &str,
+        tenant: &str,
+    ) -> Result<Self, PublishError> {
+        if !valid_resource(topic, "topics") || !bounded_id(tenant) {
+            return Err(PublishError::Invalid);
+        }
+        let routing = routing_metadata("topic", topic).ok_or(PublishError::Invalid)?;
+        Ok(Self {
+            client: PublisherClient::new(channel).max_decoding_message_size(MAX_RECEIPT_BYTES),
+            topic: topic.into(),
+            tenant: tenant.into(),
+            routing,
+            authorization: None,
+            ordering: None,
+        })
+    }
+
+    /// Publishes one raw Wolverine-encoded `PubsubMessage` (either Shape 1
+    /// single-message JSON + attributes or Shape 2 `batched="1"` binary frame)
+    /// and returns the confirmed broker message ID.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn publish_wolverine_raw(
+        &self,
+        tenant: &str,
+        data: Vec<u8>,
+        attributes: BTreeMap<String, String>,
+        ordering_key: String,
+    ) -> Result<String, PublishError> {
+        if tenant != self.tenant {
+            return Err(PublishError::WrongTenant);
+        }
+        if ordering_key.len() > 1024 {
+            return Err(PublishError::Invalid);
+        }
+        let message = PubsubMessage {
+            data,
+            attributes,
+            ordering_key,
+            ..Default::default()
+        };
+        self.confirm_messages(vec![message])
+            .await?
+            .pop()
+            .ok_or(PublishError::InvalidReceipt)
     }
 
     /// Enables native group projection for this topic with a fallback selector.
@@ -230,9 +282,11 @@ impl Publisher {
         request
             .metadata_mut()
             .insert("x-goog-request-params", self.routing.clone());
-        request
-            .metadata_mut()
-            .insert("authorization", self.authorization.clone());
+        if let Some(authorization) = &self.authorization {
+            request
+                .metadata_mut()
+                .insert("authorization", authorization.clone());
+        }
         let mut client = self.client.clone();
         let ids = timeout(PUBLISH_TIMEOUT, client.publish(request))
             .await
