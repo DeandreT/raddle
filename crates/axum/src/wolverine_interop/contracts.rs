@@ -6,7 +6,10 @@
 
 use chrono::{DateTime, Utc};
 use raddle::wire::WireMessage;
-use raddle_serialization::wolverine::{WolverineAliasRegistry, WolverineError};
+use raddle_serialization::wolverine::{
+    MemoryPackDecode, MemoryPackEncode, MemoryPackReader, MemoryPackWriter, WolverineAliasRegistry,
+    WolverineError,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -426,7 +429,22 @@ impl WireMessage for MemoryPackNameMessage {
     const VERSION: u32 = 1;
 }
 
-/// C4 MemoryPack reply (`interop.memorypack-reply.V1`, gated on pinned 1.21.3 golden vectors).
+impl MemoryPackEncode for MemoryPackNameMessage {
+    fn encode_memorypack(&self, writer: &mut MemoryPackWriter) -> Result<(), WolverineError> {
+        writer.write_object_header(1)?;
+        writer.write_string(self.name.as_deref())
+    }
+}
+
+impl MemoryPackDecode for MemoryPackNameMessage {
+    fn decode_memorypack(reader: &mut MemoryPackReader<'_>) -> Result<Self, WolverineError> {
+        reader.expect_object_header(1)?;
+        let name = reader.read_string()?;
+        Ok(Self { name })
+    }
+}
+
+/// C4 MemoryPack reply (`interop.memorypack-reply.V1`, typed `MemoryPack 1.21.3` framing).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryPackNameReply {
@@ -441,6 +459,23 @@ pub struct MemoryPackNameReply {
 impl WireMessage for MemoryPackNameReply {
     const NAME: &'static str = "interop.memorypack-reply";
     const VERSION: u32 = 1;
+}
+
+impl MemoryPackEncode for MemoryPackNameReply {
+    fn encode_memorypack(&self, writer: &mut MemoryPackWriter) -> Result<(), WolverineError> {
+        writer.write_object_header(2)?;
+        writer.write_string(self.name.as_deref())?;
+        writer.write_bool(self.accepted)
+    }
+}
+
+impl MemoryPackDecode for MemoryPackNameReply {
+    fn decode_memorypack(reader: &mut MemoryPackReader<'_>) -> Result<Self, WolverineError> {
+        reader.expect_object_header(2)?;
+        let name = reader.read_string()?;
+        let accepted = reader.read_bool()?;
+        Ok(Self { name, accepted })
+    }
 }
 
 /// C5 Google.Protobuf body contract (`interop.protobuf-name.V1`: `string name = 1`).

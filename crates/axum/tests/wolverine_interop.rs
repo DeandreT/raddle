@@ -592,16 +592,24 @@ async fn codecs_c1_through_c5_over_h3_invoke_and_memorypack_fail_closed_gate() {
             .is_err()
     );
 
-    // Explicitly approve fixture vectors (simulating Wave P2-B MemoryPack 1.21.3 capture) for round-trip check.
-    let mut table = MemoryPackGoldenTable::unapproved();
-    let sample_mp_req_bytes = vec![0x01, 0x0d, 0x00, 0x00, 0x00];
-    let sample_mp_reply_bytes = vec![0x02, 0x0d, 0x00, 0x00, 0x00, 0x01];
-    table
-        .insert_request_vector(Some(SAMPLE_NOTE.to_owned()), sample_mp_req_bytes)
-        .unwrap();
-    table
-        .insert_reply_vector(Some(SAMPLE_NOTE.to_owned()), true, sample_mp_reply_bytes)
-        .unwrap();
+    // Load and byte-for-byte verify the live .NET 10 MemoryPack 1.21.3 camelCase bundle
+    // ({ vectors(4), replies(8) }, SHA 1649a258) against raddle_serialization::wolverine::memorypack.
+    const LIVE_MEMORYPACK_VECTORS_JSON: &[u8] = br#"{"vectors":[{"caseName":"non_ascii_emoji","value":"M\u00FCnchen \uD83C\uDF10","byteLength":22,"hex":"01f2ffffff0a0000004dc3bc6e6368656e20f09f8c90"},{"caseName":"empty_string","value":"","byteLength":5,"hex":"0100000000"},{"caseName":"null_value","value":null,"byteLength":5,"hex":"01ffffffff"},{"caseName":"ascii_sensor","value":"sensor-7","byteLength":17,"hex":"01f7ffffff0800000073656e736f722d37"}],"replies":[{"caseName":"non_ascii_emoji_accepted","name":"M\u00FCnchen \uD83C\uDF10","accepted":true,"byteLength":23,"hex":"02f2ffffff0a0000004dc3bc6e6368656e20f09f8c9001"},{"caseName":"non_ascii_emoji_rejected","name":"M\u00FCnchen \uD83C\uDF10","accepted":false,"byteLength":23,"hex":"02f2ffffff0a0000004dc3bc6e6368656e20f09f8c9000"},{"caseName":"empty_string_accepted","name":"","accepted":true,"byteLength":6,"hex":"020000000001"},{"caseName":"empty_string_rejected","name":"","accepted":false,"byteLength":6,"hex":"020000000000"},{"caseName":"null_value_accepted","name":null,"accepted":true,"byteLength":6,"hex":"02ffffffff01"},{"caseName":"null_value_rejected","name":null,"accepted":false,"byteLength":6,"hex":"02ffffffff00"},{"caseName":"ascii_sensor_accepted","name":"sensor-7","accepted":true,"byteLength":18,"hex":"02f7ffffff0800000073656e736f722d3701"},{"caseName":"ascii_sensor_rejected","name":"sensor-7","accepted":false,"byteLength":18,"hex":"02f7ffffff0800000073656e736f722d3700"}]}"#;
+    let table = MemoryPackGoldenTable::from_vector_json(LIVE_MEMORYPACK_VECTORS_JSON).unwrap();
+    assert!(table.is_approved());
+    assert_eq!(table.request_vector_count(), 4);
+    assert_eq!(table.reply_vector_count(), 8);
+
+    // Mismatched golden vector bytes MUST fail verification loud & closed.
+    let mut tampered = MemoryPackGoldenTable::unapproved();
+    assert!(
+        tampered
+            .insert_request_vector(
+                Some(SAMPLE_NOTE.to_owned()),
+                vec![0x01, 0x0d, 0x00, 0x00, 0x00]
+            )
+            .is_err()
+    );
 
     let binding = build_endpoint_binding(
         InteropCodecProfile::All {
@@ -714,18 +722,33 @@ async fn codecs_c1_through_c5_over_h3_invoke_and_memorypack_fail_closed_gate() {
         other => panic!("unexpected C3 map reply: {other:?}"),
     }
 
-    // C4: Approved MemoryPack golden vector round-trip.
-    let (c4_reply, _, _) = client
-        .invoke_binary(&mp_req, &meta, Some("binary/memorypack"))
-        .await
+    // C4: Approved typed MemoryPack 1.21.3 round-trip across non-ASCII, empty, null, and dynamic UTF-8.
+    for candidate in [
+        Some(SAMPLE_NOTE.to_owned()),
+        Some(String::new()),
+        None,
+        Some("dynamic-tokio-🚀".to_owned()),
+    ] {
+        let req = Envelope::with_identity(
+            Uuid::new_v4(),
+            fixed_utc_timestamp(),
+            &MemoryPackNameMessage {
+                name: candidate.clone(),
+            },
+        )
         .unwrap();
-    match c4_reply {
-        WolverineInvokeReply::Typed(env) => {
-            let reply: MemoryPackNameReply = env.envelope.decode().unwrap();
-            assert_eq!(reply.name.as_deref(), Some(SAMPLE_NOTE));
-            assert!(reply.accepted);
+        let (c4_reply, _, _) = client
+            .invoke_binary(&req, &meta, Some("binary/memorypack"))
+            .await
+            .unwrap();
+        match c4_reply {
+            WolverineInvokeReply::Typed(env) => {
+                let reply: MemoryPackNameReply = env.envelope.decode().unwrap();
+                assert_eq!(reply.name, candidate);
+                assert!(reply.accepted);
+            }
+            other => panic!("unexpected C4 reply for {candidate:?}: {other:?}"),
         }
-        other => panic!("unexpected C4 reply: {other:?}"),
     }
 
     // C5: Protobuf body round-trip + empty-read refusal + unknown-field preservation.

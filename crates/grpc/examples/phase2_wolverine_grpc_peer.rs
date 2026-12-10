@@ -94,7 +94,7 @@ fn load_memorypack_table(path: Option<&str>) -> Result<Arc<MemoryPackGoldenTable
     match path {
         Some(file) => {
             let bytes = std::fs::read(file).map_err(|e| format!("read {file}: {e}"))?;
-            MemoryPackGoldenTable::from_request_vector_json(&bytes)
+            MemoryPackGoldenTable::from_vector_json(&bytes)
                 .map(Arc::new)
                 .map_err(|e| format!("invalid memorypack vector json: {e}"))
         }
@@ -448,26 +448,31 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                     );
                 }
                 "c4" => {
-                    let env = Envelope::with_identity(
-                        Uuid::new_v4(),
-                        fixed_utc_timestamp(),
-                        &MemoryPackNameMessage {
-                            name: Some(SAMPLE_NOTE.to_owned()),
-                        },
-                    )?;
-                    let (WolverineGrpcCallReply::Typed(reply), _, _) =
-                        client.call(&env, &meta, Some("binary/memorypack")).await?
-                    else {
-                        return Err(std::io::Error::other("C4 G1 expected typed reply").into());
-                    };
-                    assert_eq!(
-                        reply
-                            .envelope
-                            .decode::<MemoryPackNameReply>()?
-                            .name
-                            .as_deref(),
-                        Some(SAMPLE_NOTE)
-                    );
+                    for candidate in [
+                        Some(SAMPLE_NOTE.to_owned()),
+                        Some(String::new()),
+                        None,
+                        Some("dynamic-interop-✓".to_owned()),
+                    ] {
+                        let env = Envelope::with_identity(
+                            Uuid::new_v4(),
+                            fixed_utc_timestamp(),
+                            &MemoryPackNameMessage {
+                                name: candidate.clone(),
+                            },
+                        )?;
+                        let (WolverineGrpcCallReply::Typed(reply), _, _) =
+                            client.call(&env, &meta, Some("binary/memorypack")).await?
+                        else {
+                            return Err(std::io::Error::other(format!(
+                                "C4 G1 expected typed reply for {candidate:?}"
+                            ))
+                            .into());
+                        };
+                        let decoded = reply.envelope.decode::<MemoryPackNameReply>()?;
+                        assert!(decoded.accepted);
+                        assert_eq!(decoded.name, candidate);
+                    }
                 }
                 "c5" => {
                     let env = Envelope::with_identity(

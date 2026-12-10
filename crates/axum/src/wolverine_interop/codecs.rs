@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use raddle_serialization::wolverine::codecs::normalize_newtonsoft_graph_to_value;
 use raddle_serialization::wolverine::{
-    MEMORYPACK_CONTENT_TYPE, NewtonsoftGraphPolicy, ReplyUriAllowlist, WolverineAliasRegistry,
-    WolverineEndpointBinding, WolverineError, WolverineJsonProfile, WolverineLimits,
+    MEMORYPACK_CONTENT_TYPE, MemoryPackCodec, NewtonsoftGraphPolicy, ReplyUriAllowlist,
+    WolverineAliasRegistry, WolverineEndpointBinding, WolverineError, WolverineJsonProfile,
+    WolverineLimits,
 };
 use raddle_serialization::{
     BodyCodec, EndpointCodecs, Error, Limits, MessagePack, MessagePackLayout, Registry,
@@ -294,9 +295,9 @@ impl<M: Serialize + DeserializeOwned> BodyCodec<M> for StrictContainerMessagePac
     }
 }
 
-/// One golden byte vector entry matching `Phase2.Contracts.MemoryPackVectorDump.VectorEntry`.
+/// One golden request vector entry matching `Phase2.Contracts.MemoryPackVectorDump.VectorEntry`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryPackVectorEntry {
     /// Human-readable vector case label (e.g. `"non_ascii_emoji"`).
     pub case_name: String,
@@ -308,12 +309,45 @@ pub struct MemoryPackVectorEntry {
     pub hex: String,
 }
 
-/// Explicitly approved `MemoryPack 1.21.3` golden wire table (`C4`).
+/// One golden reply vector entry matching `Phase2.Contracts.MemoryPackVectorDump.ReplyVectorEntry`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoryPackReplyVectorEntry {
+    /// Human-readable reply vector case label (e.g. `"non_ascii_emoji_accepted"`).
+    pub case_name: String,
+    /// Declared nullable `Name` value represented by this exact golden reply vector.
+    pub name: Option<String>,
+    /// Declared `Accepted` boolean flag represented by this exact golden reply vector.
+    pub accepted: bool,
+    /// Expected byte length of the decoded wire bytes.
+    pub byte_length: usize,
+    /// Lowercase or uppercase hexadecimal representation of exact `MemoryPack 1.21.3` bytes.
+    pub hex: String,
+}
+
+/// Golden vector bundle matching `Phase2.Contracts.MemoryPackVectorDump.VectorBundle`
+/// (`--mode dump-memorypack-vectors`: camelCase `{ vectors, replies }`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemoryPackVectorBundle {
+    /// Request vectors for [`MemoryPackNameMessage`].
+    pub vectors: Vec<MemoryPackVectorEntry>,
+    /// Reply vectors for [`MemoryPackNameReply`].
+    #[serde(default)]
+    pub replies: Vec<MemoryPackReplyVectorEntry>,
+}
+
+/// Explicitly approved `MemoryPack 1.21.3` verification table and opt-in gate (`C4`).
 ///
 /// Defaults to [`Self::unapproved`], which refuses every encode/decode with [`Error::Unsupported`]
-/// so no unverified header or sentinel bytes are ever guessed and JSON fallback never occurs.
+/// so no unverified wire profile or JSON fallback ever occurs implicitly. Once approved via
+/// [`Self::from_vector_json`], [`Self::from_request_vector_json`], [`Self::approved_typed`], or
+/// vector registration, every loaded golden vector is verified byte-for-byte against
+/// [`MemoryPackCodec`] (`raddle_serialization::wolverine::memorypack`), and the C4 codecs perform
+/// genuine typed `MemoryPack 1.21.3` encode/decode for any valid UTF-8, empty, or `null` value.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryPackGoldenTable {
+    approved: bool,
     request_to_bytes: BTreeMap<Option<String>, Vec<u8>>,
     bytes_to_request: BTreeMap<Vec<u8>, Option<String>>,
     reply_to_bytes: BTreeMap<(Option<String>, bool), Vec<u8>>,
@@ -321,38 +355,104 @@ pub struct MemoryPackGoldenTable {
 }
 
 impl MemoryPackGoldenTable {
-    /// Constructs an empty fail-closed table (default prior to pinned `1.21.3` vector approval).
+    /// Constructs an empty fail-closed table (default prior to pinned `1.21.3` approval).
     #[must_use]
     pub fn unapproved() -> Self {
         Self::default()
     }
 
-    /// Returns `true` when no verified vectors have been registered.
+    /// Constructs an explicitly approved typed `MemoryPack 1.21.3` gate backed by
+    /// `raddle_serialization::wolverine::memorypack`.
+    #[must_use]
+    pub fn approved_typed() -> Self {
+        Self {
+            approved: true,
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when C4 `MemoryPack 1.21.3` framing has been explicitly approved.
+    #[must_use]
+    pub fn is_approved(&self) -> bool {
+        self.approved
+    }
+
+    /// Returns `true` when no verified golden vectors have been registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.request_to_bytes.is_empty() && self.reply_to_bytes.is_empty()
     }
 
-    /// Loads verified `MemoryPackNameMessage` vectors from the JSON array emitted by
-    /// `GET /_interop/memorypack-vectors`.
-    pub fn from_request_vector_json(json: &[u8]) -> Result<Self, WolverineError> {
-        let entries: Vec<MemoryPackVectorEntry> =
-            serde_json::from_slice(json).map_err(|_| WolverineError::Malformed)?;
-        if entries.is_empty() {
-            return Err(WolverineError::Configuration);
-        }
+    /// Returns the number of verified request golden vectors loaded.
+    #[must_use]
+    pub fn request_vector_count(&self) -> usize {
+        self.request_to_bytes.len()
+    }
+
+    /// Returns the number of verified reply golden vectors loaded.
+    #[must_use]
+    pub fn reply_vector_count(&self) -> usize {
+        self.reply_to_bytes.len()
+    }
+
+    /// Loads and byte-for-byte verifies `MemoryPack 1.21.3` golden vectors from either:
+    /// - the camelCase bundle `{ "vectors": [...], "replies": [...] }` emitted by
+    ///   `--mode dump-memorypack-vectors`, or
+    /// - a legacy JSON array `[...]` of request [`MemoryPackVectorEntry`] items emitted by
+    ///   `GET /_interop/memorypack-vectors`.
+    pub fn from_vector_json(json: &[u8]) -> Result<Self, WolverineError> {
+        let trimmed = json.strip_prefix(b"\xef\xbb\xbf").unwrap_or(json);
+        let raw: Value = serde_json::from_slice(trimmed).map_err(|_| WolverineError::Malformed)?;
         let mut table = Self::default();
-        for entry in entries {
-            let bytes = decode_hex(&entry.hex)?;
-            if bytes.len() != entry.byte_length || bytes.is_empty() {
-                return Err(WolverineError::Malformed);
+        match raw {
+            Value::Object(_) => {
+                let bundle: MemoryPackVectorBundle =
+                    serde_json::from_value(raw).map_err(|_| WolverineError::Malformed)?;
+                if bundle.vectors.is_empty() {
+                    return Err(WolverineError::Configuration);
+                }
+                for entry in bundle.vectors {
+                    let bytes = decode_hex(&entry.hex)?;
+                    if bytes.len() != entry.byte_length || bytes.is_empty() {
+                        return Err(WolverineError::Malformed);
+                    }
+                    table.insert_request_vector(entry.value, bytes)?;
+                }
+                for entry in bundle.replies {
+                    let bytes = decode_hex(&entry.hex)?;
+                    if bytes.len() != entry.byte_length || bytes.is_empty() {
+                        return Err(WolverineError::Malformed);
+                    }
+                    table.insert_reply_vector(entry.name, entry.accepted, bytes)?;
+                }
             }
-            table.insert_request_vector(entry.value, bytes)?;
+            Value::Array(_) => {
+                let entries: Vec<MemoryPackVectorEntry> =
+                    serde_json::from_value(raw).map_err(|_| WolverineError::Malformed)?;
+                if entries.is_empty() {
+                    return Err(WolverineError::Configuration);
+                }
+                for entry in entries {
+                    let bytes = decode_hex(&entry.hex)?;
+                    if bytes.len() != entry.byte_length || bytes.is_empty() {
+                        return Err(WolverineError::Malformed);
+                    }
+                    table.insert_request_vector(entry.value, bytes)?;
+                }
+            }
+            _ => return Err(WolverineError::Malformed),
         }
         Ok(table)
     }
 
-    /// Inserts one verified `MemoryPackNameMessage` golden vector.
+    /// Alias for [`Self::from_vector_json`], accepting both `{ "vectors", "replies" }` bundles and
+    /// bare request-vector arrays.
+    pub fn from_request_vector_json(json: &[u8]) -> Result<Self, WolverineError> {
+        Self::from_vector_json(json)
+    }
+
+    /// Verifies one `MemoryPackNameMessage` golden vector byte-for-byte against
+    /// [`MemoryPackCodec`] and registers it in this approved table.
     pub fn insert_request_vector(
         &mut self,
         name: Option<String>,
@@ -360,6 +460,20 @@ impl MemoryPackGoldenTable {
     ) -> Result<(), WolverineError> {
         if wire_bytes.is_empty() {
             return Err(WolverineError::Configuration);
+        }
+        let codec = MemoryPackCodec::<MemoryPackNameMessage>::new();
+        let expected = MemoryPackNameMessage { name: name.clone() };
+        let encoded = codec
+            .encode(&expected, Limits::default())
+            .map_err(|_| WolverineError::Malformed)?;
+        if encoded != wire_bytes {
+            return Err(WolverineError::Malformed);
+        }
+        let decoded = codec
+            .decode(&wire_bytes, Limits::default())
+            .map_err(|_| WolverineError::Malformed)?;
+        if decoded != expected {
+            return Err(WolverineError::Malformed);
         }
         if self.request_to_bytes.contains_key(&name)
             || self.bytes_to_request.contains_key(&wire_bytes)
@@ -369,10 +483,12 @@ impl MemoryPackGoldenTable {
         self.request_to_bytes
             .insert(name.clone(), wire_bytes.clone());
         self.bytes_to_request.insert(wire_bytes, name);
+        self.approved = true;
         Ok(())
     }
 
-    /// Inserts one verified `MemoryPackNameReply` golden vector.
+    /// Verifies one `MemoryPackNameReply` golden vector byte-for-byte against
+    /// [`MemoryPackCodec`] and registers it in this approved table.
     pub fn insert_reply_vector(
         &mut self,
         name: Option<String>,
@@ -382,12 +498,30 @@ impl MemoryPackGoldenTable {
         if wire_bytes.is_empty() {
             return Err(WolverineError::Configuration);
         }
+        let codec = MemoryPackCodec::<MemoryPackNameReply>::new();
+        let expected = MemoryPackNameReply {
+            name: name.clone(),
+            accepted,
+        };
+        let encoded = codec
+            .encode(&expected, Limits::default())
+            .map_err(|_| WolverineError::Malformed)?;
+        if encoded != wire_bytes {
+            return Err(WolverineError::Malformed);
+        }
+        let decoded = codec
+            .decode(&wire_bytes, Limits::default())
+            .map_err(|_| WolverineError::Malformed)?;
+        if decoded != expected {
+            return Err(WolverineError::Malformed);
+        }
         let key = (name, accepted);
         if self.reply_to_bytes.contains_key(&key) || self.bytes_to_reply.contains_key(&wire_bytes) {
             return Err(WolverineError::Configuration);
         }
         self.reply_to_bytes.insert(key.clone(), wire_bytes.clone());
         self.bytes_to_reply.insert(wire_bytes, key);
+        self.approved = true;
         Ok(())
     }
 }
@@ -399,7 +533,7 @@ pub struct MemoryPackNameCodec {
 }
 
 impl MemoryPackNameCodec {
-    /// Creates a C4 request codec backed by an explicit golden vector table.
+    /// Creates a C4 request codec backed by [`MemoryPackCodec`] and gated on `table`.
     #[must_use]
     pub fn new(table: Arc<MemoryPackGoldenTable>) -> Self {
         Self { table }
@@ -413,13 +547,10 @@ impl BodyCodec<MemoryPackNameMessage> for MemoryPackNameCodec {
 
     fn encode(&self, message: &MemoryPackNameMessage, limits: Limits) -> Result<Vec<u8>, Error> {
         check_limits_valid(limits)?;
-        let bytes = self
-            .table
-            .request_to_bytes
-            .get(&message.name)
-            .ok_or(Error::Unsupported)?;
-        check_encoded_bounds(limits, bytes)?;
-        Ok(bytes.clone())
+        if !self.table.is_approved() {
+            return Err(Error::Unsupported);
+        }
+        MemoryPackCodec::<MemoryPackNameMessage>::new().encode(message, limits)
     }
 
     fn decode(&self, bytes: &[u8], limits: Limits) -> Result<MemoryPackNameMessage, Error> {
@@ -427,16 +558,10 @@ impl BodyCodec<MemoryPackNameMessage> for MemoryPackNameCodec {
         if bytes.is_empty() {
             return Err(Error::Malformed);
         }
-        if self.table.request_to_bytes.is_empty() {
+        if !self.table.is_approved() {
             return Err(Error::Unsupported);
         }
-        let name = self
-            .table
-            .bytes_to_request
-            .get(bytes)
-            .ok_or(Error::Malformed)?
-            .clone();
-        Ok(MemoryPackNameMessage { name })
+        MemoryPackCodec::<MemoryPackNameMessage>::new().decode(bytes, limits)
     }
 }
 
@@ -447,7 +572,7 @@ pub struct MemoryPackReplyCodec {
 }
 
 impl MemoryPackReplyCodec {
-    /// Creates a C4 reply codec backed by an explicit golden vector table.
+    /// Creates a C4 reply codec backed by [`MemoryPackCodec`] and gated on `table`.
     #[must_use]
     pub fn new(table: Arc<MemoryPackGoldenTable>) -> Self {
         Self { table }
@@ -461,13 +586,10 @@ impl BodyCodec<MemoryPackNameReply> for MemoryPackReplyCodec {
 
     fn encode(&self, message: &MemoryPackNameReply, limits: Limits) -> Result<Vec<u8>, Error> {
         check_limits_valid(limits)?;
-        let bytes = self
-            .table
-            .reply_to_bytes
-            .get(&(message.name.clone(), message.accepted))
-            .ok_or(Error::Unsupported)?;
-        check_encoded_bounds(limits, bytes)?;
-        Ok(bytes.clone())
+        if !self.table.is_approved() {
+            return Err(Error::Unsupported);
+        }
+        MemoryPackCodec::<MemoryPackNameReply>::new().encode(message, limits)
     }
 
     fn decode(&self, bytes: &[u8], limits: Limits) -> Result<MemoryPackNameReply, Error> {
@@ -475,16 +597,10 @@ impl BodyCodec<MemoryPackNameReply> for MemoryPackReplyCodec {
         if bytes.is_empty() {
             return Err(Error::Malformed);
         }
-        if self.table.reply_to_bytes.is_empty() {
+        if !self.table.is_approved() {
             return Err(Error::Unsupported);
         }
-        let (name, accepted) = self
-            .table
-            .bytes_to_reply
-            .get(bytes)
-            .ok_or(Error::Malformed)?
-            .clone();
-        Ok(MemoryPackNameReply { name, accepted })
+        MemoryPackCodec::<MemoryPackNameReply>::new().decode(bytes, limits)
     }
 }
 

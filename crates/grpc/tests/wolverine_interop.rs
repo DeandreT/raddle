@@ -542,20 +542,24 @@ async fn g1_codecs_c1_through_c5_and_memorypack_fail_closed_gate() {
         Err(SerializationError::Malformed)
     );
 
-    let mut table = MemoryPackGoldenTable::unapproved();
-    table
-        .insert_request_vector(
-            Some(SAMPLE_NOTE.to_owned()),
-            vec![0x01, 0x0d, 0x00, 0x00, 0x00],
-        )
-        .unwrap();
-    table
-        .insert_reply_vector(
-            Some(SAMPLE_NOTE.to_owned()),
-            true,
-            vec![0x02, 0x0d, 0x00, 0x00, 0x00, 0x01],
-        )
-        .unwrap();
+    // Load and byte-for-byte verify the live .NET 10 MemoryPack 1.21.3 camelCase bundle
+    // ({ vectors(4), replies(8) }, SHA 1649a258) against raddle_serialization::wolverine::memorypack.
+    const LIVE_MEMORYPACK_VECTORS_JSON: &[u8] = br#"{"vectors":[{"caseName":"non_ascii_emoji","value":"M\u00FCnchen \uD83C\uDF10","byteLength":22,"hex":"01f2ffffff0a0000004dc3bc6e6368656e20f09f8c90"},{"caseName":"empty_string","value":"","byteLength":5,"hex":"0100000000"},{"caseName":"null_value","value":null,"byteLength":5,"hex":"01ffffffff"},{"caseName":"ascii_sensor","value":"sensor-7","byteLength":17,"hex":"01f7ffffff0800000073656e736f722d37"}],"replies":[{"caseName":"non_ascii_emoji_accepted","name":"M\u00FCnchen \uD83C\uDF10","accepted":true,"byteLength":23,"hex":"02f2ffffff0a0000004dc3bc6e6368656e20f09f8c9001"},{"caseName":"non_ascii_emoji_rejected","name":"M\u00FCnchen \uD83C\uDF10","accepted":false,"byteLength":23,"hex":"02f2ffffff0a0000004dc3bc6e6368656e20f09f8c9000"},{"caseName":"empty_string_accepted","name":"","accepted":true,"byteLength":6,"hex":"020000000001"},{"caseName":"empty_string_rejected","name":"","accepted":false,"byteLength":6,"hex":"020000000000"},{"caseName":"null_value_accepted","name":null,"accepted":true,"byteLength":6,"hex":"02ffffffff01"},{"caseName":"null_value_rejected","name":null,"accepted":false,"byteLength":6,"hex":"02ffffffff00"},{"caseName":"ascii_sensor_accepted","name":"sensor-7","accepted":true,"byteLength":18,"hex":"02f7ffffff0800000073656e736f722d3701"},{"caseName":"ascii_sensor_rejected","name":"sensor-7","accepted":false,"byteLength":18,"hex":"02f7ffffff0800000073656e736f722d3700"}]}"#;
+    let table = MemoryPackGoldenTable::from_vector_json(LIVE_MEMORYPACK_VECTORS_JSON).unwrap();
+    assert!(table.is_approved());
+    assert_eq!(table.request_vector_count(), 4);
+    assert_eq!(table.reply_vector_count(), 8);
+
+    // Mismatched golden vector bytes MUST fail verification loud & closed.
+    let mut tampered = MemoryPackGoldenTable::unapproved();
+    assert!(
+        tampered
+            .insert_request_vector(
+                Some(SAMPLE_NOTE.to_owned()),
+                vec![0x01, 0x0d, 0x00, 0x00, 0x00],
+            )
+            .is_err()
+    );
 
     let binding = build_grpc_endpoint_binding(
         GrpcCodecProfile::All {
@@ -669,23 +673,32 @@ async fn g1_codecs_c1_through_c5_and_memorypack_fail_closed_gate() {
         SAMPLE_NOTE
     );
 
-    // C4 approved MemoryPack golden vector over G1 Call.
-    let (WolverineGrpcCallReply::Typed(c4_resp), _, _) = client
-        .call(&mp_req, &meta, Some("binary/memorypack"))
-        .await
-        .unwrap()
-    else {
-        panic!("expected C4 typed reply");
-    };
-    assert_eq!(
-        c4_resp
-            .envelope
-            .decode::<MemoryPackNameReply>()
+    // C4 approved typed MemoryPack 1.21.3 over G1 Call (non-ASCII, empty, null, dynamic UTF-8).
+    for candidate in [
+        Some(SAMPLE_NOTE.to_owned()),
+        Some(String::new()),
+        None,
+        Some("dynamic-tokio-🚀".to_owned()),
+    ] {
+        let req = Envelope::with_identity(
+            Uuid::new_v4(),
+            fixed_utc_timestamp(),
+            &MemoryPackNameMessage {
+                name: candidate.clone(),
+            },
+        )
+        .unwrap();
+        let (WolverineGrpcCallReply::Typed(c4_resp), _, _) = client
+            .call(&req, &meta, Some("binary/memorypack"))
+            .await
             .unwrap()
-            .name
-            .as_deref(),
-        Some(SAMPLE_NOTE)
-    );
+        else {
+            panic!("expected C4 typed reply for {candidate:?}");
+        };
+        let decoded = c4_resp.envelope.decode::<MemoryPackNameReply>().unwrap();
+        assert_eq!(decoded.name, candidate);
+        assert!(decoded.accepted);
+    }
 
     // C5 Google.Protobuf over G1 Call.
     let c5_env = Envelope::with_identity(
