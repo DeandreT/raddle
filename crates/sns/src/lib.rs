@@ -2,6 +2,8 @@
 
 mod publisher;
 mod topology;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 use aws_sdk_sns::Client;
 use aws_sdk_sns::config::retry::RetryConfig;

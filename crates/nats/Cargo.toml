@@ -11,11 +11,13 @@ description = "Explicit Core NATS and confirmed JetStream adapters for raddle"
 [features]
 host-native-ack = ["dep:raddle-host", "dep:tracing"]
 postgres = ["dep:raddle-postgres"]
+wolverine-interop = ["dep:raddle-serialization"]
 
 [dependencies]
 raddle.workspace = true
 raddle-host = { workspace = true, optional = true }
 raddle-postgres = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", features = ["wolverine-interop"], optional = true }
 async-nats = "0.52"
 tokio = { workspace = true, features = ["time", "rt", "sync", "macros"] }
 futures-util.workspace = true

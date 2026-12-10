@@ -9,11 +9,18 @@ mod publisher;
 mod receiver;
 mod topology;
 mod wire;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use config::{DeliveryOptions, Queue, QueueName, Schedule, Timing, project_broker_group};
 pub use error::Error;
+#[cfg(all(feature = "postgres-recovery", feature = "wolverine-interop"))]
+pub use postgres_recovery::attach_postgres_wolverine_dead_letter_recovery;
 #[cfg(feature = "postgres-recovery")]
-pub use postgres_recovery::{PostgresRecoveryBinding, attach_postgres_dead_letter_recovery};
+pub use postgres_recovery::{
+    PostgresRecoveryBinding, attach_postgres_dead_letter_recovery,
+    attach_postgres_dead_letter_recovery_with_mapper,
+};
 pub use publisher::{Publication, Publisher, Route};
 pub use receiver::{Delivery, Disposition, ListenMode, ReceiveSettings, Receiver};
 pub use topology::{QueueDefinition, Redrive, Topology};

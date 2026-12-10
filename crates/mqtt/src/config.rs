@@ -135,6 +135,44 @@ pub(crate) fn properties(properties: &[(String, String)], limit: usize) -> Resul
     Ok(())
 }
 
+#[cfg(feature = "wolverine-interop")]
+pub(crate) const INTEROP_MAX_USER_PROPERTIES: usize = 64;
+#[cfg(feature = "wolverine-interop")]
+pub(crate) const INTEROP_MAX_PROPERTY_VALUE_BYTES: usize = 16_384;
+
+#[cfg(feature = "wolverine-interop")]
+pub(crate) fn interop_properties(properties: &[(String, String)]) -> Result<(), Error> {
+    if properties.len() > INTEROP_MAX_USER_PROPERTIES
+        || properties.iter().any(|(k, v)| {
+            k.is_empty()
+                || k.len() > 64
+                || v.len() > INTEROP_MAX_PROPERTY_VALUE_BYTES
+                || k.chars().chain(v.chars()).any(|c| c == '\0')
+        })
+    {
+        return Err(Error::Invalid("interop user properties"));
+    }
+    Ok(())
+}
+
+/// Validates and formats an MQTT 5 shared subscription filter (`$share/{group}/{filter}`).
+#[cfg(feature = "wolverine-interop")]
+pub(crate) fn shared_subscription_filter(group: &str, filter: &str) -> Result<String, Error> {
+    if group.is_empty()
+        || group.len() > 128
+        || group.contains(['+', '#', '/'])
+        || group.chars().any(char::is_control)
+    {
+        return Err(Error::Invalid("shared subscription group"));
+    }
+    validate_topic(filter, true)?;
+    let full = format!("$share/{group}/{filter}");
+    if full.len() > 1024 {
+        return Err(Error::Invalid("shared subscription length"));
+    }
+    Ok(full)
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_topic;

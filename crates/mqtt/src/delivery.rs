@@ -116,6 +116,62 @@ impl HeldMessage {
             .as_ref()
             .map_or(&[], |p| p.user_properties.as_slice())
     }
+    /// Native MQTT 5 `ContentType` property, when present.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn content_type(&self) -> Option<&str> {
+        self.publish
+            .properties
+            .as_ref()
+            .and_then(|p| p.content_type.as_deref())
+    }
+    /// Native MQTT 5 `ResponseTopic` property, when present (ignored by Wolverine
+    /// reply routing, which uses UserProperty `"reply-uri"`).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn response_topic(&self) -> Option<&str> {
+        self.publish
+            .properties
+            .as_ref()
+            .and_then(|p| p.response_topic.as_deref())
+    }
+    /// Native MQTT 5 `CorrelationData` property, when present.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn correlation_data(&self) -> Option<&[u8]> {
+        self.publish
+            .properties
+            .as_ref()
+            .and_then(|p| p.correlation_data.as_deref())
+    }
+    /// Validates MQTT 5 delivery bounds under the opt-in Wolverine interop
+    /// user-property budget (up to 64 properties, 16 KiB values).
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) fn validate_interop_native(&self) -> Result<(), WireError> {
+        if self.settled {
+            return Err(WireError::Invalid("settled MQTT receipt"));
+        }
+        if self.publish.payload.len() > self.limits.max_bytes {
+            return Err(WireError::Invalid("body limit"));
+        }
+        if self.publish.topic.len() > 1024 {
+            return Err(WireError::Invalid("MQTT topic limit"));
+        }
+        if let Some(properties) = &self.publish.properties {
+            crate::config::interop_properties(&properties.user_properties)
+                .map_err(|_| WireError::Invalid("MQTT interop user properties"))?;
+            if properties
+                .correlation_data
+                .as_ref()
+                .is_some_and(|b| b.len() > 128)
+                || properties
+                    .content_type
+                    .as_ref()
+                    .is_some_and(|s| s.len() > 256)
+                || properties.subscription_identifiers.len() > 32
+            {
+                return Err(WireError::Invalid("MQTT interop metadata"));
+            }
+        }
+        Ok(())
+    }
 }
 impl Drop for HeldMessage {
     fn drop(&mut self) {

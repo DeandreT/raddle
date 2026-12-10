@@ -26,6 +26,8 @@ mod replay_command;
 mod retry;
 mod schema;
 mod topology;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 #[cfg(feature = "cloudevents")]
 pub use cloud_event::{CloudEventFormat, CloudEventRecord};

@@ -538,6 +538,146 @@ impl JetStream {
             self.publish_message(&schedule_subject, message).await?,
         ))
     }
+
+    /// Publishes raw Wolverine bytes with headers and an explicit raw
+    /// `Nats-Msg-Id` (never hashed to `raddle-*`) to a configured route alias,
+    /// blocking raw injection of `Nats-*` JetStream control headers.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn send_wolverine(
+        &self,
+        alias: &str,
+        headers: async_nats::HeaderMap,
+        raw_msg_id: Option<String>,
+        body: Vec<u8>,
+    ) -> Result<Receipt, Error> {
+        let subject = self
+            .core
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        self.send_wolverine_subject(subject, headers, raw_msg_id, body)
+            .await
+    }
+
+    /// Publishes raw Wolverine bytes with headers and an explicit raw
+    /// `Nats-Msg-Id` to a validated JetStream subject.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn send_wolverine_subject(
+        &self,
+        subject: &str,
+        mut headers: async_nats::HeaderMap,
+        raw_msg_id: Option<String>,
+        body: Vec<u8>,
+    ) -> Result<Receipt, Error> {
+        config::validate_subject(subject, false)?;
+        if body.is_empty() || body.len() > self.core.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if headers.iter().any(|(name, _)| {
+            let text: &str = name.as_ref();
+            text.starts_with("Nats-")
+        }) {
+            return Err(Error::Invalid("native JetStream control header"));
+        }
+        config::interop_headers(&headers)?;
+        if let Some(msg_id) = raw_msg_id {
+            if msg_id.is_empty() || msg_id.len() > 256 || msg_id.bytes().any(|b| b < 32 || b == 127)
+            {
+                return Err(Error::Invalid("deduplication id"));
+            }
+            headers.insert(async_nats::header::NATS_MESSAGE_ID, msg_id);
+        }
+        let message = PublishMessage::build()
+            .headers(headers)
+            .payload(body.into());
+        self.publish_message(subject, message).await
+    }
+
+    /// Schedules a Wolverine-formatted JetStream message natively via
+    /// `Nats-Schedule: @at <rfc3339>` and `Nats-Schedule-Target: <subject>` on
+    /// `{subject}{suffix}.{id:N}`, omitting `Nats-Msg-Id` per Wolverine V6.62.0.
+    #[cfg(feature = "wolverine-interop")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn schedule_wolverine(
+        &self,
+        stream: &str,
+        alias: &str,
+        schedule_suffix: &str,
+        envelope_id: uuid::Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+        mut headers: async_nats::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<ScheduleResult, Error> {
+        stream_name(stream)?;
+        if !schedule_suffix.starts_with('.') || schedule_suffix.len() > 64 {
+            return Err(Error::Invalid("schedule suffix"));
+        }
+        config::validate_subject(&format!("x{schedule_suffix}"), false)?;
+        let subject = self
+            .core
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        if body.is_empty() || body.len() > self.core.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if at <= chrono::Utc::now() {
+            return Err(Error::Invalid("schedule must be in future"));
+        }
+        if headers.iter().any(|(name, _)| {
+            let text: &str = name.as_ref();
+            text.starts_with("Nats-")
+        }) {
+            return Err(Error::Invalid("native JetStream control header"));
+        }
+        config::interop_headers(&headers)?;
+
+        let version = self.core.client.server_info().version;
+        let mut parts = version
+            .trim_start_matches('v')
+            .split('.')
+            .filter_map(|v| v.parse::<u32>().ok());
+        if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (2, 12) {
+            return Ok(ScheduleResult::RequiresDurableScheduler);
+        }
+        let info = tokio::time::timeout(
+            self.core.bounds.operation_timeout,
+            self.context.get_stream(stream),
+        )
+        .await
+        .map_err(|_| Error::Uncertain)?
+        .map_err(|_| Error::Uncertain)?;
+        let stream_cfg = &info.cached_info().config;
+        let schedule_subject = format!("{subject}{schedule_suffix}.{}", envelope_id.simple());
+        config::validate_subject(&schedule_subject, false)?;
+        if stream_cfg.retention != crate::RetentionPolicy::Limits
+            || !stream_cfg.allow_message_schedules
+            || !stream_cfg.subjects.iter().any(|s| captures(s, subject))
+            || !stream_cfg
+                .subjects
+                .iter()
+                .any(|s| captures(s, &schedule_subject))
+        {
+            return Ok(ScheduleResult::RequiresDurableScheduler);
+        }
+
+        // Omit Nats-Msg-Id on scheduled control messages per Wolverine V6.62.0.
+        headers.insert(async_nats::header::NATS_EXPECTED_STREAM, stream.to_owned());
+        headers.insert(
+            "Nats-Schedule",
+            format!(
+                "@at {}",
+                at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+            ),
+        );
+        headers.insert("Nats-Schedule-Target", subject.as_str());
+        let message = PublishMessage::build()
+            .headers(headers)
+            .payload(body.into());
+        Ok(ScheduleResult::Native(
+            self.publish_message(&schedule_subject, message).await?,
+        ))
+    }
 }
 impl Transport for JetStream {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {

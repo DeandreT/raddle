@@ -8,6 +8,8 @@ mod enhanced;
 mod publisher;
 mod session;
 mod snapshot;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use clients::Clients;
 pub use config::{Bounds, Error, PublishOptions, Route, Source, validate_topic};

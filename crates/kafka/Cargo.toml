@@ -13,6 +13,7 @@ cloudevents = ["dep:raddle-serialization"]
 listener = ["dep:raddle-messaging"]
 raw-json = ["dep:raddle-serialization"]
 replay = ["dep:raddle-messaging"]
+wolverine-interop = ["dep:raddle-serialization", "raddle-serialization/wolverine-interop"]
 
 [dependencies]
 raddle.workspace = true

@@ -199,6 +199,81 @@ impl Session {
         self.send(topic, Vec::new(), qos, PublishProperties::default(), true)
             .await
     }
+    /// Publishes raw Wolverine MQTT 5 payload bytes with `ContentType` and
+    /// `UserProperties` to an allowlisted route alias. Refuses `QoS::AtMostOnce`
+    /// when `require_confirmed` is true (strict QoS 1 interop profile).
+    #[cfg(feature = "wolverine-interop")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_wolverine(
+        &mut self,
+        alias: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        user_properties: Vec<(String, String)>,
+        qos: QoS,
+        retain: bool,
+        require_confirmed: bool,
+    ) -> Result<Acceptance, Error> {
+        let topic = self
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?
+            .clone();
+        self.publish_wolverine_topic(
+            &topic,
+            body,
+            content_type,
+            user_properties,
+            qos,
+            retain,
+            require_confirmed,
+        )
+        .await
+    }
+    /// Publishes raw Wolverine MQTT 5 payload bytes with `ContentType` and
+    /// `UserProperties` to an already-allowlisted concrete topic (for example,
+    /// a `reply-uri` validated via `WolverineEndpointBinding::validate_reply_uri`).
+    #[cfg(feature = "wolverine-interop")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_wolverine_topic(
+        &mut self,
+        topic: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        user_properties: Vec<(String, String)>,
+        qos: QoS,
+        retain: bool,
+        require_confirmed: bool,
+    ) -> Result<Acceptance, Error> {
+        if require_confirmed && qos == QoS::AtMostOnce {
+            return Err(Error::Unsupported);
+        }
+        if body.len() > self.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if content_type.is_empty() || content_type.len() > 256 {
+            return Err(Error::Invalid("content type"));
+        }
+        config::interop_properties(&user_properties)?;
+        let properties = PublishProperties {
+            content_type: Some(content_type.to_owned()),
+            user_properties,
+            ..PublishProperties::default()
+        };
+        self.send_validated(topic, body, qos, properties, retain)
+            .await
+    }
+    /// Confirms an MQTT 5 shared subscription (`$share/{group}/{filter}`).
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn subscribe_shared(
+        &mut self,
+        group: &str,
+        filter: &str,
+        qos: QoS,
+    ) -> Result<(), Error> {
+        let shared = config::shared_subscription_filter(group, filter)?;
+        self.subscribe(&shared, qos).await
+    }
     fn properties(&self, options: PublishOptions) -> Result<PublishProperties, Error> {
         if options
             .user_properties
@@ -242,12 +317,23 @@ impl Session {
         properties: PublishProperties,
         retain: bool,
     ) -> Result<Acceptance, Error> {
-        self.ready()?;
-        config::validate_topic(topic, false)?;
         config::properties(
             &properties.user_properties,
             self.bounds.envelope.max_headers,
         )?;
+        self.send_validated(topic, bytes, qos, properties, retain)
+            .await
+    }
+    async fn send_validated(
+        &mut self,
+        topic: &str,
+        bytes: Vec<u8>,
+        qos: QoS,
+        properties: PublishProperties,
+        retain: bool,
+    ) -> Result<Acceptance, Error> {
+        self.ready()?;
+        config::validate_topic(topic, false)?;
         self.unresolved = true;
         self.client
             .try_publish_with_properties(topic, qos, retain, bytes, properties)

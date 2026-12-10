@@ -11,6 +11,8 @@ mod native_ack;
 mod postgres;
 mod push;
 mod routed_subject;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use async_nats::jetstream::consumer::pull::Config as ConsumerConfig;
 pub use async_nats::jetstream::consumer::push::Config as PushConfig;

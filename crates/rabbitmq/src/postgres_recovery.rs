@@ -85,6 +85,70 @@ impl PostgresDeadLetterRecovery {
             .await
     }
 
+    /// Moves at most one Wolverine `InteropFriendly` dead-letter copy into the
+    /// durable error store using `codec`, preserving flat Wolverine diagnostic
+    /// headers and `x-death[0]` metadata before submitting individual ACK.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn recover_one_wolverine(
+        &mut self,
+        max_wait: Duration,
+        codec: &crate::wolverine::WolverineRabbitMqCodec,
+    ) -> Result<Option<RecoveryOutcome<PostgresRecoveryError>>, Error> {
+        let store = &self.store;
+        let binding = &self.binding;
+        self.recovery
+            .recover_one(max_wait, async |message| {
+                let (_, properties) = message.native_interop()?;
+                let decoded = codec
+                    .decode_held(message, None, None)
+                    .map_err(|_| WireError::Invalid("invalid wolverine dead letter"))?;
+                let raddle_serialization::wolverine::WolverineDecoded::Message(wolverine_env) =
+                    decoded
+                else {
+                    return Err(PostgresRecoveryError::Wire(WireError::Invalid(
+                        "non-message wolverine dead letter",
+                    )));
+                };
+                let mut diagnostics = failure_diagnostics(properties);
+                if let Some(dlq) = &wolverine_env.metadata.dlq {
+                    if let Some(v) = &dlq.exception_type {
+                        diagnostics.insert("exception-type".into(), v.clone());
+                    }
+                    if let Some(v) = &dlq.exception_message {
+                        diagnostics.insert("exception-message".into(), v.clone());
+                    }
+                    if let Some(v) = &dlq.exception_stack {
+                        diagnostics.insert("exception-stack".into(), v.clone());
+                    }
+                    if let Some(ms) = dlq.failed_at_unix_ms {
+                        diagnostics.insert("failed-at".into(), ms.to_string());
+                    }
+                    if let Some(v) = &dlq.original_destination {
+                        diagnostics.insert("original-destination".into(), v.clone());
+                    }
+                }
+                if wolverine_env.metadata.attempts > 0 {
+                    diagnostics.insert(
+                        "attempts".into(),
+                        wolverine_env.metadata.attempts.to_string(),
+                    );
+                }
+                store
+                    .recover_dead_letter(
+                        &binding.source,
+                        &binding.tenant,
+                        &binding.destination,
+                        &wolverine_env.envelope,
+                        &diagnostics,
+                    )
+                    .await?;
+                #[cfg(test)]
+                tests::pause_after_commit(message).await;
+                Ok(())
+            })
+            .await
+    }
+
     /// Closes only this bridge's consumer and channel.
     pub async fn close(self) -> Result<(), Error> {
         self.recovery.close().await
