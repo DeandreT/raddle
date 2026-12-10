@@ -1021,7 +1021,28 @@ async fn handle_wolverine_invoke(
         .handle(decoded_env, &state.tenant)
         .await
     {
-        InvokeOutcome::NoReply => StatusCode::OK.into_response(),
+        InvokeOutcome::NoReply => {
+            if !is_cloud_event && req_meta.ack_requested {
+                match encode_empty_ack_envelope(&state.binding, &req_meta, req_id) {
+                    Ok(bytes) => (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static(WOLVERINE_BINARY_SINGLE_MEDIA),
+                        )],
+                        bytes,
+                    )
+                        .into_response(),
+                    Err(_) => problem_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Acknowledgement encoding failed",
+                        "Could not encode binary Wolverine acknowledgement.",
+                    ),
+                }
+            } else {
+                StatusCode::OK.into_response()
+            }
+        }
         InvokeOutcome::Reply {
             envelope,
             content_type,
@@ -1211,6 +1232,19 @@ fn authorize_metadata(
     Ok(())
 }
 
+/// Encodes a minimal correlated empty-body `EnvelopeSerializer` reply frame for ack-only
+/// `InvokeAsync` calls (`ack-requested: true`).
+fn encode_empty_ack_envelope(
+    binding: &WolverineEndpointBinding,
+    request_meta: &WolverineMetadata,
+    request_id: Uuid,
+) -> Result<Vec<u8>, WolverineError> {
+    let now = Utc::now();
+    let meta = WolverineMetadata::for_response(request_meta, request_id, Uuid::new_v4(), now);
+    let raw = meta.to_raw_binary_envelope(now, Vec::new())?;
+    binary::encode_single(&raw, binding.limits().binary)
+}
+
 /// Encodes a binary `EnvelopeSerializer` single frame carrying a `FailureAcknowledgement`
 /// (`content-type: binary/wolverine`) correlated to `request_id`.
 pub fn encode_failure_ack_envelope(
@@ -1345,22 +1379,38 @@ impl WolverineHttpClient {
             200 if resp_bytes.is_empty() => {
                 Ok((WolverineInvokeReply::EmptyAck, wire_req, resp_bytes))
             }
-            200 => match self.binding.decode_binary_single(&resp_bytes)? {
-                WolverineDecoded::Message(env) => {
-                    if env.metadata.conversation_id != Some(request_id) || !env.metadata.is_response
-                    {
+            200 => {
+                let limits = self.binding.limits();
+                let raw = binary::decode_single(&resp_bytes, limits.binary)?;
+                let meta = WolverineMetadata::from_binary_envelope(&raw, limits)?;
+                if raw.body.is_empty() && meta.message_type.is_none() {
+                    if meta.conversation_id != Some(request_id) {
                         return Err(InteropError::ProtocolMismatch);
                     }
-                    Ok((WolverineInvokeReply::Typed(env), wire_req, resp_bytes))
+                    return Ok((WolverineInvokeReply::EmptyAck, wire_req, resp_bytes));
                 }
-                WolverineDecoded::EmptyAck(reply_meta) => {
-                    if reply_meta.conversation_id != Some(request_id) {
-                        return Err(InteropError::ProtocolMismatch);
+                match self.binding.decode_wire_parts(
+                    meta,
+                    None,
+                    &raw.body,
+                    None,
+                    Some(raw.sent_at),
+                )? {
+                    WolverineDecoded::Message(env) => {
+                        if env.metadata.conversation_id != Some(request_id) {
+                            return Err(InteropError::ProtocolMismatch);
+                        }
+                        Ok((WolverineInvokeReply::Typed(env), wire_req, resp_bytes))
                     }
-                    Ok((WolverineInvokeReply::EmptyAck, wire_req, resp_bytes))
+                    WolverineDecoded::EmptyAck(reply_meta) => {
+                        if reply_meta.conversation_id != Some(request_id) {
+                            return Err(InteropError::ProtocolMismatch);
+                        }
+                        Ok((WolverineInvokeReply::EmptyAck, wire_req, resp_bytes))
+                    }
+                    _ => Err(InteropError::ProtocolMismatch),
                 }
-                _ => Err(InteropError::ProtocolMismatch),
-            },
+            }
             500 => match self.binding.decode_binary_single(&resp_bytes)? {
                 WolverineDecoded::FailureAck { metadata, ack } => {
                     if ack.request_id != request_id {

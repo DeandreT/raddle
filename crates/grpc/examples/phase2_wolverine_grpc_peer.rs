@@ -285,6 +285,11 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                 tenant_id: Some(opts.tenant.clone()),
                 ..WolverineMetadata::default()
             };
+            let reply_meta = |reply_alias: &str| WolverineMetadata {
+                tenant_id: Some(opts.tenant.clone()),
+                reply_requested: Some(reply_alias.to_owned()),
+                ..WolverineMetadata::default()
+            };
 
             match opts.profile.as_str() {
                 "g1" => {
@@ -294,11 +299,7 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         fixed_utc_timestamp(),
                         &PutReading::sample(),
                     )?;
-                    let call_meta = WolverineMetadata {
-                        tenant_id: Some(opts.tenant.clone()),
-                        reply_requested: Some("interop.reading-receipt.V1".to_owned()),
-                        ..WolverineMetadata::default()
-                    };
+                    let call_meta = reply_meta("interop.reading-receipt.V1");
                     let (WolverineGrpcCallReply::Typed(reply), _, _) = client
                         .call(&call_env, &call_meta, Some("application/json"))
                         .await?
@@ -316,8 +317,13 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                             note: Some(SAMPLE_NOTE.to_owned()),
                         },
                     )?;
+                    let ack_meta = WolverineMetadata {
+                        tenant_id: Some(opts.tenant.clone()),
+                        ack_requested: true,
+                        ..WolverineMetadata::default()
+                    };
                     let (ack_reply, _, _) = client
-                        .call(&ack_env, &meta, Some("application/json"))
+                        .call(&ack_env, &ack_meta, Some("application/json"))
                         .await?;
                     assert!(matches!(ack_reply, WolverineGrpcCallReply::EmptyAck(_)));
 
@@ -331,7 +337,7 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         },
                     )?;
                     let (fail_reply, _, _) = client
-                        .call(&fail_env, &meta, Some("application/json"))
+                        .call(&fail_env, &call_meta, Some("application/json"))
                         .await?;
                     match fail_reply {
                         WolverineGrpcCallReply::FailureAck { ack, .. } => {
@@ -376,7 +382,13 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         fixed_utc_timestamp(),
                         &PutReading::sample(),
                     )?;
-                    let (reply, _, _) = client.call(&env, &meta, Some("application/json")).await?;
+                    let (reply, _, _) = client
+                        .call(
+                            &env,
+                            &reply_meta("interop.reading-receipt.V1"),
+                            Some("application/json"),
+                        )
+                        .await?;
                     assert!(matches!(reply, WolverineGrpcCallReply::Typed(_)));
                 }
                 "c2" => {
@@ -385,8 +397,13 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         fixed_utc_timestamp(),
                         &NewtonsoftReadingGraph::sample(),
                     )?;
-                    let (WolverineGrpcCallReply::Typed(reply), _, _) =
-                        client.call(&env, &meta, Some("application/json")).await?
+                    let (WolverineGrpcCallReply::Typed(reply), _, _) = client
+                        .call(
+                            &env,
+                            &reply_meta("interop.newtonsoft-receipt.V1"),
+                            Some("application/json"),
+                        )
+                        .await?
                     else {
                         return Err(std::io::Error::other("C2 G1 expected typed reply").into());
                     };
@@ -419,18 +436,33 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                             name: SAMPLE_NOTE.to_owned(),
                         },
                     )?;
-                    let (WolverineGrpcCallReply::Typed(r1), _, _) =
-                        client.call(&idx, &meta, Some("binary/messagepack")).await?
+                    let (WolverineGrpcCallReply::Typed(r1), _, _) = client
+                        .call(
+                            &idx,
+                            &reply_meta("interop.msgpack-indexed-reply.V1"),
+                            Some("binary/messagepack"),
+                        )
+                        .await?
                     else {
                         return Err(std::io::Error::other("C3 indexed expected typed reply").into());
                     };
-                    let (WolverineGrpcCallReply::Typed(r2), _, _) =
-                        client.call(&rec, &meta, Some("binary/messagepack")).await?
+                    let (WolverineGrpcCallReply::Typed(r2), _, _) = client
+                        .call(
+                            &rec,
+                            &reply_meta("interop.msgpack-record-reply.V1"),
+                            Some("binary/messagepack"),
+                        )
+                        .await?
                     else {
                         return Err(std::io::Error::other("C3 record expected typed reply").into());
                     };
-                    let (WolverineGrpcCallReply::Typed(r3), _, _) =
-                        client.call(&map, &meta, Some("binary/messagepack")).await?
+                    let (WolverineGrpcCallReply::Typed(r3), _, _) = client
+                        .call(
+                            &map,
+                            &reply_meta("interop.msgpack-map-reply.V1"),
+                            Some("binary/messagepack"),
+                        )
+                        .await?
                     else {
                         return Err(std::io::Error::other("C3 map expected typed reply").into());
                     };
@@ -448,6 +480,7 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                     );
                 }
                 "c4" => {
+                    let mp_meta = reply_meta("interop.memorypack-reply.V1");
                     for candidate in [
                         Some(SAMPLE_NOTE.to_owned()),
                         Some(String::new()),
@@ -461,8 +494,9 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                                 name: candidate.clone(),
                             },
                         )?;
-                        let (WolverineGrpcCallReply::Typed(reply), _, _) =
-                            client.call(&env, &meta, Some("binary/memorypack")).await?
+                        let (WolverineGrpcCallReply::Typed(reply), _, _) = client
+                            .call(&env, &mp_meta, Some("binary/memorypack"))
+                            .await?
                         else {
                             return Err(std::io::Error::other(format!(
                                 "C4 G1 expected typed reply for {candidate:?}"
@@ -482,8 +516,13 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                             name: SAMPLE_NOTE.to_owned(),
                         },
                     )?;
-                    let (WolverineGrpcCallReply::Typed(reply), _, _) =
-                        client.call(&env, &meta, Some("binary/protobuf")).await?
+                    let (WolverineGrpcCallReply::Typed(reply), _, _) = client
+                        .call(
+                            &env,
+                            &reply_meta("interop.protobuf-reply.V1"),
+                            Some("binary/protobuf"),
+                        )
+                        .await?
                     else {
                         return Err(std::io::Error::other("C5 G1 expected typed reply").into());
                     };

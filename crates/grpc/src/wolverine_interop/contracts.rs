@@ -875,6 +875,56 @@ impl<M: Serialize + DeserializeOwned> BodyCodec<M> for StrictContainerMessagePac
     }
 }
 
+#[derive(Serialize)]
+struct WireGrpcNewtonsoftNote<'a> {
+    #[serde(rename = "$id")]
+    id: &'static str,
+    #[serde(rename = "$type")]
+    type_name: &'static str,
+    #[serde(rename = "Label")]
+    label: &'a str,
+    #[serde(rename = "Text")]
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct WireGrpcNewtonsoftRef {
+    #[serde(rename = "$ref")]
+    reference: &'static str,
+}
+
+#[derive(Serialize)]
+struct WireGrpcNewtonsoftGraph<'a> {
+    #[serde(rename = "$id")]
+    id: &'static str,
+    #[serde(rename = "Sensor")]
+    sensor: &'a str,
+    #[serde(rename = "Sequence")]
+    sequence: u32,
+    #[serde(rename = "Primary")]
+    primary: WireGrpcNewtonsoftNote<'a>,
+    #[serde(rename = "Mirror")]
+    mirror: WireGrpcNewtonsoftRef,
+}
+
+#[derive(Serialize)]
+struct WireGrpcNewtonsoftReceipt<'a> {
+    #[serde(rename = "$id")]
+    id: &'static str,
+    #[serde(rename = "Sensor")]
+    sensor: &'a str,
+    #[serde(rename = "Sequence")]
+    sequence: u32,
+    #[serde(rename = "Accepted")]
+    accepted: bool,
+    #[serde(rename = "SharedReferenceObserved")]
+    shared_reference_observed: bool,
+    #[serde(rename = "Primary")]
+    primary: WireGrpcNewtonsoftNote<'a>,
+    #[serde(rename = "Mirror")]
+    mirror: WireGrpcNewtonsoftRef,
+}
+
 struct GrpcNewtonsoftGraphCodec(NewtonsoftGraphPolicy);
 
 impl BodyCodec<NewtonsoftReadingGraph> for GrpcNewtonsoftGraphCodec {
@@ -887,29 +937,19 @@ impl BodyCodec<NewtonsoftReadingGraph> for GrpcNewtonsoftGraphCodec {
         if message.sensor.trim().is_empty() || message.primary != message.mirror {
             return Err(Error::Projection);
         }
-        let mut note = Map::new();
-        note.insert("$id".to_owned(), Value::String("2".to_owned()));
-        note.insert(
-            "$type".to_owned(),
-            Value::String(ALLOWED_NEWTONSOFT_NOTE_TYPE.to_owned()),
-        );
-        note.insert(
-            "Label".to_owned(),
-            Value::String(message.primary.label.clone()),
-        );
-        note.insert(
-            "Text".to_owned(),
-            Value::String(message.primary.text.clone()),
-        );
-        let mut mirror = Map::new();
-        mirror.insert("$ref".to_owned(), Value::String("2".to_owned()));
-        let mut root = Map::new();
-        root.insert("$id".to_owned(), Value::String("1".to_owned()));
-        root.insert("Sensor".to_owned(), Value::String(message.sensor.clone()));
-        root.insert("Sequence".to_owned(), Value::from(message.sequence));
-        root.insert("Primary".to_owned(), Value::Object(note));
-        root.insert("Mirror".to_owned(), Value::Object(mirror));
-        let bytes = serde_json::to_vec(&Value::Object(root)).map_err(|_| Error::Projection)?;
+        let wire = WireGrpcNewtonsoftGraph {
+            id: "1",
+            sensor: &message.sensor,
+            sequence: message.sequence,
+            primary: WireGrpcNewtonsoftNote {
+                id: "2",
+                type_name: ALLOWED_NEWTONSOFT_NOTE_TYPE,
+                label: &message.primary.label,
+                text: &message.primary.text,
+            },
+            mirror: WireGrpcNewtonsoftRef { reference: "2" },
+        };
+        let bytes = serde_json::to_vec(&wire).map_err(|_| Error::Projection)?;
         check_encoded_bounds(limits, &bytes)?;
         Ok(bytes)
     }
@@ -939,34 +979,21 @@ impl BodyCodec<NewtonsoftReadingReceipt> for GrpcNewtonsoftReceiptCodec {
         if message.sensor.trim().is_empty() || message.primary != message.mirror {
             return Err(Error::Projection);
         }
-        let mut note = Map::new();
-        note.insert("$id".to_owned(), Value::String("2".to_owned()));
-        note.insert(
-            "$type".to_owned(),
-            Value::String(ALLOWED_NEWTONSOFT_NOTE_TYPE.to_owned()),
-        );
-        note.insert(
-            "Label".to_owned(),
-            Value::String(message.primary.label.clone()),
-        );
-        note.insert(
-            "Text".to_owned(),
-            Value::String(message.primary.text.clone()),
-        );
-        let mut mirror = Map::new();
-        mirror.insert("$ref".to_owned(), Value::String("2".to_owned()));
-        let mut root = Map::new();
-        root.insert("$id".to_owned(), Value::String("1".to_owned()));
-        root.insert("Sensor".to_owned(), Value::String(message.sensor.clone()));
-        root.insert("Sequence".to_owned(), Value::from(message.sequence));
-        root.insert("Accepted".to_owned(), Value::Bool(message.accepted));
-        root.insert(
-            "SharedReferenceObserved".to_owned(),
-            Value::Bool(message.shared_reference_observed),
-        );
-        root.insert("Primary".to_owned(), Value::Object(note));
-        root.insert("Mirror".to_owned(), Value::Object(mirror));
-        let bytes = serde_json::to_vec(&Value::Object(root)).map_err(|_| Error::Projection)?;
+        let wire = WireGrpcNewtonsoftReceipt {
+            id: "1",
+            sensor: &message.sensor,
+            sequence: message.sequence,
+            accepted: message.accepted,
+            shared_reference_observed: message.shared_reference_observed,
+            primary: WireGrpcNewtonsoftNote {
+                id: "2",
+                type_name: ALLOWED_NEWTONSOFT_NOTE_TYPE,
+                label: &message.primary.label,
+                text: &message.primary.text,
+            },
+            mirror: WireGrpcNewtonsoftRef { reference: "2" },
+        };
+        let bytes = serde_json::to_vec(&wire).map_err(|_| Error::Projection)?;
         check_encoded_bounds(limits, &bytes)?;
         Ok(bytes)
     }

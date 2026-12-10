@@ -728,25 +728,36 @@ impl WolverineGrpcClient {
 
 /// Validates and decodes one `Call` response payload against the expected `request_id`.
 ///
-/// Rejects mismatched `conversation_id`, missing `is_response`, or mismatched inner
-/// `FailureAcknowledgement.request_id` with [`GrpcInteropError::CorrelationMismatch`].
+/// Matches real Wolverine V6.62.0 `WolverineGrpcTransportService.Call` / `Envelope.CreateForResponse`
+/// semantics: inline unary responses carry `conversation_id == Some(request_id)` (and need not set
+/// brokered `is-response`), while empty-body ack envelopes (`message_type: None`, `body: []`) and
+/// `FailureAcknowledgement` frames are strictly correlated against `request_id`.
 pub fn decode_correlated_call_reply(
     binding: &WolverineEndpointBinding,
     request_id: Uuid,
     resp_bytes: &[u8],
 ) -> Result<WolverineGrpcCallReply, GrpcInteropError> {
-    match binding.decode_binary_single(resp_bytes)? {
+    let limits = binding.limits();
+    let raw = binary::decode_single(resp_bytes, limits.binary)?;
+    let meta = WolverineMetadata::from_binary_envelope(&raw, limits)?;
+    if raw.body.is_empty() && meta.message_type.is_none() {
+        if meta.conversation_id != Some(request_id) {
+            return Err(GrpcInteropError::CorrelationMismatch);
+        }
+        return Ok(WolverineGrpcCallReply::EmptyAck(meta));
+    }
+    match binding.decode_wire_parts(meta, None, &raw.body, None, Some(raw.sent_at))? {
         WolverineDecoded::Message(env) => {
-            if env.metadata.conversation_id != Some(request_id) || !env.metadata.is_response {
+            if env.metadata.conversation_id != Some(request_id) {
                 return Err(GrpcInteropError::CorrelationMismatch);
             }
             Ok(WolverineGrpcCallReply::Typed(env))
         }
-        WolverineDecoded::EmptyAck(meta) => {
-            if meta.conversation_id != Some(request_id) || !meta.is_response {
+        WolverineDecoded::EmptyAck(reply_meta) => {
+            if reply_meta.conversation_id != Some(request_id) {
                 return Err(GrpcInteropError::CorrelationMismatch);
             }
-            Ok(WolverineGrpcCallReply::EmptyAck(meta))
+            Ok(WolverineGrpcCallReply::EmptyAck(reply_meta))
         }
         WolverineDecoded::FailureAck { metadata, ack } => {
             if ack.request_id != request_id {

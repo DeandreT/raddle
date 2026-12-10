@@ -290,6 +290,10 @@ async fn h2_isolated_newtonsoft_graph_allowlist_and_ref_identity() {
         assert!(text.contains(ALLOWED_NEWTONSOFT_NOTE_TYPE));
         assert!(text.contains("\"$id\":"));
         assert!(text.contains("\"$ref\":"));
+        assert!(
+            text.find("\"Primary\":").unwrap() < text.find("\"Mirror\":").unwrap(),
+            "Newtonsoft single-pass reader requires Primary ($id) before Mirror ($ref): {text}"
+        );
     }
     assert_eq!(ledger.effect_count(), 1);
 

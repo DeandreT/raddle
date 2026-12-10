@@ -544,12 +544,17 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                     note: Some(SAMPLE_NOTE.to_owned()),
                 },
             )?;
+            let ack_meta = WolverineMetadata {
+                tenant_id: Some(opts.tenant.clone()),
+                ack_requested: true,
+                ..WolverineMetadata::default()
+            };
             let plain_meta = WolverineMetadata {
                 tenant_id: Some(opts.tenant.clone()),
                 ..WolverineMetadata::default()
             };
             let (ack_reply, _, _) = client
-                .invoke_binary(&ack, &plain_meta, Some("application/json"))
+                .invoke_binary(&ack, &ack_meta, Some("application/json"))
                 .await?;
             assert!(matches!(ack_reply, WolverineInvokeReply::EmptyAck));
 
@@ -563,7 +568,7 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                 },
             )?;
             let (fail_reply, _, _) = client
-                .invoke_binary(&fail, &plain_meta, Some("application/json"))
+                .invoke_binary(&fail, &meta, Some("application/json"))
                 .await?;
             match fail_reply {
                 WolverineInvokeReply::FailureAck { ack, .. } => {
@@ -658,8 +663,9 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                 Limits::default(),
             )?;
             let client = WolverineHttpClient::new(peer, binding)?;
-            let meta = WolverineMetadata {
+            let reply_meta = |reply_alias: &str| WolverineMetadata {
                 tenant_id: Some(opts.tenant.clone()),
+                reply_requested: Some(reply_alias.to_owned()),
                 ..WolverineMetadata::default()
             };
             match opts.profile.as_str() {
@@ -670,7 +676,11 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         &PutReading::sample(),
                     )?;
                     let (reply, _, _) = client
-                        .invoke_binary(&env, &meta, Some("application/json"))
+                        .invoke_binary(
+                            &env,
+                            &reply_meta("interop.reading-receipt.V1"),
+                            Some("application/json"),
+                        )
                         .await?;
                     assert!(matches!(reply, WolverineInvokeReply::Typed(_)));
                 }
@@ -681,7 +691,11 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         &NewtonsoftReadingGraph::sample(),
                     )?;
                     let (WolverineInvokeReply::Typed(reply), _, _) = client
-                        .invoke_binary(&env, &meta, Some("application/json"))
+                        .invoke_binary(
+                            &env,
+                            &reply_meta("interop.newtonsoft-receipt.V1"),
+                            Some("application/json"),
+                        )
                         .await?
                     else {
                         return Err(std::io::Error::other("C2 expected typed reply").into());
@@ -712,19 +726,31 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         },
                     )?;
                     let (WolverineInvokeReply::Typed(r1), _, _) = client
-                        .invoke_binary(&idx, &meta, Some("binary/messagepack"))
+                        .invoke_binary(
+                            &idx,
+                            &reply_meta("interop.msgpack-indexed-reply.V1"),
+                            Some("binary/messagepack"),
+                        )
                         .await?
                     else {
                         return Err(std::io::Error::other("C3 indexed expected typed reply").into());
                     };
                     let (WolverineInvokeReply::Typed(r2), _, _) = client
-                        .invoke_binary(&rec, &meta, Some("binary/messagepack"))
+                        .invoke_binary(
+                            &rec,
+                            &reply_meta("interop.msgpack-record-reply.V1"),
+                            Some("binary/messagepack"),
+                        )
                         .await?
                     else {
                         return Err(std::io::Error::other("C3 record expected typed reply").into());
                     };
                     let (WolverineInvokeReply::Typed(r3), _, _) = client
-                        .invoke_binary(&map, &meta, Some("binary/messagepack"))
+                        .invoke_binary(
+                            &map,
+                            &reply_meta("interop.msgpack-map-reply.V1"),
+                            Some("binary/messagepack"),
+                        )
                         .await?
                     else {
                         return Err(std::io::Error::other("C3 map expected typed reply").into());
@@ -743,6 +769,7 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                     );
                 }
                 "c4" => {
+                    let mp_meta = reply_meta("interop.memorypack-reply.V1");
                     for candidate in [
                         Some(SAMPLE_NOTE.to_owned()),
                         Some(String::new()),
@@ -757,7 +784,7 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                             },
                         )?;
                         let (WolverineInvokeReply::Typed(reply), _, _) = client
-                            .invoke_binary(&env, &meta, Some("binary/memorypack"))
+                            .invoke_binary(&env, &mp_meta, Some("binary/memorypack"))
                             .await?
                         else {
                             return Err(std::io::Error::other(format!(
@@ -779,7 +806,11 @@ async fn run_client(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> 
                         },
                     )?;
                     let (WolverineInvokeReply::Typed(reply), _, _) = client
-                        .invoke_binary(&env, &meta, Some("binary/protobuf"))
+                        .invoke_binary(
+                            &env,
+                            &reply_meta("interop.protobuf-reply.V1"),
+                            Some("binary/protobuf"),
+                        )
                         .await?
                     else {
                         return Err(std::io::Error::other("C5 expected typed reply").into());
