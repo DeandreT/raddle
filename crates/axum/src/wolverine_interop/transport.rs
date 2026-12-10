@@ -17,6 +17,7 @@ use axum::routing::{get, post};
 use chrono::Utc;
 use futures_util::future::BoxFuture;
 use raddle::wire::Envelope;
+use raddle_postgres::{Delivery, DeliveryKind, Store as PostgresStore};
 use raddle_serialization::wolverine::binary::{
     self, FAILURE_ACKNOWLEDGEMENT_TYPE, FailureAcknowledgement, WOLVERINE_BINARY_BATCH_MEDIA,
     WOLVERINE_BINARY_SINGLE_MEDIA, WOLVERINE_INTRINSIC_MEDIA,
@@ -46,6 +47,9 @@ pub const WOLVERINE_INVOKE_PATH: &str = "/_wolverine/invoke";
 pub const WOLVERINE_BATCH_PATH: &str = "/_wolverine/batch/{queue}";
 /// CloudEvents batch media type explicitly rejected (`415`) by pinned binary batch ingress.
 pub const CLOUDEVENTS_BATCH_MEDIA: &str = "application/cloudevents-batch+json";
+/// Default isolated PostgreSQL schema used by Raddle's durable HTTP batch store (distinct from
+/// `.NET` Wolverine's `wolverine_app` schema).
+pub const DEFAULT_RADDLE_HTTP_DURABLE_SCHEMA: &str = "raddle_http_durable";
 
 /// Durable custody admission outcome for one `/_wolverine/batch/{queue}` request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,6 +201,221 @@ impl WolverineBatchCustody for MemoryDurableBatchStore {
             BatchAdmitOutcome::StoredAll
         })
     }
+}
+
+/// Real PostgreSQL-backed durable batch custody store (`HTTP-DURABLE`) built over
+/// [`raddle_postgres::Store`].
+///
+/// Stages every prevalidated envelope in one PostgreSQL transaction via `Scope::stage_received`
+/// (preserving retry-independent idempotency per `envelope.id()`) and commits before returning
+/// [`BatchAdmitOutcome::StoredAll`]. Any staging or commit error rolls back and yields
+/// [`BatchAdmitOutcome::PartialOrUnavailable`] (`HTTP 503`), never flattening unconfirmed custody
+/// into HTTP 200.
+#[derive(Clone)]
+pub struct PostgresDurableBatchStore {
+    store: PostgresStore,
+    ledger: InteropWitnessLedger,
+    profile: String,
+    subject: String,
+    fail_whole_remaining: Arc<AtomicUsize>,
+}
+
+impl PostgresDurableBatchStore {
+    /// Creates a PostgreSQL-backed durable batch store wired to an already-migrated
+    /// [`raddle_postgres::Store`] and `ledger`.
+    #[must_use]
+    pub fn new(
+        store: PostgresStore,
+        ledger: InteropWitnessLedger,
+        profile: impl Into<String>,
+    ) -> Self {
+        Self {
+            store,
+            ledger,
+            profile: profile.into(),
+            subject: "wolverine-http-batch".to_owned(),
+            fail_whole_remaining: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Overrides the authenticated subject recorded alongside durable ingress jobs.
+    #[must_use]
+    pub fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = subject.into();
+        self
+    }
+
+    /// Injects `count` deterministic `HTTP 503` store refusals before opening a transaction.
+    pub fn arm_store_failure(&self, count: usize) {
+        self.fail_whole_remaining.store(count, Ordering::SeqCst);
+    }
+
+    /// Borrows the underlying [`raddle_postgres::Store`].
+    #[must_use]
+    pub fn store(&self) -> &PostgresStore {
+        &self.store
+    }
+}
+
+impl WolverineBatchCustody for PostgresDurableBatchStore {
+    fn admit_batch<'a>(
+        &'a self,
+        queue: &'a str,
+        tenant: &'a str,
+        envelopes: &'a [WolverineEnvelope],
+    ) -> BoxFuture<'a, BatchAdmitOutcome> {
+        Box::pin(async move {
+            if decrement_if_positive(&self.fail_whole_remaining) {
+                return BatchAdmitOutcome::PartialOrUnavailable;
+            }
+            if envelopes.is_empty() {
+                return BatchAdmitOutcome::StoredAll;
+            }
+            let Ok(mut scope) = self.store.begin().await else {
+                return BatchAdmitOutcome::PartialOrUnavailable;
+            };
+            let now = Utc::now();
+            for item in envelopes {
+                let delivery = Delivery::new(DeliveryKind::Local, queue, now);
+                if scope
+                    .stage_received(&self.subject, tenant, &item.envelope, &[delivery])
+                    .await
+                    .is_err()
+                {
+                    return BatchAdmitOutcome::PartialOrUnavailable;
+                }
+            }
+            if scope.commit(now).await.is_err() {
+                return BatchAdmitOutcome::PartialOrUnavailable;
+            }
+            for item in envelopes {
+                let (sensor, sequence, note) = extract_effect_fields(&item.envelope);
+                self.ledger.try_record(EffectRecord {
+                    profile: self.profile.clone(),
+                    tenant: tenant.to_owned(),
+                    request_id: item.envelope.id().to_string(),
+                    message_type: item
+                        .metadata
+                        .message_type
+                        .clone()
+                        .unwrap_or_else(|| item.envelope.contract().to_owned()),
+                    sensor,
+                    sequence,
+                    note,
+                    correlation_id: item.metadata.correlation_id.clone(),
+                    recorded_at: now,
+                });
+            }
+            BatchAdmitOutcome::StoredAll
+        })
+    }
+}
+
+/// Validates a safe PostgreSQL schema identifier (`[A-Za-z_][A-Za-z0-9_]{0,62}`).
+pub fn validate_postgres_schema_name(schema: &str) -> Result<(), InteropError> {
+    let bytes = schema.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return Err(InteropError::Configuration);
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(InteropError::Configuration);
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(InteropError::Configuration);
+    }
+    Ok(())
+}
+
+/// Normalizes either a standard libpq URI (`postgres://...` / `postgresql://...`) or an Npgsql
+/// ADO.NET semicolon-delimited connection string
+/// (`Host=127.0.0.1;Port=5432;Database=...;Username=...`) into a canonical `postgresql://` URL.
+pub fn normalize_postgres_connection_url(raw: &str) -> Result<String, InteropError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(InteropError::Configuration);
+    }
+    if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+        let parsed = Url::parse(trimmed).map_err(|_| InteropError::Configuration)?;
+        if !parsed.has_host() || parsed.path().trim_start_matches('/').is_empty() {
+            return Err(InteropError::Configuration);
+        }
+        return Ok(parsed.into());
+    }
+
+    let mut host: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut database: Option<String> = None;
+    let mut username: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut sslmode: Option<String> = None;
+
+    for segment in trimmed.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = segment.split_once('=') else {
+            return Err(InteropError::Configuration);
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let value = raw_value.trim().trim_matches('"').trim_matches('\'');
+        match key.as_str() {
+            "host" | "server" => host = Some(value.to_owned()),
+            "port" => {
+                let parsed = value
+                    .parse::<u16>()
+                    .map_err(|_| InteropError::Configuration)?;
+                if parsed == 0 {
+                    return Err(InteropError::Configuration);
+                }
+                port = Some(parsed);
+            }
+            "database" | "initial catalog" => database = Some(value.to_owned()),
+            "username" | "user id" | "user" | "uid" => username = Some(value.to_owned()),
+            "password" | "pwd" => password = Some(value.to_owned()),
+            "ssl mode" | "sslmode" => {
+                let normalized = value.to_ascii_lowercase();
+                if matches!(
+                    normalized.as_str(),
+                    "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full"
+                ) {
+                    sslmode = Some(normalized);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let host = host
+        .filter(|h| !h.is_empty())
+        .ok_or(InteropError::Configuration)?;
+    let database = database
+        .filter(|d| !d.is_empty())
+        .ok_or(InteropError::Configuration)?;
+
+    let mut url = Url::parse("postgresql://127.0.0.1/").map_err(|_| InteropError::Configuration)?;
+    url.set_host(Some(&host))
+        .map_err(|_| InteropError::Configuration)?;
+    if let Some(p) = port {
+        url.set_port(Some(p))
+            .map_err(|_| InteropError::Configuration)?;
+    }
+    if let Some(user) = username.filter(|u| !u.is_empty()) {
+        url.set_username(&user)
+            .map_err(|_| InteropError::Configuration)?;
+    }
+    if let Some(pwd) = password {
+        url.set_password(Some(&pwd))
+            .map_err(|_| InteropError::Configuration)?;
+    }
+    url.set_path(&format!("/{database}"));
+    if let Some(mode) = sslmode {
+        url.query_pairs_mut().append_pair("sslmode", &mode);
+    }
+    Ok(url.into())
 }
 
 /// Outcome returned by an inline `/_wolverine/invoke` handler.
@@ -476,6 +695,8 @@ pub struct WolverineTransportConfig {
     pub tenant: String,
     /// Profile label reported on `/_interop/ready` (e.g., `"h3"`, `"http-durable"`, `"c3"`).
     pub profile: String,
+    /// Durable store backend label reported on `/_interop/ready` (`"memory"` or `"postgres"`).
+    pub durable_store_kind: String,
     /// Explicit set of mounted queue names accepted on `/_wolverine/batch/{queue}`.
     pub allowed_queues: BTreeSet<String>,
     /// Endpoint binding owning aliases, body codecs, limits, and reply URI allowlist.
@@ -514,6 +735,42 @@ impl WolverineTransportConfig {
         let config = Self {
             tenant: tenant.into(),
             profile,
+            durable_store_kind: "memory".to_owned(),
+            allowed_queues,
+            binding,
+            cloud_events: Arc::new(cloud_events),
+            batch_store: Arc::new(store.clone()),
+            invoke_handler: Arc::new(handler),
+            ledger,
+            barrier,
+        };
+        Ok((config, store))
+    }
+
+    /// Builds an `HTTP-DURABLE` configuration mounting queue `"interop"` backed by a real
+    /// PostgreSQL [`raddle_postgres::Store`] (independent of `.NET`'s `wolverine_app` schema).
+    pub fn with_postgres_durable_interop(
+        tenant: impl Into<String>,
+        profile: impl Into<String>,
+        binding: Arc<WolverineEndpointBinding>,
+        postgres_store: PostgresStore,
+        ledger: InteropWitnessLedger,
+        barrier: InteropBarrier,
+    ) -> Result<(Self, PostgresDurableBatchStore), InteropError> {
+        let profile = profile.into();
+        let store = PostgresDurableBatchStore::new(postgres_store, ledger.clone(), profile.clone());
+        let handler =
+            DefaultInteropInvokeHandler::new(ledger.clone(), barrier.clone(), profile.clone());
+        let cloud_events = WolverineCloudEventsMapper::new(
+            Arc::clone(&binding),
+            WolverineCloudEventsOptions::default(),
+        )?;
+        let mut allowed_queues = BTreeSet::new();
+        allowed_queues.insert("interop".to_owned());
+        let config = Self {
+            tenant: tenant.into(),
+            profile,
+            durable_store_kind: "postgres".to_owned(),
             allowed_queues,
             binding,
             cloud_events: Arc::new(cloud_events),
@@ -549,6 +806,7 @@ async fn handle_transport_ready(
             "ready": true,
             "profile": state.profile,
             "tenant": state.tenant,
+            "durableStore": state.durable_store_kind,
         })
         .to_string(),
     )

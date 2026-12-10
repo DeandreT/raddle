@@ -3,11 +3,12 @@
 //! `S1`, `S2`, `C1`–`C5`).
 //!
 //! Usage:
-//! - Host (`W→R`): `--mode host --profile <h1|h2|h3|http-durable|s1|s2|c1|c2|c3|c4|c5> --port <p> [--tenant tenant-a]`
+//! - Host (`W→R`): `--mode host --profile <h1|h2|h3|http-durable|s1|s2|c1|c2|c3|c4|c5> --port <p> [--tenant tenant-a] [--postgres-connection <npgsql-or-uri>] [--postgres-schema <dotnet-schema>] [--raddle-postgres-schema <rust-schema>]`
 //! - Client (`R→W`): `--mode client --profile <...> --peer-url <http://127.0.0.1:p> [--tenant tenant-a] [--memorypack-vectors-file <path>]`
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,13 +38,16 @@ use raddle_axum::wolverine_interop::signalr::{
     WolverineSignalRClientEndpoint, WolverineSignalRHub,
 };
 use raddle_axum::wolverine_interop::transport::{
-    CLOUDEVENTS_BATCH_MEDIA, WolverineHttpClient, WolverineInvokeReply, WolverineTransportConfig,
-    wolverine_transport_router,
+    CLOUDEVENTS_BATCH_MEDIA, DEFAULT_RADDLE_HTTP_DURABLE_SCHEMA, WolverineHttpClient,
+    WolverineInvokeReply, WolverineTransportConfig, normalize_postgres_connection_url,
+    validate_postgres_schema_name, wolverine_transport_router,
 };
 use raddle_axum::wolverine_interop::{InteropBarrier, InteropWitnessLedger};
+use raddle_postgres::Store as PostgresStore;
 use raddle_serialization::Limits;
 use raddle_serialization::wolverine::{ReplyUriAllowlist, WolverineLimits, WolverineMetadata};
 use serde_json::json;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -54,6 +58,11 @@ struct CliOptions {
     peer_url: Option<String>,
     tenant: String,
     memorypack_vectors_file: Option<String>,
+    postgres_connection: Option<String>,
+    dotnet_postgres_schema: Option<String>,
+    raddle_postgres_schema: String,
+    _coalesce: bool,
+    _coalesce_flush_ms: Option<u64>,
 }
 
 fn parse_args() -> Result<CliOptions, String> {
@@ -64,6 +73,11 @@ fn parse_args() -> Result<CliOptions, String> {
         peer_url: None,
         tenant: TENANT_A.to_owned(),
         memorypack_vectors_file: None,
+        postgres_connection: None,
+        dotnet_postgres_schema: None,
+        raddle_postgres_schema: DEFAULT_RADDLE_HTTP_DURABLE_SCHEMA.to_owned(),
+        _coalesce: false,
+        _coalesce_flush_ms: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -85,10 +99,64 @@ fn parse_args() -> Result<CliOptions, String> {
                         .ok_or("missing --memorypack-vectors-file value")?,
                 );
             }
+            "--postgres-connection" => {
+                opts.postgres_connection =
+                    Some(args.next().ok_or("missing --postgres-connection value")?);
+            }
+            "--postgres-schema" => {
+                opts.dotnet_postgres_schema =
+                    Some(args.next().ok_or("missing --postgres-schema value")?);
+            }
+            "--raddle-postgres-schema" => {
+                opts.raddle_postgres_schema = args
+                    .next()
+                    .ok_or("missing --raddle-postgres-schema value")?;
+            }
+            "--coalesce" => opts._coalesce = true,
+            "--coalesce-flush-ms" => {
+                opts._coalesce_flush_ms = Some(
+                    args.next()
+                        .ok_or("missing --coalesce-flush-ms value")?
+                        .parse()
+                        .map_err(|_| "invalid --coalesce-flush-ms")?,
+                );
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     Ok(opts)
+}
+
+async fn open_isolated_postgres_store(
+    raw_connection: &str,
+    raddle_schema: &str,
+    dotnet_schema: Option<&str>,
+) -> Result<PostgresStore, Box<dyn std::error::Error>> {
+    validate_postgres_schema_name(raddle_schema)?;
+    if dotnet_schema.is_some_and(|foreign| foreign.eq_ignore_ascii_case(raddle_schema)) {
+        return Err(std::io::Error::other(format!(
+            "refusing to share PostgreSQL schema '{raddle_schema}' with .NET Wolverine custody"
+        ))
+        .into());
+    }
+    let normalized_url = normalize_postgres_connection_url(raw_connection)?;
+    let base_options = PgConnectOptions::from_str(&normalized_url)?;
+    let bootstrap_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(base_options.clone())
+        .await?;
+    sqlx::raw_sql(&format!("CREATE SCHEMA IF NOT EXISTS \"{raddle_schema}\""))
+        .execute(&bootstrap_pool)
+        .await?;
+    bootstrap_pool.close().await;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect_with(base_options.options([("search_path", raddle_schema)]))
+        .await?;
+    let store = PostgresStore::new(pool);
+    store.migrate().await?;
+    Ok(store)
 }
 
 fn load_memorypack_table(path: Option<&str>) -> Result<Arc<MemoryPackGoldenTable>, String> {
@@ -126,6 +194,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn run_host(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
     let mp_table = load_memorypack_table(opts.memorypack_vectors_file.as_deref())
         .map_err(std::io::Error::other)?;
+    let mut durable_store = "memory";
+    let mut active_postgres_schema: Option<String> = None;
     let app = match opts.profile.as_str() {
         "h1" => h1_router(H1InteropConfig::new(opts.tenant.clone()))
             .merge(unselected_native_sibling_router()),
@@ -144,13 +214,36 @@ async fn run_host(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
                 WolverineLimits::default(),
                 Limits::default(),
             )?;
-            let (config, _store) = WolverineTransportConfig::with_default_interop(
-                opts.tenant.clone(),
-                opts.profile.clone(),
-                binding,
-                InteropWitnessLedger::new(),
-                InteropBarrier::new(),
-            )?;
+            let config = if opts.profile == "http-durable"
+                && let Some(raw_conn) = opts.postgres_connection.as_deref()
+            {
+                let pg_store = open_isolated_postgres_store(
+                    raw_conn,
+                    &opts.raddle_postgres_schema,
+                    opts.dotnet_postgres_schema.as_deref(),
+                )
+                .await?;
+                durable_store = "postgres";
+                active_postgres_schema = Some(opts.raddle_postgres_schema.clone());
+                let (cfg, _store) = WolverineTransportConfig::with_postgres_durable_interop(
+                    opts.tenant.clone(),
+                    opts.profile.clone(),
+                    binding,
+                    pg_store,
+                    InteropWitnessLedger::new(),
+                    InteropBarrier::new(),
+                )?;
+                cfg
+            } else {
+                let (cfg, _store) = WolverineTransportConfig::with_default_interop(
+                    opts.tenant.clone(),
+                    opts.profile.clone(),
+                    binding,
+                    InteropWitnessLedger::new(),
+                    InteropBarrier::new(),
+                )?;
+                cfg
+            };
             wolverine_transport_router(config)
         }
         "s1" | "s2" => {
@@ -326,6 +419,8 @@ async fn run_host(opts: CliOptions) -> Result<(), Box<dyn std::error::Error>> {
             "listening": format!("http://{addr}"),
             "profile": opts.profile,
             "tenant": opts.tenant,
+            "durableStore": durable_store,
+            "postgresSchema": active_postgres_schema,
         })
     );
     axum::serve(listener, app).await?;
