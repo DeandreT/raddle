@@ -345,13 +345,14 @@ async fn postgres_snapshot(pool: &PgPool, tenant: &str, key: &str) -> Option<Sna
     })
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn unchanged_saga_handlers_run_on_postgres(pool: PgPool) {
     let writer = PgPool::connect_with(pool.connect_options().as_ref().clone())
         .await
         .unwrap();
     let store = postgres::Store::new(writer.clone());
+    store.migrate().await.unwrap();
     let mut worker = postgres::Worker::new(store.clone(), postgres::RetryPolicy::default());
     worker
         .register_saga_start(QUEUE, Codecs::default(), Open::key, open)
