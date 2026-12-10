@@ -61,10 +61,12 @@ Wolverine V6.62.0 with opt-in bidirectional `.NET` wire interoperability.
   singleton agent authority, event streams, aggregate rehydration, durable
   projections, dead-letter replay, and opt-in Wolverine PostgreSQL transport
   interoperability.
-- `raddle-sqlite`, `raddle-mysql`, and `raddle-oracle`: Single-node SQLite WAL
-  custody, MySQL/MariaDB transactional durable queues, Oracle durable inbox and
-  outgoing custody, and opt-in Wolverine SQL transport adapters for SQLite and
-  MySQL/MariaDB.
+- `raddle-sqlite`: Single-node SQLite WAL custody and an opt-in Wolverine SQL
+  transport adapter.
+- `raddle-mysql`: MySQL-protocol transactional durable queues and an opt-in
+  Wolverine SQL transport adapter. The qualified server is MariaDB 13.1.2; Oracle
+  MySQL has not been qualified.
+- `raddle-oracle`: Oracle durable inbox and outgoing custody.
 - `raddle-memory`, `raddle-raven`, `raddle-cosmos`, `raddle-s3`, and
   `raddle-azure-blob`: In-memory store, document store adapters, and object
   storage claim-check backends.
