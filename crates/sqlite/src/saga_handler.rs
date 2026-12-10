@@ -2,6 +2,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 
 use raddle::{
     SubscriptionName,
+    storage::{SagaOutcome, SagaRejected},
     wire::{Codecs, WireMessage},
 };
 
@@ -17,6 +18,55 @@ pub type SagaHandlerFuture<'scope> =
     Pin<Box<dyn Future<Output = Result<(), FailureDisposition>> + Send + 'scope>>;
 
 impl Worker {
+    /// Registers a store-neutral create-only saga initializer.
+    ///
+    /// The inbox claim supplies the tenant, and a duplicate ID is rejected.
+    pub fn register_saga_start<M: WireMessage, S: SagaState + 'static>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: impl Fn(&M) -> &str + Send + Sync + 'static,
+        start: impl Fn(M) -> Result<S, SagaRejected> + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        self.handle_saga_start(
+            subscription,
+            codecs,
+            move |message| Ok(identity(message).to_owned()),
+            move |message, _, _| {
+                Box::pin(std::future::ready(
+                    start(message).map_err(|_| FailureDisposition::Reject),
+                ))
+            },
+        )
+    }
+
+    /// Registers a store-neutral state transition for an existing saga.
+    ///
+    /// The worker rejects a missing ID and deletes a completed saga in the inbox transaction.
+    pub fn register_saga_handler<M: WireMessage, S: SagaState + 'static>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: impl Fn(&M) -> &str + Send + Sync + 'static,
+        handler: impl Fn(M, &mut S) -> Result<SagaOutcome, SagaRejected> + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        self.handle_existing_saga(
+            subscription,
+            codecs,
+            move |message| Some(identity(message)),
+            move |message, saga, _| {
+                let result = handler(message, saga.state_mut())
+                    .map_err(|_| FailureDisposition::Reject)
+                    .map(|outcome| {
+                        if outcome == SagaOutcome::Complete {
+                            saga.mark_completed();
+                        }
+                    });
+                Box::pin(std::future::ready(result))
+            },
+        )
+    }
+
     /// Registers a create-only saga handler for a typed start command.
     ///
     /// The selector converts the command's identity to a stable string; an
