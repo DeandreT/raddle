@@ -576,7 +576,7 @@ impl WolverineNatsPeer {
         wait: Duration,
     ) -> Result<Option<Result<(HeldMessage, WolverineDecoded), (HeldMessage, WolverineError)>>, Error>
     {
-        let Some(held) = receiver.receive(wait).await? else {
+        let Some(held) = receiver.receive(1, wait).await?.pop() else {
             return Ok(None);
         };
         match self
