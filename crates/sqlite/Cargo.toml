@@ -19,6 +19,10 @@ wolverine-interop = ["dep:raddle-serialization"]
 name = "sqlite_durable"
 test = true
 
+[[example]]
+name = "phase2_wolverine_sqlite_peer"
+required-features = ["wolverine-interop"]
+
 [dependencies]
 raddle.workspace = true
 raddle-host = { workspace = true, optional = true }

@@ -58,6 +58,9 @@ pub struct WolverineSqlitePutReadingAckOnly {
     pub sensor: String,
     /// Reading sequence number.
     pub sequence: u32,
+    /// Optional UTF-8 note matching `Phase2.Contracts.PutReadingAckOnly`.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 impl WireMessage for WolverineSqlitePutReadingAckOnly {

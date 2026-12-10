@@ -29,6 +29,10 @@ uuid.workspace = true
 raddle-host.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
+[[example]]
+name = "phase2_wolverine_mysql_peer"
+required-features = ["wolverine-interop"]
+
 [[test]]
 name = "wolverine_interop"
 required-features = ["wolverine-interop"]

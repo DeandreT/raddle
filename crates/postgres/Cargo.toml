@@ -12,6 +12,10 @@ readme = "README.md"
 name = "postgres_durable"
 test = true
 
+[[example]]
+name = "phase2_wolverine_pg_peer"
+required-features = ["wolverine-interop"]
+
 [[test]]
 name = "wolverine_interop"
 required-features = ["wolverine-interop"]

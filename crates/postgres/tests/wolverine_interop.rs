@@ -8,10 +8,10 @@ use raddle::wire::Envelope;
 use raddle_postgres::wolverine_interop::{
     WOLVERINE_PG_ENGINE_TAG, WOLVERINE_PG_MAX_IDENTIFIER_BYTES, WOLVERINE_PG_ORACLE_MYSQL_CREDIT,
     WOLVERINE_PG_WAKEUP_CHANNEL, WolverinePgConfig, WolverinePgError, WolverinePgExternalConfig,
-    WolverinePgExternalTable, WolverinePgPutReading, WolverinePgPutReadingFail, WolverinePgQueue,
-    WolverinePgReadingReceipt, WolverinePgTables, wolverine_pg_control_uri,
-    wolverine_pg_default_binding, wolverine_pg_queue_table_name, wolverine_pg_queue_uri,
-    wolverine_pg_scheduled_table_name, wolverine_pg_shorten_identifier,
+    WolverinePgExternalTable, WolverinePgPutReading, WolverinePgPutReadingAckOnly,
+    WolverinePgPutReadingFail, WolverinePgQueue, WolverinePgReadingReceipt, WolverinePgTables,
+    wolverine_pg_control_uri, wolverine_pg_default_binding, wolverine_pg_queue_table_name,
+    wolverine_pg_queue_uri, wolverine_pg_scheduled_table_name, wolverine_pg_shorten_identifier,
     wolverine_pg_wakeup_payload,
 };
 use raddle_serialization::wolverine::{WolverineDecoded, WolverineError, WolverineMetadata};
@@ -196,6 +196,31 @@ fn pg_binary_envelope_roundtrip_preserves_utf8_and_rejects_tampering() {
         binding.decode_binary_single(&fail_bytes),
         Ok(WolverineDecoded::Message(_))
     ));
+
+    // Verify PutReadingAckOnly preserves optional UTF-8 note and defaults omitted note to None.
+    let ack_only = WolverinePgPutReadingAckOnly {
+        sensor: "sensor-7".to_owned(),
+        sequence: 43,
+        note: Some("München 🌐".to_owned()),
+    };
+    let ack_env = Envelope::with_identity(Uuid::new_v4(), sent_at, &ack_only).unwrap();
+    let ack_bytes = binding
+        .encode_binary_single(&ack_env, &WolverineMetadata::default(), None)
+        .unwrap();
+    match binding.decode_binary_single(&ack_bytes).unwrap() {
+        WolverineDecoded::Message(wenv) => {
+            assert_eq!(
+                wenv.envelope
+                    .decode::<WolverinePgPutReadingAckOnly>()
+                    .unwrap(),
+                ack_only
+            );
+        }
+        other => panic!("expected Message, got {other:?}"),
+    }
+    let ack_default: WolverinePgPutReadingAckOnly =
+        serde_json::from_str(r#"{"sensor":"sensor-7","sequence":44}"#).unwrap();
+    assert_eq!(ack_default.note, None);
 
     // Trailing byte must be refused fail-closed.
     let mut tampered = bytes;

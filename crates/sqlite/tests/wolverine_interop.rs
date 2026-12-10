@@ -13,14 +13,14 @@ use raddle_sqlite::wolverine_interop::{
     WOLVERINE_SQLITE_ENGINE_TAG, WOLVERINE_SQLITE_LOCKS_TABLE,
     WOLVERINE_SQLITE_ORACLE_MYSQL_CREDIT, WOLVERINE_SQLITE_SCHEDULED_COLUMNS,
     WolverineSqliteConfig, WolverineSqliteError, WolverineSqliteMalformedPolicy,
-    WolverineSqlitePutReading, WolverineSqliteQueue, WolverineSqliteTables,
-    WolverineSqliteWitnessRow, wolverine_sqlite_assert_file_based, wolverine_sqlite_count_witness,
-    wolverine_sqlite_default_binding, wolverine_sqlite_ensure_witness_table,
-    wolverine_sqlite_format_utc, wolverine_sqlite_format_uuid_queue,
-    wolverine_sqlite_normalize_uuid_lower, wolverine_sqlite_open_file, wolverine_sqlite_parse_utc,
-    wolverine_sqlite_parse_uuid_ci, wolverine_sqlite_prefixed_table,
-    wolverine_sqlite_queue_table_name, wolverine_sqlite_queue_uri, wolverine_sqlite_record_witness,
-    wolverine_sqlite_scheduled_table_name,
+    WolverineSqlitePutReading, WolverineSqlitePutReadingAckOnly, WolverineSqliteQueue,
+    WolverineSqliteTables, WolverineSqliteWitnessRow, wolverine_sqlite_assert_file_based,
+    wolverine_sqlite_count_witness, wolverine_sqlite_default_binding,
+    wolverine_sqlite_ensure_witness_table, wolverine_sqlite_format_utc,
+    wolverine_sqlite_format_uuid_queue, wolverine_sqlite_normalize_uuid_lower,
+    wolverine_sqlite_open_file, wolverine_sqlite_parse_utc, wolverine_sqlite_parse_uuid_ci,
+    wolverine_sqlite_prefixed_table, wolverine_sqlite_queue_table_name, wolverine_sqlite_queue_uri,
+    wolverine_sqlite_record_witness, wolverine_sqlite_scheduled_table_name,
 };
 use uuid::Uuid;
 
@@ -172,6 +172,31 @@ fn sqlite_binary_blob_roundtrip_and_negative_controls() {
         }
         other => panic!("expected Message, got {other:?}"),
     }
+
+    // Verify PutReadingAckOnly preserves optional UTF-8 note and defaults omitted note to None.
+    let ack_only = WolverineSqlitePutReadingAckOnly {
+        sensor: "sensor-7".to_owned(),
+        sequence: 43,
+        note: Some("München 🌐".to_owned()),
+    };
+    let ack_env = Envelope::with_identity(Uuid::new_v4(), sample_utc(), &ack_only).unwrap();
+    let ack_blob = binding
+        .encode_binary_single(&ack_env, &WolverineMetadata::default(), None)
+        .unwrap();
+    match binding.decode_binary_single(&ack_blob).unwrap() {
+        WolverineDecoded::Message(wenv) => {
+            assert_eq!(
+                wenv.envelope
+                    .decode::<WolverineSqlitePutReadingAckOnly>()
+                    .unwrap(),
+                ack_only
+            );
+        }
+        other => panic!("expected Message, got {other:?}"),
+    }
+    let ack_default: WolverineSqlitePutReadingAckOnly =
+        serde_json::from_str(r#"{"sensor":"sensor-7","sequence":44}"#).unwrap();
+    assert_eq!(ack_default.note, None);
 }
 
 #[tokio::test]

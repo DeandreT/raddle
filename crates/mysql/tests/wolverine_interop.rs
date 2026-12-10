@@ -8,10 +8,10 @@ use raddle::wire::Envelope;
 use raddle_mysql::wolverine_interop::{
     WOLVERINE_MYSQL_ENGINE_TAG, WOLVERINE_MYSQL_LEADER_LOCK_NAME,
     WOLVERINE_MYSQL_MAX_IDENTIFIER_BYTES, WOLVERINE_MYSQL_ORACLE_CREDIT, WolverineMySqlConfig,
-    WolverineMySqlError, WolverineMySqlPutReading, WolverineMySqlQueue, WolverineMySqlTables,
-    wolverine_mysql_datetime6_utc, wolverine_mysql_default_binding,
-    wolverine_mysql_format_char36_uuid, wolverine_mysql_parse_char36_uuid,
-    wolverine_mysql_queue_table_name, wolverine_mysql_queue_uri,
+    WolverineMySqlError, WolverineMySqlPutReading, WolverineMySqlPutReadingAckOnly,
+    WolverineMySqlQueue, WolverineMySqlTables, wolverine_mysql_datetime6_utc,
+    wolverine_mysql_default_binding, wolverine_mysql_format_char36_uuid,
+    wolverine_mysql_parse_char36_uuid, wolverine_mysql_queue_table_name, wolverine_mysql_queue_uri,
     wolverine_mysql_scheduled_table_name, wolverine_mysql_shorten_identifier,
 };
 use raddle_serialization::wolverine::{WolverineDecoded, WolverineError, WolverineMetadata};
@@ -176,6 +176,31 @@ fn mysql_binary_longblob_roundtrip_and_negative_controls() {
         }
         other => panic!("expected Message, got {other:?}"),
     }
+
+    // Verify PutReadingAckOnly preserves optional UTF-8 note and defaults omitted note to None.
+    let ack_only = WolverineMySqlPutReadingAckOnly {
+        sensor: "sensor-7".to_owned(),
+        sequence: 43,
+        note: Some("München 🌐".to_owned()),
+    };
+    let ack_env = Envelope::with_identity(Uuid::new_v4(), sample_utc(), &ack_only).unwrap();
+    let ack_bytes = binding
+        .encode_binary_single(&ack_env, &WolverineMetadata::default(), None)
+        .unwrap();
+    match binding.decode_binary_single(&ack_bytes).unwrap() {
+        WolverineDecoded::Message(wenv) => {
+            assert_eq!(
+                wenv.envelope
+                    .decode::<WolverineMySqlPutReadingAckOnly>()
+                    .unwrap(),
+                ack_only
+            );
+        }
+        other => panic!("expected Message, got {other:?}"),
+    }
+    let ack_default: WolverineMySqlPutReadingAckOnly =
+        serde_json::from_str(r#"{"sensor":"sensor-7","sequence":44}"#).unwrap();
+    assert_eq!(ack_default.note, None);
 
     // Truncated LONGBLOB must fail closed.
     assert_eq!(
