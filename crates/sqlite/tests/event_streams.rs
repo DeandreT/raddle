@@ -87,7 +87,7 @@ fn event_codecs() -> Codecs {
     codecs
 }
 
-async fn open_legacy_file(path: &Path) -> Store {
+async fn seed_legacy_job(path: &Path, tenant: &str, message: &WriteOrder) -> Uuid {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true);
@@ -97,8 +97,23 @@ async fn open_legacy_file(path: &Path) -> Store {
     assert_eq!(initial.version, 202610240001);
     connection.ensure_migrations_table().await.unwrap();
     connection.apply(initial).await.unwrap();
+    let id = Uuid::new_v4();
+    let envelope = Envelope::encode(message).unwrap();
+    sqlx::query(
+        "INSERT INTO raddle_jobs(id,source,tenant,destination,kind,message_id,envelope,
+                                 fingerprint,available_at,max_attempts)
+         VALUES(?,'application',?,'write-order','local',?,?,X'00',?,1)",
+    )
+    .bind(id.to_string())
+    .bind(tenant)
+    .bind(envelope.id().to_string())
+    .bind(envelope.to_vec().unwrap())
+    .bind(Utc::now().timestamp_millis())
+    .execute(&mut connection)
+    .await
+    .unwrap();
     connection.close().await.unwrap();
-    Store::open(path).await.unwrap()
+    id
 }
 
 async fn enqueue(store: &Store, tenant: &str, message: &WriteOrder) -> Uuid {
@@ -391,9 +406,7 @@ async fn worker_commits_ordered_events_inbox_and_outbox_on_one_connection() {
         amount: 10,
         attempt: Attempt::Commit,
     };
-    let legacy = open_legacy_file(&path).await;
-    let first_job = enqueue(&legacy, TENANT, &first).await;
-    legacy.close().await;
+    let first_job = seed_legacy_job(&path, TENANT, &first).await;
 
     let store = Store::open(&path).await.unwrap();
     store.migrate().await.unwrap();
