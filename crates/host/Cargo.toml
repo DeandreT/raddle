@@ -24,7 +24,7 @@ tracing.workspace = true
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
-raddle-testkit.workspace = true
+raddle-testkit = { path = "../testkit" }
 sqlx.workspace = true
 serde.workspace = true
 uuid.workspace = true
