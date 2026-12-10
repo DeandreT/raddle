@@ -17,6 +17,20 @@ signalr-client = ["signalr", "dep:reqwest", "dep:tokio-tungstenite"]
 transport-client = ["dep:reqwest", "reqwest/json", "dep:thiserror"]
 transport-cloudevents = ["dep:raddle-serialization"]
 transport-messaging = ["dep:raddle-messaging"]
+wolverine-interop = [
+    "dep:base64",
+    "dep:raddle-serialization",
+    "raddle-serialization/wolverine-interop",
+    "dep:thiserror",
+    "signalr",
+    "signalr-client",
+    "transport-client",
+    "transport-cloudevents",
+]
+
+[[example]]
+name = "phase2_wolverine_peer"
+required-features = ["wolverine-interop"]
 
 [dependencies]
 raddle.workspace = true

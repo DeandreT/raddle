@@ -30,6 +30,8 @@ mod typed_client;
 /// Generated protobuf messages and interoperable Tonic clients/servers.
 #[allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 pub mod protocol;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine_interop;
 
 pub use authenticated::Authenticated;
 pub use client::GrpcClient;

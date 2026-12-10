@@ -20,6 +20,8 @@ pub mod signalr;
 mod specification;
 mod streaming;
 pub mod transport;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine_interop;
 
 pub use api::{Accepted, Api, ApiBuilder};
 pub use authentication::{Authenticated, Authenticator, Permission, Principal};

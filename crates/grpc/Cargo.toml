@@ -13,6 +13,15 @@ default = []
 execution-metrics = ["raddle/execution-metrics"]
 messaging = ["dep:chrono", "dep:raddle-messaging", "dep:raddle-postgres", "dep:sqlx"]
 postgres-agent = ["dep:chrono", "dep:raddle-host", "dep:raddle-postgres"]
+wolverine-interop = [
+    "dep:chrono",
+    "dep:raddle-serialization",
+    "raddle-serialization/wolverine-interop",
+]
+
+[[example]]
+name = "phase2_wolverine_grpc_peer"
+required-features = ["wolverine-interop"]
 
 [dependencies]
 bytes = "1"
@@ -22,6 +31,7 @@ raddle.workspace = true
 raddle-host = { workspace = true, optional = true, features = ["postgres-agent-remote"] }
 raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 raddle-postgres = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, optional = true }
