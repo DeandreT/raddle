@@ -186,6 +186,7 @@ jobs:
               files = {line.strip() for line in result.stdout.splitlines() if line.strip()}
               assert "Cargo.toml" in files, f"{crate} package list missing Cargo.toml"
               assert "README.md" in files, f"{crate} package list missing README.md"
+              assert "LICENSE" in files, f"{crate} package list missing LICENSE"
               print(f"OK {crate} ({len(files)} files)")
 
           print(f"Verified cargo package --list for {len(publishable)} publishable crates (excluded: {', '.join(excluded)})")
