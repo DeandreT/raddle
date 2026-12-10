@@ -267,7 +267,9 @@ pub fn wolverine_pg_queue_uri(
 
 /// Constructs a canonical `dbcontrol://<node_id>` control queue URI.
 pub fn wolverine_pg_control_uri(node_id: Uuid) -> WolverineEndpointUri {
-    WolverineEndpointUri::DbControl { node_id }
+    WolverineEndpointUri::DbControl {
+        node_id: node_id.hyphenated().to_string(),
+    }
 }
 
 pub(crate) fn quote_pg_ident(ident: &str) -> Result<String, WolverinePgError> {

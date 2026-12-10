@@ -53,7 +53,7 @@ pub struct WolverineMySqlStorageSnapshot {
 #[derive(Clone, Debug)]
 pub enum WolverineMySqlDeadLetterBody {
     /// Binary `LONGBLOB` decoded cleanly.
-    Decoded(WolverineDecoded),
+    Decoded(Box<WolverineDecoded>),
     /// Binary `LONGBLOB` was unreadable or unregistered; retained as placeholder.
     Placeholder,
 }
@@ -205,7 +205,7 @@ impl WolverineMySqlTables {
             let id = wolverine_mysql_parse_char36_uuid(&id_char36)?;
             let body_bytes: Vec<u8> = row.try_get("body")?;
             let body = match self.binding.decode_binary_single(&body_bytes) {
-                Ok(decoded) => WolverineMySqlDeadLetterBody::Decoded(decoded),
+                Ok(decoded) => WolverineMySqlDeadLetterBody::Decoded(Box::new(decoded)),
                 Err(_) => WolverineMySqlDeadLetterBody::Placeholder,
             };
             let replayable: bool = row.try_get("replayable")?;

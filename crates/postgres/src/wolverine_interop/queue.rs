@@ -507,8 +507,9 @@ impl WolverinePgQueue {
             "timestamp"
         };
 
+        type RawQueueRow = (Uuid, Vec<u8>, String, Option<DateTime<Utc>>);
         let mut scope = store.begin().await?;
-        let rows: Vec<(Uuid, Vec<u8>, String, Option<DateTime<Utc>>)> = sqlx::query_as(&format!(
+        let rows: Vec<RawQueueRow> = sqlx::query_as(&format!(
             "SELECT id, body, message_type, keep_until
              FROM {ready_q}
              ORDER BY {order_clause}

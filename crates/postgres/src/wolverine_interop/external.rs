@@ -246,18 +246,18 @@ impl WolverinePgExternalTable {
         let ts_q = quote_pg_ident(&self.config.timestamp_column)?;
         let type_q = quote_pg_ident(&self.config.message_type_column)?;
 
+        type RawExternalRow = (Uuid, String, Option<DateTime<Utc>>, Option<String>);
         let mut scope = store.begin().await?;
-        let rows: Vec<(Uuid, String, Option<DateTime<Utc>>, Option<String>)> =
-            sqlx::query_as(&format!(
-                "SELECT {id_q}, {body_q}::text, {ts_q}, {type_q}
+        let rows: Vec<RawExternalRow> = sqlx::query_as(&format!(
+            "SELECT {id_q}, {body_q}::text, {ts_q}, {type_q}
                  FROM {table_q}
                  ORDER BY {ts_q} NULLS LAST, {id_q}
                  LIMIT $1
                  FOR UPDATE SKIP LOCKED"
-            ))
-            .bind(i64::from(limit))
-            .fetch_all(scope.connection())
-            .await?;
+        ))
+        .bind(i64::from(limit))
+        .fetch_all(scope.connection())
+        .await?;
 
         let delivery = Delivery::new(
             DeliveryKind::Local,

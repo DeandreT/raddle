@@ -97,7 +97,7 @@ pub struct WolverinePgOutgoingRow {
 #[derive(Clone, Debug)]
 pub enum WolverinePgDeadLetterBody {
     /// Binary `EnvelopeSerializer` payload decoded cleanly.
-    Decoded(WolverineDecoded),
+    Decoded(Box<WolverineDecoded>),
     /// Binary payload was unreadable or unregistered; retained as a placeholder
     /// so healthy sibling dead-letter rows still read cleanly (`PG-Q4`).
     Placeholder,
@@ -348,7 +348,7 @@ impl WolverinePgTables {
         for row in rows {
             let body_bytes: Vec<u8> = row.try_get("body")?;
             let body = match self.binding.decode_binary_single(&body_bytes) {
-                Ok(decoded) => WolverinePgDeadLetterBody::Decoded(decoded),
+                Ok(decoded) => WolverinePgDeadLetterBody::Decoded(Box::new(decoded)),
                 Err(_) => WolverinePgDeadLetterBody::Placeholder,
             };
             out.push(WolverinePgDeadLetterRow {
@@ -458,7 +458,7 @@ impl WolverinePgTables {
 
     /// Polls `wolverine_control_queue` for `node_id`, enforcing `max_body_bytes`
     /// (`MaxIncomingEnvelopeDataSize`, defaulting via
-    /// [`WOLVERINE_PG_DEFAULT_MAX_CONTROL_BYTES`]) and discarding oversized or
+    /// [`super::WOLVERINE_PG_DEFAULT_MAX_CONTROL_BYTES`]) and discarding oversized or
     /// corrupt rows so healthy control messages keep draining (`PG-Q4`).
     pub async fn poll_control_queue(
         &self,
@@ -476,9 +476,10 @@ impl WolverinePgTables {
                 "invalid control_queue poll bounds",
             ));
         }
+        type RawControlRow = (Uuid, String, Vec<u8>, Option<DateTime<Utc>>);
         let table = self.qualified("wolverine_control_queue")?;
         let mut tx = pool.begin().await?;
-        let rows: Vec<(Uuid, String, Vec<u8>, Option<DateTime<Utc>>)> = sqlx::query_as(&format!(
+        let rows: Vec<RawControlRow> = sqlx::query_as(&format!(
             "SELECT id, message_type, body, expires
              FROM {table}
              WHERE node_id = $1
