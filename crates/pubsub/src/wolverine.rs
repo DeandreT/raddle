@@ -277,9 +277,11 @@ impl WolverinePubSubCodec {
             original_destination: Some(format!("pubsub://{source_project}/{source_topic}")),
             ..WolverineDlqHeaders::default()
         });
-        // DLQ copies use single-message framing with an empty ordering key.
-        dlq_meta.group_id = None;
-        self.encode_single(envelope, &dlq_meta, None, None)
+        // DLQ copies use single-message framing with an empty ordering key so
+        // unordered dead-letter topics never reject ordered-source originals.
+        let mut msg = self.encode_single(envelope, &dlq_meta, None, None)?;
+        msg.ordering_key.clear();
+        Ok(msg)
     }
 
     /// Decodes a raw Google Pub/Sub delivery into one (Shape 1) or more (opt-in
