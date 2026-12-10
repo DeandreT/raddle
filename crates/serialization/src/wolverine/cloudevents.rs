@@ -341,6 +341,9 @@ impl CoalescedSignalRBatch {
     /// Strictly decodes a SignalR coalesced wrapper JSON frame, requiring
     /// `wolverineBatch: true`, rejecting duplicate or unknown fields, and
     /// enforcing item count and total frame byte bounds.
+    ///
+    /// An empty `items: []` array is accepted as a valid no-op per Wolverine's
+    /// S2 coalesced batch contract; empty string elements (`""`) are rejected.
     pub fn decode(raw: &str, limits: WolverineLimits) -> Result<Self, WolverineError> {
         limits.validate()?;
         if raw.len() > limits.max_coalesced_frame_bytes {
@@ -353,7 +356,7 @@ impl CoalescedSignalRBatch {
         if !parsed.wolverine_batch {
             return Err(WolverineError::Malformed);
         }
-        if parsed.items.is_empty() || parsed.items.len() > limits.max_coalesced_items {
+        if parsed.items.len() > limits.max_coalesced_items {
             return Err(WolverineError::Limits);
         }
         if parsed.items.iter().any(String::is_empty) {

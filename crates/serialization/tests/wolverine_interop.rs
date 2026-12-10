@@ -48,8 +48,8 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct PutReading {
     sensor: String,
-    value: i32,
-    note: String,
+    sequence: u32,
+    note: Option<String>,
 }
 
 impl WireMessage for PutReading {
@@ -182,7 +182,9 @@ fn binary_single_and_batch_golden_layout_and_utf8_7bit_lengths() {
     let raw = meta
         .to_raw_binary_envelope(
             sent_at,
-            r#"{"sensor":"s1","value":42,"note":"München 🌐"}"#.as_bytes().to_vec(),
+            r#"{"sensor":"s1","sequence":42,"note":"München 🌐"}"#
+                .as_bytes()
+                .to_vec(),
         )
         .unwrap();
     let limits = WolverineBinaryLimits::default();
@@ -569,8 +571,8 @@ fn endpoint_binding_preserves_dispatch_while_native_encode_body_still_refuses() 
 
     let payload = PutReading {
         sensor: "sensor-7".into(),
-        value: 42,
-        note: "München 🌐".into(),
+        sequence: 42,
+        note: Some("München 🌐".into()),
     };
     let envelope = Envelope::with_identity(Uuid::new_v4(), sample_utc(), &payload)
         .unwrap()
@@ -923,8 +925,8 @@ fn cloudevents_projection_and_signalr_coalesced_batch() {
 
     let payload = PutReading {
         sensor: "s-1".into(),
-        value: 9,
-        note: "ok".into(),
+        sequence: 9,
+        note: Some("ok".into()),
     };
     let envelope = Envelope::with_identity(Uuid::new_v4(), sample_utc(), &payload).unwrap();
     let mut meta = WolverineMetadata {
@@ -978,7 +980,7 @@ fn cloudevents_projection_and_signalr_coalesced_batch() {
         "type":"interop.put-reading.V1",
         "time":"2026-12-09T14:30:05.1234567Z",
         "datacontenttype":"application/json; charset=utf-8",
-        "data":{"sensor":"s-1","value":9,"note":"ok"}
+        "data":{"sensor":"s-1","sequence":9,"note":"ok"}
     }"#;
     assert_eq!(
         strict_mapper.decode_structured(non_guid, None).unwrap_err(),
@@ -1010,7 +1012,7 @@ fn cloudevents_projection_and_signalr_coalesced_batch() {
         "type":"interop.put-reading.V1",
         "time":"2026-12-09T14:30:05.1234567Z",
         "message-type":"spoofed",
-        "data":{"sensor":"s-1","value":9,"note":"ok"}
+        "data":{"sensor":"s-1","sequence":9,"note":"ok"}
     }"#;
     assert_eq!(
         strict_mapper.decode_structured(smuggled, None).unwrap_err(),
@@ -1026,6 +1028,22 @@ fn cloudevents_projection_and_signalr_coalesced_batch() {
     assert_eq!(
         CoalescedSignalRBatch::decode(&wire, WolverineLimits::default()).unwrap(),
         batch
+    );
+    // Valid empty wrapper is accepted as a clean no-op per S2 spec; empty string items are still rejected.
+    assert_eq!(
+        CoalescedSignalRBatch::decode(
+            r#"{"wolverineBatch":true,"items":[]}"#,
+            WolverineLimits::default()
+        )
+        .unwrap(),
+        CoalescedSignalRBatch { items: Vec::new() }
+    );
+    assert_eq!(
+        CoalescedSignalRBatch::decode(
+            r#"{"wolverineBatch":true,"items":[""]}"#,
+            WolverineLimits::default()
+        ),
+        Err(WolverineError::Malformed)
     );
     assert_eq!(
         CoalescedSignalRBatch::decode(
