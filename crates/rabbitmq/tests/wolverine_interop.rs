@@ -314,7 +314,7 @@ fn rabbit_interop_friendly_dlq_preserves_type_and_stamps_flat_headers_and_parses
     );
     let props = BasicProperties::default()
         .with_message_id(id.to_string().into())
-        .with_kind("interop.put-reading.V1".into())
+        .with_type("interop.put-reading.V1".into())
         .with_content_type("application/json".into())
         .with_headers(table);
     let parsed_death =

@@ -158,7 +158,7 @@ impl WolverineRabbitMqCodec {
             .with_delivery_mode(if self.persistent { 2 } else { 1 })
             .with_content_type(media.into())
             .with_message_id(envelope.id().to_string().into())
-            .with_kind(wire_type.into())
+            .with_type(wire_type.into())
             .with_headers(table);
 
         if let Some(correlation_id) = out_meta.correlation_id.as_deref().filter(|s| !s.is_empty()) {
@@ -345,7 +345,7 @@ impl WolverineRabbitMqCodec {
             properties = properties.with_correlation_id(corr.clone());
         }
         if let Some(kind) = original_properties.kind() {
-            properties = properties.with_kind(kind.clone());
+            properties = properties.with_type(kind.clone());
         }
 
         if !native::within_interop_limits(original_body, &properties) {

@@ -800,7 +800,7 @@ fn failure_properties(
         properties = properties.with_correlation_id(id.clone());
     }
     if let Some(kind) = original.kind() {
-        properties = properties.with_kind(kind.clone());
+        properties = properties.with_type(kind.clone());
     }
     Ok(properties)
 }
