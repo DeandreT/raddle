@@ -572,6 +572,7 @@ impl WolverinePubSubPeer {
     /// Encodes and publishes a Shape 1 terminal dead-letter copy to a dedicated
     /// DLQ [`Publisher`] (confirming publication before the caller acknowledges
     /// the original `ack_id`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn publish_dead_letter(
         &self,
         dlq_publisher: &Publisher,

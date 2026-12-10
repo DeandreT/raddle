@@ -543,6 +543,7 @@ impl WolverineNatsPeer {
     }
 
     /// Schedules one Wolverine message natively on JetStream (`@at <rfc3339>`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn schedule_jetstream(
         &self,
         js: &JetStream,
