@@ -137,6 +137,18 @@ impl ServiceContext {
         });
     }
 
+    pub(crate) fn begin_withdrawal(&self) {
+        self.status.send_if_modified(|status| {
+            if status.attempt == self.attempt
+                && matches!(status.state, ServiceState::Starting | ServiceState::Ready)
+            {
+                status.state = ServiceState::Stopping;
+                return true;
+            }
+            false
+        });
+    }
+
     /// Clones the cooperative shutdown receiver for existing worker APIs.
     pub fn shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown.clone()
