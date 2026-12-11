@@ -15,11 +15,13 @@ emulator = ["azservicebus/unsecured"]
 atom-topology = ["dep:jiff", "dep:reqwest", "dep:roxmltree"]
 host = ["dep:raddle-host", "dep:tracing"]
 postgres-recovery = ["dep:raddle-host", "dep:raddle-postgres"]
+wolverine-interop = ["dep:raddle-serialization"]
 
 [dependencies]
 raddle.workspace = true
 raddle-host = { workspace = true, optional = true }
 raddle-postgres = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", features = ["wolverine-interop"], optional = true }
 azservicebus.workspace = true
 azure_core.workspace = true
 chrono.workspace = true
@@ -41,3 +43,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_servicebus_peer"
+required-features = ["emulator", "wolverine-interop"]

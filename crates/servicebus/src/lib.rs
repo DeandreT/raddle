@@ -18,6 +18,8 @@ mod receiver;
 pub mod rules;
 #[cfg(feature = "atom-topology")]
 pub mod topology;
+#[cfg(feature = "wolverine-interop")]
+mod wolverine;
 
 pub use connection::{Connection, NetworkTransport};
 pub use dead_letter_recovery::{DeadLetterRecovery, RecoveryOutcome};

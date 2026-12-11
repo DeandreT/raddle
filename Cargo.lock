@@ -4950,6 +4950,7 @@ dependencies = [
  "raddle",
  "raddle-host",
  "raddle-postgres",
+ "raddle-serialization",
  "reqwest",
  "roxmltree",
  "serde",

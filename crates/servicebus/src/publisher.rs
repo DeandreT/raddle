@@ -5,11 +5,16 @@ use azservicebus::{ServiceBusMessage, ServiceBusSender};
 use azure_core::date::OffsetDateTime;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
+#[cfg(feature = "wolverine-interop")]
+use raddle_serialization::wolverine::WolverineEndpointBinding;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::Error;
 use crate::connection::SharedClient;
+
+// Leave room for framing and properties within a Standard-tier 256 KiB message.
+pub(crate) const MAX_BODY_BYTES: usize = 240 * 1024;
 
 /// Per-endpoint serialized senders sharing a connection, without a global send lock.
 pub struct Publisher {
@@ -36,6 +41,25 @@ impl Transport for Publisher {
 }
 
 impl Publisher {
+    /// Publishes raw Wolverine JSON to a configured ordinary queue route.
+    ///
+    /// Aliases and JSON validation come from `binding`. This uses ordinary
+    /// broker-confirmed sends; canonical [`Transport::publish`] is unaffected.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn publish_wolverine(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        binding: &WolverineEndpointBinding,
+    ) -> Result<(), TransportError> {
+        let sender = self.sender(destination)?;
+        let message =
+            crate::wolverine::encode(envelope, binding).map_err(|_| TransportError::Rejected)?;
+        Box::pin(sender.lock().await.send_message(message))
+            .await
+            .map_err(|_| TransportError::Transient)
+    }
+
     #[cfg(feature = "postgres-recovery")]
     pub(crate) async fn publish_failed_original(
         &self,
@@ -169,8 +193,7 @@ impl Publisher {
 
 fn make_message(envelope: &Envelope) -> Result<ServiceBusMessage, TransportError> {
     let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
-    // Leave room for AMQP framing and properties in a Standard-tier 256 KiB message.
-    if bytes.len() > 240 * 1024 {
+    if bytes.len() > MAX_BODY_BYTES {
         return Err(TransportError::Rejected);
     }
     let mut message = ServiceBusMessage::new(bytes);
