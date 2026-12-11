@@ -114,8 +114,8 @@ async fn hard_loss_recovers_the_original_before_its_same_shard_follower(pool: Pg
     let former = assignment.owner.unwrap();
     assert!(assignment.live && effects(&pool).await.is_empty());
     assert!(cluster.acquire_leadership(&next).await.unwrap().is_none());
-    // Await both real deadlines; no SQL changes the member, assignment, or
-    // abandoned claim to make the retry eligible.
+    // Await both original deadlines while keeping only the standby alive.
+    // Its membership can expire before the abandoned job claim.
     let seconds: f64 = sqlx::query_scalar(
         "SELECT GREATEST(0, EXTRACT(EPOCH FROM
              GREATEST(m.expires_at, j.lease_until) - clock_timestamp()))::float8
@@ -129,7 +129,15 @@ async fn hard_loss_recovers_the_original_before_its_same_shard_follower(pool: Pg
     .fetch_one(&pool)
     .await
     .unwrap();
-    sleep(Duration::from_secs_f64(seconds) + Duration::from_millis(50)).await;
+    let old_leases_expired = sleep(Duration::from_secs_f64(seconds) + Duration::from_millis(50));
+    tokio::pin!(old_leases_expired);
+    let mut keep_alive = tokio::time::interval(Duration::from_secs(3));
+    loop {
+        tokio::select! {
+            () = &mut old_leases_expired => break,
+            _ = keep_alive.tick() => cluster.heartbeat(&next).await.unwrap(),
+        }
+    }
     cluster.heartbeat(&next).await.unwrap();
     let leadership = cluster.acquire_leadership(&next).await.unwrap().unwrap();
     let lease = cluster
