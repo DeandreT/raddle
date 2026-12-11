@@ -140,10 +140,15 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: >-
+          cargo clippy --workspace --all-targets --locked
+          --features raddle-testkit/fault-checkpoints,raddle-testkit/host-fixtures,raddle-testkit/scenarios,raddle-testkit/tracked-http
+          -- -D warnings
 
       - name: Run workspace unit and integration tests
-        run: cargo test --workspace --lib --tests --locked
+        run: >-
+          cargo test --workspace --lib --tests --locked
+          --features raddle-testkit/fault-checkpoints,raddle-testkit/host-fixtures,raddle-testkit/scenarios,raddle-testkit/tracked-http
 
       - name: Verify documentation builds
         run: cargo doc --workspace --no-deps --locked

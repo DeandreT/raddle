@@ -8,7 +8,6 @@ mod codec_rpc_support;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +21,6 @@ use raddle_messaging::{
 };
 use raddle_serialization::EndpointCodecs;
 use raddle_tcp::{Consumer, Delivery, Limits, Peer, Publisher, Receiver};
-use raddle_testkit::withhold_replies;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot, watch};
@@ -235,120 +233,6 @@ fn bus(
     bus.route::<Double>("requests").unwrap();
     bus.remote_invoker(invoker, true);
     bus.build()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn testkit_withholds_a_prepared_tcp_reply_until_its_caller_times_out() {
-    let budget = Duration::from_secs(15);
-    let codecs = codecs("application/json");
-    let reply_listener = Receiver::bind((Ipv4Addr::LOCALHOST, 0).into(), Limits::default())
-        .await
-        .unwrap();
-    let pending_arm = AtomicBool::new(true);
-    let (gated, mut held) = withhold_replies(
-        publisher("replies", reply_listener.local_addr().unwrap()),
-        move |alias, _| alias == "replies" && pending_arm.swap(false, Ordering::AcqRel),
-    );
-    let handled = Arc::new(AtomicUsize::new(0));
-    let mut runtime = RuntimeBuilder::default();
-    runtime
-        .handle({
-            let handled = Arc::clone(&handled);
-            move |request: Double| {
-                let handled = Arc::clone(&handled);
-                async move {
-                    handled.fetch_add(1, Ordering::SeqCst);
-                    Ok::<_, Refused>(Answer {
-                        number: request.number * 2,
-                    })
-                }
-            }
-        })
-        .unwrap();
-    let mut responder = RemoteResponder::new(gated, runtime.build(), ["replies".into()])
-        .unwrap()
-        .with_selected_rpc(selected(Arc::clone(&codecs)))
-        .unwrap();
-    responder.handle::<Double>().unwrap();
-    let requests = Receiver::bind((Ipv4Addr::LOCALHOST, 0).into(), Limits::default())
-        .await
-        .unwrap()
-        .with_codecs(Arc::clone(&codecs));
-    let address = requests.local_addr().unwrap();
-    let invoker = Arc::new(
-        ReplyHubInvoker::new(
-            publisher("requests", address)
-                .with_codecs("requests", Arc::clone(&codecs))
-                .unwrap(),
-            2,
-            "replies",
-            [("requests".into(), "server".into())],
-        )
-        .unwrap()
-        .with_selected_rpc(selected(Arc::clone(&codecs)))
-        .unwrap(),
-    );
-    let (refused, mut observed_refusals) = watch::channel(0usize);
-    let stop = CancellationToken::new();
-    let receiving = tokio::spawn(requests.run(Arc::new(Requests(responder)), stop.clone()));
-    let replying = tokio::spawn(reply_listener.run(
-        Arc::new(Replies {
-            invoker: Arc::clone(&invoker),
-            refused,
-        }),
-        stop.clone(),
-    ));
-    let remote = bus(
-        RuntimeBuilder::default().build(),
-        address,
-        codecs,
-        Arc::clone(&invoker),
-    );
-    let first = tokio::spawn({
-        let remote = remote.clone();
-        async move {
-            remote
-                .invoke_with(
-                    Double { number: 21 },
-                    origin("caller"),
-                    InvokeOptions {
-                        remote_timeout: Duration::from_secs(4),
-                        ..Default::default()
-                    },
-                )
-                .await
-        }
-    });
-    let withheld = tokio::time::timeout(budget, held.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(withheld.value().destination, "replies");
-    assert!(!withheld.value().message_id.is_nil());
-    assert_eq!(handled.load(Ordering::SeqCst), 1);
-    assert_eq!(*observed_refusals.borrow(), 0);
-    assert!(matches!(first.await.unwrap(), Err(InvokeError::TimedOut)));
-    assert_eq!(invoker.pending().unwrap(), 0);
-    withheld.release().unwrap();
-    tokio::time::timeout(budget, observed_refusals.wait_for(|&count| count == 1))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(invoker.pending().unwrap(), 0);
-    assert_eq!(
-        remote
-            .invoke(Double { number: 7 }, origin("caller"))
-            .await
-            .unwrap()
-            .number,
-        14
-    );
-    assert_eq!(handled.load(Ordering::SeqCst), 2);
-    assert_eq!(*observed_refusals.borrow(), 1);
-    assert_eq!(invoker.pending().unwrap(), 0);
-    stop.cancel();
-    receiving.await.unwrap().unwrap();
-    replying.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

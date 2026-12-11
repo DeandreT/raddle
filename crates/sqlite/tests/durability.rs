@@ -1,8 +1,8 @@
 //! Real-file SQLite transaction, restart, fencing and worker conformance.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
@@ -541,18 +541,30 @@ async fn sub_millisecond_leases_cannot_consume_a_claim_attempt() {
     store.close().await;
 }
 
+#[derive(Default)]
+struct RecordingTransport {
+    destinations: Mutex<Vec<String>>,
+}
+
+impl Transport for RecordingTransport {
+    async fn publish(&self, destination: &str, _: &Envelope) -> Result<(), TransportError> {
+        let mut destinations = self.destinations.lock().unwrap();
+        destinations.push(destination.to_owned());
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn outbox_returns_its_transport_after_publication() {
     let (_directory, store) = fixture().await;
     enqueue(&store, DeliveryKind::Remote, "audit").await;
-    let transport =
-        raddle_testkit::ScriptedTransport::new([raddle_testkit::SendOutcome::Accept]).unwrap();
+    let transport = RecordingTransport::default();
     let outbox = OutboxWorker::try_new(store.clone(), transport, Duration::from_secs(5)).unwrap();
     assert!(outbox.run_once().await.unwrap());
     assert!(!outbox.run_once().await.unwrap());
     let transport = outbox.into_transport();
-    let receipts = transport.receipts().unwrap();
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].destination, "audit");
+    let destinations = transport.destinations.into_inner().unwrap();
+    assert_eq!(destinations.len(), 1);
+    assert_eq!(destinations[0], "audit");
     store.close().await;
 }

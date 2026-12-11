@@ -1,4 +1,4 @@
-//! A real transport caller of the public, test-owned host fixture.
+//! Native TCP transport caller of the public, test-owned host fixture.
 #![allow(clippy::unwrap_used)]
 
 use std::future::Future;

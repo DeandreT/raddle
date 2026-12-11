@@ -62,7 +62,6 @@ raddle-host.workspace = true
 raddle-messaging = { path = "../messaging", version = "0.1.0", features = ["testkit"] }
 raddle-sqlite = { path = "../sqlite", version = "0.1.0" }
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
-raddle-testkit = { path = "../testkit", features = ["scenarios", "tracked-http"] }
 tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }

@@ -1,4 +1,4 @@
-//! Each case owns a fresh host and real receive policy queue.
+//! Testkit host observation of the real messaging receive policy queue.
 #![allow(clippy::unwrap_used)]
 
 use std::convert::Infallible;

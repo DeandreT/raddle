@@ -274,11 +274,13 @@ fn mount(bus: MessageBus) -> axum::Router {
     api.build().router()
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn http_waits_for_correlated_commit_and_projection_without_counting_scheduled_work(
     pool: PgPool,
 ) {
+    let primary = Store::new(pool.clone());
+    primary.migrate().await.unwrap();
     let database = format!("tracked_{}", Uuid::new_v4().simple());
     sqlx::raw_sql(&format!("CREATE DATABASE {database} TEMPLATE template0"))
         .execute(&pool)
@@ -286,7 +288,6 @@ async fn http_waits_for_correlated_commit_and_projection_without_counting_schedu
         .unwrap();
     let opts = pool.connect_options().as_ref().clone().database(&database);
     let other = PgPoolOptions::new().connect_with(opts).await.unwrap();
-    let primary = Store::new(pool.clone());
     let ancillary = Store::new(other.clone());
     ancillary.migrate().await.unwrap();
     for db in [&pool, &other] {

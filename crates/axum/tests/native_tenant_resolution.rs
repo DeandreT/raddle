@@ -99,9 +99,11 @@ async fn selected(response: reqwest::Response) -> Selected {
     response.json().await.unwrap()
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires a disposable local PostgreSQL cluster via DATABASE_URL"]
 async fn mounted_routes_authorize_selected_tenants_before_cache_replay_and_outbox(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
     let arrived = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     let policy = TenantResolution::new(
@@ -138,7 +140,7 @@ async fn mounted_routes_authorize_selected_tenants_before_cache_replay_and_outbo
     ));
     required.tenancy = Tenancy::Required(policy.clone());
     required.replay = Some(ReplayPolicy {
-        store: Store::new(pool.clone()),
+        store,
         scope: ReplayScope {
             tenant: true,
             user: true,
