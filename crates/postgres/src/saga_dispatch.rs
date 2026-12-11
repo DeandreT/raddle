@@ -4,7 +4,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle::{
+    storage::{SagaOutcome, SagaRejected},
+    wire::{Codecs, Envelope, WireMessage},
+};
 use sqlx::Row;
 
 use crate::{Error, HandlerFailure, Saga, SagaState, Scope, Worker};
@@ -47,6 +50,69 @@ pub type SagaTransitionFuture<'scope> =
     Pin<Box<dyn Future<Output = Result<(), HandlerFailure>> + Send + 'scope>>;
 
 impl Worker {
+    /// Registers a store-neutral create-only saga initializer.
+    ///
+    /// The inbox claim supplies the tenant; existing rows and tombstones
+    /// reject creation. The insert commits with inbox settlement.
+    pub fn register_saga_start<M: WireMessage, S: SagaState + 'static>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: impl Fn(&M) -> &str + Send + Sync + 'static,
+        start: impl Fn(M) -> Result<S, SagaRejected> + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        validate_state::<S>()?;
+        let start = Arc::new(start);
+        self.handle::<M, _>(subscription, codecs, move |message, scope| {
+            let key = CorrelationKey::new(identity(&message));
+            let start = Arc::clone(&start);
+            Box::pin(async move {
+                let key = key.map_err(|_| HandlerFailure::Reject)?;
+                let tenant = scope.tenant().ok_or(HandlerFailure::Reject)?.to_owned();
+                let state = start(message).map_err(|_| HandlerFailure::Reject)?;
+                scope
+                    .create_saga(&tenant, key.as_str(), || state)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| {
+                        scope.mark_rollback_only();
+                        classify_create(error)
+                    })
+            })
+        })
+    }
+
+    /// Registers a store-neutral state transition for an existing saga.
+    ///
+    /// Missing or completed sagas are acknowledged without calling the handler.
+    /// Completion saves a tombstone and invalidates its timer.
+    pub fn register_saga_handler<M: WireMessage, S: SagaState + 'static>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: impl Fn(&M) -> &str + Send + Sync + 'static,
+        handler: impl Fn(M, &mut S) -> Result<SagaOutcome, SagaRejected> + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        self.handle_saga(
+            subscription,
+            codecs,
+            move |message| {
+                CorrelationKey::new(identity(message)).map_err(|_| HandlerFailure::Reject)
+            },
+            SagaInitialization::ExistingOnly,
+            move |message, saga, _| {
+                let result = handler(message, saga.state_mut())
+                    .map_err(|_| HandlerFailure::Reject)
+                    .map(|outcome| {
+                        if outcome == SagaOutcome::Complete {
+                            saga.finish();
+                        }
+                    });
+                Box::pin(std::future::ready(result))
+            },
+        )
+    }
+
     /// Registers a typed saga transition using only the authenticated scope tenant.
     ///
     /// The helper locks/initializes state, skips completed tombstones, executes the
@@ -178,11 +244,7 @@ impl Worker {
             + Sync
             + 'static,
     {
-        raddle::SubscriptionName::try_new(S::NAME)
-            .map_err(|_| Error::Invalid("invalid saga name"))?;
-        if S::VERSION == 0 || S::VERSION > i32::MAX as u32 {
-            return Err(Error::Invalid("invalid saga version"));
-        }
+        validate_state::<S>()?;
         let correlation = Arc::new(correlation);
         let transition = Arc::new(transition);
         let registration = Arc::new(registration);
@@ -196,10 +258,7 @@ impl Worker {
                     let tenant = scope.tenant().ok_or(HandlerFailure::Reject)?.to_owned();
                     let mut saga = match registration.as_ref() {
                         Registration::Create(initial) => scope.create_saga(&tenant, key.as_str(), initial)
-                            .await.map_err(|error| match error {
-                                Error::IdentityConflict => HandlerFailure::Reject,
-                                _ => HandlerFailure::Retry,
-                            })?,
+                            .await.map_err(classify_create)?,
                         Registration::Handle(initialization) => {
                             let existing = sqlx::query("SELECT completed,state FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3 FOR UPDATE")
                         .bind(&tenant).bind(S::NAME).bind(key.as_str())
@@ -233,5 +292,20 @@ impl Worker {
                 result
             })
         })
+    }
+}
+
+fn validate_state<S: SagaState>() -> Result<(), Error> {
+    raddle::SubscriptionName::try_new(S::NAME).map_err(|_| Error::Invalid("invalid saga name"))?;
+    if S::VERSION == 0 || S::VERSION > i32::MAX as u32 {
+        return Err(Error::Invalid("invalid saga version"));
+    }
+    Ok(())
+}
+
+fn classify_create(error: Error) -> HandlerFailure {
+    match error {
+        Error::IdentityConflict => HandlerFailure::Reject,
+        _ => HandlerFailure::Retry,
     }
 }

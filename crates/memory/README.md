@@ -14,14 +14,23 @@ form the key. Event appends use an expected stream revision, starting at zero;
 the entire batch is accepted or refused under the same lock. Each stream has
 one event contract, with ordinary `Codecs` upcasting on reads.
 
-Register saga commands with `raddle::RuntimeBuilder::handle` and capture a clone
-of the opted-in store. The start handler calls `Store::start_saga` with the
-authorized tenant, business correlation key and typed initial state. Subsequent
-handlers call `Store::handle_saga` with the same tenant, key and state type.
-The transition updates the state with `state_mut()` or removes it with
-`finish()`. Missing state refuses the transition, and a failed decision or a
-conflicting write does not commit. Saga state uses the document key space and
-shares the record budget with documents and events.
+For handlers that only decide saga state, register the same application
+functions with `register_saga_start` and `register_saga_handler` on the memory
+store or the SQLite and PostgreSQL workers. A start takes a typed message and
+returns `Result<State, SagaRejected>`; an update takes a typed message and
+`&mut State` and returns `Result<SagaOutcome, SagaRejected>`. Select the business
+key from the message; on memory, invoke `SagaRequest::new(authorized_tenant,
+message)` through the local runtime. SQL workers use the inbox's tenant.
+Keep external effects out of these state-only functions.
+
+Each backend retains its own lifecycle: memory reports missing state, SQLite
+rejects a missing saga command, and PostgreSQL acknowledges missing or completed
+sagas without running the handler. Memory and SQLite remove completed state;
+PostgreSQL retains a tombstone. A rejected transition does not save state.
+
+For direct prototype operations, `Store::start_saga` and `Store::handle_saga`
+accept the authorized tenant and business key. A conflicting write does not
+commit. Saga state shares the document key space and record budget.
 
 Clones share the same in-process state. Opening another instance starts empty.
 This profile supplies no durable inbox/outbox, saga scheduling or distributed
