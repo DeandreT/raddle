@@ -66,6 +66,7 @@ struct State {
     retry_requested: Vec<(String, String, i32)>,
     next_token: u32,
     lose_ack_for_b: bool,
+    lose_stream_ack_for: Option<String>,
     stream_client_ids: Vec<String>,
     next_publication: u32,
     terminal: Option<TerminalFixture>,
@@ -412,7 +413,10 @@ impl Broker for Fixture {
             present,
             "acknowledgment arrived before committed job and receipt"
         );
-        if entry.message.message_id == "stream-retry" && entry.attempt == 1 {
+        let lose_stream_ack = entry.attempt == 1
+            && self.state.lock().unwrap().lose_stream_ack_for.as_deref()
+                == Some(entry.message.message_id.as_str());
+        if lose_stream_ack {
             // Custody is visible, but this delivery's ack is not accepted before
             // the stream disconnects. The fixture permits broker redelivery.
             self.return_for_retry(request.subscription, entry);
@@ -683,6 +687,7 @@ async fn streaming_pull_reopens_after_disconnect_and_closes_when_idle() {
     ));
     fixture.enqueue(A, "stream-positive", "first-order");
     fixture.enqueue(A, "stream-retry", "second-order");
+    fixture.state.lock().unwrap().lose_stream_ack_for = Some("stream-retry".into());
     for index in 0..7 {
         fixture.enqueue(A, &format!("stream-extra-{index}"), "extra-order");
     }
@@ -799,14 +804,44 @@ async fn streaming_pull_reopens_after_disconnect_and_closes_when_idle() {
 #[ignore = "requires a fresh disposable PostgreSQL database via RADDLE_PUBSUB_TEST_PG_SOCKET"]
 async fn streaming_ordered_custody_defers_same_key_when_predecessor_ack_is_lost() {
     let (pool, store) = database("ordering").await;
+    sqlx::query("CREATE TABLE applied_orders (message_id uuid PRIMARY KEY, tenant text NOT NULL, name text NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut worker = Worker::new(store.clone(), RetryPolicy::default());
+    worker
+        .handle::<Order, _>("orders", Codecs::default(), |order, scope| {
+            Box::pin(async move {
+                let original = scope
+                    .envelope()
+                    .map_err(|_| HandlerFailure::Reject)?
+                    .ok_or(HandlerFailure::Reject)?
+                    .id();
+                let tenant = scope.tenant().ok_or(HandlerFailure::Reject)?.to_owned();
+                sqlx::query("INSERT INTO applied_orders VALUES ($1, $2, $3)")
+                    .bind(original)
+                    .bind(tenant)
+                    .bind(order.name)
+                    .execute(scope.connection())
+                    .await
+                    .map_err(|_| HandlerFailure::Retry)?;
+                Ok(())
+            })
+        })
+        .unwrap();
     let (fixture, channel, stop, task) = serve(&pool).await;
     let mut subscriber = Subscriber::<Order>::new(channel, A, "tenant-a", "orders", store)
         .unwrap()
         .with_ordered_custody();
     let auth = "Bearer local-a".parse().unwrap();
-    fixture.enqueue_keyed(A, "stream-retry", "head", "held-key");
-    fixture.enqueue_keyed(A, "follower", "follower", "held-key");
-    fixture.enqueue_keyed(A, "neighbor", "neighbor", "independent-key");
+    let run_id = uuid::Uuid::new_v4().simple();
+    let head = format!("head-{run_id}");
+    let follower = format!("follower-{run_id}");
+    let neighbor = format!("neighbor-{run_id}");
+    fixture.state.lock().unwrap().lose_stream_ack_for = Some(head.clone());
+    fixture.enqueue_keyed(A, &head, "head", "held-key");
+    fixture.enqueue_keyed(A, &follower, "follower", "held-key");
+    fixture.enqueue_keyed(A, &neighbor, "neighbor", "independent-key");
     let mut stream = subscriber.open_stream(Some(&auth)).await.unwrap();
     let reports = timeout(Duration::from_secs(10), stream.receive_next())
         .await
@@ -816,19 +851,39 @@ async fn streaming_ordered_custody_defers_same_key_when_predecessor_ack_is_lost(
     assert_eq!(reports.len(), 3);
     assert_report(
         &reports[0],
-        "stream-retry",
+        &head,
         Custody::Committed,
         Err(Code::Unavailable),
     );
-    assert_report(&reports[1], "follower", Custody::Deferred, Ok(()));
-    assert_report(&reports[2], "neighbor", Custody::Committed, Ok(()));
+    assert_report(&reports[1], &follower, Custody::Deferred, Ok(()));
+    assert_report(&reports[2], &neighbor, Custody::Committed, Ok(()));
     let rows = || async {
-        sqlx::query_scalar::<_, String>("SELECT key FROM raddle_idempotency ORDER BY key")
-            .fetch_all(&pool)
-            .await
-            .unwrap()
+        sqlx::query_as::<_, (String, uuid::Uuid, uuid::Uuid)>(
+            "SELECT i.key, j.id, j.message_id FROM raddle_idempotency AS i
+             FULL JOIN raddle_jobs AS j USING (tenant, source, message_id) ORDER BY i.key",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
     };
-    assert_eq!(rows().await, ["neighbor", "stream-retry"]);
+    let effects = || async {
+        sqlx::query_as::<_, (uuid::Uuid, String, String)>(
+            "SELECT message_id, tenant, name FROM applied_orders ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let before = rows().await;
+    let [
+        (head_key, head_job, head_original),
+        (neighbor_key, _, neighbor_original),
+    ] = before.as_slice()
+    else {
+        panic!("only the head and independent key may have custody");
+    };
+    assert_eq!(head_key, &head);
+    assert_eq!(neighbor_key, &neighbor);
     assert!(matches!(
         timeout(Duration::from_secs(8), stream.receive_next())
             .await
@@ -837,6 +892,24 @@ async fn streaming_ordered_custody_defers_same_key_when_predecessor_ack_is_lost(
     ));
     drop(stream);
 
+    // Durable jobs can execute even though the head's broker ACK is unresolved.
+    assert_eq!(worker.run_once(8).await.unwrap(), 2);
+    let head_effect = (*head_original, "tenant-a".to_owned(), "head".to_owned());
+    let neighbor_effect = (
+        *neighbor_original,
+        "tenant-a".to_owned(),
+        "neighbor".to_owned(),
+    );
+    assert_eq!(
+        effects().await,
+        [head_effect.clone(), neighbor_effect.clone()]
+    );
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.acknowledged, [(A.into(), neighbor.clone(), 1)]);
+        assert_eq!(state.retry_requested, [(A.into(), follower.clone(), 1)]);
+    }
+
     let mut reopened = subscriber.open_stream(Some(&auth)).await.unwrap();
     let reports = timeout(Duration::from_secs(10), reopened.receive_next())
         .await
@@ -844,21 +917,53 @@ async fn streaming_ordered_custody_defers_same_key_when_predecessor_ack_is_lost(
         .unwrap()
         .unwrap();
     assert_eq!(reports.len(), 2);
-    assert_report(&reports[0], "stream-retry", Custody::Committed, Ok(()));
-    assert_report(&reports[1], "follower", Custody::Committed, Ok(()));
-    assert_eq!(rows().await, ["follower", "neighbor", "stream-retry"]);
+    assert_report(&reports[0], &head, Custody::Committed, Ok(()));
+    assert_report(&reports[1], &follower, Custody::Committed, Ok(()));
+    let after = rows().await;
+    let [
+        (follower_key, follower_job, follower_original),
+        known_head,
+        known_neighbor,
+    ] = after.as_slice()
+    else {
+        panic!("expected the two existing jobs and one new follower job");
+    };
+    assert_eq!(follower_key, &follower);
+    assert_eq!(known_head, &before[0]);
+    assert_eq!(known_neighbor, &before[1]);
     {
         let state = fixture.state.lock().unwrap();
-        assert_eq!(state.retry_requested, [(A.into(), "follower".into(), 1)]);
+        assert_eq!(state.retry_requested, [(A.into(), follower.clone(), 1)]);
         assert_eq!(
             state.acknowledged,
             [
-                (A.into(), "neighbor".into(), 1),
-                (A.into(), "stream-retry".into(), 2),
-                (A.into(), "follower".into(), 2),
+                (A.into(), neighbor, 1),
+                (A.into(), head, 2),
+                (A.into(), follower, 2),
             ]
         );
     }
+    assert_eq!(worker.run_once(8).await.unwrap(), 1);
+    assert_eq!(worker.run_once(8).await.unwrap(), 0);
+    assert_eq!(
+        effects().await,
+        [
+            (*follower_original, "tenant-a".into(), "follower".into()),
+            head_effect,
+            neighbor_effect,
+        ]
+    );
+    let completed = sqlx::query_as::<_, (String, i32, bool)>(
+        "SELECT status, attempts, completed_at IS NOT NULL FROM raddle_jobs
+         WHERE id = $1 AND message_id = $2",
+    )
+    .bind(*follower_job)
+    .bind(*follower_original)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(completed, ("completed".to_owned(), 1, true));
+    assert_eq!(rows().await, after);
     drop(reopened);
     timeout(Duration::from_secs(8), fixture.stream_closed.notified())
         .await
@@ -872,7 +977,7 @@ async fn streaming_ordered_custody_defers_same_key_when_predecessor_ack_is_lost(
         .unwrap();
     pool.close().await;
     println!(
-        "an unconfirmed head ACK deferred same-key custody while an unrelated key committed; reopen acknowledged head then follower with three unique receipts"
+        "unconfirmed ACK deferred follower custody and effect; redelivered head {head_original} reused job {head_job}; typed follower {follower_original} completed job {follower_job}"
     );
 }
 
