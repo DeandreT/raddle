@@ -14,14 +14,16 @@ use raddle_axum::native::{
 };
 use raddle_axum::{Permission, Principal};
 use raddle_host::Host;
-use raddle_messaging::tracking::{ActivityKind, ExecuteError};
+use raddle_messaging::tracking::{ActivityKind, ExecuteError, WaitError};
 use raddle_messaging::{
     BusBuilder, BusError, LocalQueue, MessageBus, MessageContext, QueueError, QueueMode,
     QueueSettings, TrustedOrigin,
 };
+use raddle_tcp::{Consumer, Delivery, Limits, Peer, Publisher, Receiver};
 use raddle_testkit::http::{track_call, track_call_with};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const BUDGET: Duration = Duration::from_secs(5);
@@ -343,4 +345,243 @@ async fn tracked_http_identifies_explicit_external_discard_without_acknowledging
     assert_eq!(observed, [&discarded]);
     stop.send(()).unwrap();
     tokio::time::timeout(BUDGET, task).await.unwrap().unwrap();
+}
+
+struct TcpIntake(MessageBus);
+
+impl Consumer for TcpIntake {
+    async fn accept(&self, _: Peer, envelope: Envelope) -> Delivery {
+        let origin = TrustedOrigin::authenticated("fixture-tenant", "fixture-tcp", None).unwrap();
+        match self
+            .0
+            .dispatch(MessageContext::new(origin, envelope, Utc::now()), true)
+            .await
+        {
+            Ok(()) => Delivery::Accepted,
+            Err(_) => Delivery::Retry,
+        }
+    }
+}
+
+async fn competing_success(bus: &MessageBus, correlation: Uuid) -> Uuid {
+    let envelope = Envelope::encode(&Child(false))
+        .unwrap()
+        .correlated(correlation, correlation)
+        .unwrap();
+    let id = envelope.id();
+    let origin =
+        TrustedOrigin::authenticated("fixture-tenant", "fixture-competitor", None).unwrap();
+    bus.dispatch(MessageContext::new(origin, envelope, Utc::now()), true)
+        .await
+        .unwrap();
+    id
+}
+
+async fn assert_accepted(response: reqwest::Response, original: Uuid) {
+    assert_eq!(response.status(), 202);
+    assert_eq!(response.headers()["location"], format!("/jobs/{original}"));
+    assert_eq!(response.json::<Uuid>().await.unwrap(), original);
+}
+
+#[tokio::test]
+async fn tracked_http_selects_the_enrolled_tcp_recipient_and_correlation() {
+    let original = Uuid::new_v4();
+    let settings = QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 4,
+        parallelism: 2,
+    };
+    let (buffer, runner) = LocalQueue::new(settings).unwrap();
+    let mut host = Host::new(BUDGET).unwrap();
+    runner.attach(&mut host, "selected").unwrap();
+    let stop_host = host.handle();
+    let host_task = tokio::spawn(host.run());
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut selected = BusBuilder::new(RuntimeBuilder::default().build());
+    selected.local("selected", buffer).unwrap();
+    selected.route::<Child>("selected").unwrap();
+    selected
+        .handle("selected", {
+            let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+            move |child: Child, context: MessageContext| {
+                let (started, release) = (Arc::clone(&started), Arc::clone(&release));
+                async move {
+                    if context.correlation_id() == original {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    if child.0 {
+                        return Err(QueueError::Handler);
+                    }
+                    Ok(())
+                }
+            }
+        })
+        .unwrap();
+    let selected = selected.build();
+
+    let inline = QueueSettings {
+        mode: QueueMode::Inline,
+        ..settings
+    };
+    let mut other = BusBuilder::new(RuntimeBuilder::default().build());
+    other
+        .local("other", LocalQueue::new(inline).unwrap().0)
+        .unwrap();
+    other.route::<Child>("other").unwrap();
+    other
+        .handle("other", |_: Child, _| async { Ok(()) })
+        .unwrap();
+    let other = other.build();
+
+    let tcp = Receiver::bind("127.0.0.1:0".parse().unwrap(), Limits::default())
+        .await
+        .unwrap();
+    let address = tcp.local_addr().unwrap();
+    let publisher = Publisher::try_new(
+        [(
+            "tcp".into(),
+            raddle_tcp::Endpoint::try_new("127.0.0.1", address.port()).unwrap(),
+        )]
+        .into(),
+        Limits::default(),
+    )
+    .unwrap();
+    let stop_tcp = CancellationToken::new();
+    let _cancel_on_drop = stop_tcp.clone().drop_guard();
+    let tcp_task = tokio::spawn(tcp.run(Arc::new(TcpIntake(selected.clone())), stop_tcp.clone()));
+    let mut source = BusBuilder::new(RuntimeBuilder::default().build());
+    source
+        .local("submit", LocalQueue::new(inline).unwrap().0)
+        .unwrap();
+    source.remote("tcp", publisher).unwrap();
+    source.route::<Start>("submit").unwrap();
+    source.route::<Child>("tcp").unwrap();
+    source
+        .handle(
+            "submit",
+            |start: Start, context: MessageContext| async move {
+                let child = context
+                    .outgoing(
+                        Envelope::encode(&Child(start.fail)).unwrap(),
+                        &BTreeSet::new(),
+                    )
+                    .unwrap();
+                context
+                    .bus()
+                    .unwrap()
+                    .dispatch(
+                        MessageContext::new(context.origin().clone(), child, context.now()),
+                        true,
+                    )
+                    .await
+                    .map_err(|_| QueueError::Handler)
+            },
+        )
+        .unwrap();
+    let source = source.build();
+    let (url, stop_http, http_task) = serve_jobs(source.clone()).await;
+    let mut session = source.track_activity().unwrap();
+    session.also_track(&selected).unwrap();
+    session.also_track(&other).unwrap();
+    let client = reqwest::Client::new();
+    let wrong_correlation = Uuid::new_v4();
+    let call = track_call_with(
+        &session,
+        BUDGET,
+        client.post(&url).json(&Start { id: original, fail: false }).send(),
+        async |completion| {
+            started.notified().await;
+            let wrong_bus = competing_success(&other, original).await;
+            let wrong_id = competing_success(&selected, wrong_correlation).await;
+            assert_eq!(completion.wait_for_at::<Child>(&other, original, ActivityKind::Succeeded).await?.message_id, wrong_bus);
+            assert_eq!(completion.wait_for_at::<Child>(&selected, wrong_correlation, ActivityKind::Succeeded).await?.message_id, wrong_id);
+            let matching = completion.wait_for_at::<Child>(&selected, original, ActivityKind::Succeeded);
+            tokio::pin!(matching);
+            tokio::select! {
+                biased;
+                result = &mut matching => panic!("a competing outcome satisfied the held delivery: {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            release.notify_one();
+            Ok::<_, WaitError>((matching.await?, wrong_bus, wrong_id))
+        },
+    ).await;
+    assert_accepted(call.response.unwrap(), original).await;
+    let (outcome, wrong_bus, wrong_id) = call.completion.unwrap();
+    assert!(outcome.was_observed_at(&selected));
+    assert_eq!(
+        (outcome.contract.as_str(), outcome.version),
+        (Child::NAME, Child::VERSION)
+    );
+    assert_eq!(outcome.correlation_id, Some(original));
+    assert_eq!(outcome.causation_id, Some(original));
+    assert_ne!(outcome.message_id, wrong_bus);
+    assert_ne!(outcome.message_id, wrong_id);
+    let ordered: Vec<_> = call
+        .history
+        .records
+        .iter()
+        .filter(|event| event.contract == Child::NAME && event.kind == ActivityKind::Succeeded)
+        .map(|event| event.message_id)
+        .collect();
+    assert_eq!(ordered, [wrong_bus, wrong_id, outcome.message_id]);
+
+    let failed = Uuid::new_v4();
+    let budget = Duration::from_secs(2);
+    let elapsed = Duration::from_millis(100);
+    let failure = track_call_with(
+        &session,
+        budget,
+        async {
+            let response = client
+                .post(&url)
+                .json(&Start {
+                    id: failed,
+                    fail: true,
+                })
+                .send()
+                .await?;
+            tokio::time::sleep(elapsed).await;
+            Ok::<_, reqwest::Error>(response)
+        },
+        async |completion| {
+            assert!(completion.remaining() <= budget - elapsed);
+            let failed_delivery = completion
+                .wait_for_at::<Child>(&selected, failed, ActivityKind::Failed)
+                .await?;
+            assert_eq!(failed_delivery.causation_id, Some(failed));
+            completion
+                .wait_for_at::<Child>(&selected, failed, ActivityKind::Succeeded)
+                .await
+        },
+    )
+    .await;
+    assert_accepted(failure.response.unwrap(), failed).await;
+    assert!(matches!(
+        failure.completion,
+        Err(ExecuteError::ActivityTimedOut
+            | ExecuteError::Condition(WaitError::ActivityTimedOut { .. }))
+    ));
+    assert!(failure.history.records.iter().any(|event| {
+        event.was_observed_at(&selected)
+            && event.correlation_id == Some(failed)
+            && event.kind == ActivityKind::Failed
+    }));
+    println!(
+        "HTTP 202 original={original}, earlier wrong-recipient={wrong_bus} wrong-correlation={wrong_id}, selected={}; HTTP 202 failed={failed} retained through selected-success timeout",
+        outcome.message_id
+    );
+    stop_http.send(()).unwrap();
+    stop_tcp.cancel();
+    stop_host.shutdown();
+    tokio::time::timeout(BUDGET, async {
+        http_task.await.unwrap();
+        tcp_task.await.unwrap().unwrap();
+        host_task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+    drop(Receiver::bind(address, Limits::default()).await.unwrap());
 }
