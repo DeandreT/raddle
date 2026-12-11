@@ -11,6 +11,10 @@ use crate::protocol::subscriber_client::SubscriberClient;
 use crate::protocol::{
     DeadLetterPolicy, GetSubscriptionRequest, GetTopicRequest, Subscription, Topic,
 };
+#[cfg(feature = "wolverine-invocation")]
+use crate::wolverine::{PeerError, WolverinePubSubCodec, WolverinePubSubPeer};
+#[cfg(feature = "wolverine-invocation")]
+use crate::{PublishError, Publisher};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -207,6 +211,37 @@ impl Topology {
             },
         )?;
         checked_pull(response(client.get_subscription(request)).await?, expected)
+    }
+
+    #[cfg(feature = "wolverine-invocation")]
+    pub(crate) fn reply_peer(
+        &self,
+        subscription: &str,
+        codec: WolverinePubSubCodec,
+    ) -> Result<WolverinePubSubPeer, PeerError> {
+        Ok(WolverinePubSubPeer::new(
+            self.channel.clone(),
+            subscription,
+            self.authorization.clone(),
+            codec,
+        )?)
+    }
+
+    #[cfg(feature = "wolverine-invocation")]
+    pub(crate) fn reply_publisher(
+        &self,
+        topic: &str,
+        tenant: &str,
+    ) -> Result<Publisher, PublishError> {
+        if !self.owns_project_topic(topic) {
+            return Err(PublishError::Invalid);
+        }
+        match &self.authorization {
+            Some(authorization) => {
+                Publisher::new(self.channel.clone(), topic, tenant, authorization.clone())
+            }
+            None => Publisher::new_unauthenticated_interop(self.channel.clone(), topic, tenant),
+        }
     }
 
     fn name(
