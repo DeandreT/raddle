@@ -18,11 +18,48 @@ postgres-agent-fixtures = ["host-fixtures", "dep:raddle-postgres"]
 postgres-observations = ["dep:raddle-postgres", "dep:tokio"]
 scenarios = ["dep:tokio"]
 scripted-requests = ["dep:raddle-messaging", "raddle-messaging/testkit"]
+serialization-rpc = ["dep:raddle-messaging", "raddle-messaging/serialization-rpc"]
 tracked-http = ["dep:raddle-messaging"]
 
 [[example]]
 name = "inspect_event_model"
 required-features = ["event-model-monitor"]
+
+[[test]]
+name = "messaging_codec_rpc_tcp"
+required-features = ["fault-checkpoints", "serialization-rpc"]
+
+[[test]]
+name = "messaging_hosted_circuit_status"
+required-features = ["host-fixtures"]
+
+[[test]]
+name = "postgres_disposable_host_reset"
+required-features = ["host-fixtures"]
+
+[[test]]
+name = "postgres_tracked_projections"
+required-features = ["scenarios"]
+
+[[test]]
+name = "sqlite_host_fixture"
+required-features = ["host-fixtures"]
+
+[[test]]
+name = "sqlite_inbox_faults"
+required-features = ["fault-checkpoints"]
+
+[[test]]
+name = "tcp_host_fixture"
+required-features = ["host-fixtures"]
+
+[[test]]
+name = "tracked_http"
+required-features = ["tracked-http"]
+
+[[test]]
+name = "tracked_http_store_projections"
+required-features = ["scenarios", "tracked-http"]
 
 [dependencies]
 raddle.workspace = true
@@ -40,15 +77,23 @@ tokio = { workspace = true, features = ["time"], optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+raddle-axum = { path = "../axum", version = "0.1.0" }
 raddle-host.workspace = true
+raddle-messaging = { path = "../messaging", version = "0.1.0", features = ["testkit"] }
+raddle-mysql = { path = "../mysql", version = "0.1.0" }
+raddle-policies = { path = "../policies", version = "0.1.0" }
 raddle-postgres.workspace = true
-raddle-tcp = { path = "../tcp", version = "0.1.0" }
+raddle-serialization = { path = "../serialization", version = "0.1.0" }
+raddle-sqlite = { path = "../sqlite", version = "0.1.0" }
+raddle-tcp = { path = "../tcp", version = "0.1.0", features = ["serialization"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["sqlite"] }
+sqlx = { workspace = true, features = ["mysql", "sqlite"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "net", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "net", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 [lints]
 workspace = true

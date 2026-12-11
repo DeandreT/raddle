@@ -1,19 +1,20 @@
 //! Real transaction/claim/outbox integration against an isolated SQLx test DB.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_host::{Host, PollSettings, RestartPolicy};
 use raddle_postgres::{
     Delivery, DeliveryKind, JobStatus, OutboxWorker, RetryPolicy, Store, Worker,
 };
-use raddle_testkit::{Receipt, ScriptedTransport, SendOutcome};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 struct Probe;
@@ -22,14 +23,29 @@ impl WireMessage for Probe {
     const VERSION: u32 = 1;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[derive(Clone, Default)]
+struct ConfirmOnce(Arc<Mutex<Option<(Uuid, String)>>>);
+
+impl Transport for ConfirmOnce {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let mut receipt = self.0.lock().unwrap();
+        if receipt.is_some() {
+            return Err(TransportError::Rejected);
+        }
+        *receipt = Some((envelope.id(), destination.to_owned()));
+        Ok(())
+    }
+}
+
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
     sqlx::query("CREATE TABLE host_effect (id integer PRIMARY KEY)")
         .execute(&pool)
         .await
         .unwrap();
-    let store = Store::new(pool.clone());
     let now = Utc::now();
     let envelope = Envelope::encode(&Probe).unwrap();
     let mut scope = store.begin().await.unwrap();
@@ -67,7 +83,7 @@ async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(
         })
         .unwrap();
     let local = Arc::new(local);
-    let transport = ScriptedTransport::new([SendOutcome::Accept]).unwrap();
+    let transport = ConfirmOnce::default();
     let outbox = Arc::new(OutboxWorker::new(
         store.clone(),
         transport.clone(),
@@ -106,11 +122,8 @@ async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(
     );
     ready.unwrap();
     assert_eq!(
-        transport.receipts().unwrap(),
-        [Receipt {
-            message_id: envelope.id(),
-            destination: "remote".to_owned(),
-        }]
+        *transport.0.lock().unwrap(),
+        Some((envelope.id(), "remote".to_owned()))
     );
     let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM host_effect")
         .fetch_one(&pool)

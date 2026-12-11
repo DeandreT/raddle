@@ -141,9 +141,11 @@ impl Transport for ConfirmedBroadcast {
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn scoped_handler_replies_to_original_socket_after_confirmed_flush(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
     timeout(WAIT, async {
         sqlx::raw_sql(
             "CREATE TABLE allowed_orders (number bigint PRIMARY KEY);
@@ -169,7 +171,6 @@ async fn scoped_handler_replies_to_original_socket_after_confirmed_flush(pool: P
             observed: outgoing,
             confirm: Arc::new(Semaphore::new(0)),
         };
-        let store = Store::new(pool.clone());
         let policy = RetryPolicy::default();
         let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
         bus.local("orders", requests).unwrap();

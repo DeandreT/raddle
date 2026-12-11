@@ -13,8 +13,6 @@ use super::{Envelope, MySqlPool, Notify, Order, Store, Uuid, WAIT, database};
 mod archive;
 #[path = "recipient/history.rs"]
 mod history;
-#[path = "recipient/hosted.rs"]
-mod hosted;
 #[path = "recipient/query.rs"]
 mod query;
 

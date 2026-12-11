@@ -128,7 +128,7 @@ targets and required protocol or migration files. Compare archived source conten
 with that revision and record archive digests and actual command exits outside
 the repository. Packaging's library build does not compile every test target.
 
-### Isolated HTTP archive tests
+### Isolated archive test fixtures
 
 Extract verified archives into a fresh fixture outside any source checkout. Use
 their normalized `Cargo.toml` files, not `Cargo.toml.orig`. If internal packages
@@ -142,7 +142,10 @@ Prepare the fixture's lock resolution before using `--locked`; when starting
 with the packaged lockfile, `cargo +1.95.0 update --offline --workspace` can adjust
 internal package sources without updating external dependencies. Record any
 resolution or toolchain failure separately from test compilation failures. Use
-a separate fresh target for each fixture, then run from its workspace root:
+a separate fresh target for each fixture and run from its workspace root. Run
+`cargo +1.95.0 test --offline --locked` with the package, target and feature
+selectors below and use `-- --list` to record test discovery before execution.
+For HTTP's complete packaged target set:
 
 ```sh
 cargo +1.95.0 test -p raddle-axum --all-targets --no-run --locked \
@@ -166,6 +169,53 @@ not just from the checkout.
 
 Examples marked as test targets are also exercised by the workspace test suite;
 the PostgreSQL walkthrough additionally needs the isolated database gate.
+
+### Provider and Testkit selectors
+
+Run the provider-local tests from their provider archives. Tests that depend
+on Testkit live in the downstream `raddle-testkit` archive, where the provider
+dependencies remain versioned. Workspace qualification enables Testkit's
+`fault-checkpoints`, `host-fixtures`, `scenarios` and `tracked-http` features
+for the formerly default-selected targets. The feature-gated TCP RPC check
+still needs a separate run. For each target use the crate with `-p`, the target
+with `--test`, and the listed features with `--features`.
+
+| Original target | Archive target | Features and runtime |
+| --- | --- | --- |
+| Axum `tracked_http` | Testkit `tracked_http` | `tracked-http`; loopback HTTP |
+| Axum `tracked_http_store_projections` | Testkit `tracked_http_store_projections` | `scenarios,tracked-http`; explicitly run the ignored SQLx test with disposable `DATABASE_URL` |
+| Host `postgres` | Host `postgres` | Default; explicitly run the ignored SQLx outbox/transaction test with disposable `DATABASE_URL`; uses the embedded PostgreSQL migrator |
+| Messaging `hosted_circuit_status` | Testkit `messaging_hosted_circuit_status` | `host-fixtures`; paused Tokio clock and real host policy queue |
+| Messaging `testkit_handlers` | Testkit `messaging_testkit_handlers` | Default; in-process typed dispatch and policy tracking |
+| Messaging `codec_rpc_tcp` | Messaging `codec_rpc_tcp` and Testkit `messaging_codec_rpc_tcp` | Messaging: `serialization-rpc`, real loopback TCP and a child of the same test binary. Testkit: `fault-checkpoints,serialization-rpc`, real loopback TCP |
+| MySQL `outbox` | MySQL `outbox` and Testkit `mysql_outbox_hosted` | Default; explicitly run the ignored cases on a task-owned socket-only MariaDB 13.1.2 server with `RADDLE_MARIADB_SOCKET`, `USER` and database-create permission |
+| PostgreSQL `conformance` | PostgreSQL `conformance` and Testkit `postgres_conformance` | Default; explicitly run both ignored tests with disposable `DATABASE_URL` |
+| PostgreSQL `disposable_host_reset` | Testkit `postgres_disposable_host_reset` | `host-fixtures`; explicitly run the ignored test with disposable `DATABASE_URL` and a temporary SQLite file |
+| PostgreSQL `tracked_projections` | Testkit `postgres_tracked_projections` | `scenarios`; explicitly run the ignored test with disposable `DATABASE_URL` and permission to create the secondary database |
+| SQLite `conformance` | Testkit `sqlite_conformance` | Default; temporary file-backed SQLite |
+| SQLite `durability` | SQLite `durability` | Default; temporary file-backed SQLite; includes `outbox_returns_its_transport_after_publication` |
+| SQLite `host_fixture` | Testkit `sqlite_host_fixture` | `host-fixtures`; independent temporary SQLite files |
+| SQLite `inbox_faults` | Testkit `sqlite_inbox_faults` | `fault-checkpoints`; temporary file-backed SQLite and loopback TCP |
+| SQLite `testkit_handlers` | Testkit `sqlite_testkit_handlers` | Default; temporary file-backed SQLite |
+| TCP `host_fixture` | Testkit `tcp_host_fixture` | `host-fixtures`; real loopback TCP and joined host shutdown |
+
+In Messaging `codec_rpc_tcp`, run `selected_application_bodies_cross_processes_with_wire_captures_and_healthy_neighbors`
+normally; it launches `selected_rpc_child` with the address and codec supplied
+by the parent. The child stays ignored on its own. Run the withheld-reply
+timeout and late-reply refusal as `testkit_withholds_a_prepared_tcp_reply_until_its_caller_times_out`
+in Testkit. The SQLx tests still require an explicit `-- --ignored --test-threads=1`
+run with an isolated, disposable server. Use task-owned native disk for the
+SQLite files, and require actual case results rather than crediting discovery,
+successful packaging, or ignored entries as execution.
+
+MySQL `outbox` keeps its native assertions. Testkit `mysql_outbox_hosted` runs
+`recipient::registered_host_recovers_offline_marks_and_dispatches_the_originals`
+(formerly `recipient::hosted`) and
+`scheduled::hosted_future_native_delivery_survives_store_reopen_and_respects_database_utc`
+on the same kind of isolated MariaDB fixture. PostgreSQL `conformance` keeps
+`upgrade_from_initial_schema_preserves_queued_work` against the archived
+initial migration; Testkit `postgres_conformance` runs `shared_custody_contract`
+with the provider's embedded migrator.
 
 `raddle-servicebus` remains excluded from this registry-oriented verification
 while it requires the patched vendored dependency. Its package metadata forbids

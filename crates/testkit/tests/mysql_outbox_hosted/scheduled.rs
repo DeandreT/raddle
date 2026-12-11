@@ -3,9 +3,12 @@ use std::{sync::Arc, time::Duration};
 use chrono::{NaiveDateTime, TimeDelta};
 use raddle::wire::Codecs;
 use raddle_host::{Host, RestartPolicy, ServiceFailure, ServiceState};
-use raddle_mysql::durable::{NativeDeliveryState, Worker};
+use raddle_mysql::{
+    durable::{NativeDeliveryState, Worker},
+    outbox::Error,
+};
 
-use super::{Envelope, Error, MySqlPool, Order, Store, Uuid, WAIT, database};
+use super::{Envelope, MySqlPool, Order, Store, Uuid, WAIT, database};
 
 async fn database_utc(pool: &MySqlPool) -> NaiveDateTime {
     sqlx::query_scalar("SELECT UTC_TIMESTAMP(6)")

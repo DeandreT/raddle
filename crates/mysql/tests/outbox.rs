@@ -17,8 +17,6 @@ mod remote;
 mod responses;
 #[path = "outbox/saga.rs"]
 mod saga;
-#[path = "outbox/scheduled.rs"]
-mod scheduled;
 #[cfg(feature = "wolverine-interop")]
 #[path = "outbox/wolverine_ingress.rs"]
 mod wolverine_ingress;

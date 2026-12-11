@@ -26,7 +26,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-raddle-host = { path = "../host" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [[example]]
