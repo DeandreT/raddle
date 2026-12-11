@@ -22,6 +22,7 @@ use tokio::{
 };
 use tracing::{
     Event, Metadata, Subscriber,
+    field::{Field, Visit},
     span::{Attributes, Id, Record},
 };
 
@@ -33,8 +34,26 @@ impl WireMessage for Tick {
     const VERSION: u32 = 1;
 }
 
+const PUBLICATION_SCHEDULE: &str = "publication-ticks";
+
+#[derive(Default)]
+struct OccurrenceFields {
+    schedule: String,
+    due: String,
+}
+
+impl Visit for OccurrenceFields {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "schedule.name" => self.schedule = format!("{value:?}"),
+            "schedule.occurrence" => self.due = format!("{value:?}"),
+            _ => (),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-struct OccurrenceRoots(Arc<Mutex<Vec<bool>>>);
+struct OccurrenceRoots(Arc<Mutex<Vec<(OccurrenceFields, bool)>>>);
 
 impl Subscriber for OccurrenceRoots {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
@@ -42,8 +61,10 @@ impl Subscriber for OccurrenceRoots {
     }
 
     fn new_span(&self, attributes: &Attributes<'_>) -> Id {
+        let mut fields = OccurrenceFields::default();
+        attributes.record(&mut fields);
         let mut roots = self.0.lock().unwrap();
-        roots.push(attributes.is_root());
+        roots.push((fields, attributes.is_root()));
         Id::from_u64(roots.len() as u64)
     }
 
@@ -54,7 +75,7 @@ impl Subscriber for OccurrenceRoots {
     fn exit(&self, _: &Id) {}
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn configured_local_timer_publishes_on_the_grid_despite_failure_and_a_blocked_handler() {
     let traces = OccurrenceRoots::default();
     let _subscriber = tracing::subscriber::set_default(traces.clone());
@@ -105,7 +126,7 @@ async fn configured_local_timer_publishes_on_the_grid_despite_failure_and_a_bloc
     let unrouted = BusBuilder::new(RuntimeBuilder::default().build()).build();
     let (attempt, mut attempts) = mpsc::unbounded_channel();
     let first_call = AtomicBool::new(true);
-    host.cron_timer_publish("ticks", schedule.clone(), move |due| {
+    host.cron_timer_publish(PUBLICATION_SCHEDULE, schedule.clone(), move |due| {
         let bus = bus.clone();
         let unrouted = unrouted.clone();
         let attempt = attempt.clone();
@@ -160,7 +181,15 @@ async fn configured_local_timer_publishes_on_the_grid_despite_failure_and_a_bloc
     through_first.notify_one();
     timeout(grace, task).await.unwrap().unwrap().unwrap();
     let roots = traces.0.lock().unwrap();
-    assert!(roots.len() >= 3 && roots.iter().all(|root| *root));
+    for due in [failed.0, first.0, second.0].map(|due| due.to_string()) {
+        let matching_roots: Vec<_> = roots
+            .iter()
+            .filter_map(|(fields, root)| {
+                (fields.schedule == PUBLICATION_SCHEDULE && fields.due == due).then_some(*root)
+            })
+            .collect();
+        assert_eq!(matching_roots, [true], "publication due at {due}");
+    }
 }
 
 struct InvokeTick(DateTime<Utc>);
@@ -170,8 +199,11 @@ impl Request for InvokeTick {
     type Error = Infallible;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn manual_trigger_publishes_while_timed_invocation_is_blocked_and_refuses_pause() {
+    // Both tests use the same tracing callsite. A first hit on a thread without
+    // a subscriber can cache it as disabled while the other test is observing it.
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
     let grace = Duration::from_secs(8);
     let mut host = Host::new(grace).unwrap();
     let (queue, runner) = LocalQueue::new(QueueSettings {
