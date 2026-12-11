@@ -65,6 +65,37 @@ messages without an original UUID and Shape 2 batches do not enter this inbox.
 `WolverinePubSubPeer` remains the separate wire helper for Shape 2 and for
 caller-controlled settlement.
 
+### Typed invocation with Wolverine 6.62.0
+
+Enable `wolverine-invocation` and register the request and reply contracts in the
+Wolverine codec. Provision a dedicated pull subscription on the return topic
+before calling `WolverinePubSubInvoker::bind`. It verifies the subscription and
+uses the configured topic URI as the return address. The topic and subscription
+remain under application ownership across listener shutdown.
+
+Register the typed pair with `invoker.register::<MyRequest>()`, route the
+request to its configured `PubsubTransport` alias, and install the invoker with
+`BusBuilder::remote_invoker`. Run and join the returned reply listener with
+application shutdown. `MessageBus::invoke` and `invoke_context` use the normal
+local-first routing and timeout/cancellation options. The adapter assigns a fresh
+wire request ID on every attempt and matches a reply's Wolverine conversation
+UUID to it, independently of the application correlation and Pub/Sub message ID.
+Restrict return-topic publish permissions to the peers you trust for that tenant.
+
+For incoming requests, register the handler with `raddle::RuntimeBuilder` and
+enable its wire pair with `WolverinePubSubResponder::register`. Feed it decoded
+requests from the application's pull loop. The responder validates the requested
+reply type and allowlisted reply URI before calling the handler. Acknowledge the
+delivery only after the responder confirms publishing the reply. There is no
+inbox/outbox or exactly-once handler execution; a timeout does not undo work
+already started on the peer.
+
+See [`wolverine_pubsub_invoke`][typed-example] for both sides of the typed flow.
+
+[typed-example]: examples/wolverine_pubsub_invoke.rs
+
+### Publishing and topology
+
 For outbound messages, bind `Publisher` to an existing topic, authenticated
 channel, application-supplied bearer value and trusted tenant. `publish` and
 `publish_batch` confirm only when Pub/Sub returns a valid ID for every original.

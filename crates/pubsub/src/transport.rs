@@ -39,7 +39,7 @@ impl PubsubTransport {
         })
     }
 
-    fn binding(
+    pub(crate) fn binding(
         &self,
         destination: &str,
         tenant: Option<&str>,
@@ -75,13 +75,15 @@ impl Transport for PubsubTransport {
             .publish(publisher.tenant(), envelope, None)
             .await
             .map(|_| ())
-            .map_err(|error| match error {
-                PublishError::Invalid | PublishError::WrongTenant | PublishError::Rejected(_) => {
-                    TransportError::Rejected
-                }
-                PublishError::Unconfirmed(_) | PublishError::InvalidReceipt => {
-                    TransportError::Transient
-                }
-            })
+            .map_err(publish_transport_error)
+    }
+}
+
+pub(crate) fn publish_transport_error(error: PublishError) -> TransportError {
+    match error {
+        PublishError::Invalid | PublishError::WrongTenant | PublishError::Rejected(_) => {
+            TransportError::Rejected
+        }
+        PublishError::Unconfirmed(_) | PublishError::InvalidReceipt => TransportError::Transient,
     }
 }

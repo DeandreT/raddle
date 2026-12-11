@@ -44,10 +44,17 @@ use uuid::Uuid;
 use crate::config::{NATIVE_CONTENT_TYPE, routing_metadata, valid_project, valid_resource};
 use crate::protocol::subscriber_client::SubscriberClient;
 use crate::protocol::{
-    AcknowledgeRequest, ModifyAckDeadlineRequest, PullRequest, ReceivedMessage,
+    AcknowledgeRequest, ModifyAckDeadlineRequest, PubsubMessage, PullRequest, ReceivedMessage,
     StreamingPullRequest, StreamingPullResponse,
 };
 use crate::{Error, Failure, PublishError, Publisher};
+
+#[cfg(feature = "wolverine-invocation")]
+mod invocation;
+#[cfg(feature = "wolverine-invocation")]
+pub use invocation::{
+    InvocationError, WolverinePubSubInvoker, WolverinePubSubReplyListener, WolverinePubSubResponder,
+};
 
 /// Default Wolverine Pub/Sub application dead-letter topic name
 /// (`PubsubTransport.DeadLetterName`).
@@ -449,8 +456,13 @@ impl WolverinePubSubPeer {
         &mut self,
         max_messages: i32,
     ) -> Result<Vec<WolverinePubSubReceived>, PeerError> {
+        let received = self.pull(max_messages).await?;
+        self.decode_received(received)
+    }
+
+    async fn pull(&mut self, max_messages: i32) -> Result<Vec<ReceivedMessage>, Error> {
         if !(1..=MAX_PULL).contains(&max_messages) {
-            return Err(Error::Configuration.into());
+            return Err(Error::Configuration);
         }
         let request = self.request(
             PullRequest {
@@ -465,9 +477,9 @@ impl WolverinePubSubPeer {
             .map_err(|status| Error::Pull(status.code()))?
             .into_inner();
         if response.received_messages.len() > max_messages as usize {
-            return Err(Error::InvalidResponse.into());
+            return Err(Error::InvalidResponse);
         }
-        self.decode_received(response.received_messages)
+        Ok(response.received_messages)
     }
 
     /// Opens a bounded `StreamingPull` session with explicit unary settlement.
@@ -603,13 +615,7 @@ impl WolverinePubSubPeer {
                 return Err(Error::InvalidResponse.into());
             }
             let message = item.message.ok_or(Error::InvalidResponse)?;
-            let publish_time = message.publish_time.and_then(|ts| {
-                let nanos = u32::try_from(ts.nanos).ok()?;
-                if nanos >= 1_000_000_000 {
-                    return None;
-                }
-                DateTime::from_timestamp(ts.seconds, nanos)
-            });
+            let publish_time = publish_time(&message);
             let decoded = self.codec.decode(
                 &self.subscription,
                 &message.message_id,
@@ -644,6 +650,15 @@ impl WolverinePubSubPeer {
         }
         request
     }
+}
+
+fn publish_time(message: &PubsubMessage) -> Option<DateTime<Utc>> {
+    let ts = message.publish_time.as_ref()?;
+    let nanos = u32::try_from(ts.nanos).ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    DateTime::from_timestamp(ts.seconds, nanos)
 }
 
 fn valid_topic_name(project: &str, topic: &str) -> bool {

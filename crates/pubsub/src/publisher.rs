@@ -71,6 +71,11 @@ impl Publisher {
         &self.tenant
     }
 
+    #[cfg(feature = "wolverine-invocation")]
+    pub(crate) fn topic(&self) -> &str {
+        &self.topic
+    }
+
     /// Pins the exact `projects/{project}/topics/{name}` and `Bearer …` credential.
     /// Build a replacement binding to rotate the application-owned credential.
     pub fn new(
