@@ -21,6 +21,10 @@ mod scheduled;
 
 const WAIT: Duration = Duration::from_secs(15);
 
+#[cfg(feature = "mysql-http-outbox-fixture")]
+#[path = "mysql_outbox_hosted/http_split.rs"]
+mod http_split;
+
 #[derive(Deserialize, Serialize)]
 struct Order(u32);
 
