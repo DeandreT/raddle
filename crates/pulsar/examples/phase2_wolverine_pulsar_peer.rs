@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use raddle::RuntimeBuilder;
 use raddle::wire::WireMessage;
-use raddle_messaging::{BusBuilder, LocalQueue, QueueMode, QueueSettings, TrustedOrigin};
+use raddle_messaging::{
+    BusBuilder, Cancellation, LocalQueue, QueueMode, QueueSettings, TrustedOrigin,
+};
 use raddle_pulsar::wolverine::{WolverinePublisher, WolverinePulsarCodec};
 use raddle_pulsar::{Connection, InitialPosition, Topic};
 use raddle_serialization::wolverine::{
@@ -138,7 +140,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "stage": "delivery", "id": id, "correlation": original.metadata.correlation_id,
         "ledger": position.ledger_id, "entry": position.entry_id
     }));
-    ingress.dispatch(original.envelope).await?;
+    ingress
+        .dispatch(original.envelope, &Cancellation::new())
+        .await?;
     held.complete().await?;
     report(json!({"stage": "ack-queued", "id": id}));
     command("stop")?;
