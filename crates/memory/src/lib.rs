@@ -2,7 +2,7 @@
 
 mod saga;
 
-pub use saga::Saga;
+pub use saga::{Saga, SagaRequest};
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -86,6 +86,9 @@ pub enum Error {
     /// Another operation changed the saga after it was loaded.
     #[error("in-memory saga changed during the transition")]
     SagaConflict,
+    /// The application declined the start or transition.
+    #[error(transparent)]
+    SagaRejected(#[from] raddle::storage::SagaRejected),
     /// The configured maximum number of documents and events was reached.
     #[error("in-memory record capacity reached")]
     Capacity,
