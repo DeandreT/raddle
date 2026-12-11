@@ -110,7 +110,7 @@ pub struct WolverineMySqlPollReport {
     pub oracle_mysql_credit: &'static str,
     /// Total rows locked and examined during this sweep.
     pub scanned: usize,
-    /// Valid application messages committed with the caller's InnoDB handler.
+    /// Valid application messages settled with the callback or durable inbox write.
     pub accepted: Vec<WolverineMySqlAcceptedMessage>,
     /// Rows swept without business effect because `keep_until <= now`.
     pub expired_discarded: usize,
@@ -515,6 +515,70 @@ impl WolverineMySqlQueue {
         now: DateTime<Utc>,
         limit: u32,
         malformed_policy: WolverineMySqlMalformedPolicy,
+        on_message: F,
+    ) -> Result<WolverineMySqlPollReport, WolverineMySqlError>
+    where
+        F: for<'conn> FnMut(
+            &'conn mut MySqlConnection,
+            &'conn WolverineEnvelope,
+            &'conn WolverineMySqlConfig,
+        ) -> WolverineMySqlHandlerFuture<'conn>,
+    {
+        self.poll_batch_with(pool, now, limit, malformed_policy, false, on_message)
+            .await
+    }
+
+    /// Commits valid Wolverine deliveries directly into a provisioned Raddle native inbox.
+    ///
+    /// The store must select the configured Raddle database on the same MariaDB
+    /// server as the Wolverine transport. Inbox custody and transport deletion
+    /// commit in one InnoDB transaction. The binding uses the configured tenant
+    /// and destination, never the wire tenant.
+    ///
+    /// Bind a [`crate::durable::Worker::for_native_queue`] to that same native
+    /// queue to run its typed handlers in later transactions. No handler runs
+    /// during intake and no separate native admission is needed.
+    ///
+    /// An identical envelope in the same tenant and destination is settled
+    /// without reopening completed or dead-lettered work. A conflicting
+    /// envelope or failed write rolls back the batch regardless of the
+    /// malformed-wire policy.
+    pub async fn poll_into_raddle_inbox(
+        &self,
+        store: &crate::Store,
+        now: DateTime<Utc>,
+        limit: u32,
+        malformed_policy: WolverineMySqlMalformedPolicy,
+    ) -> Result<WolverineMySqlPollReport, WolverineMySqlError> {
+        self.poll_batch_with(
+            &store.pool,
+            now,
+            limit,
+            malformed_policy,
+            true,
+            |connection, message, config| {
+                Box::pin(async move {
+                    crate::outbox::NativeQueue::stage_ready(
+                        connection,
+                        &config.trusted_tenant,
+                        &config.trusted_destination,
+                        &message.envelope,
+                    )
+                    .await?;
+                    Ok(())
+                })
+            },
+        )
+        .await
+    }
+
+    async fn poll_batch_with<F>(
+        &self,
+        pool: &MySqlPool,
+        now: DateTime<Utc>,
+        limit: u32,
+        malformed_policy: WolverineMySqlMalformedPolicy,
+        durable_inbox: bool,
         mut on_message: F,
     ) -> Result<WolverineMySqlPollReport, WolverineMySqlError>
     where
@@ -548,6 +612,9 @@ impl WolverineMySqlQueue {
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await?;
+        if durable_inbox {
+            self.validate_inbox_transaction(&mut tx).await?;
+        }
 
         let mut report = WolverineMySqlPollReport {
             engine: WOLVERINE_MYSQL_ENGINE_TAG,
@@ -661,6 +728,41 @@ impl WolverineMySqlQueue {
         Ok(report)
     }
 
+    async fn validate_inbox_transaction(
+        &self,
+        connection: &mut MySqlConnection,
+    ) -> Result<(), WolverineMySqlError> {
+        let database: Option<String> = sqlx::query_scalar("SELECT DATABASE()")
+            .fetch_one(&mut *connection)
+            .await?;
+        if database.as_deref() != Some(self.config.raddle_database.as_str()) {
+            return Err(WolverineMySqlError::Invalid(
+                "store must select the configured raddle database",
+            ));
+        }
+        // The transport read already holds its metadata lock. Lock the native
+        // table's definition too without opening an InnoDB read snapshot.
+        sqlx::query("SELECT 1 FROM raddle_mysql_native_queue_items LIMIT 0 FOR UPDATE")
+            .execute(&mut *connection)
+            .await?;
+        let innodb_tables: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE ENGINE='InnoDB'
+               AND ((BINARY TABLE_SCHEMA=? AND BINARY TABLE_NAME=?)
+                 OR (BINARY TABLE_SCHEMA=? AND BINARY TABLE_NAME='raddle_mysql_native_queue_items'))",
+        )
+        .bind(&self.config.transport_database)
+        .bind(&self.ready_table)
+        .bind(&self.config.raddle_database)
+        .fetch_one(connection)
+        .await?;
+        if innodb_tables != 2 {
+            return Err(WolverineMySqlError::Invalid(
+                "transport queue and raddle inbox must both use InnoDB",
+            ));
+        }
+        Ok(())
+    }
+
     fn qualified_ready(&self) -> Result<String, WolverineMySqlError> {
         Ok(format!(
             "{}.{}",
@@ -703,3 +805,7 @@ fn classify_wire_error(err: WolverineError) -> &'static str {
         _ => "wire-rejected",
     }
 }
+
+#[cfg(test)]
+#[path = "ingress_tests.rs"]
+mod ingress_tests;

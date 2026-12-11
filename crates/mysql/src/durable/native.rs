@@ -20,6 +20,50 @@ pub enum NativeDeliveryState {
 }
 
 impl NativeQueue {
+    /// Stages ready work on the transaction that owns the incoming delivery.
+    /// A matching copy is admitted if queued and otherwise keeps its state.
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) async fn stage_ready(
+        connection: &mut sqlx::MySqlConnection,
+        tenant: &str,
+        destination: &str,
+        envelope: &raddle::wire::Envelope,
+    ) -> Result<(), crate::outbox::Error> {
+        envelope.validate(raddle::wire::EnvelopeLimits::default())?;
+        let bytes = envelope.to_vec()?;
+        sqlx::query(
+            "INSERT INTO raddle_mysql_native_queue_items
+                 (tenant, destination, envelope_id, envelope, work_state)
+             VALUES (?, ?, ?, ?, 'ready')
+             ON DUPLICATE KEY UPDATE work_state = CASE
+                 WHEN work_state='queued' AND envelope=VALUES(envelope) THEN 'ready'
+                 ELSE work_state END",
+        )
+        .bind(tenant.as_bytes())
+        .bind(destination.as_bytes())
+        .bind(envelope.id())
+        .bind(&bytes)
+        .execute(&mut *connection)
+        .await?;
+        // Check the row locked by the upsert, even when it was a no-op.
+        // A snapshot read here would also affect later rows in this batch.
+        let matching: Option<Uuid> = sqlx::query_scalar(
+            "SELECT envelope_id FROM raddle_mysql_native_queue_items
+             WHERE tenant=? AND destination=? AND envelope_id=? AND envelope=?
+             FOR UPDATE",
+        )
+        .bind(tenant.as_bytes())
+        .bind(destination.as_bytes())
+        .bind(envelope.id())
+        .bind(bytes)
+        .fetch_optional(connection)
+        .await?;
+        if matching.is_none() {
+            return Err(crate::outbox::Error::QueueConflict);
+        }
+        Ok(())
+    }
+
     /// Admits one unlocked message to the durable inbox. It leaves the queue's
     /// eligible set at commit, but the same physical row retains its identity
     /// and bytes for deduplication. This boundary does not call the handler.

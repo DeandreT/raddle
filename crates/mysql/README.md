@@ -130,6 +130,18 @@ durable inbox of an external-table listener. Authorize each binding before
 operating on it; handler transactions do not make external network effects
 atomic.
 
+### Wolverine SQL transport intake
+
+With `wolverine-interop` enabled, migrate the Raddle store and provision the
+native queue for the Wolverine adapter's configured tenant and destination.
+`WolverineMySqlQueue::poll_into_raddle_inbox` uses that store's connection to
+decode Wolverine binary frames, commit ready inbox custody, and settle their
+transport rows in the same transaction. The transport and Raddle databases
+must be on the same MariaDB server. `durable::Worker::for_native_queue` then
+runs registered handlers independently; no `admit_once` call is needed for
+this ingress. Identical redeliveries retain existing completion or failure
+state; a different envelope under the same scoped UUID rolls back the poll.
+
 ## Exact native dead-letter replay
 
 After authorizing the selected tenant and recipient, use
