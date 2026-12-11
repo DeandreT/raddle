@@ -105,9 +105,9 @@ async fn scheduled_native_and_confirmed_http_outbox_keep_separate_custody() {
     let queue = store.native_queue(TENANT, DESTINATION).unwrap();
     queue.provision().await.unwrap();
 
-    let pg = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
-        .await
-        .unwrap();
+    let pg_url = std::env::var("DATABASE_URL").unwrap();
+    let pg = PgPool::connect(&pg_url).await.unwrap();
+    let pg_delivery = PgPool::connect(&pg_url).await.unwrap();
     let expected_database: bool = sqlx::query_scalar(
         "SELECT inet_server_addr() IS NULL AND current_setting('server_version_num') = '180007'",
     )
@@ -115,7 +115,7 @@ async fn scheduled_native_and_confirmed_http_outbox_keep_separate_custody() {
     .await
     .unwrap();
     assert!(expected_database);
-    let pg_store = PgStore::new(pg.clone());
+    let pg_store = PgStore::new(pg_delivery.clone());
     pg_store.migrate().await.unwrap();
     sqlx::query(
         "CREATE TABLE http_split_effects (original UUID PRIMARY KEY, amount BIGINT NOT NULL)",
@@ -229,19 +229,27 @@ async fn scheduled_native_and_confirmed_http_outbox_keep_separate_custody() {
     assert_eq!(observation.value().0, StatusCode::OK);
     assert_eq!(observation.value().1.members, [BatchReceipt::Accepted]);
     assert_eq!(observation.value().1.message_ids, [Some(remote_id)]);
-    assert_eq!(
-        pg_jobs(&pg).await,
-        [(
-            remote_id,
-            CALLER.into(),
-            TENANT.into(),
-            DESTINATION.into(),
-            "ready".into(),
-            remote_bytes.clone()
-        )]
-    );
-    assert!(pg_effects().await.unwrap().is_empty());
-    assert_eq!(staged(&observer).await, before);
+    // Keep polling the sender as the independent SQL sessions read custody.
+    tokio::select! {
+        biased;
+        result = &mut publish => panic!("publisher settled while HTTP acknowledgement was held: {result:?}"),
+        () = async {
+            assert_eq!(
+                pg_jobs(&pg).await,
+                [(
+                    remote_id,
+                    CALLER.into(),
+                    TENANT.into(),
+                    DESTINATION.into(),
+                    "ready".into(),
+                    remote_bytes.clone()
+                )]
+            );
+            assert!(pg_effects().await.unwrap().is_empty());
+            assert_eq!(staged(&observer).await, before);
+            assert_eq!(quantity(&observer, TENANT, DESTINATION, native_id).await, None);
+        } => {}
+    }
     println!(
         "receiver committed {remote_id}; HTTP 200 held, three sender rows retained, no typed effect"
     );
@@ -321,5 +329,6 @@ async fn scheduled_native_and_confirmed_http_outbox_keep_separate_custody() {
     drop(TcpListener::bind(address).await.unwrap());
     sender.close().await;
     observer.close().await;
+    pg_delivery.close().await;
     pg.close().await;
 }
