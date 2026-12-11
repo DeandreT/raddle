@@ -1,0 +1,483 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
+
+use chrono::Utc;
+use raddle::grouping::GroupId;
+use raddle::transport::Transport;
+use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle_postgres::{
+    HandlerFailure, RetryPolicy, Store, Worker,
+    cluster::{AgentSpec, Cluster, ClusterOptions, Lease, Node},
+    native_queue::{AssignedShard, QueueShard, QueueShards, ShardPoll},
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout};
+use uuid::Uuid;
+
+#[cfg(unix)]
+#[path = "hard_loss.rs"]
+mod hard_loss;
+
+const TENANT: &str = "shard-tenant";
+const BASE: &str = "orders";
+const WAIT: Duration = Duration::from_secs(25);
+
+#[derive(Serialize, Deserialize)]
+struct Order {
+    number: i32,
+    group: String,
+}
+
+impl WireMessage for Order {
+    const NAME: &'static str = "test.pg-queue-shards.order";
+    const VERSION: u32 = 1;
+}
+
+fn order(number: i32, group: &str) -> Envelope {
+    Envelope::encode(&Order {
+        number,
+        group: group.into(),
+    })
+    .unwrap()
+}
+
+fn shards() -> QueueShards {
+    QueueShards::new("shard_transport", BASE, 2).unwrap()
+}
+
+fn options(topology: &QueueShards, member_ttl: u64) -> ClusterOptions {
+    let mut agents: Vec<_> = topology
+        .shards()
+        .iter()
+        .map(|shard| shard.agent_spec("receiver").unwrap())
+        .collect();
+    agents.push(AgentSpec::leader("receiver").unwrap());
+    ClusterOptions::new("provider-queue-shards", &["receiver"], agents)
+        .unwrap()
+        .with_timing(
+            Duration::from_secs(member_ttl),
+            Duration::from_secs(55),
+            Duration::from_secs(8),
+        )
+        .unwrap()
+}
+
+async fn connect(pool: &PgPool) -> PgPool {
+    // The example caller's pool defaults to a fixed snapshot. The provider
+    // must explicitly open READ COMMITTED transactions for its shard work.
+    PgPoolOptions::new()
+        .max_connections(6)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET default_transaction_isolation = 'repeatable read'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap()
+}
+
+async fn member(pool: &PgPool, options: &ClusterOptions, name: &str) -> (Cluster, Node) {
+    let cluster = Cluster::connect(pool.clone(), options.clone())
+        .await
+        .unwrap();
+    let node = cluster.register(name, &["receiver"]).await.unwrap();
+    (cluster, node)
+}
+
+async fn initialize(pool: &PgPool, topology: &QueueShards) {
+    topology.provision(pool).await.unwrap();
+    sqlx::query(
+        "CREATE TABLE effects (
+         ordinal bigint GENERATED ALWAYS AS IDENTITY,
+         number int PRIMARY KEY, owner uuid, epoch bigint, envelope bytea
+        )",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn publish(pool: &PgPool, topology: &QueueShards, messages: &[&Envelope]) {
+    let publisher = topology
+        .publisher(pool.clone(), TENANT, |envelope| {
+            let message = envelope.decode::<Order>().unwrap();
+            Some(GroupId::new(message.group))
+        })
+        .unwrap();
+    for envelope in messages {
+        publisher
+            .publish_scoped(BASE, Some(TENANT), envelope)
+            .await
+            .unwrap();
+    }
+}
+
+async fn transport(pool: &PgPool, shard: &QueueShard) -> Vec<Vec<u8>> {
+    sqlx::query_scalar(
+        "SELECT envelope FROM shard_transport.raddle_native_ready WHERE queue=$1 ORDER BY queue_order",
+    )
+    .bind(shard.name()).fetch_all(pool).await.unwrap()
+}
+
+async fn custody(pool: &PgPool, id: Uuid) -> (String, i32, i64) {
+    sqlx::query_as(
+        "SELECT status,attempts,generation FROM raddle_jobs WHERE tenant=$1 AND message_id=$2",
+    )
+    .bind(TENANT)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+type Effect = (i32, Uuid, i64, Vec<u8>);
+
+async fn effects(pool: &PgPool) -> Vec<Effect> {
+    sqlx::query_as("SELECT number,owner,epoch,envelope FROM effects ORDER BY ordinal")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn effect(number: i32, lease: &Lease, envelope: &Envelope) -> Effect {
+    (
+        number,
+        lease.owner(),
+        lease.epoch(),
+        envelope.to_vec().unwrap(),
+    )
+}
+
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+}
+
+#[derive(Clone)]
+enum Handler {
+    Normal,
+    Hold(Arc<Gate>),
+    RetryOnce(Arc<AtomicBool>),
+    #[cfg(unix)]
+    ProcessLoss,
+}
+
+async fn attach(
+    pool: &PgPool,
+    cluster: &Cluster,
+    shard: &QueueShard,
+    lease: &Lease,
+    handler: Handler,
+) -> AssignedShard {
+    let policy = RetryPolicy::try_new(
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let mut worker = Worker::new(Store::new(pool.clone()), policy);
+    let (owner, epoch) = (lease.owner(), lease.epoch());
+    worker
+        .handle::<Order, _>(shard.name(), Codecs::default(), move |order, scope| {
+            let handler = handler.clone();
+            Box::pin(async move {
+                let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+                    .fetch_one(scope.connection())
+                    .await
+                    .unwrap();
+                assert_eq!(isolation, "read committed");
+                let envelope = scope.envelope().unwrap().unwrap();
+                sqlx::query(
+                    "INSERT INTO effects (number,owner,epoch,envelope) VALUES ($1,$2,$3,$4)",
+                )
+                .bind(order.number)
+                .bind(owner)
+                .bind(epoch)
+                .bind(envelope.to_vec().unwrap())
+                .execute(scope.connection())
+                .await
+                .unwrap();
+                match handler {
+                    Handler::Hold(gate) => {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                    Handler::RetryOnce(retry)
+                        if order.number == 4 && retry.swap(false, Ordering::AcqRel) =>
+                    {
+                        return Err(HandlerFailure::Retry);
+                    }
+                    #[cfg(unix)]
+                    Handler::ProcessLoss => {
+                        println!("uncommitted-shard-effect {}", envelope.id());
+                        std::future::pending::<()>().await;
+                    }
+                    Handler::Normal | Handler::RetryOnce(_) => {}
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    shard
+        .activate(worker, TENANT, cluster.clone(), lease.clone())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
+    let topology = shards();
+    initialize(&pool, &topology).await;
+    let first = order(1, "same");
+    let follower = order(2, "same");
+    let slot = topology.slot_for(TENANT, Some(&GroupId::new("same")), &first);
+    let shard = &topology.shards()[slot];
+    let options = options(&topology, 90);
+    let a_pool = connect(&pool).await;
+    let b_pool = connect(&pool).await;
+    let (a, owner) = member(&a_pool, &options, "source").await;
+    let (b, successor) = member(&b_pool, &options, "successor").await;
+    let leadership = a.acquire_leadership(&owner).await.unwrap().unwrap();
+    let first_lease = a
+        .acquire_for_start(&leadership, &owner, shard.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let gate = Arc::new(Gate::default());
+    let mut receiver = attach(
+        &a_pool,
+        &a,
+        shard,
+        &first_lease,
+        Handler::Hold(gate.clone()),
+    )
+    .await;
+    publish(&pool, &topology, &[&first, &follower]).await;
+    let drain = tokio::spawn(async move {
+        let report = receiver.poll(Utc::now(), 8).await.unwrap();
+        receiver.close().await.unwrap();
+        report
+    });
+    timeout(WAIT, gate.entered.notified()).await.unwrap();
+    assert!(!drain.is_finished());
+    assert_eq!(custody(&pool, first.id()).await, ("active".into(), 1, 1));
+    assert_eq!(custody(&pool, follower.id()).await, ("ready".into(), 0, 0));
+    assert!(effects(&pool).await.is_empty());
+    gate.release.notify_one();
+    assert_eq!(
+        timeout(WAIT, drain).await.unwrap().unwrap(),
+        ShardPoll {
+            admitted: 2,
+            processed: true
+        }
+    );
+
+    // The provider session has joined and withdrawn, so now the ordinary
+    // control path may move the assignment to a different member.
+    let replacement = a
+        .transfer_joined_agent(&leadership, &first_lease, &successor)
+        .await
+        .unwrap();
+    assert_eq!(replacement.owner(), successor.instance());
+    assert_eq!(replacement.epoch(), first_lease.epoch() + 1);
+    let mut receiver = attach(&b_pool, &b, shard, &replacement, Handler::Normal).await;
+    assert_eq!(
+        receiver.poll(Utc::now(), 8).await.unwrap(),
+        ShardPoll {
+            admitted: 0,
+            processed: true
+        }
+    );
+    assert_eq!(
+        effects(&pool).await,
+        [
+            effect(1, &first_lease, &first),
+            effect(2, &replacement, &follower)
+        ]
+    );
+    assert_eq!(
+        custody(&pool, follower.id()).await,
+        ("completed".into(), 1, 1)
+    );
+    receiver.close().await.unwrap();
+    a.leave(&owner).await.unwrap();
+    b.leave(&successor).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn neighbor_retries_and_commits_under_its_existing_lease_while_held(pool: PgPool) {
+    let topology = shards();
+    initialize(&pool, &topology).await;
+    let held = order(1, "held");
+    let slot = topology.slot_for(TENANT, Some(&GroupId::new("held")), &held);
+    let group = (0..64)
+        .map(|n| format!("neighbor-{n}"))
+        .find(|group| topology.slot_for(TENANT, Some(&GroupId::new(group)), &held) != slot)
+        .unwrap();
+    let warm = order(3, &group);
+    let original = order(4, &group);
+    let shard_a = &topology.shards()[slot];
+    let shard_b = &topology.shards()[1 - slot];
+    let options = options(&topology, 90);
+    let a_pool = connect(&pool).await;
+    let b_pool = connect(&pool).await;
+    let (cluster_a, a) = member(&a_pool, &options, "holder").await;
+    let (cluster_b, b) = member(&b_pool, &options, "neighbor").await;
+    let leadership = cluster_a.acquire_leadership(&a).await.unwrap().unwrap();
+    let lease_b = cluster_b
+        .acquire_for_start(&leadership, &b, shard_b.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut neighbor = attach(
+        &b_pool,
+        &cluster_b,
+        shard_b,
+        &lease_b,
+        Handler::RetryOnce(Arc::new(AtomicBool::new(true))),
+    )
+    .await;
+    publish(&pool, &topology, &[&warm]).await;
+    assert_eq!(
+        neighbor.poll(Utc::now(), 8).await.unwrap(),
+        ShardPoll {
+            admitted: 1,
+            processed: true
+        }
+    );
+    let warm_effect = effect(3, &lease_b, &warm);
+    assert_eq!(effects(&pool).await, std::slice::from_ref(&warm_effect));
+
+    let lease_a = cluster_a
+        .acquire_for_start(&leadership, &a, shard_a.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let gate = Arc::new(Gate::default());
+    let mut holder = attach(
+        &a_pool,
+        &cluster_a,
+        shard_a,
+        &lease_a,
+        Handler::Hold(gate.clone()),
+    )
+    .await;
+    publish(&pool, &topology, &[&held]).await;
+    let drained = tokio::spawn(async move {
+        let report = holder.poll(Utc::now(), 8).await.unwrap();
+        holder.close().await.unwrap();
+        report
+    });
+    timeout(WAIT, gate.entered.notified()).await.unwrap();
+    let original_effect = effect(4, &lease_b, &original);
+    let while_held = timeout(Duration::from_secs(6), async {
+        cluster_a.heartbeat(&a).await.unwrap();
+        publish(&pool, &topology, &[&original]).await;
+        assert_eq!(
+            transport(&pool, shard_b).await,
+            [original.to_vec().unwrap()]
+        );
+        assert_eq!(
+            neighbor.poll(Utc::now(), 8).await.unwrap(),
+            ShardPoll {
+                admitted: 1,
+                processed: true
+            }
+        );
+        assert_eq!(custody(&pool, original.id()).await, ("ready".into(), 1, 1));
+        assert_eq!(effects(&pool).await, std::slice::from_ref(&warm_effect));
+        sleep(Duration::from_millis(125)).await;
+        assert_eq!(
+            neighbor.poll(Utc::now(), 8).await.unwrap(),
+            ShardPoll {
+                admitted: 0,
+                processed: true
+            }
+        );
+        assert_eq!(
+            custody(&pool, original.id()).await,
+            ("completed".into(), 2, 2)
+        );
+        assert!(transport(&pool, shard_b).await.is_empty());
+        assert_eq!(
+            effects(&pool).await,
+            [warm_effect.clone(), original_effect.clone()]
+        );
+        assert_eq!(custody(&pool, held.id()).await, ("active".into(), 1, 1));
+        assert_conflicting_locks(&pool, &lease_a).await;
+        let assignments = cluster_a.assignments(8).await.unwrap();
+        for lease in [&lease_a, &lease_b] {
+            let row = assignments
+                .iter()
+                .find(|row| row.agent == lease.agent())
+                .unwrap();
+            assert_eq!((row.owner, row.epoch), (Some(lease.owner()), lease.epoch()));
+            assert!(row.live);
+        }
+    })
+    .await;
+    gate.release.notify_one();
+    assert!(
+        while_held.is_ok(),
+        "neighbor did not settle and commit while the holder was active"
+    );
+    assert_eq!(
+        timeout(WAIT, drained).await.unwrap().unwrap(),
+        ShardPoll {
+            admitted: 1,
+            processed: true
+        }
+    );
+
+    // After opening the gate, read back final effects separately.
+    assert_eq!(
+        effects(&pool).await,
+        [warm_effect, effect(1, &lease_a, &held), original_effect]
+    );
+    assert_eq!(custody(&pool, held.id()).await, ("completed".into(), 1, 1));
+    neighbor.close().await.unwrap();
+    cluster_a.leave(&a).await.unwrap();
+    cluster_b.leave(&b).await.unwrap();
+}
+
+async fn assert_conflicting_locks(pool: &PgPool, lease: &Lease) {
+    // Probe the row modes required by the assignment writer and member DELETE
+    // without issuing a transfer or deleting a live member.
+    let assignment = sqlx::query(
+        "SELECT 1 FROM raddle_cluster_agents
+         WHERE namespace=$1 AND name=$2 FOR NO KEY UPDATE NOWAIT",
+    )
+    .bind(lease.namespace())
+    .bind(lease.agent())
+    .fetch_one(pool)
+    .await
+    .unwrap_err();
+    let member = sqlx::query(
+        "SELECT 1 FROM raddle_cluster_members
+         WHERE namespace=$1 AND instance=$2 FOR UPDATE NOWAIT",
+    )
+    .bind(lease.namespace())
+    .bind(lease.owner())
+    .fetch_one(pool)
+    .await
+    .unwrap_err();
+    for error in [assignment, member] {
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+    }
+}
