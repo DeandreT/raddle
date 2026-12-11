@@ -10,6 +10,7 @@ mod mode;
 mod postgres;
 mod postgres_agent;
 mod postgres_agent_family;
+mod postgres_agent_listener;
 mod postgres_agent_placement;
 mod postgres_agent_start;
 mod recurring_timer;
@@ -34,6 +35,7 @@ pub use postgres::{
 };
 pub use postgres_agent::{PostgresAgentHandle, PostgresAgentStopError};
 pub use postgres_agent_family::{PostgresAgentFamily, PostgresAgentFamilyError};
+pub use postgres_agent_listener::PostgresAgentListener;
 pub use postgres_agent_placement::{
     PostgresAgentPlacement, PostgresAgentPlacementPass, UnplacedAgent,
 };
