@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -10,7 +11,7 @@ use raddle::wire::{Codecs, Envelope, WireMessage};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::cluster::{Cluster, Lease};
+use crate::cluster::{Cluster, ClusterError, Lease, SHARD_TRANSACTION_START};
 use crate::tracking::FaultObserver;
 use crate::{
     Claim, Delivery, DeliveryKind, Error, FailureDisposition, FaultFailure, HandlerFault,
@@ -37,7 +38,27 @@ pub use inbox_recovery::{InboxRecoveryCount, InboxRecoveryPlan};
 pub use outbox_recovery::OutboxRecoveryReport;
 pub use sending::SendingPolicies;
 
-type Assignment<'a> = Option<(&'a Cluster, &'a Lease)>;
+#[derive(Clone, Copy)]
+pub(crate) enum Assignment<'a> {
+    Namespace(&'a Cluster, &'a Lease),
+    Shard(&'a Cluster, &'a Lease),
+}
+
+impl Assignment<'_> {
+    fn begin_statement(self) -> Option<Cow<'static, str>> {
+        match self {
+            Self::Namespace(..) => None,
+            Self::Shard(..) => Some(Cow::Borrowed(SHARD_TRANSACTION_START)),
+        }
+    }
+
+    async fn fence(self, tx: &mut Transaction<'_, Postgres>) -> Result<(), ClusterError> {
+        match self {
+            Self::Namespace(cluster, lease) => cluster.fence(tx, lease, false).await,
+            Self::Shard(cluster, lease) => cluster.fence_shard(tx, lease).await,
+        }
+    }
+}
 
 /// Handler retry disposition. Domain error messages are not persisted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -445,7 +466,7 @@ impl Worker {
         &self,
         claim: Claim,
         transaction: Option<Transaction<'static, Postgres>>,
-        assignment: Assignment<'_>,
+        assignment: Option<Assignment<'_>>,
     ) -> Result<(), Error> {
         let envelope = match claim.envelope() {
             Ok(envelope) => envelope,
@@ -555,7 +576,7 @@ impl Worker {
         claim: &Claim,
         transaction: Option<Transaction<'static, Postgres>>,
         code: &'static str,
-        assignment: Assignment<'_>,
+        assignment: Option<Assignment<'_>>,
     ) -> Result<(), Error> {
         if let Some(transaction) = transaction {
             transaction.rollback().await?;
@@ -569,13 +590,17 @@ impl Worker {
         claim: &Claim,
         disposition: FailureDisposition,
         code: &'static str,
-        assignment: Assignment<'_>,
+        assignment: Option<Assignment<'_>>,
     ) -> Result<(), Error> {
-        if let Some((cluster, lease)) = assignment {
+        if let Some(assignment) = assignment {
             // Rolling back the handler also released its fence. If departure
             // or takeover won in between, leave the claim for normal recovery.
-            let mut tx = self.store.pool.begin().await?;
-            cluster.fence(&mut tx, lease, false).await?;
+            let mut tx = Transaction::begin(
+                self.store.pool.acquire().await?,
+                assignment.begin_statement(),
+            )
+            .await?;
+            assignment.fence(&mut tx).await?;
             let now = sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(&mut *tx)
                 .await?;

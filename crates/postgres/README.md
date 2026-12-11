@@ -123,6 +123,35 @@ reconnect and resubscribe after a lost session. A sender without notifications
 still delivers on the next regular poll, as does scheduling while no listener
 is connected.
 
+### Assigned queue shards
+
+`native_queue::QueueShards` declares numbered queue bindings (`orders1`,
+`orders2`, …) over the native transport tables. Its send-only `publisher`
+uses a configured grouping rule, the trusted tenant and Raddle's stable slot
+selection. Every send goes through a physical queue, including sends from a
+host that happens to own the slot. Use disjoint bindings for independently
+configured topologies and drain before changing a shard count.
+
+Register `QueueShard::agent_spec` with the usual PostgreSQL cluster and pass
+the issued lease to `QueueShard::activate`. A caller may report readiness only
+after acquiring the provider session. `AssignedShard::poll` atomically moves
+transport rows into the assigned exclusive inbox and uses its ordinary
+worker. An older unfinished job can hold back its slot's followers. These
+bindings require direct or session-affine connections and enough pool
+capacity for the dedicated slot and worker connections.
+
+Stop scheduling polls on shutdown, join the accepted poll, then await
+`AssignedShard::close` before allowing the existing placement path to
+transfer the assignment. This lifecycle can be driven directly by the
+application without a Host adapter. Hard loss uses PostgreSQL transaction/session
+release and ordinary expiry-based claim recovery. Keep handler effects in
+the supplied transaction. Provider-owned transactions fence the exact
+assignment and member incarnation through settlement, so a held handler does
+not block another slot via the cluster namespace fence. Coordinated inboxes
+and caller-owned cluster scopes still use the namespace fence. Application
+data shared across slots can still contend. This is Raddle's native layout
+and slot hash, independent of Wolverine's table format.
+
 MIT licensed. Source versions are not evidence of a registry release.
 `Store::enable_logical_claim_recovery` adds an optional envelope owner to the
 selected logical claim table. Existing store-wide claims still block repeats.

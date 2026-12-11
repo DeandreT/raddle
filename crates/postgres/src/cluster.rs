@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::Scope;
@@ -28,6 +28,8 @@ pub use pin::AgentPin;
 
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
+
+pub(crate) const SHARD_TRANSACTION_START: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 /// One PostgreSQL event-store database and compatible deployment partition.
 ///
@@ -650,6 +652,7 @@ impl Cluster {
             self.lock(&mut tx, false).await?;
             let roles = self.live_member(&mut tx, node.instance).await?;
             if !roles.contains(role) { return Err(ClusterError::Invalid("member lacks agent role")); }
+            self.lock_agent_row(&mut tx, agent).await?;
             // Only the serving leader can start a version that no live serving
             // member declares. The namespace lock serializes registration here.
             let admitted = if warmup {
@@ -808,6 +811,7 @@ impl Cluster {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
             self.lock(&mut tx, false).await?;
+            self.lock_agent_row(&mut tx, agent).await?;
             let changed = sqlx::query(
                 "UPDATE raddle_cluster_agents a
                  SET paused=$6, owner=CASE WHEN $6 THEN NULL ELSE a.owner END,
@@ -923,6 +927,9 @@ impl Cluster {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
             self.lock(&mut tx, false).await?;
+            if transfer {
+                self.lock_agent_row(&mut tx, &source.agent).await?;
+            }
             let (eligible, epoch): (bool, Option<i64>) = sqlx::query_as(
                 "WITH matched AS MATERIALIZED (
                     SELECT a.name FROM raddle_cluster_agents a
@@ -975,6 +982,7 @@ impl Cluster {
             self.deadlines(&mut tx).await?;
             self.lock(&mut tx, false).await?;
             self.live_member(&mut tx, lease.owner).await.map_err(|error| match error { ClusterError::DeadMember => ClusterError::StaleLease, other => other })?;
+            self.lock_agent_row(&mut tx, &lease.agent).await?;
             let changed = sqlx::query("UPDATE raddle_cluster_agents a SET owner=CASE WHEN $5 THEN NULL ELSE owner END,lease_until=CASE WHEN $5 THEN NULL ELSE clock_timestamp()+$6::bigint*interval '1 millisecond' END WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp())")
                 .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner).bind(lease.epoch).bind(release).bind(milliseconds(self.options.lease_ttl, 7_200_000)?).execute(&mut *tx).await?;
             if changed.rows_affected()!=1 { return Err(ClusterError::StaleLease); }
@@ -1281,6 +1289,96 @@ impl Cluster {
         .await
     }
 
+    // A shard transaction can hold this row without the namespace lock. Wait
+    // here, before testing any time-sensitive predicates for a control write.
+    async fn lock_agent_row(
+        &self,
+        connection: &mut PgConnection,
+        agent: &str,
+    ) -> Result<(), ClusterError> {
+        sqlx::query(
+            "SELECT 1 FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2 FOR NO KEY UPDATE",
+        )
+        .bind(&self.options.namespace)
+        .bind(agent)
+        .fetch_optional(connection)
+        .await?;
+        Ok(())
+    }
+
+    /// Only for fresh, provider-owned READ COMMITTED transactions.
+    pub(crate) async fn fence_shard(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        lease: &Lease,
+    ) -> Result<(), ClusterError> {
+        self.bounded(async {
+            self.lease_namespace(lease)?;
+            self.deadlines(tx).await?;
+            // The persisted configuration is immutable. A plain read avoids
+            // contending with the namespace version write used by control.
+            let config: Option<Value> = sqlx::query_scalar(
+                "SELECT configuration FROM raddle_cluster_namespaces WHERE namespace=$1",
+            )
+            .bind(&lease.namespace)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if config.as_ref() != Some(&self.options.configuration()) {
+                return Err(ClusterError::ConfigurationConflict);
+            }
+            // Match the member-before-agent order of control operations, and
+            // fail fast on a conflicting change. KEY SHARE prevents removal
+            // of the incarnation but permits non-key heartbeat updates.
+            let member: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM raddle_cluster_members
+                 WHERE namespace=$1 AND instance=$2 FOR KEY SHARE NOWAIT",
+            )
+            .bind(&lease.namespace)
+            .bind(lease.owner)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if member.is_none() {
+                return Err(ClusterError::StaleLease);
+            }
+            // SHARE conflicts with owner/epoch, pause and deadline writes, even
+            // though those writes do not change the assignment's primary key.
+            let agent: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM raddle_cluster_agents
+                 WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND NOT paused
+                 FOR SHARE NOWAIT",
+            )
+            .bind(&lease.namespace)
+            .bind(&lease.agent)
+            .bind(lease.owner)
+            .bind(lease.epoch)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if agent.is_none() {
+                return Err(ClusterError::StaleLease);
+            }
+            // Check the database clock after obtaining both locks. As with
+            // the namespace fence, expiry allows takeover only after commit
+            // or rollback releases the conflicting assignment lock.
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM raddle_cluster_agents a
+                     JOIN raddle_cluster_members m ON m.namespace=a.namespace AND m.instance=a.owner
+                     WHERE a.namespace=$1 AND a.name=$2 AND a.lease_until>clock_timestamp()
+                       AND m.expires_at>clock_timestamp()
+                 )",
+            )
+            .bind(&lease.namespace)
+            .bind(&lease.agent)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !live {
+                return Err(ClusterError::StaleLease);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     // The caller already holds the namespace lock in this transaction.
     async fn require_locked_lease(
         &self,
@@ -1293,12 +1391,12 @@ impl Cluster {
                 ClusterError::DeadMember => ClusterError::StaleLease,
                 other => other,
             })?;
+        self.lock_agent_row(connection, &lease.agent).await?;
         let epoch: Option<i64> = sqlx::query_scalar(
             "SELECT epoch FROM raddle_cluster_agents a
              WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp()
                AND EXISTS(SELECT 1 FROM raddle_cluster_members m
-                 WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp())
-             FOR UPDATE",
+                 WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp())",
         )
         .bind(&lease.namespace)
         .bind(&lease.agent)

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use sqlx::{Acquire, PgConnection, Row, Transaction, postgres::PgRow};
+use sqlx::{PgConnection, Row, Transaction, postgres::PgRow};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -199,6 +199,10 @@ impl Worker {
 }
 
 impl ExclusiveInbox {
+    pub(crate) fn store(&self) -> &crate::Store {
+        &self.worker.store
+    }
+
     /// Binds this inbox to the endpoint singleton configured with
     /// [`crate::cluster::AgentSpec::exclusive_inbox`]. The cluster and inbox
     /// must use the same database and schema, and all hosts of the endpoint
@@ -293,10 +297,10 @@ impl ExclusiveInbox {
             .unwrap_or(0))
     }
 
-    async fn release_with_assignment(
+    pub(crate) async fn release_with_assignment(
         &self,
         limit: u32,
-        assignment: Assignment<'_>,
+        assignment: Option<Assignment<'_>>,
     ) -> Result<Option<u64>, Error> {
         if !(1..=256).contains(&limit) {
             return Err(Error::Invalid("invalid exclusive inbox release page size"));
@@ -305,7 +309,11 @@ impl ExclusiveInbox {
             return Ok(None);
         }
 
-        let mut tx = self.worker.store.pool.begin().await?;
+        let mut tx = Transaction::begin(
+            self.worker.store.pool.acquire().await?,
+            assignment.and_then(Assignment::begin_statement),
+        )
+        .await?;
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
@@ -318,8 +326,8 @@ impl ExclusiveInbox {
             tx.rollback().await?;
             return Ok(None);
         }
-        if let Some((cluster, lease)) = assignment {
-            cluster.fence(&mut tx, lease, false).await?;
+        if let Some(assignment) = assignment {
+            assignment.fence(&mut tx).await?;
         }
 
         let released = sqlx::query(
@@ -354,7 +362,10 @@ impl ExclusiveInbox {
         self.run_with_assignment(None).await
     }
 
-    async fn run_with_assignment(&self, assignment: Assignment<'_>) -> Result<bool, Error> {
+    pub(crate) async fn run_with_assignment(
+        &self,
+        assignment: Option<Assignment<'_>>,
+    ) -> Result<bool, Error> {
         if !self.accepting {
             return Ok(false);
         }
@@ -374,9 +385,9 @@ impl ExclusiveInbox {
             return Ok(false);
         }
 
-        let row = if let Some((cluster, lease)) = assignment {
-            let mut tx = connection.begin().await?;
-            cluster.fence(&mut tx, lease, false).await?;
+        let row = if let Some(assignment) = assignment {
+            let mut tx = Transaction::begin(&mut *connection, assignment.begin_statement()).await?;
+            assignment.fence(&mut tx).await?;
             let row = self.claim_one(&mut tx).await?;
             tx.commit().await?;
             row
@@ -395,7 +406,9 @@ impl ExclusiveInbox {
         // Keep ownership across the claim commit. On the same connection,
         // transfer the lock to the execution transaction before unlocking
         // the session. Commit or rollback then releases it with the work.
-        let mut transaction = Transaction::begin(connection, None).await?;
+        let mut transaction =
+            Transaction::begin(connection, assignment.and_then(Assignment::begin_statement))
+                .await?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(key)
             .execute(&mut *transaction)
@@ -409,8 +422,8 @@ impl ExclusiveInbox {
         }
         // The assignment can change after the claim commits. Verify again
         // before the handler, holding the same fence through its transaction.
-        if let Some((cluster, lease)) = assignment {
-            cluster.fence(&mut transaction, lease, false).await?;
+        if let Some(assignment) = assignment {
+            assignment.fence(&mut transaction).await?;
         }
         let result = self
             .worker
@@ -513,7 +526,7 @@ impl CoordinatedExclusiveInbox {
         let Some(lease) = &lease else {
             return Ok(false);
         };
-        let assignment = Some((&self.cluster, lease));
+        let assignment = Some(Assignment::Namespace(&self.cluster, lease));
         let result = async {
             let released = self
                 .inbox
