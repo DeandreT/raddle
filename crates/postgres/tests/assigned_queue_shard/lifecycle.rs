@@ -237,7 +237,7 @@ async fn attach(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
-async fn joined_provider_drain_transfers_the_native_shard() {
+async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
     let topology = shards();
     initialize(&pool, &topology).await;
     let first = order(1, "same");
