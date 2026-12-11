@@ -430,7 +430,10 @@ async fn neighbor_retries_and_commits_under_its_existing_lease_while_held(pool: 
     })
     .await;
     gate.release.notify_one();
-    while_held.expect("neighbor did not settle and commit while the holder was active");
+    assert!(
+        while_held.is_ok(),
+        "neighbor did not settle and commit while the holder was active"
+    );
     assert_eq!(
         timeout(WAIT, drained).await.unwrap().unwrap(),
         ShardPoll {
