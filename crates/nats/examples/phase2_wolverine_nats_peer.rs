@@ -2,25 +2,32 @@
 //!
 //! Invoked by `runners/run-tier1-brokers.sh` (`--profile nats-jetstream --broker-uri
 //! <nats://127.0.0.1:port> --tenant <tenant>`) or standalone (`--mode verify|send|receive`).
+//! Core `--mode request` supplies a correlation ID; `respond` uses the delivered request.
 
+use std::convert::Infallible;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use raddle::wire::{Envelope, WireMessage};
+use raddle::{ExecutionContext, Request, RuntimeBuilder};
 use raddle_nats::wolverine::{
     WolverineJetStreamIdentityScope, WolverineNatsCodec, WolverineNatsPeer,
 };
 use raddle_nats::{
-    Bounds, ConnectOptions, ConsumerConfig, Core, DeliverPolicy, JetStream, Provision, Route,
-    Source,
+    Bounds, ConnectOptions, ConsumerConfig, Core, CoreMessage, CoreReceiver, DeliverPolicy,
+    JetStream, Provision, Route, Source,
 };
 use raddle_serialization::wolverine::uri::ReplyUriPrefix;
 use raddle_serialization::wolverine::{
     ReplyUriAllowlist, WolverineAliasRegistry, WolverineDecoded, WolverineEndpointBinding,
-    WolverineLimits, WolverineMetadata,
+    WolverineEnvelope, WolverineLimits, WolverineMetadata,
 };
 use raddle_serialization::{EndpointCodecs, Limits, Registry};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const READING_RECEIPT_ALIAS: &str = "interop.reading-receipt.V1";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct PutReading {
@@ -45,6 +52,23 @@ struct ReadingReceipt {
 impl WireMessage for ReadingReceipt {
     const NAME: &'static str = "interop.reading-receipt";
     const VERSION: u32 = 1;
+}
+
+struct CoreReading {
+    original_id: String,
+    reading: PutReading,
+}
+
+struct HandledReading {
+    original_id: String,
+    execution_id: String,
+    reading: PutReading,
+    receipt: ReadingReceipt,
+}
+
+impl Request for CoreReading {
+    type Reply = HandledReading;
+    type Error = Infallible;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -95,6 +119,7 @@ struct Args {
     sensor: String,
     sequence: u32,
     note: String,
+    correlation_id: Option<String>,
     timeout_seconds: u64,
 }
 
@@ -111,6 +136,7 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
         sensor: "sensor-7".to_owned(),
         sequence: 42,
         note: "München 🌐".to_owned(),
+        correlation_id: None,
         timeout_seconds: 15,
     };
 
@@ -146,6 +172,9 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
                 args.sequence = raw.parse()?;
             }
             "--note" => args.note = iter.next().ok_or("--note requires a value")?,
+            "--correlation-id" => {
+                args.correlation_id = Some(iter.next().ok_or("--correlation-id requires a value")?);
+            }
             "--timeout-seconds" => {
                 let raw = iter.next().ok_or("--timeout-seconds requires a value")?;
                 args.timeout_seconds = raw.parse()?;
@@ -155,6 +184,9 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
     }
     if args.broker_uri.is_empty() {
         return Err("--broker-uri is required".into());
+    }
+    if matches!(args.mode.as_str(), "request" | "respond") && args.profile != "nats-core" {
+        return Err("request and respond require --profile nats-core".into());
     }
     Ok(args)
 }
@@ -198,6 +230,188 @@ fn build_peer(args: &Args) -> Result<WolverineNatsPeer, Box<dyn std::error::Erro
         WolverineNatsCodec::new(binding),
         Some(scope),
     ))
+}
+
+async fn receive_core_message(
+    peer: &WolverineNatsPeer,
+    receiver: &mut CoreReceiver,
+    timeout: Duration,
+) -> Result<(CoreMessage, WolverineEnvelope), Box<dyn std::error::Error>> {
+    let (message, decoded) = peer
+        .receive_core(receiver, timeout)
+        .await?
+        .ok_or("timed out waiting for the Core NATS message")?
+        .map_err(|(_, error)| error)?;
+    let WolverineDecoded::Message(decoded) = decoded else {
+        return Err(format!("expected a typed Core NATS message, got {decoded:?}").into());
+    };
+    if decoded.metadata.id != Some(decoded.envelope.id()) || decoded.envelope.id().is_nil() {
+        return Err("Core NATS message did not carry its original Wolverine ID".into());
+    }
+    Ok((message, decoded))
+}
+
+async fn core_request_reply(
+    peer: &WolverineNatsPeer,
+    core: &Core,
+    args: &Args,
+    timeout: Duration,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let source = Source {
+        client: "raddle-phase2".to_owned(),
+        tenant: args.tenant.clone(),
+        endpoint: "nats-core-peer".to_owned(),
+    };
+
+    if args.mode == "request" {
+        let correlation = args
+            .correlation_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or("Core request/reply requires --correlation-id")?;
+        let reading = PutReading {
+            sensor: args.sensor.clone(),
+            sequence: args.sequence,
+            note: Some(args.note.clone()),
+        };
+        let receipt = ReadingReceipt {
+            sensor: reading.sensor.clone(),
+            sequence: reading.sequence,
+            accepted: true,
+        };
+        let request = Envelope::encode(&reading)?;
+        let id = request.id();
+        let reply_subject = format!("wolverine.response.raddle-peer.{}", id.simple());
+        // Core has no backlog. Subscribe and flush before sending the request.
+        let mut replies = core.subscribe(&reply_subject, None, source).await?;
+        let metadata = WolverineMetadata {
+            source: Some("raddle://nats-core-peer".to_owned()),
+            correlation_id: Some(correlation.to_owned()),
+            reply_requested: Some(READING_RECEIPT_ALIAS.to_owned()),
+            ..WolverineMetadata::default()
+        };
+        peer.send_core(core, "outbound", &request, &metadata, Some(&reply_subject))
+            .await?;
+        let (message, response) = receive_core_message(peer, &mut replies, timeout).await?;
+        let actual = response.envelope.decode::<ReadingReceipt>()?;
+        if message.subject() != reply_subject
+            || actual != receipt
+            || response.metadata.conversation_id != Some(id)
+            || response.metadata.correlation_id.as_deref() != Some(correlation)
+            || !response.metadata.is_response
+            || response.envelope.id() == id
+        {
+            return Err("Wolverine's typed reply did not match the Rust Core request".into());
+        }
+        return Ok(json!({
+            "leg": "rust-to-wolverine",
+            "request": { "subject": args.outbound, "id": id, "reading": reading, "correlationId": correlation },
+            "reply": {
+                "subject": message.subject(),
+                "id": response.envelope.id(),
+                "conversationId": response.metadata.conversation_id,
+                "correlationId": response.metadata.correlation_id,
+                "isResponse": response.metadata.is_response,
+                "receipt": actual,
+            },
+        }));
+    }
+
+    let mut builder = RuntimeBuilder::default();
+    builder.handle_with_context(
+        |request: CoreReading, context: ExecutionContext| async move {
+            let receipt = ReadingReceipt {
+                sensor: request.reading.sensor.clone(),
+                sequence: request.reading.sequence,
+                accepted: true,
+            };
+            Ok(HandledReading {
+                original_id: request.original_id,
+                execution_id: context.execution_id().to_string(),
+                reading: request.reading,
+                receipt,
+            })
+        },
+    )?;
+    let runtime = builder.build();
+
+    let mut requests = core.subscribe(&args.inbound, None, source).await?;
+    println!("{}", json!({ "ready": true, "subject": args.inbound }));
+    io::stdout().flush()?;
+    let (message, request) = receive_core_message(peer, &mut requests, timeout).await?;
+    let id = request.envelope.id();
+    let correlation = request
+        .metadata
+        .correlation_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or("Wolverine request did not carry a correlation ID")?;
+    let base_subject = request
+        .metadata
+        .reply_uri
+        .as_deref()
+        .and_then(|uri| uri.strip_prefix("nats://subject/"))
+        .ok_or("Wolverine request did not carry its reply URI")?;
+    let reply_subject = peer
+        .codec()
+        .validate_reply_subject(&request.metadata, message.reply())?;
+    if message.subject() != args.inbound
+        || request.metadata.reply_requested.as_deref() != Some(READING_RECEIPT_ALIAS)
+        || request.metadata.is_response
+        || message.reply() != Some(reply_subject.as_str())
+        || reply_subject != format!("{base_subject}.{}", id.simple())
+    {
+        return Err("Wolverine request did not match the expected Core delivery".into());
+    }
+    let original_id = id.to_string();
+    let context = ExecutionContext::new();
+    let handled = tokio::time::timeout(
+        timeout,
+        runtime.invoke_with_context(
+            CoreReading {
+                original_id: original_id.clone(),
+                reading: request.envelope.decode::<PutReading>()?,
+            },
+            context,
+        ),
+    )
+    .await??;
+    if handled.original_id != original_id
+        || handled.execution_id != context.execution_id().to_string()
+    {
+        return Err("typed handler result did not match the received Core request".into());
+    }
+    let response = Envelope::encode(&handled.receipt)?;
+    if response.id().is_nil() || response.id() == id {
+        return Err("Core reply must have its own response ID".into());
+    }
+    // Core NATS sends an application reply on the validated subject; there is no durable ACK.
+    peer.respond_core_allowlisted(&message, &request.metadata, id, &response)
+        .await?;
+    Ok(json!({
+        "leg": "wolverine-to-rust",
+        "request": {
+            "subject": message.subject(),
+            "id": id,
+            "reading": handled.reading,
+            "correlationId": correlation,
+            "replyUri": request.metadata.reply_uri,
+            "wireReplyTo": message.reply(),
+        },
+        "handler": {
+            "originalId": handled.original_id,
+            "executionId": handled.execution_id,
+        },
+        "reply": {
+            "subject": reply_subject,
+            "id": response.id(),
+            "conversationId": id,
+            "correlationId": correlation,
+            "isResponse": true,
+            "kind": "core-nats-reply",
+            "receipt": handled.receipt,
+        },
+    }))
 }
 
 async fn receive_js_reading(
@@ -249,6 +463,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
     let timeout = Duration::from_secs(args.timeout_seconds);
+
+    if matches!(args.mode.as_str(), "request" | "respond") {
+        let result = core_request_reply(&peer, &core, &args, timeout).await;
+        let closed = core.close().await;
+        let proof = result?;
+        closed?;
+        println!("{proof}");
+        return Ok(());
+    }
 
     let mut dotnet_received = Vec::new();
     let mut rust_published = None;
