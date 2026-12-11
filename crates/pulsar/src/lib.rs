@@ -12,6 +12,8 @@ mod retry_letters;
 mod tail;
 #[cfg(feature = "hosted-tail")]
 mod tail_policy;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use clients::Clients;
 pub use connection::{

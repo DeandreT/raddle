@@ -12,6 +12,7 @@ readme = "README.md"
 handler-replay = ["dep:raddle-messaging", "tokio/macros"]
 handler-tail = ["dep:raddle-messaging", "tokio/macros"]
 hosted-tail = ["handler-tail", "dep:raddle-policies", "dep:raddle-postgres", "dep:tracing"]
+wolverine-interop = ["dep:raddle-serialization"]
 
 [dependencies]
 raddle.workspace = true
@@ -19,6 +20,7 @@ raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 chrono.workspace = true
 raddle-policies = { path = "../policies", version = "0.1.0", optional = true }
 raddle-postgres = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", features = ["wolverine-interop"], optional = true }
 pulsar = { version = "=6.9.1", default-features = false, features = ["tokio-rustls-runtime-ring"] }
 regex = "1"
 futures-util.workspace = true
@@ -39,3 +41,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-mult
 
 [lints]
 workspace = true
+
+[[example]]
+name = "phase2_wolverine_pulsar_peer"
+required-features = ["wolverine-interop"]

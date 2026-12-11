@@ -7,6 +7,13 @@ cluster and tenant, actual subscription and topic. A trusted application
 can supply an ID explicitly. Native properties and keys carry no routing or
 identity authority. Decoding leaves settlement to the receiver.
 
+Enable `wolverine-interop` for an explicitly configured `WolverinePulsarCodec`
+and `WolverinePublisher`. This profile uses Wolverine's raw payload and Pulsar
+message properties, with contracts selected through the endpoint's alias
+registry. Decode the held delivery, dispatch its typed envelope with the
+receiver's configured origin, then complete it. Wire properties do not select
+the receiver or authorize a tenant. Native Raddle framing remains the default.
+
 For an opt-in native dead-letter budget on a durable Shared or Key_Shared
 subscription, use `Connection::receiver_with_dead_letters`. After a caller
 requests native redelivery enough times, the Pulsar client copies the original

@@ -4828,6 +4828,7 @@ dependencies = [
  "raddle-messaging",
  "raddle-policies",
  "raddle-postgres",
+ "raddle-serialization",
  "regex",
  "reqwest",
  "serde",
