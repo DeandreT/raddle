@@ -7,6 +7,7 @@ mod fragments;
 mod postgres_recovery;
 mod publisher;
 mod receiver;
+mod standard;
 mod topology;
 mod wire;
 #[cfg(feature = "wolverine-interop")]
@@ -23,5 +24,6 @@ pub use postgres_recovery::{
 };
 pub use publisher::{Publication, Publisher, Route};
 pub use receiver::{Delivery, Disposition, ListenMode, ReceiveSettings, Receiver};
+pub use standard::{StandardBinding, StandardPublisher, TenantSelection, UnmatchedTenant};
 pub use topology::{QueueDefinition, Redrive, Topology};
 pub use wire::{Attribute, Canonical, CloudEvents, EnvelopeMapper, Inbound, Message, RawJson};
