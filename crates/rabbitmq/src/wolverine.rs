@@ -11,7 +11,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use lapin::BasicProperties;
 use lapin::types::{AMQPValue, FieldTable, LongString, ShortString};
-use raddle::transport::TransportError;
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_serialization::wolverine::metadata::{
     DuplicateHeaderPolicy, PROTOCOL_VERSION_KEY, PROTOCOL_VERSION_VALUE, WireTimestampMode,
@@ -406,6 +406,107 @@ impl WolverineRabbitMqCodec {
             count,
         })
     }
+}
+
+/// Confirmed one-way Wolverine messages on the publisher's configured aliases.
+/// Register this adapter as a remote MessageBus destination.
+pub struct WolverinePublisher {
+    publisher: Arc<Publisher>,
+    codec: WolverineRabbitMqCodec,
+}
+
+impl WolverinePublisher {
+    /// Uses mandatory routing and the supplied endpoint's wire contracts.
+    pub fn new(publisher: Arc<Publisher>, codec: WolverineRabbitMqCodec) -> Self {
+        Self { publisher, codec }
+    }
+
+    fn one_way_metadata(
+        envelope: &Envelope,
+        mut metadata: WolverineMetadata,
+    ) -> Result<WolverineMetadata, TransportError> {
+        // Check the original before the one-way codec discards native RPC headers.
+        if [
+            "raddle-reply-to",
+            "raddle-request-token",
+            "raddle-reply-mode",
+        ]
+        .iter()
+        .any(|key| envelope.headers().contains_key(*key))
+        {
+            return Err(TransportError::Rejected);
+        }
+        if metadata.correlation_id.is_none() {
+            metadata.correlation_id = envelope.correlation_id().map(|id| id.to_string());
+        }
+        if metadata.parent_id.is_none() {
+            metadata.parent_id = envelope.causation_id().map(|id| id.to_string());
+        }
+        Ok(metadata)
+    }
+}
+
+impl Transport for WolverinePublisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let metadata = Self::one_way_metadata(envelope, WolverineMetadata::default())?;
+        let frame = self
+            .codec
+            .encode(envelope, &metadata, Utc::now())
+            .map_err(|_| TransportError::Rejected)?;
+        self.publisher
+            .publish_wolverine_native(destination, None, true, &frame.body, &frame.properties)
+            .await
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_way_headers_do_not_replace_typed_metadata_or_enable_rpc()
+-> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Reading(u32);
+    impl raddle::wire::WireMessage for Reading {
+        const NAME: &'static str = "interop.reading";
+        const VERSION: u32 = 1;
+    }
+    let plain = Envelope::encode(&Reading(1))?
+        .with_header("correlation-id".into(), "loose".into())?
+        .with_header("parent-id".into(), "loose".into())?;
+    let project = WolverinePublisher::one_way_metadata;
+    let absent = project(&plain, WolverineMetadata::default())?;
+    assert!(absent.correlation_id.is_none() && absent.parent_id.is_none());
+    let (correlation, parent) = (Uuid::new_v4(), Uuid::new_v4());
+    let original = plain.correlated(correlation, parent)?;
+    for key in [
+        "raddle-reply-to",
+        "raddle-request-token",
+        "raddle-reply-mode",
+    ] {
+        let marked = original.clone().with_header(key.into(), "present".into())?;
+        assert!(matches!(
+            project(&marked, WolverineMetadata::default()),
+            Err(TransportError::Rejected)
+        ));
+    }
+    let a = project(
+        &original,
+        WolverineMetadata {
+            correlation_id: Some("explicit".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(a.correlation_id.as_deref(), Some("explicit"));
+    assert_eq!(a.parent_id, Some(parent.to_string()));
+    let b = project(
+        &original,
+        WolverineMetadata {
+            parent_id: Some("explicit".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(b.correlation_id, Some(correlation.to_string()));
+    assert_eq!(b.parent_id.as_deref(), Some("explicit"));
+    Ok(())
 }
 
 /// Bidirectional RabbitMQ peer harness entrypoint matching
