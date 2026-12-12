@@ -1,6 +1,7 @@
 //! Wire projection for the ordinary Wolverine 6.62 Service Bus queue profile.
 
 use azservicebus::{ServiceBusMessage, ServiceBusReceivedMessage};
+use fe2o3_amqp_types::messaging::MessageAnnotations;
 use fe2o3_amqp_types::messaging::annotations::AnnotationKey;
 use fe2o3_amqp_types::primitives::SimpleValue;
 use raddle::grouping::GroupId;
@@ -118,11 +119,7 @@ pub(crate) fn decode(
         .raw_amqp_message()
         .message_annotations
         .as_ref()
-        .is_some_and(|annotations| {
-            ["x-opt-partition-key", "x-opt-via-partition-key"]
-                .into_iter()
-                .any(|key| annotations.get(&key as &dyn AnnotationKey).is_some())
-        });
+        .is_some_and(has_partition_marker);
     decode_ordinary(
         binding,
         meta,
@@ -131,6 +128,12 @@ pub(crate) fn decode(
         partitioned,
         body,
     )
+}
+
+fn has_partition_marker(annotations: &MessageAnnotations) -> bool {
+    ["x-opt-partition-key", "x-opt-via-partition-key"]
+        .into_iter()
+        .any(|key| annotations.get(&key as &dyn AnnotationKey).is_some())
 }
 
 fn decode_ordinary(
@@ -425,6 +428,30 @@ mod tests {
             ))
             .unwrap();
         assert!(encode(&dispatched, &binding, Some(&trusted)).is_err());
+    }
+
+    #[test]
+    fn raw_partition_markers_refuse_grouped_json_even_with_malformed_values() {
+        use fe2o3_amqp_types::primitives::{Symbol, Value};
+        let binding = binding();
+        for name in ["x-opt-partition-key", "x-opt-via-partition-key"] {
+            for value in [Value::Null, Value::Uint(42), Value::String("north".into())] {
+                let annotations = MessageAnnotations::builder()
+                    .insert(Symbol::from(name), value)
+                    .build();
+                assert!(matches!(
+                    decode_ordinary(
+                        &binding,
+                        reading(Some(JSON)),
+                        Scope::Queue,
+                        Some("north"),
+                        has_partition_marker(&annotations),
+                        BODY
+                    ),
+                    Err(WolverineError::Unsupported)
+                ));
+            }
+        }
     }
 
     #[test]
