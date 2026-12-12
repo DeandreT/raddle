@@ -29,6 +29,7 @@ url.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 
 [dev-dependencies]
+raddle-messaging = { path = "../messaging", version = "0.1.0" }
 sqlx.workspace = true
 tokio = { workspace = true, features = ["rt", "test-util"] }
 
@@ -37,4 +38,8 @@ workspace = true
 
 [[example]]
 name = "phase2_wolverine_sqs_peer"
+required-features = ["wolverine-interop"]
+
+[[example]]
+name = "wolverine_sqs_application"
 required-features = ["wolverine-interop"]

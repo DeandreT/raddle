@@ -5013,6 +5013,7 @@ dependencies = [
  "chrono",
  "raddle",
  "raddle-host",
+ "raddle-messaging",
  "raddle-postgres",
  "raddle-serialization",
  "serde",
