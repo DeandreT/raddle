@@ -179,6 +179,7 @@ pub struct WolverineEndpointBinding {
     reply_allowlist: Arc<ReplyUriAllowlist>,
     allow_foreign_dispatch: bool,
     project_conversation_to_correlation: bool,
+    stock_inline_replies: bool,
     allowlisted_native_headers: BTreeSet<String>,
     json_profile: WolverineJsonProfile,
 }
@@ -199,6 +200,7 @@ impl WolverineEndpointBinding {
             reply_allowlist,
             allow_foreign_dispatch: true,
             project_conversation_to_correlation: false,
+            stock_inline_replies: false,
             allowlisted_native_headers: BTreeSet::new(),
             json_profile: WolverineJsonProfile::SystemTextJson,
         })
@@ -217,6 +219,15 @@ impl WolverineEndpointBinding {
     /// the metadata sidecar).
     pub fn with_conversation_as_correlation(mut self, enable: bool) -> Self {
         self.project_conversation_to_correlation = enable;
+        self
+    }
+
+    /// Selects Wolverine 6.62 `CreateForResponse` metadata for successful typed
+    /// binary HTTP Invoke and gRPC Call replies on this endpoint only.
+    /// Acknowledgements, failures and structured CloudEvents keep their own shapes.
+    #[must_use]
+    pub fn with_stock_inline_replies(mut self) -> Self {
+        self.stock_inline_replies = true;
         self
     }
 
@@ -333,6 +344,75 @@ impl WolverineEndpointBinding {
             }
         }
         let raw = out_meta.to_raw_binary_envelope(envelope.created_at(), body)?;
+        binary::encode_single(&raw, self.limits.binary)
+    }
+
+    /// Encodes a successful typed inline reply after the transport has authorized
+    /// `request` against `tenant`. Pass the original binary request headers: the
+    /// normalized metadata alone cannot distinguish absent and empty accept lists.
+    pub fn encode_inline_reply(
+        &self,
+        request: &WolverineMetadata,
+        request_headers: &[(String, String)],
+        tenant: &str,
+        envelope: &Envelope,
+        media_override: Option<&str>,
+    ) -> Result<Vec<u8>, WolverineError> {
+        let request_id = request.id.ok_or(WolverineError::Malformed)?;
+        if !self.stock_inline_replies {
+            let reply = WolverineMetadata::for_response(
+                request,
+                request_id,
+                envelope.id(),
+                envelope.created_at(),
+            );
+            return self.encode_binary_single(envelope, &reply, media_override);
+        }
+
+        let (alias, media, body) =
+            self.encode_wire_parts(envelope, &WolverineMetadata::default(), media_override)?;
+        let mut destination = None;
+        // Envelope defaults to JSON. Only a matching requested reply inherits
+        // the caller's accepted types; these do not select the body serializer.
+        let mut accepted = "application/json";
+        if request.reply_requested.as_deref() == Some(alias.as_str()) {
+            if let Some(uri) = request.reply_uri.as_deref() {
+                self.validate_reply_uri(uri)?;
+                destination = Some(uri.to_owned());
+            }
+            if let Some((_, value)) = request_headers
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "accepted-content-types")
+            {
+                accepted = value;
+            }
+        }
+        // CreateForResponse's child in EnvelopeSerializer order. Unlike the
+        // ordinary metadata writer, stock preserves a present empty accept value
+        // (Split(',') yields one element) and doesn't mark inline replies IsResponse.
+        let headers = [
+            ("message-type", Some(alias)),
+            ("content-type", Some(media)),
+            ("correlation-id", request.correlation_id.clone()),
+            ("conversation-id", Some(request_id.to_string())),
+            ("destination", destination),
+            ("saga-id", request.saga_id.clone()),
+            (
+                "tenant-id",
+                (request.tenant_id.as_deref() == Some(tenant)).then(|| tenant.to_owned()),
+            ),
+            ("accepted-content-types", Some(accepted.to_owned())),
+            ("id", Some(envelope.id().to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|v| (key.to_owned(), v)))
+        .collect();
+        let raw = binary::RawBinaryEnvelope {
+            sent_at: envelope.created_at(),
+            headers,
+            body,
+        };
         binary::encode_single(&raw, self.limits.binary)
     }
 

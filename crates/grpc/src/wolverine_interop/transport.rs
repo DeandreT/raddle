@@ -558,15 +558,15 @@ impl WolverineTransport for WolverineTransportFacade {
                 envelope,
                 content_type,
             } => {
-                let reply_meta = WolverineMetadata::for_response(
-                    &req_meta,
-                    req_id,
-                    envelope.id(),
-                    envelope.created_at(),
-                );
                 let data = self
                     .binding
-                    .encode_binary_single(&envelope, &reply_meta, content_type.as_deref())
+                    .encode_inline_reply(
+                        &req_meta,
+                        &raw.headers,
+                        &self.tenant,
+                        &envelope,
+                        content_type.as_deref(),
+                    )
                     .map_err(|_| Status::internal("failed to encode Call reply envelope"))?;
                 Ok(Response::new(WolverineMessage { data }))
             }

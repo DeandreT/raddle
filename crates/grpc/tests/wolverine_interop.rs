@@ -109,6 +109,108 @@ fn descriptors_match_pinned_wolverine_and_telemetry_schemas() {
 }
 
 #[tokio::test]
+async fn g1_stock_inline_replies_preserve_typed_outcomes() {
+    let binding = build_grpc_endpoint_binding(
+        GrpcCodecProfile::Protobuf,
+        Arc::new(ReplyUriAllowlist::new()),
+        WolverineLimits::default(),
+        Limits::default(),
+    )
+    .unwrap();
+    let binding = Arc::new(
+        Arc::into_inner(binding)
+            .unwrap()
+            .with_stock_inline_replies(),
+    );
+    let ledger = GrpcWitnessLedger::new();
+    let barrier = GrpcBarrier::new();
+    let handler = Arc::new(DefaultGrpcInteropHandler::new(
+        ledger.clone(),
+        barrier.clone(),
+        "g1",
+    ));
+    let facade = WolverineTransportFacade::new(TENANT_A, Arc::clone(&binding), handler);
+    let telemetry = TelemetryInteropService::new(TENANT_A, ledger.clone(), barrier);
+    let (endpoint, stop, task) = spawn_grpc(facade, telemetry).await;
+    let mut client = WolverineGrpcClient::connect(&endpoint, Arc::clone(&binding), None)
+        .await
+        .unwrap();
+    let request = Envelope::encode(&PutReading::sample()).unwrap();
+    let mut meta = WolverineMetadata {
+        tenant_id: Some(TENANT_B.into()),
+        reply_requested: Some("interop.reading-receipt.V1".into()),
+        correlation_id: Some("corr-g1".into()),
+        saga_id: Some("saga-g1".into()),
+        source: Some("foreign".into()),
+        foreign_headers: [("unrelated".into(), "opaque".into())].into(),
+        accepted_content_types: vec!["application/problem+json".into(), "application/json".into()],
+        ..Default::default()
+    };
+    assert!(matches!(client.call(&request, &meta, None).await,
+        Err(GrpcInteropError::Status(status)) if status.code() == Code::PermissionDenied));
+    assert_eq!(ledger.effect_count(), 0);
+    meta.tenant_id = Some(TENANT_A.into());
+    let (reply, _, bytes) = client
+        .call(&request, &meta, Some("application/json"))
+        .await
+        .unwrap();
+    let WolverineGrpcCallReply::Typed(env) = reply else {
+        panic!("expected typed reply")
+    };
+    let receipt = env.envelope.decode::<ReadingReceipt>().unwrap();
+    assert!(receipt.accepted);
+    assert_eq!(receipt.sensor, SAMPLE_SENSOR);
+    assert_eq!(receipt.sequence, SAMPLE_SEQUENCE);
+    assert_eq!(
+        env.metadata.content_type.as_deref(),
+        Some("application/json")
+    );
+    assert_eq!(
+        env.metadata.accepted_content_types,
+        meta.accepted_content_types
+    );
+    assert_eq!(env.metadata.tenant_id, meta.tenant_id);
+    assert_eq!(env.metadata.saga_id, meta.saga_id);
+    assert!(env.metadata.source.is_none());
+    assert!(env.metadata.foreign_headers.is_empty());
+    assert_eq!(env.metadata.correlation_id, meta.correlation_id);
+    assert_eq!(env.metadata.conversation_id, Some(request.id()));
+    assert!(!env.metadata.is_response);
+    assert_eq!(ledger.effect_count(), 1);
+    assert!(matches!(
+        decode_correlated_call_reply(&binding, SAMPLE_SECONDARY_REQUEST_ID, &bytes),
+        Err(GrpcInteropError::CorrelationMismatch)
+    ));
+    // A different reply alias keeps the stock JSON accept default, not the
+    // request's list. The handler-selected protobuf body is independent of it.
+    meta.tenant_id = None;
+    let proto = Envelope::encode(&TestProtobufMessage {
+        name: SAMPLE_NOTE.into(),
+    })
+    .unwrap();
+    let (WolverineGrpcCallReply::Typed(reply), _, _) = client
+        .call(&proto, &meta, Some("binary/protobuf"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected typed protobuf reply");
+    };
+    assert!(reply.metadata.tenant_id.is_none());
+    assert_eq!(reply.metadata.accepted_content_types, ["application/json"]);
+    assert_eq!(
+        reply.metadata.content_type.as_deref(),
+        Some("binary/protobuf")
+    );
+    assert_eq!(
+        reply.envelope.decode::<TestProtobufReply>().unwrap().name,
+        SAMPLE_NOTE
+    );
+    check_g1_ack_and_failure(&mut client, &WolverineMetadata::default()).await;
+    let _ = stop.send(());
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn g1_ping_send_batch_call_empty_ack_failure_ack_negatives_and_cancel() {
     assert_eq!(
         to_dotnet_guid_bytes(SAMPLE_REQUEST_ID),
@@ -213,6 +315,9 @@ async fn g1_ping_send_batch_call_empty_ack_failure_ack_negatives_and_cancel() {
             assert_eq!(receipt.sequence, SAMPLE_SEQUENCE);
             assert!(receipt.accepted);
             assert_eq!(env.metadata.conversation_id, Some(SAMPLE_REQUEST_ID));
+            assert!(env.metadata.is_response);
+            assert!(env.metadata.tenant_id.is_none());
+            assert!(env.metadata.accepted_content_types.is_empty());
         }
         other => panic!("expected Typed reply, got {other:?}"),
     }
@@ -223,46 +328,7 @@ async fn g1_ping_send_batch_call_empty_ack_failure_ack_negatives_and_cancel() {
         Err(GrpcInteropError::CorrelationMismatch)
     ));
 
-    // 4. Call with ack-only contract -> EmptyAck correlated on conversation_id.
-    let ack_env = Envelope::with_identity(
-        Uuid::new_v4(),
-        fixed_utc_timestamp(),
-        &PutReadingAckOnly {
-            sensor: SAMPLE_SENSOR.to_owned(),
-            sequence: 43,
-            note: None,
-        },
-    )
-    .unwrap();
-    let (ack_reply, _, _) = client
-        .call(&ack_env, &meta, Some("application/json"))
-        .await
-        .unwrap();
-    assert!(matches!(ack_reply, WolverineGrpcCallReply::EmptyAck(_)));
-
-    // 5. Controlled failure -> in-band FailureAcknowledgement (transport OK).
-    let fail_env = Envelope::with_identity(
-        SAMPLE_REQUEST_ID,
-        fixed_utc_timestamp(),
-        &PutReadingFail {
-            sensor: SAMPLE_SENSOR.to_owned(),
-            sequence: 44,
-            token: FAILURE_ERROR_TOKEN.to_owned(),
-        },
-    )
-    .unwrap();
-    let (fail_reply, _, _) = client
-        .call(&fail_env, &meta, Some("application/json"))
-        .await
-        .unwrap();
-    match fail_reply {
-        WolverineGrpcCallReply::FailureAck { metadata, ack } => {
-            assert_eq!(ack.request_id, SAMPLE_REQUEST_ID);
-            assert_eq!(ack.message, FAILURE_ERROR_TOKEN);
-            assert_eq!(metadata.conversation_id, Some(SAMPLE_REQUEST_ID));
-        }
-        other => panic!("expected FailureAck, got {other:?}"),
-    }
+    check_g1_ack_and_failure(&mut client, &meta).await;
 
     // 6. Unregistered requested reply -> in-band FailureAcknowledgement (transport OK).
     let bad_reply_meta = WolverineMetadata {
@@ -351,6 +417,42 @@ async fn g1_ping_send_batch_call_empty_ack_failure_ack_negatives_and_cancel() {
 
     let _ = stop.send(());
     task.await.unwrap();
+}
+
+async fn check_g1_ack_and_failure(client: &mut WolverineGrpcClient, meta: &WolverineMetadata) {
+    let ack_env = Envelope::encode(&PutReadingAckOnly {
+        sensor: SAMPLE_SENSOR.to_owned(),
+        sequence: 43,
+        note: None,
+    })
+    .unwrap();
+    let (ack_reply, _, _) = client
+        .call(&ack_env, meta, Some("application/json"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(ack_reply, WolverineGrpcCallReply::EmptyAck(m) if m.is_response && m.conversation_id == Some(ack_env.id()))
+    );
+
+    let fail_env = Envelope::encode(&PutReadingFail {
+        sensor: SAMPLE_SENSOR.to_owned(),
+        sequence: 44,
+        token: FAILURE_ERROR_TOKEN.to_owned(),
+    })
+    .unwrap();
+    let (fail_reply, _, _) = client
+        .call(&fail_env, meta, Some("application/json"))
+        .await
+        .unwrap();
+    match fail_reply {
+        WolverineGrpcCallReply::FailureAck { metadata, ack } => {
+            assert_eq!(ack.request_id, fail_env.id());
+            assert_eq!(ack.message, FAILURE_ERROR_TOKEN);
+            assert_eq!(metadata.conversation_id, Some(fail_env.id()));
+            assert!(metadata.is_response);
+        }
+        other => panic!("expected FailureAck, got {other:?}"),
+    }
 }
 
 #[tokio::test]
