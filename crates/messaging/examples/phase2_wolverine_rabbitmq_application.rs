@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use raddle::RuntimeBuilder;
-use raddle::wire::WireMessage;
+use raddle::transport::{Transport, TransportError};
+use raddle::wire::{Envelope, WireMessage};
 use raddle_messaging::{
-    BusBuilder, Cancellation, LocalQueue, QueueError, QueueMode, QueueSettings, TrustedOrigin,
+    BusBuilder, BusError, Cancellation, InvokeError, LocalQueue, MessageContext, QueueError,
+    QueueMode, QueueSettings, ReplyHubInvoker, TrustedOrigin,
 };
 use raddle_rabbitmq::wolverine::{
     WolverinePublisher, WolverineRabbitMqCodec, WolverineRabbitMqPeer, normalize_wolverine_amqp_uri,
@@ -33,6 +35,23 @@ struct PutReading {
 impl WireMessage for PutReading {
     const NAME: &'static str = "interop.put-reading";
     const VERSION: u32 = 1;
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadingReceipt {
+    sensor: String,
+    sequence: u32,
+    accepted: bool,
+}
+
+impl WireMessage for ReadingReceipt {
+    const NAME: &'static str = "interop.reading-receipt";
+    const VERSION: u32 = 1;
+}
+
+impl raddle::Request for PutReading {
+    type Reply = ReadingReceipt;
+    type Error = std::convert::Infallible;
 }
 
 struct Args {
@@ -68,15 +87,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     registry.json::<PutReading>()?;
     let mut aliases = WolverineAliasRegistry::default();
     aliases.register_identity::<PutReading>(PutReading::NAME, PutReading::VERSION)?;
-    let binding = WolverineEndpointBinding::new(
+    let mut binding = WolverineEndpointBinding::new(
         Arc::new(aliases),
         Arc::new(EndpointCodecs::new(Arc::new(registry), Limits::default())?),
         WolverineLimits::default(),
         Arc::new(ReplyUriAllowlist::new()),
     )?;
+    for marker in RPC_HEADERS {
+        binding = binding.with_allowlisted_native_header(marker)?;
+    }
     let peer = WolverineRabbitMqPeer::new(WolverineRabbitMqCodec::new(Arc::new(binding)));
     run(&args, &uri.ok_or("missing --broker-uri")?, &peer).await
 }
+
+const RPC_HEADERS: [&str; 3] = [
+    "raddle-reply-to",
+    "raddle-request-token",
+    "raddle-reply-mode",
+];
 
 fn command(expected: &str) -> io::Result<()> {
     io::stdout().flush()?;
@@ -116,21 +144,32 @@ async fn run(args: &Args, uri: &str, peer: &WolverineRabbitMqPeer) -> Result<(),
     );
     let mut receiver = connection.receiver(&args.inbound, 1).await?;
     let mut app = BusBuilder::new(RuntimeBuilder::default().build());
-    app.remote(
-        "outbound",
-        WolverinePublisher::new(publisher.clone(), peer.codec().clone()),
-    )?;
+    let adapter = || WolverinePublisher::new(publisher.clone(), peer.codec().clone());
+    app.remote("outbound", adapter())?;
+    app.route::<PutReading>("outbound")?;
+    let hub = Arc::new(ReplyHubInvoker::new(
+        adapter(),
+        1,
+        "replies",
+        [("outbound".into(), "stock".into())],
+    )?);
+    app.remote_invoker(hub.clone(), true);
     let reading = PutReading {
         sensor: "rust-original".into(),
         sequence: 42,
         note: Some("東京 雪".into()),
     };
     let sent = reading.clone();
+    let correlation = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    let original = Envelope::encode(&reading)?.correlated(correlation, parent)?;
+    let original_id = original.id();
     app.wire_tap("outbound", move |event| {
         if event.succeeded {
+            assert_eq!(event.message_id, original_id);
             println!(
                 "{}",
-                json!({"stage":"sent","id":event.message_id,"payload":sent})
+                json!({"stage":"sent","id":event.message_id,"payload":sent,"correlation":correlation,"parent":parent})
             );
         }
     })?;
@@ -153,9 +192,36 @@ async fn run(args: &Args, uri: &str, peer: &WolverineRabbitMqPeer) -> Result<(),
     let app = app.build();
     let origin = TrustedOrigin::authenticated("tenant-a", "rabbit-fixture", None)?;
     let ingress = app.bind_inline_ingress("ingress", origin.clone())?;
-    println!("{}", json!({"stage":"ready"}));
+    for marker in RPC_HEADERS {
+        let marked = original
+            .clone()
+            .with_header(marker.into(), "present".into())?;
+        assert_eq!(
+            adapter()
+                .publish_scoped("outbound", Some(origin.tenant()), &marked)
+                .await,
+            Err(TransportError::Rejected)
+        );
+    }
+    assert!(matches!(
+        app.invoke(reading, origin.clone()).await,
+        Err(InvokeError::Bus(BusError::Transport(
+            TransportError::Rejected
+        )))
+    ));
+    let pending = hub.pending()?;
+    assert_eq!(pending, 0);
+    drop(hub);
+    println!(
+        "{}",
+        json!({"stage":"ready","rpc":"rejected","markers":RPC_HEADERS,"pending":pending})
+    );
     command("go")?;
-    app.send_to("outbound", &reading, origin).await?;
+    app.dispatch(
+        MessageContext::new(origin, original, chrono::Utc::now()),
+        true,
+    )
+    .await?;
 
     let mut delivery = peer
         .receive_one(

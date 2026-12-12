@@ -6,7 +6,9 @@ acknowledgment or rejection.
 
 With `wolverine-interop`, register `wolverine::WolverinePublisher::new(publisher,
 codec)` as a remote MessageBus destination to send an ordinary typed message
-with Wolverine framing and mandatory confirms. On receipt, dispatch the
+with Wolverine framing and mandatory confirms. This one-way adapter rejects
+native RPC headers and carries envelope correlation and causation as
+`correlation-id` and `parent-id`. On receipt, dispatch the
 decoded envelope through a bound inline ingress before calling
 `delivery.held.complete()`. The `raddle-messaging` example
 `phase2_wolverine_rabbitmq_application` shows both directions on independent
