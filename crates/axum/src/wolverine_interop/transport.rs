@@ -906,7 +906,7 @@ async fn handle_wolverine_batch(
     // Prevalidate EVERY member before admitting any envelope to durable custody.
     let mut validated = Vec::with_capacity(raw_frames.len());
     for raw in raw_frames {
-        match decode_and_authorize_raw_frame(&state.binding, &state.tenant, raw, false) {
+        match decode_and_authorize_raw_frame(&state.binding, &state.tenant, &raw, false) {
             Ok(Some(env)) => validated.push(env),
             Ok(None) => {}
             Err(resp) => return *resp,
@@ -962,7 +962,7 @@ async fn handle_wolverine_invoke(
         }
     };
 
-    let decoded_env = if is_cloud_event {
+    let (decoded_env, request_headers) = if is_cloud_event {
         let decoded = match state
             .cloud_events
             .decode_structured(&body, Some(Utc::now()))
@@ -995,7 +995,7 @@ async fn handle_wolverine_invoke(
         {
             return *resp;
         }
-        decoded
+        (decoded, Vec::new())
     } else {
         let raw = match binary::decode_single(&body, limits.binary) {
             Ok(frame) => frame,
@@ -1007,8 +1007,8 @@ async fn handle_wolverine_invoke(
                 );
             }
         };
-        match decode_and_authorize_raw_frame(&state.binding, &state.tenant, raw, true) {
-            Ok(Some(env)) => env,
+        match decode_and_authorize_raw_frame(&state.binding, &state.tenant, &raw, true) {
+            Ok(Some(env)) => (env, raw.headers),
             Ok(None) => return StatusCode::OK.into_response(),
             Err(resp) => return *resp,
         }
@@ -1047,13 +1047,13 @@ async fn handle_wolverine_invoke(
             envelope,
             content_type,
         } => {
-            let reply_meta = WolverineMetadata::for_response(
-                &req_meta,
-                req_id,
-                envelope.id(),
-                envelope.created_at(),
-            );
             if is_cloud_event {
+                let reply_meta = WolverineMetadata::for_response(
+                    &req_meta,
+                    req_id,
+                    envelope.id(),
+                    envelope.created_at(),
+                );
                 match state.cloud_events.encode_structured(&envelope, &reply_meta) {
                     Ok(bytes) => (
                         StatusCode::OK,
@@ -1071,9 +1071,11 @@ async fn handle_wolverine_invoke(
                     ),
                 }
             } else {
-                match state.binding.encode_binary_single(
+                match state.binding.encode_inline_reply(
+                    &req_meta,
+                    &request_headers,
+                    &state.tenant,
                     &envelope,
-                    &reply_meta,
                     content_type.as_deref(),
                 ) {
                     Ok(bytes) => (
@@ -1117,11 +1119,11 @@ async fn handle_wolverine_invoke(
 fn decode_and_authorize_raw_frame(
     binding: &WolverineEndpointBinding,
     configured_tenant: &str,
-    raw: binary::RawBinaryEnvelope,
+    raw: &binary::RawBinaryEnvelope,
     check_reply_requested: bool,
 ) -> Result<Option<WolverineEnvelope>, Box<Response>> {
     let limits = binding.limits();
-    let meta = WolverineMetadata::from_binary_envelope(&raw, limits).map_err(|_| {
+    let meta = WolverineMetadata::from_binary_envelope(raw, limits).map_err(|_| {
         Box::new(problem_response(
             StatusCode::BAD_REQUEST,
             "Malformed binary metadata",

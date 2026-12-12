@@ -38,7 +38,7 @@ use raddle_axum::wolverine_interop::transport::{
 };
 use raddle_axum::wolverine_interop::{InteropBarrier, InteropError, InteropWitnessLedger};
 use raddle_serialization::wolverine::binary::{
-    WOLVERINE_BINARY_BATCH_MEDIA, WOLVERINE_BINARY_SINGLE_MEDIA,
+    self, WOLVERINE_BINARY_BATCH_MEDIA, WOLVERINE_BINARY_SINGLE_MEDIA,
 };
 use raddle_serialization::wolverine::identity::to_dotnet_guid_bytes;
 use raddle_serialization::wolverine::{ReplyUriAllowlist, WolverineLimits, WolverineMetadata};
@@ -355,7 +355,16 @@ async fn h2_isolated_newtonsoft_graph_allowlist_and_ref_identity() {
 }
 
 #[tokio::test]
+async fn h3_stock_inline_replies_preserve_typed_outcomes() {
+    check_h3_invoke(true).await;
+}
+
+#[tokio::test]
 async fn h3_and_http_durable_binary_invoke_batch_retry_cloudevents_and_negatives() {
+    check_h3_invoke(false).await;
+}
+
+async fn check_h3_invoke(stock: bool) {
     assert_eq!(
         to_dotnet_guid_bytes(SAMPLE_REQUEST_ID),
         SAMPLE_REQUEST_DOTNET_GUID_BYTES
@@ -368,6 +377,15 @@ async fn h3_and_http_durable_binary_invoke_batch_retry_cloudevents_and_negatives
         Limits::default(),
     )
     .unwrap();
+    let binding = if stock {
+        Arc::new(
+            Arc::into_inner(binding)
+                .unwrap()
+                .with_stock_inline_replies(),
+        )
+    } else {
+        binding
+    };
     let ledger = InteropWitnessLedger::new();
     let barrier = InteropBarrier::new();
     let (config, store) = WolverineTransportConfig::with_default_interop(
@@ -394,7 +412,16 @@ async fn h3_and_http_durable_binary_invoke_batch_retry_cloudevents_and_negatives
         reply_requested: Some("interop.reading-receipt.V1".to_owned()),
         ..WolverineMetadata::default()
     };
-    let (reply, _, _) = client
+    let foreign = WolverineMetadata {
+        tenant_id: Some(TENANT_B.into()),
+        ..req_meta.clone()
+    };
+    assert!(matches!(
+        client.invoke_binary(&req_env, &foreign, None).await,
+        Err(InteropError::UnexpectedStatus(403))
+    ));
+    assert_eq!(ledger.effect_count(), 0);
+    let (reply, _, raw_reply) = client
         .invoke_binary(&req_env, &req_meta, Some("application/json"))
         .await
         .unwrap();
@@ -406,8 +433,52 @@ async fn h3_and_http_durable_binary_invoke_batch_retry_cloudevents_and_negatives
             assert!(receipt.accepted);
             assert_eq!(env.metadata.conversation_id, Some(SAMPLE_REQUEST_ID));
             assert_eq!(env.metadata.correlation_id.as_deref(), Some("corr-h3-1"));
+            assert_eq!(env.metadata.tenant_id.as_deref(), stock.then_some(TENANT_A));
+            assert_eq!(env.metadata.is_response, !stock);
+            let raw = binary::decode_single(&raw_reply, binding.limits().binary).unwrap();
+            let header = |name: &str| {
+                raw.headers
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(header("is-response"), (!stock).then_some("True"));
+            assert_eq!(
+                header("accepted-content-types"),
+                stock.then_some("application/json")
+            );
         }
         other => panic!("expected typed reply, got {other:?}"),
+    }
+
+    assert_eq!(ledger.effect_count(), 1);
+    if stock {
+        // A zero-length value on the wire is not the same as omitting the field.
+        let request = Envelope::encode(&PutReading::sample()).unwrap();
+        let limits = binding.limits().binary;
+        let bytes = binding
+            .encode_binary_single(&request, &req_meta, None)
+            .unwrap();
+        let mut raw = binary::decode_single(&bytes, limits).unwrap();
+        raw.headers
+            .push(("accepted-content-types".into(), String::new()));
+        let (status, bytes) = client
+            .post_raw(
+                WOLVERINE_INVOKE_PATH,
+                Some(WOLVERINE_BINARY_SINGLE_MEDIA),
+                binary::encode_single(&raw, limits).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let reply = binary::decode_single(&bytes, limits).unwrap();
+        assert!(
+            reply
+                .headers
+                .iter()
+                .any(|(k, v)| k == "accepted-content-types" && v.is_empty())
+        );
+        assert_eq!(ledger.effect_count(), 2);
     }
 
     // 2. Declared no-reply ack-only -> HTTP 200 empty body.
@@ -453,8 +524,16 @@ async fn h3_and_http_durable_binary_invoke_batch_retry_cloudevents_and_negatives
             assert_eq!(ack.request_id, fail_id);
             assert_eq!(ack.message, FAILURE_ERROR_TOKEN);
             assert_eq!(metadata.conversation_id, Some(fail_id));
+            assert!(metadata.is_response);
+            assert!(metadata.tenant_id.is_none());
         }
         other => panic!("expected FailureAck, got {other:?}"),
+    }
+
+    if stock {
+        let _ = stop.send(());
+        task.await.unwrap();
+        return;
     }
 
     // 4. Durable batch partial failure -> 503; reliable sender retries SAME IDs -> 200 & deduplicated once.
