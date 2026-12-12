@@ -328,7 +328,11 @@ async fn partial_visibility_resumes_only_the_held_handle_at_the_same_delay() {
 #[tokio::test]
 async fn duplicate_and_missing_receipt_results_are_not_confirmations() {
     for release in [false, true] {
-        for ids in [vec!["2", "0"], vec!["2", "1", "0", "1"]] {
+        for ids in [
+            vec!["2", "0"],
+            vec!["2", "1", "0", "1"],
+            vec!["2", "0", "0"],
+        ] {
             let event = Envelope::encode(&Event("ambiguous".into())).unwrap();
             let successes: Vec<_> = ids.into_iter().map(|id| json!({"Id":id})).collect();
             let script = Script::new(vec![
