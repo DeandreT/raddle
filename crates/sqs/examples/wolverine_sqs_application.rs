@@ -9,11 +9,13 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use aws_sdk_sqs::config::{Credentials, Region};
-use raddle::wire::WireMessage;
+use aws_sdk_sqs::types::QueueAttributeName;
+use chrono::Utc;
+use raddle::wire::{Envelope, WireMessage};
 use raddle::{Request, RuntimeBuilder, transport::TransportError};
 use raddle_messaging::{
-    BusBuilder, BusError, InvokeError, LocalQueue, ObservedOperation, QueueError, QueueMode,
-    QueueSettings, ReplyHubInvoker, TrustedOrigin,
+    BusBuilder, BusError, InvokeError, LocalQueue, MessageContext, ObservedOperation, QueueError,
+    QueueMode, QueueSettings, ReplyHubInvoker, TrustedOrigin,
 };
 use raddle_serialization::wolverine::{
     ReplyUriAllowlist, WolverineAliasRegistry, WolverineEndpointBinding, WolverineLimits,
@@ -24,6 +26,7 @@ use raddle_sqs::{Publisher, QueueName, ReceiveSettings, Receiver, Route, Timing,
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
+use uuid::Uuid;
 
 const REMOTE: &str = "to-wolverine";
 const LOCAL: &str = "from-wolverine";
@@ -187,18 +190,39 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("one-way RPC was not rejected cleanly".into());
     }
+    let keys = [
+        QueueAttributeName::ApproximateNumberOfMessages,
+        QueueAttributeName::ApproximateNumberOfMessagesNotVisible,
+        QueueAttributeName::ApproximateNumberOfMessagesDelayed,
+    ];
+    let counts = topology.attributes(&destination, keys.to_vec()).await?;
+    if keys
+        .iter()
+        .any(|key| counts.get(key).map(String::as_str) != Some("0"))
+    {
+        return Err("expected no broker work after RPC refusal".into());
+    }
     barrier(
-        json!({"stage":"ready","rpc":"Transport(Rejected)","pending":invoker.pending()?}),
+        json!({"stage":"ready","rpc":"Transport(Rejected)","pending":invoker.pending()?,"counts":keys.map(|key|counts[&key].clone())}),
         "go",
     )?;
-    bus.send(&original, origin).await?;
+    let correlation = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    let envelope = Envelope::encode(&original)?.correlated(correlation, parent)?;
+    let original_id = envelope.id();
+    bus.dispatch(MessageContext::new(origin, envelope, Utc::now()), true)
+        .await?;
     let sent = outcomes.try_recv()?;
-    if sent.operation != ObservedOperation::Publish || !sent.succeeded || sent.message_id.is_nil() {
+    if sent.operation != ObservedOperation::Publish
+        || !sent.succeeded
+        || sent.message_id != original_id
+        || outcomes.try_recv().is_ok()
+    {
         return Err("no confirmed PutReading publication".into());
     }
     println!(
         "{}",
-        json!({"stage":"sent","id":sent.message_id,"payload":original})
+        json!({"stage":"sent","id":sent.message_id,"payload":original,"correlation":correlation,"parent":parent})
     );
     let mut deliveries =
         tokio::time::timeout(Duration::from_secs(20), receiver.receive()).await??;
