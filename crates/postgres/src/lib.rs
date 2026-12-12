@@ -14,6 +14,7 @@ mod fault;
 pub mod grouping;
 pub mod http_responses;
 pub mod inbox_admission;
+mod inbox_attempt;
 mod inbox_heartbeat;
 pub mod inbox_recovery;
 mod inbox_settlement;
@@ -50,6 +51,7 @@ pub use dead_letter_selection::{
 pub use dead_letters::{DeadLetter, DeadLetterQuery, DeadLetterScan, UnavailableDeadLetter};
 pub use error::Error;
 pub use fault::{AUTO_PUBLISHED, FaultFailure, HandlerFault};
+pub use inbox_attempt::{AttemptDue, PREVIOUS_ATTEMPT_ACTIVITY_ID};
 pub use job::{Claim, Delivery, DeliveryKind, FailureDisposition, Job, JobStatus, RetryPolicy};
 pub use logical_deduplication::{LogicalDeduplicationMode, LogicalDeduplicationScope};
 pub use outgoing_maintenance::OutgoingMaintenance;
