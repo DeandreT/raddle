@@ -114,6 +114,20 @@ impl Side {
         self.traffic.0.lock().unwrap().len()
     }
 
+    async fn handle(&self, consumer: &MessageBus, delivery: &Delivery) {
+        let ingress = consumer
+            .receiving_endpoint(
+                "inbox",
+                origin(self.binding.tenant(), self.binding.client_name()),
+            )
+            .unwrap();
+        ingress.require_inline_handler::<Reading>().unwrap();
+        ingress
+            .dispatch(delivery.envelope().unwrap().clone())
+            .await
+            .unwrap();
+    }
+
     fn sends(&self) -> usize {
         let calls = self.traffic.0.lock().unwrap();
         assert!(!calls.iter().any(|a| a.ends_with(".SendMessageBatch")));
@@ -218,6 +232,10 @@ async fn trusted_standard_routes_keep_originals_effects_and_redrive_on_their_own
         }
     }
     for route in [&required, &ignore, &fallback] {
+        assert!(matches!(
+            route.select("readings", Some("a")),
+            Ok(TenantSelection::Bound(binding)) if binding.client_name() == "left"
+        ));
         assert_eq!(
             route.preflight_publish("wrong", Some("unknown")),
             Err(rejected)
@@ -275,19 +293,14 @@ async fn trusted_standard_routes_keep_originals_effects_and_redrive_on_their_own
     let consumer = builder.build();
     let mut expected = Vec::new();
     let mut held = None;
-    let default_bus = bus(fallback.clone());
-    for (n, tenant, spoof, app) in [
-        (1, "a", "b", &strict),
-        (2, "b", "a", &skip),
-        (3, "a", "b", &default_bus),
-        (4, "b", "a", &strict),
-    ] {
+    // Switch back twice on the same route that just ignored an unknown tenant.
+    for (n, tenant, spoof) in [(1, "a", "b"), (2, "b", "a"), (3, "a", "b"), (4, "b", "a")] {
         let envelope = Envelope::encode(&Reading(n))
             .unwrap()
             .with_header("tenant-id".into(), spoof.into())
             .unwrap();
         let id = envelope.id();
-        app.dispatch(
+        skip.dispatch(
             MessageContext::new(origin(tenant, "caller"), envelope, Utc::now()),
             true,
         )
@@ -306,17 +319,9 @@ async fn trusted_standard_routes_keep_originals_effects_and_redrive_on_their_own
             held = Some((id, d));
             continue;
         }
-        let ingress = consumer
-            .receiving_endpoint(
-                "inbox",
-                origin(side.binding.tenant(), side.binding.client_name()),
-            )
-            .unwrap();
-        ingress
-            .dispatch(d.envelope().unwrap().clone())
-            .await
-            .unwrap();
+        side.handle(&consumer, &d).await;
         expected.push((n, id, tenant.to_owned(), source.to_owned()));
+        assert_eq!(*effects.lock().unwrap(), expected);
         side.source.complete(&mut d).await.unwrap();
     }
     assert_eq!(*effects.lock().unwrap(), expected);
@@ -335,17 +340,8 @@ async fn trusted_standard_routes_keep_originals_effects_and_redrive_on_their_own
     assert!(right.dead.receive().await.unwrap().is_empty());
     assert_eq!([left.sends(), right.sends()], [2, 2]);
 
-    assert_eq!(
-        *attempts.lock().unwrap(),
-        [
-            "preflight",
-            "scoped",
-            "preflight",
-            "scoped",
-            "preflight",
-            "scoped"
-        ]
-    );
+    assert_eq!(*attempts.lock().unwrap(), ["preflight", "scoped"].repeat(4));
+    let default_bus = bus(fallback.clone());
     for selector in [None, Some(""), Some("unknown")] {
         let msg = Envelope::encode(&Reading(5)).unwrap();
         let id = msg.id();
@@ -365,6 +361,9 @@ async fn trusted_standard_routes_keep_originals_effects_and_redrive_on_their_own
                 .unwrap();
         }
         let mut d = take(&mut right.source, id).await;
+        right.handle(&consumer, &d).await;
+        expected.push((5, id, "b".to_owned(), "right".to_owned()));
+        assert_eq!(*effects.lock().unwrap(), expected);
         right.source.complete(&mut d).await.unwrap();
     }
     for side in [&mut left, &mut right] {
