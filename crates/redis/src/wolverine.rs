@@ -131,9 +131,23 @@ impl WolverineRedisCodec {
         envelope: &Envelope,
         meta: &WolverineMetadata,
     ) -> Result<WolverineRedisEntry, WolverineError> {
-        let (wire_type, media, body) = self.binding.encode_wire_parts(envelope, meta, None)?;
+        let mut outgoing = meta.clone();
+        if outgoing.correlation_id.is_none() {
+            outgoing.correlation_id = envelope.correlation_id().map(|id| id.to_string());
+        }
+        if outgoing.parent_id.is_none() {
+            outgoing.parent_id = envelope.causation_id().map(|id| id.to_string());
+        }
+        self.encode_fields(envelope, outgoing)
+    }
 
-        let mut out_meta = meta.clone();
+    // Responses and dead letters carry their own protocol metadata.
+    fn encode_fields(
+        &self,
+        envelope: &Envelope,
+        mut out_meta: WolverineMetadata,
+    ) -> Result<WolverineRedisEntry, WolverineError> {
+        let (wire_type, media, body) = self.binding.encode_wire_parts(envelope, &out_meta, None)?;
         out_meta.id = Some(envelope.id());
         out_meta.sent_at = Some(envelope.created_at());
         out_meta.message_type = Some(wire_type);
@@ -382,7 +396,7 @@ impl WolverineRedisCodec {
         });
         // Ensure protocol version header is never duplicated via foreign_headers.
         dlq_meta.foreign_headers.remove(PROTOCOL_VERSION_KEY);
-        let entry = self.encode(envelope, &dlq_meta)?;
+        let entry = self.encode_fields(envelope, dlq_meta)?;
         debug_assert!(
             entry
                 .fields
@@ -442,13 +456,13 @@ impl Transport for WolverinePublisher {
         {
             return Err(TransportError::Rejected);
         }
-        let metadata = WolverineMetadata {
-            correlation_id: envelope.correlation_id().map(|id| id.to_string()),
-            parent_id: envelope.causation_id().map(|id| id.to_string()),
-            ..WolverineMetadata::default()
-        };
         self.peer
-            .send(&self.broker, destination, envelope, &metadata)
+            .send(
+                &self.broker,
+                destination,
+                envelope,
+                &WolverineMetadata::default(),
+            )
             .await
             .map(|_| ())
             .map_err(|error| match error {
@@ -546,7 +560,7 @@ impl WolverineRedisPeer {
         );
         let entry = self
             .codec
-            .encode(reply_envelope, &reply_meta)
+            .encode_fields(reply_envelope, reply_meta)
             .map_err(|_| Error::Invalid("wolverine reply encode"))?;
         let slices = entry.as_slices();
         broker
