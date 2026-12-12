@@ -34,7 +34,12 @@ async fn assert_empty(fixture: &Fixture, queue: &Queue) {
         .attributes(queue, keys.to_vec())
         .await
         .unwrap();
-    assert_eq!(keys.map(|key| counts[&key].parse::<u32>().unwrap()), [0; 3]);
+    let observed = keys.map(|key| counts[&key].parse::<u32>().unwrap());
+    println!(
+        "queue={} visible/inflight/delayed={observed:?}",
+        queue.url()
+    );
+    assert_eq!(observed, [0; 3]);
 }
 
 async fn verify<T: Transport + 'static>(
@@ -68,8 +73,14 @@ async fn verify<T: Transport + 'static>(
         )))
     ));
     assert_eq!(invoker.pending().unwrap(), 0);
+    println!("topic={topic:?} invoke=Transport(Rejected) pending=0");
     assert_empty(fixture, queue).await;
-    let envelope = Envelope::encode(&event()).unwrap();
+    let correlation = uuid::Uuid::new_v4();
+    let parent = uuid::Uuid::new_v4();
+    let envelope = Envelope::encode(&event())
+        .unwrap()
+        .correlated(correlation, parent)
+        .unwrap();
     let id = envelope.id();
     bus.dispatch(
         raddle_messaging::MessageContext::new(origin, envelope, chrono::Utc::now()),
@@ -90,6 +101,19 @@ async fn verify<T: Transport + 'static>(
         panic!("missing application envelope")
     };
     assert_eq!(message.envelope.id(), id);
+    let expected = if topic.is_some() {
+        "sns-explicit".to_owned()
+    } else {
+        correlation.to_string()
+    };
+    assert_eq!(message.metadata.correlation_id, Some(expected));
+    assert_eq!(message.metadata.parent_id, Some(parent.to_string()));
+    println!(
+        "topic={topic:?} original={id} native={:?} correlation={correlation} received={:?} parent={parent} body={}",
+        native.message_id(),
+        message.metadata.correlation_id,
+        outer.body
+    );
     assert_eq!(message.envelope.decode::<Event>().unwrap(), event());
     native_delete(fixture, queue, &native).await;
     assert_empty(fixture, queue).await;
@@ -149,7 +173,13 @@ async fn managed_rpc_refused_before_direct_sqs_and_sns_fanout() {
     let peer = WolverineSnsPeer::new(WolverineSnsCodec::new(binding));
     verify(&fixture, &wrapped, Some(topic.arn()), &codec, || {
         let route = peer
-            .standard_route(topic.clone(), WolverineMetadata::default())
+            .standard_route(
+                topic.clone(),
+                WolverineMetadata {
+                    correlation_id: Some("sns-explicit".into()),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         raddle_sns::Publisher::new(
             fixture.sns.clone(),

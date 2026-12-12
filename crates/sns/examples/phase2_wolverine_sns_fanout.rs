@@ -16,8 +16,10 @@ use raddle_serialization::wolverine::{
     WolverineLimits, WolverineMetadata,
 };
 use raddle_serialization::{EndpointCodecs, Limits, Registry};
-use raddle_sns::wolverine::{WolverineSnsCodec, WolverineSnsPeer};
-use raddle_sns::{Publisher, Subscription, SubscriptionOptions, Timing, TopicDefinition};
+use raddle_sns::wolverine::{WolverineSnsCodec, WolverineSnsEnvelopeMapper, WolverineSnsPeer};
+use raddle_sns::{
+    EnvelopeMapper, Publisher, Subscription, SubscriptionOptions, Timing, TopicDefinition,
+};
 use raddle_sqs::wolverine::{WolverineSqsCodec, WolverineSqsEnvelopeMapper, WolverineSqsPeer};
 use raddle_sqs::{Queue, QueueDefinition, QueueName, ReceiveSettings, Receiver, Topology};
 use serde::{Deserialize, Serialize};
@@ -221,7 +223,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Timing::default(),
         )?;
         let envelope = Envelope::encode(&reading)?.correlated(correlation, Uuid::new_v4())?;
-        let body = codec.encode_envelope(&envelope, &metadata, None)?.body;
+        let body = WolverineSnsEnvelopeMapper::new(peer.codec().clone())
+            .with_default_metadata(metadata)
+            .encode(&envelope)?
+            .body;
         let result = peer
             .publish_standard(&publisher, "probe", &envelope, None)
             .await?;

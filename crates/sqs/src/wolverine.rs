@@ -307,7 +307,8 @@ impl WolverineSqsEnvelopeMapper {
     }
 
     /// Attaches default outgoing [`WolverineMetadata`] (for example `source` or
-    /// `reply_uri`) applied on [`EnvelopeMapper::encode`].
+    /// `reply_uri`) applied on [`EnvelopeMapper::encode`]. Explicit correlation
+    /// and parent IDs take precedence over native correlation and causation respectively.
     pub fn with_default_metadata(mut self, meta: WolverineMetadata) -> Self {
         self.default_meta = meta;
         self
@@ -332,8 +333,15 @@ impl EnvelopeMapper for WolverineSqsEnvelopeMapper {
         {
             return Err(Error::Rejected);
         }
+        let mut metadata = self.default_meta.clone();
+        if metadata.correlation_id.is_none() {
+            metadata.correlation_id = envelope.correlation_id().map(|id| id.to_string());
+        }
+        if metadata.parent_id.is_none() {
+            metadata.parent_id = envelope.causation_id().map(|id| id.to_string());
+        }
         self.codec
-            .encode_envelope(envelope, &self.default_meta, None)
+            .encode_envelope(envelope, &metadata, None)
             .map_err(|_| Error::Mapping)
     }
 

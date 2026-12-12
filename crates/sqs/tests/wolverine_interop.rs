@@ -119,6 +119,65 @@ fn sample_envelope(group: Option<&str>) -> Envelope {
 }
 
 #[test]
+fn sqs_metadata_falls_back_per_field_only_to_native_ids() -> Result<(), Box<dyn std::error::Error>>
+{
+    let codec = codec();
+    let bare = sample_envelope(None)
+        .with_header("correlation-id".into(), "ignored".into())?
+        .with_header("parent-id".into(), "ignored".into())?;
+    let mapped = WolverineSqsEnvelopeMapper::new(codec.clone()).encode(&bare)?;
+    assert_eq!(
+        mapped.body,
+        codec
+            .encode_envelope(&bare, &WolverineMetadata::default(), None)?
+            .body
+    );
+    let WolverineDecoded::Message(absent) = codec.decode_message(&mapped, None, None)? else {
+        panic!("missing uncorrelated message")
+    };
+    assert_eq!(
+        (absent.metadata.correlation_id, absent.metadata.parent_id),
+        (None, None)
+    );
+    let correlation = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    let env = bare.correlated(correlation, parent)?;
+    for corr in [None, Some("configured-correlation")] {
+        for cause in [None, Some("configured-parent")] {
+            let mapper = WolverineSqsEnvelopeMapper::new(codec.clone()).with_default_metadata(
+                WolverineMetadata {
+                    correlation_id: corr.map(str::to_owned),
+                    parent_id: cause.map(str::to_owned),
+                    ..Default::default()
+                },
+            );
+            let msg = mapper.encode(&env)?;
+            assert_eq!(msg.attributes.len(), 1);
+            let WolverineDecoded::Message(decoded) = codec.decode_message(&msg, None, None)? else {
+                panic!("missing correlated message")
+            };
+            assert_eq!(decoded.envelope.id(), env.id());
+            assert_eq!(
+                decoded.metadata.correlation_id,
+                Some(
+                    corr.map(str::to_owned)
+                        .unwrap_or_else(|| correlation.to_string())
+                )
+            );
+            assert_eq!(
+                decoded.metadata.parent_id,
+                Some(
+                    cause
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| parent.to_string())
+                )
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn sqs_base64_binary_single_envelope_and_single_attribute_round_trip() {
     let codec = codec();
     let envelope = sample_envelope(Some("fifo-group-1"));
