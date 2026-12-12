@@ -9,6 +9,12 @@ send confirmation is uncertain, so retries retain the original envelope identity
 Durability also depends on the application's exchanges, bindings, and queue
 configuration. Use `declare_topology` to set up a validated owned plan explicitly.
 
+For a `ServerlessWithOutbox` application whose queues may appear after the
+request, register `publisher.retry_missing_queues()` with `BusBuilder::remote`.
+A mandatory `NO_ROUTE` return on the default exchange then leaves the original
+eligible for a later explicit pass under the store's retry policy. By default
+the publisher treats a returned message as a rejection.
+
 Use `Connection::with_identifier_prefix("dev-john")` to apply the same naming
 rule to topology declarations, publishing, consumption, and idle removal.
 For example, the logical queue `orders` becomes `dev-john-orders`. Binding
