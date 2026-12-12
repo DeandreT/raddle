@@ -35,6 +35,20 @@ pub struct PostgresAgentHandle {
 }
 
 impl PostgresAgentHandle {
+    /// Opt-in repair of a lost ordinary placement. Only the still-authorized
+    /// local registration can join its task and obtain a fresh generation.
+    /// Register the returned lease with `Host::postgres_agent` before running it.
+    pub async fn restore_lost_assignment(
+        &self,
+        confirmation_timeout: Duration,
+    ) -> Result<Option<Lease>, PostgresAgentStopError> {
+        if !self.cluster.can_restore_agent(&self.lease).await? {
+            return Ok(None);
+        }
+        self.stop_and_join(confirmation_timeout).await?;
+        Ok(Some(self.cluster.restore_joined_agent(&self.lease).await?))
+    }
+
     /// The issued lease captured by this named local registration.
     #[cfg(feature = "postgres-agent-remote")]
     pub fn lease(&self) -> &Lease {

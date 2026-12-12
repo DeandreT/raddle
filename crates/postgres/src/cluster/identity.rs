@@ -148,6 +148,20 @@ impl Cluster {
             .bind(namespace)
             .execute(&mut *tx)
             .await?;
+            // Retirement also clears pins retained solely in authority.
+            sqlx::query(
+                "UPDATE raddle_cluster_agent_authority a
+                 SET owner=NULL,lease_until=NULL,pinned_node=NULL
+                 WHERE a.namespace=$1 AND (a.owner IS NOT NULL OR a.pinned_node IS NOT NULL)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM raddle_cluster_agents p
+                       WHERE p.namespace=a.namespace AND p.name=a.name
+                   )",
+            )
+            .bind(namespace)
+            .execute(&mut *tx)
+            .await?;
+            self.reconnect_agents(&mut tx).await?;
             sqlx::query("DELETE FROM raddle_cluster_members WHERE namespace=$1")
                 .bind(namespace)
                 .execute(&mut *tx)
