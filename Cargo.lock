@@ -5032,13 +5032,16 @@ dependencies = [
  "prost 0.14.4",
  "raddle",
  "raddle-host",
+ "raddle-messaging",
  "raddle-postgres",
  "raddle-serialization",
  "serde",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
