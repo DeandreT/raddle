@@ -18,6 +18,12 @@ Commit durable custody before completing an incoming delivery. Publisher success
 means broker acceptance, not business completion. Retries must retain stable
 message identities.
 
+With `wolverine-interop`, register `WolverinePublisher::new(publisher, binding)`
+as the remote transport for a typed route to an ordinary queue. It uses the same
+one-way JSON send as `Publisher::publish_wolverine`: native message and correlation
+IDs, the bound subject alias, and `parent-id` from typed causation when present.
+Both paths reject native reply markers, sessions and dispatch metadata.
+
 **Registry publication is disabled.** This package needs the narrowly patched
 vendored `azservicebus` source. Git dependencies retain that source; packaging an
 archive is not permission to replace it with the unpatched registry dependency.

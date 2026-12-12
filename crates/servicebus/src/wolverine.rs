@@ -23,6 +23,7 @@ pub(crate) fn encode(
     }
     let meta = WolverineMetadata {
         sent_at: Some(envelope.created_at()),
+        parent_id: envelope.causation_id().map(|id| id.to_string()),
         accepted_content_types: vec![JSON.to_owned()],
         ..WolverineMetadata::default()
     };
@@ -144,6 +145,44 @@ mod tests {
             Arc::new(ReplyUriAllowlist::new()),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ordinary_projection_uses_only_typed_trace_fields() {
+        let binding = binding();
+        let plain = Envelope::encode(&Reading { sequence: 42 })
+            .unwrap()
+            .with_header("parent-id".into(), "untrusted".into())
+            .unwrap()
+            .with_header("correlation-id".into(), "untrusted".into())
+            .unwrap();
+        let message = encode(&plain, &binding).unwrap();
+        assert!(message.correlation_id().is_none());
+        assert!(
+            !message
+                .application_properties()
+                .unwrap()
+                .contains_key("parent-id")
+        );
+        let correlation = Uuid::from_u128(2);
+        let parent = Uuid::from_u128(3);
+        let traced = plain.correlated(correlation, parent).unwrap();
+        let message = encode(&traced, &binding).unwrap();
+        assert_eq!(message.message_id().unwrap(), traced.id().to_string());
+        assert_eq!(message.correlation_id().unwrap(), correlation.to_string());
+        let properties = message.application_properties().unwrap();
+        assert_eq!(
+            properties.get("parent-id"),
+            Some(&SimpleValue::String(parent.to_string()))
+        );
+        assert!(!properties.contains_key("correlation-id"));
+        let session = traced
+            .with_header("session-id".into(), "group".into())
+            .unwrap();
+        assert!(matches!(
+            encode(&session, &binding),
+            Err(WolverineError::Unsupported)
+        ));
     }
 
     fn reading(media: Option<&str>) -> WolverineMetadata {

@@ -36,6 +36,8 @@ pub use native_ack::{
 };
 #[cfg(feature = "postgres-recovery")]
 pub use postgres_recovery::PostgresRecoveryBinding;
+#[cfg(feature = "wolverine-interop")]
+pub use publisher::WolverinePublisher;
 pub use publisher::{Publisher, ScheduledMessage};
 pub use receiver::{
     DeadLetterDiagnostics, DeadLetterMetadata, HeldMessage, Receiver, SessionRenewal, Source,

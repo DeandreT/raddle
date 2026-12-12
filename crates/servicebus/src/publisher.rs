@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+#[cfg(feature = "wolverine-interop")]
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use azservicebus::{ServiceBusMessage, ServiceBusSender};
@@ -40,6 +42,30 @@ impl Transport for Publisher {
     }
 }
 
+/// One-way Wolverine JSON transport for configured ordinary queue aliases.
+#[cfg(feature = "wolverine-interop")]
+pub struct WolverinePublisher {
+    publisher: Arc<Publisher>,
+    binding: Arc<WolverineEndpointBinding>,
+}
+
+#[cfg(feature = "wolverine-interop")]
+impl WolverinePublisher {
+    /// Reuse the publisher's configured senders with an explicit contract binding.
+    pub fn new(publisher: Arc<Publisher>, binding: Arc<WolverineEndpointBinding>) -> Self {
+        Self { publisher, binding }
+    }
+}
+
+#[cfg(feature = "wolverine-interop")]
+impl Transport for WolverinePublisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        self.publisher
+            .publish_wolverine(destination, envelope, &self.binding)
+            .await
+    }
+}
+
 impl Publisher {
     /// Publishes raw Wolverine JSON to a configured ordinary queue route.
     ///
@@ -52,6 +78,17 @@ impl Publisher {
         envelope: &Envelope,
         binding: &WolverineEndpointBinding,
     ) -> Result<(), TransportError> {
+        // An ordinary queue send cannot satisfy a native reply waiter.
+        if [
+            "raddle-reply-to",
+            "raddle-request-token",
+            "raddle-reply-mode",
+        ]
+        .iter()
+        .any(|key| envelope.headers().contains_key(*key))
+        {
+            return Err(TransportError::Rejected);
+        }
         let sender = self.sender(destination)?;
         let message =
             crate::wolverine::encode(envelope, binding).map_err(|_| TransportError::Rejected)?;
