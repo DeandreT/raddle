@@ -1127,6 +1127,21 @@ impl MessageBus {
         Some((observation, Arc::clone(tap)))
     }
 
+    /// Waits for [`crate::CommandCompleted`] from the local request handler or
+    /// one remote invocation route. Local errors stay typed; remote failures
+    /// are bus errors. Timeout or dropping the wait does not undo remote work.
+    /// Use `invoke_with` or `invoke_context` for deadlines or cancellation.
+    pub async fn send_and_wait<M>(
+        &self,
+        message: M,
+        origin: TrustedOrigin,
+    ) -> Result<(), InvokeError<M::Error>>
+    where
+        M: Request<Reply = crate::CommandCompleted> + WireMessage,
+    {
+        self.invoke(message, origin).await.map(|_| ())
+    }
+
     /// Local-first typed invocation. Remote serialization is opt-in through WireMessage.
     pub async fn invoke<M>(
         &self,
