@@ -12,6 +12,18 @@ the existing raddle envelope without mutation. `raddle::Transport` success means
 Kafka accepted the record with `acks=all`, not that a consumer handled it or that
 replication exceeds the topic's configured in-sync-replica requirements.
 
+With `wolverine-interop`, register `wolverine::WolverinePublisher` as the
+MessageBus remote for a one-way Wolverine route. It rejects native reply
+markers before encoding, while preserving correlation and causation as
+`correlation-id` and `parent-id`. It encodes the bus envelope's
+original identity and waits for the configured publisher's delivery report.
+The `phase2_wolverine_kafka_peer` example's `--mode application` uses two
+distinct fresh single-partition topics on `127.0.0.1:PORT`. It holds the
+inbound record across registered inline dispatch. A separate unsubscribed
+client checks the group's uncommitted position before dispatch and after
+handler success, then the exact next offset after `complete`. The two sends
+are independent originals, not a request/reply exchange.
+
 Native delivery timeouts and cancellation are uncertain. Kafka idempotence is
 opt-in and protects native producer retries, not separate application submissions
 or new producer sessions. Retain the original message identity and use durable

@@ -124,6 +124,90 @@ fn kafka_keyed_record_round_trip_and_non_null_header_order()
 }
 
 #[test]
+fn kafka_correlation_falls_back_per_field_only_to_typed_ids()
+-> Result<(), Box<dyn std::error::Error>> {
+    let codec = sample_codec()?;
+    let plain = Envelope::encode(&PutReading {
+        sensor: "ordinary".into(),
+        sequence: 42,
+        note: None,
+    })?
+    .with_header("correlation-id".into(), "loose".into())?
+    .with_header("parent-id".into(), "loose".into())?;
+    let correlation = Uuid::new_v4();
+    let cause = Uuid::new_v4();
+    let typed = plain.clone().correlated(correlation, cause)?;
+    let native = correlation.to_string();
+    let parent = cause.to_string();
+    for (envelope, corr, causation, expected_corr, expected_parent) in [
+        (&plain, None, None, None, None),
+        (
+            &typed,
+            None,
+            None,
+            Some(native.as_str()),
+            Some(parent.as_str()),
+        ),
+        (
+            &typed,
+            Some("explicit"),
+            None,
+            Some("explicit"),
+            Some(parent.as_str()),
+        ),
+        (
+            &typed,
+            None,
+            Some("trace"),
+            Some(native.as_str()),
+            Some("trace"),
+        ),
+    ] {
+        let meta = WolverineMetadata {
+            correlation_id: corr.map(str::to_owned),
+            parent_id: causation.map(str::to_owned),
+            ..Default::default()
+        };
+        let record = codec.encode(envelope, &meta, None)?;
+        for (name, expected) in [
+            ("correlation-id", expected_corr),
+            ("parent-id", expected_parent),
+        ] {
+            let mut values = record.headers.iter().filter(|h| h.name() == name);
+            assert_eq!(
+                values.next().map(Header::value),
+                expected.map(|s| Some(s.as_bytes()))
+            );
+            assert!(values.next().is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_application_requires_the_senders_original_id() -> Result<(), Box<dyn std::error::Error>>
+{
+    let codec = sample_codec()?;
+    let body = serde_json::to_vec(&PutReading {
+        sensor: "clr-original".into(),
+        sequence: 41,
+        note: Some("München λ".into()),
+    })?;
+    let delivery = codec.decode_parts(
+        "app.in",
+        0,
+        0,
+        None,
+        Some(&body),
+        &[("message-type", Some(b"interop.put-reading.V1"))],
+        Some(sample_utc()?),
+        None,
+    );
+    assert!(matches!(delivery, Err(WolverineError::Malformed)));
+    Ok(())
+}
+
+#[test]
 fn kafka_last_wins_null_reserved_rejection_tombstone_ping_and_uuidv5_identity()
 -> Result<(), Box<dyn std::error::Error>> {
     let codec = sample_codec()?;

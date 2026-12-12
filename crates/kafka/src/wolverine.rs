@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_serialization::wolverine::identity::kafka_record_identity;
 use raddle_serialization::wolverine::metadata::{
@@ -154,6 +155,12 @@ impl WolverineKafkaCodec {
         let (wire_type, media, body) = self.binding.encode_wire_parts(envelope, meta, None)?;
 
         let mut out_meta = meta.clone();
+        if out_meta.correlation_id.is_none() {
+            out_meta.correlation_id = envelope.correlation_id().map(|id| id.to_string());
+        }
+        if out_meta.parent_id.is_none() {
+            out_meta.parent_id = envelope.causation_id().map(|id| id.to_string());
+        }
         out_meta.id = Some(envelope.id());
         out_meta.sent_at = Some(envelope.created_at());
         out_meta.message_type = Some(wire_type);
@@ -466,6 +473,50 @@ impl WolverineKafkaCodec {
         match self.binding.validate_reply_uri(raw)? {
             WolverineEndpointUri::KafkaTopic { topic, .. } => Ok(topic),
             _ => Err(WolverineError::UnallowlistedReplyUri),
+        }
+    }
+}
+
+/// One-way MessageBus transport for routes that explicitly use Wolverine Kafka records.
+/// Success requires the native delivery report, not just producer admission.
+pub struct WolverinePublisher {
+    publisher: Arc<Publisher>,
+    codec: WolverineKafkaCodec,
+}
+
+impl WolverinePublisher {
+    /// Use the publisher's configured route aliases with this endpoint binding.
+    pub fn new(publisher: Arc<Publisher>, codec: WolverineKafkaCodec) -> Self {
+        Self { publisher, codec }
+    }
+}
+
+impl Transport for WolverinePublisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        // The one-way record cannot carry a native ReplyHub return path.
+        // Inspect the original before the codec can filter application headers.
+        if [
+            "raddle-reply-to",
+            "raddle-request-token",
+            "raddle-reply-mode",
+        ]
+        .iter()
+        .any(|key| envelope.headers().contains_key(*key))
+        {
+            return Err(TransportError::Rejected);
+        }
+        let record = self
+            .codec
+            .encode(envelope, &WolverineMetadata::default(), None)
+            .map_err(|_| TransportError::Rejected)?;
+        match self
+            .publisher
+            .publish_record(destination, record.as_record())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(Error::Configuration | Error::Rejected) => Err(TransportError::Rejected),
+            Err(_) => Err(TransportError::Transient),
         }
     }
 }
