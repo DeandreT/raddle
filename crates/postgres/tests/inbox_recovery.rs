@@ -38,6 +38,97 @@ async fn stage(store: &Store, tenant: &str, route: Delivery) -> Uuid {
     id
 }
 
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn ready_inbox_counts_only_unowned_incoming_at_the_requested_address(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let orders = || Delivery::new(DeliveryKind::Local, "orders", at);
+    for _ in 0..2 {
+        stage(&store, "north", orders()).await;
+    }
+    let held = store
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            2,
+            Duration::from_secs(60),
+            at,
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 2);
+    store
+        .execution(&held[0], at)
+        .await
+        .unwrap()
+        .commit(at)
+        .await
+        .unwrap();
+    let first = stage(&store, "north", orders()).await;
+    stage(
+        &store,
+        "north",
+        Delivery::new(DeliveryKind::Remote, "orders", at),
+    )
+    .await;
+    stage(
+        &store,
+        "north",
+        Delivery::new(DeliveryKind::Local, "audit", at),
+    )
+    .await;
+    let other = stage(&store, "south", orders()).await;
+    stage(
+        &store,
+        "north",
+        Delivery::new(DeliveryKind::Local, "orders", at + TimeDelta::hours(1)),
+    )
+    .await;
+    let second = stage(&store, "north", orders()).await;
+    let third = stage(&store, "north", orders()).await;
+    let snapshot = "SELECT to_jsonb(j) FROM raddle_jobs j ORDER BY sequence";
+    let before = sqlx::query_scalar::<_, serde_json::Value>(snapshot)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let page = store.ready_inbox("north", "orders", 2).await.unwrap();
+    assert_eq!(page.total, 3);
+    assert_eq!(page.ids, [first, second]);
+    assert_eq!(
+        store.ready_inbox("north", "orders", 256).await.unwrap().ids,
+        [first, second, third]
+    );
+    assert_eq!(
+        store.ready_inbox("south", "orders", 1).await.unwrap().ids,
+        [other]
+    );
+    assert_eq!(
+        store
+            .ready_inbox("north", "missing", 1)
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    for limit in [0, 257] {
+        assert!(matches!(
+            store.ready_inbox("north", "orders", limit).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, serde_json::Value>(snapshot)
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        before
+    );
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn recovery_bounds_pages_and_releases_healthy_work_past_a_locked_claim(pool: PgPool) {

@@ -6,7 +6,17 @@ use chrono::{DateTime, Utc};
 use sqlx::Row;
 use uuid::Uuid;
 
+use crate::store::{DORMANT_INBOX, ORDINARY_INBOX_CUSTODY};
 use crate::{Error, Store};
+
+/// Unowned ordinary inbox deliveries at one tenant and address.
+#[derive(Debug)]
+pub struct ReadyInboxPage {
+    /// Matching delivery count before the limit, from the same statement.
+    pub total: i64,
+    /// Delivery IDs in admission order. These are not ownership tokens.
+    pub ids: Vec<uuid::Uuid>,
+}
 
 /// Position after the last examined lease in one tenant and destination scan.
 /// Restart at `None` to revisit rows skipped because they were locked.
@@ -37,6 +47,50 @@ const ORDINARY_CUSTODY: &str =
      AND NOT EXISTS (SELECT 1 FROM raddle_batch_members m WHERE m.job_id=j.id)";
 
 impl Store {
+    /// Reads the first 1–256 due, unowned local inbox IDs without claiming them.
+    ///
+    /// Unpromoted bookings, expired and exhausted deliveries are excluded.
+    /// This is an inventory view: locks and partition order still apply at dispatch.
+    pub async fn ready_inbox(
+        &self,
+        tenant: &str,
+        destination: &str,
+        limit: u32,
+    ) -> Result<ReadyInboxPage, Error> {
+        if tenant.is_empty()
+            || tenant.len() > 128
+            || tenant.contains('\0')
+            || !(1..=256).contains(&limit)
+        {
+            return Err(Error::Invalid("invalid ready inbox bounds"));
+        }
+        raddle::SubscriptionName::try_new(destination)
+            .map_err(|_| Error::Invalid("invalid inbox destination"))?;
+        let mut tx = self.pool.begin_with("BEGIN READ ONLY").await?;
+        sqlx::query("SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await?;
+        let rows: Vec<(uuid::Uuid, i64)> = sqlx::query_as(&format!(
+            "SELECT j.id,count(*) OVER () FROM raddle_jobs j
+             WHERE j.tenant=$1 AND j.destination=$2 AND j.kind='local'
+               AND {DORMANT_INBOX} AND {ORDINARY_INBOX_CUSTODY}
+               AND (j.scheduled_contract IS NULL OR j.attempts>0)
+               AND j.available_at<=statement_timestamp() AND j.attempts<j.max_attempts
+               AND (j.expires_at IS NULL OR j.expires_at>statement_timestamp())
+             ORDER BY j.sequence LIMIT $3"
+        ))
+        .bind(tenant)
+        .bind(destination)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ReadyInboxPage {
+            total: rows.first().map_or(0, |row| row.1),
+            ids: rows.into_iter().map(|row| row.0).collect(),
+        })
+    }
+
     /// Recovers one page for an authorized tenant and ordinary local destination.
     ///
     /// No handlers run. The page examines 1–256 stale claims and at most one
