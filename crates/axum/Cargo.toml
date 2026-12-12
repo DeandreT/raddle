@@ -15,6 +15,7 @@ pubsub-push = ["dep:base64"]
 signalr = ["axum/ws", "dep:thiserror", "futures-util/sink"]
 signalr-client = ["signalr", "dep:reqwest", "dep:tokio-tungstenite"]
 transport-client = ["dep:reqwest", "reqwest/json", "dep:thiserror"]
+transport-buffered = ["transport-client", "dep:raddle-host", "tokio/macros"]
 transport-cloudevents = ["dep:raddle-serialization"]
 transport-messaging = ["dep:raddle-messaging"]
 wolverine-interop = [

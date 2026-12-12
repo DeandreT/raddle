@@ -29,6 +29,27 @@ No listener is started automatically, and payloads are not logged by default.
 Durable acceptance requires an idempotency key scoped to the authenticated tenant
 and route. A 202 response means custody committed, not handler completion.
 
+## Buffered HTTP queue sends
+
+With `transport-buffered`, call `TransportClient::buffered(&mut host, name,
+capacity, members, delay)` before starting the Host. Register clones of the
+returned transport with the message bus under the configured endpoint aliases.
+Wait for Host readiness. Each alias has its own serial HTTP sender and room
+for `capacity` outstanding originals (including in-flight work, up to 4096).
+Concurrent sends flush at `members` (1–64, at most capacity), or after
+`delay` (1 ms–60 s) from the oldest admission. Repeated IDs and the 4 MiB
+body limit split requests. A busy sender can delay the next flush.
+
+Each caller waits for its own peer custody receipt. Retry transient outcomes
+with the same envelope ID; a permanent rejection needs correction. The client
+does not retry confirmed siblings. Before startup, at capacity and during
+shutdown new sends fail transiently. Await `Host::run` after requesting stop:
+admitted sends drain without waiting for the batching timer. Allow time for
+the outstanding HTTP requests in the Host shutdown budget. Cancellation after
+admission does not retract a send. These memory buffers do not survive a crash.
+`transport-client` alone retains direct sends and explicit `send_batch`;
+`InvokeClient` always uses the single-envelope invocation route.
+
 ## Read-only administration
 
 Use `ApiBuilder::admin_diagnostics` to mount the JSON node snapshot at

@@ -21,6 +21,8 @@ use crate::{ApiError, Authenticator, ErrorCode, Permission, Principal};
 
 #[cfg(feature = "transport-client")]
 mod client;
+#[cfg(feature = "transport-buffered")]
+pub use client::buffered::BufferedTransport;
 mod invoke;
 #[cfg(feature = "transport-client")]
 pub use client::{BatchEndpoint, BatchMember, BatchReport, TransportClient, TransportClientError};
