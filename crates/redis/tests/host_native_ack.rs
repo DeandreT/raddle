@@ -366,3 +366,121 @@ async fn hosted_stale_handler_cannot_acknowledge_an_original_claimed_by_another_
         "a conflicting short-idle claim took the exact original; the former hosted handler returned without settling its new owner's generation"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable local Redis Streams broker"]
+async fn hosted_queued_entry_loses_fence_without_invocation_or_republish() {
+    let (publisher, listener, observer) = fixture().await;
+    let mut host = Host::new(WAIT).unwrap();
+    let (entered, mut entries) = mpsc::channel(2);
+    let head_gate = Arc::new(Semaphore::new(0));
+    listener
+        .native_ack(settings())
+        .unwrap()
+        .attach(&mut host, "orders-native-ack", {
+            let head_gate = head_gate.clone();
+            move |message| {
+                let entered = entered.clone();
+                let head_gate = head_gate.clone();
+                async move {
+                    assert_eq!(message.source, binding());
+                    let Order(number) = message.envelope.decode().unwrap();
+                    entered.send(number).await.unwrap();
+                    if number == 1 {
+                        head_gate.acquire().await.unwrap().forget();
+                    }
+                    NativeDisposition::Complete
+                }
+            }
+        })
+        .unwrap();
+    let stop = host.handle();
+    let task = tokio::spawn(host.run());
+
+    let group = GroupId::new("same");
+    let first = publisher
+        .send(STREAM, &envelope(1, group.clone()))
+        .await
+        .unwrap();
+    assert_eq!(timeout(WAIT, entries.recv()).await.unwrap(), Some(1));
+    let follower = envelope(2, group);
+    let second = publisher.send(STREAM, &follower).await.unwrap();
+    wait_pending(&observer, &[first.id.clone(), second.id.clone()]).await;
+    assert!(entries.try_recv().is_err());
+    // XREADGROUP alone creates a pending row. Require renewal behind the held head.
+    sleep(RECLAIM + Duration::from_millis(200)).await;
+    let before = observer.pending(usize::from(PREFETCH)).await.unwrap();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].id, first.id);
+    assert_eq!(before[1].id, second.id);
+    assert_eq!(before[0].owner, before[1].owner);
+    assert!(
+        before
+            .iter()
+            .all(|p| p.deliveries == 1 && p.idle_ms < 1800)
+    );
+    assert_ne!(before[1].owner, observer.consumer_id());
+
+    let url = std::env::var("RADDLE_REDIS_TEST_URL").unwrap();
+    let mut operator = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    // Take only the queued original while the same-group head still holds the slot.
+    let claimed: redis::streams::StreamClaimReply = redis::cmd("XCLAIM")
+        .arg(&second.stream)
+        .arg(GROUP)
+        .arg(observer.consumer_id())
+        .arg(0)
+        .arg(&second.id)
+        .query_async(&mut operator)
+        .await
+        .unwrap();
+    assert_eq!(claimed.ids.len(), 1);
+    assert_eq!(claimed.ids[0].id, second.id);
+    assert_eq!(
+        claimed.ids[0].get::<Vec<u8>>("body").unwrap(),
+        follower.to_vec().unwrap()
+    );
+
+    // Keep intake and its socket live until the head actually settles.
+    head_gate.add_permits(1);
+    wait_pending(&observer, std::slice::from_ref(&second.id)).await;
+    assert!(!task.is_finished());
+    stop.shutdown();
+    timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+    assert!(entries.try_recv().is_err());
+    let pending = observer.pending(usize::from(PREFETCH)).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, second.id);
+    assert_eq!(pending[0].owner, observer.consumer_id());
+    assert_eq!(pending[0].deliveries, 2);
+    let stream: redis::streams::StreamInfoStreamReply = redis::cmd("XINFO")
+        .arg("STREAM")
+        .arg(&second.stream)
+        .query_async(&mut operator)
+        .await
+        .unwrap();
+    assert_eq!(stream.length, 2);
+    assert_eq!(stream.last_generated_id, second.id);
+    let recovered = Envelope::from_slice(
+        &claimed.ids[0].get::<Vec<u8>>("body").unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(recovered.id(), follower.id());
+    assert_eq!(recovered.decode::<Order>().unwrap().0, 2);
+    let acknowledged: i64 = redis::cmd("XACK")
+        .arg(&second.stream)
+        .arg(GROUP)
+        .arg(&second.id)
+        .query_async(&mut operator)
+        .await
+        .unwrap();
+    assert_eq!(acknowledged, 1);
+    wait_pending(&observer, &[]).await;
+    println!(
+        "queued_follower_entered=false original_entry_retained=true generation=2 stream_entries=2 republished=false"
+    );
+}
