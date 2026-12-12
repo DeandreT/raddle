@@ -67,6 +67,22 @@ fn sample_envelope() -> Envelope {
 }
 
 #[test]
+fn one_way_sns_refuses_each_native_rpc_marker() -> Result<(), Box<dyn std::error::Error>> {
+    let mapper = WolverineSnsEnvelopeMapper::new(codec());
+    let env = sample_envelope();
+    mapper.encode(&env)?;
+    for key in [
+        "raddle-reply-to",
+        "raddle-request-token",
+        "raddle-reply-mode",
+    ] {
+        let marked = env.clone().with_header(key.into(), "rpc".into())?;
+        assert_eq!(mapper.encode(&marked).err(), Some(Error::Rejected));
+    }
+    Ok(())
+}
+
+#[test]
 fn sns_base64_binary_round_trip_raw_and_wrapped_delivery() {
     let codec = codec();
     let env = sample_envelope();

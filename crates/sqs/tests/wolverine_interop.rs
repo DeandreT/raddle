@@ -36,6 +36,10 @@ impl WireMessage for PutReading {
 }
 
 fn codec() -> WolverineSqsCodec {
+    codec_with_headers(&[])
+}
+
+fn codec_with_headers(headers: &[&str]) -> WolverineSqsCodec {
     let mut registry = Registry::default();
     let added = registry.json::<PutReading>();
     assert!(added.is_ok());
@@ -62,9 +66,36 @@ fn codec() -> WolverineSqsCodec {
     )
     .map(|b| b.with_foreign_dispatch(true));
     match binding {
-        Ok(b) => WolverineSqsCodec::new(Arc::new(b)),
+        Ok(mut b) => {
+            for key in headers {
+                b = b
+                    .with_allowlisted_native_header(key)
+                    .unwrap_or_else(|e| panic!("{e}"));
+            }
+            WolverineSqsCodec::new(Arc::new(b))
+        }
         Err(err) => panic!("binding construction failed: {err}"),
     }
+}
+
+#[test]
+fn one_way_sqs_refuses_each_native_rpc_marker_before_filtering()
+-> Result<(), Box<dyn std::error::Error>> {
+    let keys = [
+        "raddle-reply-to",
+        "raddle-request-token",
+        "raddle-reply-mode",
+    ];
+    let env = sample_envelope(None);
+    for codec in [codec(), codec_with_headers(&keys)] {
+        let mapper = WolverineSqsEnvelopeMapper::new(codec);
+        mapper.encode(&env)?;
+        for key in keys {
+            let marked = env.clone().with_header(key.into(), String::new())?;
+            assert_eq!(mapper.encode(&marked).err(), Some(Error::Rejected));
+        }
+    }
+    Ok(())
 }
 
 fn sample_envelope(group: Option<&str>) -> Envelope {

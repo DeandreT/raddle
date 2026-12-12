@@ -321,6 +321,17 @@ impl WolverineSqsEnvelopeMapper {
 
 impl EnvelopeMapper for WolverineSqsEnvelopeMapper {
     fn encode(&self, envelope: &Envelope) -> Result<Message, Error> {
+        // Neither one-way publisher can fulfill native RPC. Check before header filtering.
+        if [
+            "raddle-reply-to",
+            "raddle-request-token",
+            "raddle-reply-mode",
+        ]
+        .iter()
+        .any(|key| envelope.headers().contains_key(*key))
+        {
+            return Err(Error::Rejected);
+        }
         self.codec
             .encode_envelope(envelope, &self.default_meta, None)
             .map_err(|_| Error::Mapping)
