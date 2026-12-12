@@ -12,6 +12,9 @@ use raddle_postgres::{
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::Notify;
 
+#[path = "postgres_agent/reconciliation.rs"]
+mod reconciliation;
+
 #[path = "postgres_agent/lost_placement.rs"]
 mod lost_placement;
 
