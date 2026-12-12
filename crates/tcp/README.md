@@ -81,3 +81,7 @@ an earlier admission rolled back on failure. No batch is resent automatically.
 Application replies use a new framed envelope over a separate connection;
 the request must name the configured peer's exact reply URI and a registered
 reply alias. The response conversation ID is the original envelope ID.
+
+The paired application is the `wolverine_tcp_peer` example in
+`raddle-messaging`, enabled by its `wolverine-tcp-example` feature. It takes
+`LISTEN_PORT PEER_PORT` and reads `go` and `stop` from standard input.

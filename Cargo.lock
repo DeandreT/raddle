@@ -5032,7 +5032,6 @@ dependencies = [
  "prost 0.14.4",
  "raddle",
  "raddle-host",
- "raddle-messaging",
  "raddle-postgres",
  "raddle-serialization",
  "serde",
