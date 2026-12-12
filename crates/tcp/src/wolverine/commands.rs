@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::{
     Arc, DESERIALIZATION_FAILURE, Envelope, Error, Future, Instant, Limits, PROCESSING_FAILURE,
-    Receiver, SocketAddr, TcpStream, WireMessage, WolverineDecoded, WolverineEndpointBinding,
+    Receiver, SocketAddr, WireMessage, WolverineDecoded, WolverineEndpointBinding,
     WolverineMetadata, WolverineTcp, acknowledge, encode_batch, read_frames, refuse, send_batch,
     timeout_at,
 };

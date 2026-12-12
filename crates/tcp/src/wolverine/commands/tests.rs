@@ -6,7 +6,7 @@ use raddle_serialization::wolverine::{ReplyUriAllowlist, WolverineAliasRegistry,
 use raddle_serialization::{EndpointCodecs, Limits as CodecLimits, Registry};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
