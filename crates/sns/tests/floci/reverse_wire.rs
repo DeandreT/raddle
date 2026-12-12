@@ -21,6 +21,10 @@ use uuid::Uuid;
 
 use super::{Event, Fixture, RawWithAttributes, read};
 
+#[cfg(feature = "wolverine-interop")]
+#[path = "wolverine_one_way.rs"]
+mod wolverine_one_way;
+
 async fn native_receive(fixture: &Fixture, queue: &Queue) -> SqsMessage {
     timeout(Duration::from_secs(12), async {
         loop {

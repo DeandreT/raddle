@@ -67,6 +67,47 @@ fn sample_envelope() -> Envelope {
 }
 
 #[test]
+fn one_way_sns_refuses_each_native_rpc_marker() -> Result<(), Box<dyn std::error::Error>> {
+    let mapper = WolverineSnsEnvelopeMapper::new(codec());
+    let env = sample_envelope();
+    mapper.encode(&env)?;
+    for key in [
+        "raddle-reply-to",
+        "raddle-request-token",
+        "raddle-reply-mode",
+    ] {
+        let marked = env.clone().with_header(key.into(), "rpc".into())?;
+        assert_eq!(mapper.encode(&marked).err(), Some(Error::Rejected));
+    }
+    Ok(())
+}
+
+#[test]
+fn sns_keeps_configured_correlation_and_projects_native_parent()
+-> Result<(), Box<dyn std::error::Error>> {
+    let codec = codec();
+    let mapper =
+        WolverineSnsEnvelopeMapper::new(codec.clone()).with_default_metadata(WolverineMetadata {
+            correlation_id: Some("explicit-sns".into()),
+            ..Default::default()
+        });
+    let parent = uuid::Uuid::new_v4();
+    let env = sample_envelope().correlated(uuid::Uuid::new_v4(), parent)?;
+    let msg = mapper.encode(&env)?;
+    let (_, WolverineDecoded::Message(decoded)) =
+        codec.decode_delivery(&msg, None, None, None, None)?
+    else {
+        panic!("missing SNS application message")
+    };
+    assert_eq!(
+        decoded.metadata.correlation_id.as_deref(),
+        Some("explicit-sns")
+    );
+    assert_eq!(decoded.metadata.parent_id, Some(parent.to_string()));
+    Ok(())
+}
+
+#[test]
 fn sns_base64_binary_round_trip_raw_and_wrapped_delivery() {
     let codec = codec();
     let env = sample_envelope();
