@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_serialization::wolverine::identity::redis_stream_entry_identity;
 use raddle_serialization::wolverine::metadata::{
@@ -408,6 +409,41 @@ impl WolverineRedisCodec {
             }
             _ => Err(WolverineError::UnallowlistedReplyUri),
         }
+    }
+}
+
+/// MessageBus publisher using Wolverine fields on the broker's configured routes.
+/// The broker's native `Transport` implementation still uses Raddle framing.
+pub struct WolverinePublisher {
+    broker: Broker,
+    peer: WolverineRedisPeer,
+}
+
+impl WolverinePublisher {
+    /// Binds an explicit wire codec to the ordinary Redis publisher.
+    pub fn new(broker: Broker, codec: WolverineRedisCodec) -> Self {
+        Self {
+            broker,
+            peer: WolverineRedisPeer::new(codec, None),
+        }
+    }
+}
+
+impl Transport for WolverinePublisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let metadata = WolverineMetadata {
+            correlation_id: envelope.correlation_id().map(|id| id.to_string()),
+            parent_id: envelope.causation_id().map(|id| id.to_string()),
+            ..WolverineMetadata::default()
+        };
+        self.peer
+            .send(&self.broker, destination, envelope, &metadata)
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                Error::Invalid(_) | Error::Unsupported => TransportError::Rejected,
+                _ => TransportError::Transient,
+            })
     }
 }
 

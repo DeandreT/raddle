@@ -2,6 +2,10 @@
 //!
 //! Invoked by `runners/run-tier1-brokers.sh` (`--profile redis --broker-uri
 //! <127.0.0.1:port> --tenant <tenant>`) or standalone (`--mode verify|send|receive`).
+//! `--mode application` runs two independent typed originals on isolated loopback.
+
+#[path = "phase2_wolverine_redis_peer/application.rs"]
+mod application;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -234,6 +238,9 @@ async fn receive_one_reading(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
+    if args.mode == "application" {
+        application::validate(&args)?;
+    }
     let peer = build_peer(&args)?;
     let redis_uri = normalize_redis_uri(&args.broker_uri, args.redis_db);
     let config = Config {
@@ -263,6 +270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rust_roundtrip_verified = false;
 
     match args.mode.as_str() {
+        "application" => return application::run(&args, broker, peer, source).await,
         "receive" => {
             let mut receiver = broker
                 .receiver(
