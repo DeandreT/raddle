@@ -13,6 +13,7 @@ pub mod external_tables;
 mod fault;
 pub mod grouping;
 pub mod http_responses;
+pub mod inbox_admission;
 mod inbox_heartbeat;
 pub mod inbox_recovery;
 mod inbox_settlement;
