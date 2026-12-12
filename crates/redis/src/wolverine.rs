@@ -431,6 +431,17 @@ impl WolverinePublisher {
 
 impl Transport for WolverinePublisher {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        // A one-way stream entry cannot complete a native reply waiter.
+        if [
+            "raddle-reply-to",
+            "raddle-request-token",
+            "raddle-reply-mode",
+        ]
+        .iter()
+        .any(|key| envelope.headers().contains_key(*key))
+        {
+            return Err(TransportError::Rejected);
+        }
         let metadata = WolverineMetadata {
             correlation_id: envelope.correlation_id().map(|id| id.to_string()),
             parent_id: envelope.causation_id().map(|id| id.to_string()),

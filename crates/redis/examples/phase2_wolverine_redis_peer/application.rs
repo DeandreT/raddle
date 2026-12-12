@@ -3,18 +3,32 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use raddle::RuntimeBuilder;
+use raddle::transport::{Transport, TransportError};
+use raddle::wire::Envelope;
+use raddle::{Request, RuntimeBuilder};
 use raddle_messaging::{
-    BusBuilder, Cancellation, LocalQueue, QueueError, QueueMode, QueueSettings, TrustedOrigin,
+    BusBuilder, BusError, Cancellation, InvokeError, LocalQueue, MessageContext, QueueError,
+    QueueMode, QueueSettings, ReplyHubInvoker, TrustedOrigin,
 };
 use raddle_redis::wolverine::{WolverinePublisher, WolverineRedisPeer};
 use raddle_redis::{Broker, GroupStart, HeldMessage, MultiplexedConnection, Ownership, Source};
 use raddle_serialization::wolverine::WolverineDecoded;
-use redis::streams::{StreamPendingCountReply, StreamPendingId};
+use redis::streams::{StreamPendingCountReply, StreamPendingId, StreamRangeReply};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{Args, PutReading};
+use super::{Args, PutReading, ReadingReceipt};
+
+pub(super) const RPC_HEADERS: [&str; 3] = [
+    "raddle-reply-to",
+    "raddle-request-token",
+    "raddle-reply-mode",
+];
+
+impl Request for PutReading {
+    type Reply = ReadingReceipt;
+    type Error = std::convert::Infallible;
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -120,10 +134,19 @@ pub(super) async fn run(
     let mut observer =
         tokio::time::timeout(timeout, observer.get_multiplexed_async_connection()).await??;
     let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    let publisher = WolverinePublisher::new(broker.clone(), peer.codec().clone());
+    let hub = Arc::new(ReplyHubInvoker::new(
+        WolverinePublisher::new(broker.clone(), peer.codec().clone()),
+        1,
+        "replies",
+        [("outbound".into(), "released".into())],
+    )?);
     builder.remote(
         "outbound",
         WolverinePublisher::new(broker, peer.codec().clone()),
     )?;
+    builder.route::<PutReading>("outbound")?;
+    builder.remote_invoker(hub.clone(), true);
     let published = Arc::new(OnceLock::new());
     let observed = published.clone();
     builder.wire_tap("outbound", move |event| {
@@ -153,20 +176,51 @@ pub(super) async fn run(
     let bus = builder.build();
     let origin = TrustedOrigin::authenticated(&args.tenant, "redis-peer", None)?;
     let ingress = bus.bind_inline_ingress("readings", origin.clone())?;
+    let outgoing = PutReading {
+        sensor: "rust-original".into(),
+        sequence: 42,
+        note: Some("東京 雪".into()),
+    };
+    let correlation = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    let envelope = Envelope::encode(&outgoing)?.correlated(correlation, parent)?;
+    for key in RPC_HEADERS {
+        let rpc = envelope.clone().with_header(key.into(), "rpc".into())?;
+        assert_eq!(
+            publisher
+                .publish_scoped("outbound", Some(&args.tenant), &rpc)
+                .await,
+            Err(TransportError::Rejected)
+        );
+    }
+    assert!(matches!(
+        bus.invoke(outgoing.clone(), origin.clone()).await,
+        Err(InvokeError::Bus(BusError::Transport(
+            TransportError::Rejected
+        )))
+    ));
+    let pending_calls = hub.pending()?;
+    let entries: u64 = redis::cmd("XLEN")
+        .arg(&args.outbound)
+        .query_async(&mut observer)
+        .await?;
+    assert_eq!((pending_calls, entries), (0, 0));
     println!(
         "{}",
-        json!({"stage":"ready","consumer":receiver.consumer_id()})
+        json!({"stage":"ready","consumer":receiver.consumer_id(),"rpc":"rejected","pending":pending_calls,"entries":entries})
     );
     command("go")?;
     tokio::time::timeout(timeout, async {
-        let outgoing = PutReading {
-            sensor: "rust-original".into(),
-            sequence: 42,
-            note: Some("東京 雪".into()),
-        };
-        bus.send_to("outbound", &outgoing, origin).await?;
+        let original=envelope.id();
+        bus.dispatch(MessageContext::new(origin,envelope,chrono::Utc::now()),true).await?;
         let sent = *published.get().ok_or("missing MessageBus publication")?;
-        println!("{}", json!({"stage":"sent","id":sent,"payload":outgoing}));
+        assert_eq!(sent,original);
+        let stored:StreamRangeReply=redis::cmd("XRANGE").arg(&args.outbound).arg("-").arg("+").arg("COUNT").arg(2).query_async(&mut observer).await?;
+        let [entry]=stored.ids.as_slice() else {return Err("expected one outbound Redis entry".into())};
+        for (key,id) in [("wolverine-id",sent),("wolverine-correlation-id",correlation),("wolverine-parent-id",parent)] {
+            assert_eq!(entry.get::<String>(key),Some(id.to_string()));
+        }
+        println!("{}", json!({"stage":"sent","id":sent,"payload":outgoing,"correlation":correlation,"parent":parent,"entryId":entry.id}));
         let (mut held, message) = loop {
             let mut batch = peer
                 .receive_batch(

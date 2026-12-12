@@ -26,7 +26,8 @@ for durability, scheduling format, ownership, lease and interoperability limits.
 
 With `wolverine-interop`, register `wolverine::WolverinePublisher` as a remote
 MessageBus endpoint to publish through a configured broker alias with the
-Wolverine codec. `WolverineRedisPeer::receive_batch` returns unsettled entries.
+Wolverine codec. This one-way publisher preserves correlation and parent IDs
+but rejects native RPC headers before encoding. `WolverineRedisPeer::receive_batch` returns unsettled entries.
 Dispatch the decoded envelope through a bound inline ingress and await the
 registered handler before calling `complete()` on its held entry.
 

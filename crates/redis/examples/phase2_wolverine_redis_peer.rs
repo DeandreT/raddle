@@ -182,12 +182,17 @@ fn build_peer(args: &Args) -> Result<WolverineRedisPeer, Box<dyn std::error::Err
         stream_key: args.outbound.clone(),
     })?;
 
-    let binding = Arc::new(WolverineEndpointBinding::new(
+    let mut binding = WolverineEndpointBinding::new(
         Arc::new(aliases),
         codecs,
         WolverineLimits::default(),
         Arc::new(allowlist),
-    )?);
+    )?;
+    if args.mode == "application" {
+        for key in application::RPC_HEADERS {
+            binding = binding.with_allowlisted_native_header(key)?;
+        }
+    }
     let scope = WolverineRedisIdentityScope {
         broker: "redis".to_owned(),
         tenant_id: Some(args.tenant.clone()),
@@ -195,7 +200,7 @@ fn build_peer(args: &Args) -> Result<WolverineRedisPeer, Box<dyn std::error::Err
         consumer_group: args.group.clone(),
     };
     Ok(WolverineRedisPeer::new(
-        WolverineRedisCodec::new(binding),
+        WolverineRedisCodec::new(Arc::new(binding)),
         Some(scope),
     ))
 }
