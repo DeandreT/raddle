@@ -38,6 +38,7 @@ roxmltree = { version = "0.21", optional = true }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+raddle-messaging = { path = "../messaging", version = "0.1.0" }
 serde.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
@@ -46,4 +47,8 @@ workspace = true
 
 [[example]]
 name = "phase2_wolverine_servicebus_peer"
+required-features = ["emulator", "wolverine-interop"]
+
+[[example]]
+name = "phase2_wolverine_servicebus_application"
 required-features = ["emulator", "wolverine-interop"]

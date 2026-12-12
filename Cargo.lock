@@ -4944,6 +4944,7 @@ dependencies = [
  "jiff 0.2.32",
  "raddle",
  "raddle-host",
+ "raddle-messaging",
  "raddle-postgres",
  "raddle-serialization",
  "reqwest",
