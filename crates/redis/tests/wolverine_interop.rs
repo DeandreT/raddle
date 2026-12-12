@@ -57,6 +57,53 @@ fn sample_codec() -> Result<WolverineRedisCodec, Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn ordinary_stream_correlation_and_parent_fall_back_independently()
+-> Result<(), Box<dyn std::error::Error>> {
+    let codec = sample_codec()?;
+    let plain = Envelope::encode(&PutReading {
+        sensor: "meter".into(),
+        sequence: 1,
+        note: None,
+    })?
+    .with_header("correlation-id".into(), "untrusted".into())?
+    .with_header("parent-id".into(), "untrusted".into())?;
+    let correlation = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    let native = plain.clone().correlated(correlation, parent)?;
+    let fields = |env: &Envelope, correlation_id, parent_id| -> Result<_, WolverineError> {
+        let entry = codec.encode(
+            env,
+            &WolverineMetadata {
+                correlation_id,
+                parent_id,
+                ..Default::default()
+            },
+        )?;
+        let get = |name| {
+            entry
+                .fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, bytes)| bytes.clone())
+        };
+        Ok((get("wolverine-correlation-id"), get("wolverine-parent-id")))
+    };
+    let c = Some(correlation.to_string().into_bytes());
+    let p = Some(parent.to_string().into_bytes());
+    assert_eq!(fields(&plain, None, None)?, (None, None));
+    assert_eq!(fields(&native, None, None)?, (c.clone(), p.clone()));
+    assert_eq!(
+        fields(&native, Some("trace".into()), None)?,
+        (Some(b"trace".to_vec()), p)
+    );
+    assert_eq!(
+        fields(&native, None, Some("root".into()))?,
+        (c, Some(b"root".to_vec()))
+    );
+    Ok(())
+}
+
+#[test]
 fn redis_payload_double_prefixed_protocol_version_and_entry_id_isolation()
 -> Result<(), Box<dyn std::error::Error>> {
     let codec = sample_codec()?;

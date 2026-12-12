@@ -2,6 +2,10 @@
 //!
 //! Invoked by `runners/run-tier1-brokers.sh` (`--profile redis --broker-uri
 //! <127.0.0.1:port> --tenant <tenant>`) or standalone (`--mode verify|send|receive`).
+//! `--mode application` runs two independent typed originals on isolated loopback.
+
+#[path = "phase2_wolverine_redis_peer/application.rs"]
+mod application;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -178,12 +182,17 @@ fn build_peer(args: &Args) -> Result<WolverineRedisPeer, Box<dyn std::error::Err
         stream_key: args.outbound.clone(),
     })?;
 
-    let binding = Arc::new(WolverineEndpointBinding::new(
+    let mut binding = WolverineEndpointBinding::new(
         Arc::new(aliases),
         codecs,
         WolverineLimits::default(),
         Arc::new(allowlist),
-    )?);
+    )?;
+    if args.mode == "application" {
+        for key in application::RPC_HEADERS {
+            binding = binding.with_allowlisted_native_header(key)?;
+        }
+    }
     let scope = WolverineRedisIdentityScope {
         broker: "redis".to_owned(),
         tenant_id: Some(args.tenant.clone()),
@@ -191,7 +200,7 @@ fn build_peer(args: &Args) -> Result<WolverineRedisPeer, Box<dyn std::error::Err
         consumer_group: args.group.clone(),
     };
     Ok(WolverineRedisPeer::new(
-        WolverineRedisCodec::new(binding),
+        WolverineRedisCodec::new(Arc::new(binding)),
         Some(scope),
     ))
 }
@@ -234,6 +243,9 @@ async fn receive_one_reading(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
+    if args.mode == "application" {
+        application::validate(&args)?;
+    }
     let peer = build_peer(&args)?;
     let redis_uri = normalize_redis_uri(&args.broker_uri, args.redis_db);
     let config = Config {
@@ -263,6 +275,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rust_roundtrip_verified = false;
 
     match args.mode.as_str() {
+        "application" => return application::run(&args, broker, peer, source).await,
         "receive" => {
             let mut receiver = broker
                 .receiver(

@@ -22,6 +22,21 @@ groups must never run concurrently across hosts.
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for durability, scheduling format, ownership, lease and interoperability limits.
 
+## Wolverine Streams
+
+With `wolverine-interop`, register `wolverine::WolverinePublisher` as a remote
+MessageBus endpoint to publish through a configured broker alias with the
+Wolverine codec. This one-way publisher preserves correlation and parent IDs
+but rejects native RPC headers before encoding. `WolverineRedisPeer::receive_batch` returns unsettled entries.
+Dispatch the decoded envelope through a bound inline ingress and await the
+registered handler before calling `complete()` on its held entry.
+
+The `phase2_wolverine_redis_peer` example's `--mode application` uses independent
+originals on distinct loopback streams. It checks the exact pending ID, owner
+and delivery generation before and after handling, then checks that the ID
+has left the group's pending list after fenced `XACK`. Retained stream data
+is independent of acknowledgement.
+
 ## Mapped documents
 
 Use `DocumentStore<D, Id>::from_connection` to map one Serde document type to
