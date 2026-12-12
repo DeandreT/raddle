@@ -5,6 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use azservicebus::{ServiceBusMessage, ServiceBusSender};
 use azure_core::date::OffsetDateTime;
+#[cfg(feature = "wolverine-interop")]
+use raddle::grouping::GroupId;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 #[cfg(feature = "wolverine-interop")]
@@ -47,21 +49,53 @@ impl Transport for Publisher {
 pub struct WolverinePublisher {
     publisher: Arc<Publisher>,
     binding: Arc<WolverineEndpointBinding>,
+    fixed_group: Option<(String, GroupId)>,
 }
 
 #[cfg(feature = "wolverine-interop")]
 impl WolverinePublisher {
     /// Reuse the publisher's configured senders with an explicit contract binding.
     pub fn new(publisher: Arc<Publisher>, binding: Arc<WolverineEndpointBinding>) -> Self {
-        Self { publisher, binding }
+        Self {
+            publisher,
+            binding,
+            fixed_group: None,
+        }
+    }
+
+    /// Restricts this adapter to one configured alias and a trusted logical group.
+    /// The caller must provision that destination as an ordinary, nonpartitioned
+    /// queue. AMQP sender attachment does not verify administrative settings.
+    /// The group is fixed by application configuration, never read from headers.
+    pub fn for_ordinary_queue_group(
+        publisher: Arc<Publisher>,
+        binding: Arc<WolverineEndpointBinding>,
+        alias: &str,
+        group: GroupId,
+    ) -> Result<Self, TransportError> {
+        publisher.sender(alias)?;
+        // The vendored sender additionally bounds the UTF-8 byte count.
+        if !crate::receiver::valid_session_id(group.as_str()) || group.as_str().len() > 128 {
+            return Err(TransportError::Rejected);
+        }
+        Ok(Self {
+            publisher,
+            binding,
+            fixed_group: Some((alias.to_owned(), group)),
+        })
     }
 }
 
 #[cfg(feature = "wolverine-interop")]
 impl Transport for WolverinePublisher {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let group = match &self.fixed_group {
+            Some((alias, group)) if alias == destination => Some(group),
+            Some(_) => return Err(TransportError::Rejected),
+            None => None,
+        };
         self.publisher
-            .publish_wolverine(destination, envelope, &self.binding)
+            .send_wolverine(destination, envelope, &self.binding, group)
             .await
     }
 }
@@ -78,6 +112,18 @@ impl Publisher {
         envelope: &Envelope,
         binding: &WolverineEndpointBinding,
     ) -> Result<(), TransportError> {
+        self.send_wolverine(destination, envelope, binding, None)
+            .await
+    }
+
+    #[cfg(feature = "wolverine-interop")]
+    async fn send_wolverine(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        binding: &WolverineEndpointBinding,
+        group: Option<&GroupId>,
+    ) -> Result<(), TransportError> {
         // An ordinary queue send cannot satisfy a native reply waiter.
         if [
             "raddle-reply-to",
@@ -90,9 +136,13 @@ impl Publisher {
             return Err(TransportError::Rejected);
         }
         let sender = self.sender(destination)?;
-        let message =
-            crate::wolverine::encode(envelope, binding).map_err(|_| TransportError::Rejected)?;
-        Box::pin(sender.lock().await.send_message(message))
+        let message = crate::wolverine::encode(envelope, binding, group)
+            .map_err(|_| TransportError::Rejected)?;
+        let mut sender = sender.lock().await;
+        if group.is_some() && !crate::wolverine::ordinary_path(sender.entity_path()) {
+            return Err(TransportError::Rejected);
+        }
+        Box::pin(sender.send_message(message))
             .await
             .map_err(|_| TransportError::Transient)
     }

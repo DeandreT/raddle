@@ -72,6 +72,8 @@ pub(crate) fn valid_session_id(id: &str) -> bool {
 
 /// A live lock bound to one receiver. Decoding does not settle or discard it.
 pub struct HeldMessage {
+    #[cfg(feature = "wolverine-interop")]
+    scope: crate::wolverine::Scope,
     owner: Uuid,
     message: ServiceBusReceivedMessage,
     settled: bool,
@@ -166,14 +168,16 @@ impl HeldMessage {
     ///
     /// The native `Subject`, `MessageId`, `ContentType` and `CorrelationId` are
     /// authoritative for wire projection. Correlation stays in the untrusted
-    /// Wolverine metadata sidecar. Decoding does not settle the broker lock.
+    /// Wolverine metadata sidecar. On an ordinary primary queue a native group
+    /// is sidecar data only. Session links cannot decode application JSON here.
+    /// Decoding does not settle the broker lock.
     #[cfg(feature = "wolverine-interop")]
     pub fn decode_wolverine(
         &self,
         binding: &WolverineEndpointBinding,
     ) -> Result<WolverineDecoded, WolverineError> {
         let body = self.data_body().map_err(|_| WolverineError::Malformed)?;
-        crate::wolverine::decode(&self.message, binding, body)
+        crate::wolverine::decode(&self.message, binding, self.scope, body)
     }
 
     /// Adapts a single native JSON data section to the caller-selected contract `M`.
@@ -276,6 +280,8 @@ pub(super) fn parse_native_uuid(id: &str) -> Option<Uuid> {
 
 /// Peek-lock receiver; callers commit custody before completing a held message.
 pub struct Receiver {
+    #[cfg(feature = "wolverine-interop")]
+    primary_queue: bool,
     link: Link,
     owner: Uuid,
     _connection: SharedClient,
@@ -305,6 +311,9 @@ impl Receiver {
         if prefetch > 256 {
             return Err(Error::Invalid("prefetch exceeds 256"));
         }
+        #[cfg(feature = "wolverine-interop")]
+        let primary_queue =
+            matches!(&source, Source::Queue(path) if crate::wolverine::ordinary_path(path));
         let (entity, subscription, dead) = match source {
             Source::Queue(entity) => (entity, None, false),
             Source::Subscription {
@@ -393,6 +402,8 @@ impl Receiver {
             Link::Ordinary(receiver)
         };
         Ok(Self {
+            #[cfg(feature = "wolverine-interop")]
+            primary_queue,
             link,
             owner: Uuid::new_v4(),
             _connection: Arc::clone(&connection.client),
@@ -438,6 +449,12 @@ impl Receiver {
         Ok(messages
             .into_iter()
             .map(|message| HeldMessage {
+                #[cfg(feature = "wolverine-interop")]
+                scope: match &self.link {
+                    Link::Session(_) => crate::wolverine::Scope::Session,
+                    Link::Ordinary(_) if self.primary_queue => crate::wolverine::Scope::Queue,
+                    Link::Ordinary(_) => crate::wolverine::Scope::Other,
+                },
                 owner: self.owner,
                 message,
                 settled: false,

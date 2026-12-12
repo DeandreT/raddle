@@ -409,3 +409,26 @@ azservicebus, the AMQP core, and its management/CBS wrappers; they do not need t
 repeat this repository's Cargo patch tables. Keep those vendored directories
 together when using a source checkout. Do not publish the adapter to a registry
 with unpatched dependencies substituted for these sources.
+
+## Ordinary Wolverine JSON and logical groups
+
+With `wolverine-interop`, the [Wolverine 6.62 Azure mapper](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Azure/Wolverine.AzureServiceBus/Internal/AzureServiceBusEnvelopeMapper.cs#L54)
+maps `Envelope.GroupId` to and from SDK `SessionId` (AMQP `properties.group-id`).
+On a non-session queue that field does not grant a session lock or promise ordering.
+Only a session receiver owns a session; `Receiver::session_id()` reports the grant.
+
+`HeldMessage::decode_wolverine` accepts a retained group on a primary queue
+received through an ordinary link without native partition markers. It exposes
+the group as untrusted `metadata.group_id` after decoding, never as `Dispatch`,
+a tenant, a destination or a partition key. Loose application properties do not
+supply that group. A service that omits the field yields no group. Session links
+refuse application JSON in this profile, even if the field is missing. Grouped
+subscriptions and dead letters remain outside this profile.
+
+`WolverinePublisher::new` and direct `publish_wolverine` do not replay a received
+group. To send one, use `WolverinePublisher::for_ordinary_queue_group` with a
+trusted `GroupId` and one fixed alias provisioned as a **nonpartitioned,
+non-session queue**. Verify that topology independently: an AMQP sender cannot
+establish it. The adapter rejects other aliases, dispatch overrides, loose
+group/partition/session markers and reply requests. A logical application group
+does not select a shard, provider or queue. This is a single immediate send.
