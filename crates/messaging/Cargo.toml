@@ -20,6 +20,7 @@ rabbitmq-wolverine-interop = ["dep:raddle-rabbitmq", "raddle-rabbitmq/wolverine-
 serialization-ingress = ["dep:raddle-serialization"]
 serialization-rpc = ["dep:raddle-serialization"]
 testkit = []
+wolverine-tcp-example = ["raddle-tcp/wolverine-interop", "raddle-serialization/wolverine-interop"]
 
 [dependencies]
 opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
@@ -64,3 +65,7 @@ required-features = ["rabbitmq-wolverine-interop"]
 
 [lints]
 workspace = true
+
+[[example]]
+name = "wolverine_tcp_peer"
+required-features = ["wolverine-tcp-example"]

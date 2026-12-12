@@ -11,6 +11,7 @@ readme = "README.md"
 [features]
 default = []
 serialization = ["dep:raddle-serialization"]
+wolverine-interop = ["raddle-serialization/wolverine-interop"]
 
 [dependencies]
 raddle.workspace = true
@@ -24,8 +25,10 @@ prost = "0.14.4"
 chrono.workspace = true
 raddle-host.workspace = true
 raddle-postgres.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 serde.workspace = true
+uuid.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
