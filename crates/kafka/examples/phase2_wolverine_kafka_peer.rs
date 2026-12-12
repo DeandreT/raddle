@@ -1,7 +1,10 @@
 //! Phase 2 Wolverine V6.62.0 bidirectional Apache Kafka 4.1.2 peer CLI.
 //!
 //! Invoked by `runners/run-tier1-brokers.sh` (`--profile kafka --broker-uri
-//! <127.0.0.1:port> --tenant <tenant>`) or standalone (`--mode verify|send|receive`).
+//! <127.0.0.1:port> --tenant <tenant>`) or standalone (`--mode verify|send|receive|application`).
+
+#[path = "phase2_wolverine_kafka_peer/application.rs"]
+mod application;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -169,19 +172,24 @@ fn build_peer(args: &Args) -> Result<WolverineKafkaPeer, Box<dyn std::error::Err
         prefix: "wolverine-reply-".to_owned(),
     })?;
 
-    let binding = Arc::new(WolverineEndpointBinding::new(
+    let mut binding = WolverineEndpointBinding::new(
         Arc::new(aliases),
         codecs,
         WolverineLimits::default(),
         Arc::new(allowlist),
-    )?);
+    )?;
+    if args.mode == "application" {
+        for key in application::RPC_MARKERS {
+            binding = binding.with_allowlisted_native_header(key)?;
+        }
+    }
     let scope = WolverineKafkaIdentityScope {
         broker: "kafka".to_owned(),
         tenant_id: Some(args.tenant.clone()),
         group_id: args.group.clone(),
     };
     Ok(WolverineKafkaPeer::new(
-        WolverineKafkaCodec::new(binding),
+        WolverineKafkaCodec::new(Arc::new(binding)),
         Some(scope),
     ))
 }
@@ -206,6 +214,9 @@ fn client_settings(broker_uri: &str) -> Result<ClientSettings, Box<dyn std::erro
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = parse_args()?;
     let peer = build_peer(&args)?;
+    if args.mode == "application" {
+        return application::run(&args, peer.codec().clone()).await;
+    }
     let timeout = Duration::from_secs(args.timeout_seconds);
 
     let mut messages_decoded = Vec::new();
