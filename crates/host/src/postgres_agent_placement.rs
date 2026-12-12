@@ -87,7 +87,7 @@ impl CapacityAdmission {
 ///
 /// The application calls [`Self::tick`] on its own schedule. Live assignments,
 /// including unready factories, stay in place unless opted into joined store
-/// affinity relocation or monitored overload shedding.
+/// affinity relocation, ordinary load balancing or monitored overload shedding.
 pub struct PostgresAgentPlacement {
     cluster: Cluster,
     member: Node,
@@ -98,6 +98,7 @@ pub struct PostgresAgentPlacement {
     durability_stores: BTreeMap<String, String>,
     group_sizes: BTreeMap<String, usize>,
     relocation: BTreeMap<String, Duration>,
+    balancing: BTreeMap<String, Duration>,
     relocation_sources: Vec<PostgresAgentHandle>,
     capacity: Option<CapacityAdmission>,
 }
@@ -120,6 +121,7 @@ impl PostgresAgentPlacement {
             durability_stores: BTreeMap::new(),
             group_sizes: BTreeMap::new(),
             relocation: BTreeMap::new(),
+            balancing: BTreeMap::new(),
             relocation_sources: Vec::new(),
             capacity: None,
         }
@@ -224,6 +226,29 @@ impl PostgresAgentPlacement {
         Ok(())
     }
 
+    /// Opts one ordinary, unit-weight agent into joined live balancing.
+    /// A tick may transfer it only when the source has at least two more
+    /// units of work than an eligible destination. Group and store bindings
+    /// and companion preferences exclude the agent from this policy.
+    pub fn balance_live_agent(
+        &mut self,
+        agent: &str,
+        confirmation_timeout: Duration,
+    ) -> Result<(), HostError> {
+        if !self.routes.contains_key(agent)
+            || !self.cluster.has_application_agent(agent)
+            || self.cluster.is_projection_view(agent)
+            || !(Duration::from_millis(1)..=Duration::from_secs(3600))
+                .contains(&confirmation_timeout)
+        {
+            return Err(HostError::Invalid(
+                "live balancing needs an ordinary route and a bounded join",
+            ));
+        }
+        self.balancing.insert(agent.into(), confirmation_timeout);
+        Ok(())
+    }
+
     /// Supplies the issued local registration of an already running agent.
     /// Startable factories registered with this evaluator supply it automatically.
     pub fn register_relocation_source(
@@ -231,7 +256,8 @@ impl PostgresAgentPlacement {
         source: PostgresAgentHandle,
     ) -> Result<(), HostError> {
         if source.lease.namespace() != self.member.namespace()
-            || !self.relocation.contains_key(source.lease.agent())
+            || !(self.relocation.contains_key(source.lease.agent())
+                || self.balancing.contains_key(source.lease.agent()))
             || self.relocation_sources.len() >= 256
             || self.relocation_sources.iter().any(|existing| {
                 existing.lease.agent() == source.lease.agent()
@@ -425,7 +451,17 @@ impl PostgresAgentPlacement {
                     .and_then(|owner| admission.get(&owner).copied().flatten())
                     .is_some_and(|reading| reading.overloaded)
             });
-            if row.live && shed.is_none() && !self.relocation.contains_key(&row.agent) {
+            let balance = self.balancing.get(&row.agent).filter(|_| {
+                !self.group_sizes.contains_key(&row.agent)
+                    && !self.companions.contains_key(&row.agent)
+                    && !self.projection_stores.contains_key(&row.agent)
+                    && !self.durability_stores.contains_key(&row.agent)
+            });
+            if row.live
+                && shed.is_none()
+                && balance.is_none()
+                && !self.relocation.contains_key(&row.agent)
+            {
                 continue;
             }
             if self.cluster.is_agent_paused(&row.agent).await? {
@@ -515,6 +551,15 @@ impl PostgresAgentPlacement {
                         load.get(instance).copied().unwrap_or_default()
                     });
                     shed.confirm
+                } else if let Some(confirm) = balance {
+                    let source_load = load.get(&owner).copied().unwrap_or_default();
+                    eligible.retain(|(instance, _)| {
+                        load.get(instance).copied().unwrap_or_default() + 1 < source_load
+                    });
+                    eligible.sort_by_key(|(instance, _)| {
+                        load.get(instance).copied().unwrap_or_default()
+                    });
+                    *confirm
                 } else {
                     let (Some(confirm), Some(counts)) = (
                         self.relocation.get(&row.agent),

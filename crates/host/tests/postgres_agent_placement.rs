@@ -30,6 +30,8 @@ mod cohort;
 mod database_groups;
 #[path = "postgres_agent_placement/node_restart.rs"]
 mod node_restart;
+#[path = "postgres_agent_placement/paused_cohort.rs"]
+mod paused_cohort;
 #[path = "postgres_agent_placement/projection_warmup.rs"]
 mod projection_warmup;
 

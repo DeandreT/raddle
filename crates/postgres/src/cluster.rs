@@ -21,6 +21,7 @@ use crate::events::ProjectionVersion;
 mod stale_nodes;
 pub use stale_nodes::StaleNodeObserver;
 
+mod authority;
 mod identity;
 mod pin;
 pub use identity::{NodeDiagnostic, NodeIdentity, NodeRecord};
@@ -466,12 +467,16 @@ impl Cluster {
         cluster.bounded(async {
             let mut tx = cluster.pool.begin().await?;
             cluster.deadlines(&mut tx).await?;
-            sqlx::query("INSERT INTO raddle_cluster_namespaces(namespace,configuration) VALUES($1,$2) ON CONFLICT DO NOTHING")
-                .bind(&cluster.options.namespace).bind(cluster.options.configuration()).execute(&mut *tx).await?;
+            let enrolled = sqlx::query("INSERT INTO raddle_cluster_namespaces(namespace,configuration) VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(&cluster.options.namespace).bind(cluster.options.configuration()).execute(&mut *tx).await?.rows_affected() == 1;
             cluster.lock(&mut tx, false).await?;
-            for (name, role) in &cluster.options.agents {
-                sqlx::query("INSERT INTO raddle_cluster_agents(namespace,name,required_role) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-                    .bind(&cluster.options.namespace).bind(name).bind(role).execute(&mut *tx).await?;
+            if enrolled {
+                for (name, role) in &cluster.options.agents {
+                    sqlx::query("INSERT INTO raddle_cluster_agents(namespace,name,required_role) VALUES($1,$2,$3)")
+                        .bind(&cluster.options.namespace).bind(name).bind(role).execute(&mut *tx).await?;
+                }
+            } else {
+                cluster.reconnect_agents(&mut tx).await?;
             }
             tx.commit().await?;
             Ok(())
@@ -1003,6 +1008,15 @@ impl Cluster {
             self.live_member(&mut tx, node.instance).await?;
             sqlx::query("UPDATE raddle_cluster_agents SET owner=NULL,lease_until=NULL WHERE namespace=$1 AND owner=$2")
                 .bind(&node.namespace).bind(node.instance).execute(&mut *tx).await?;
+            // Missing placements cannot fire the normal authority trigger.
+            // Release only this live incarnation, retaining logical pins.
+            sqlx::query(
+                "UPDATE raddle_cluster_agent_authority a SET owner=NULL,lease_until=NULL
+                 WHERE a.namespace=$1 AND a.owner=$2 AND NOT EXISTS (
+                    SELECT 1 FROM raddle_cluster_agents p WHERE p.namespace=a.namespace AND p.name=a.name
+                 )",
+            )
+                .bind(&node.namespace).bind(node.instance).execute(&mut *tx).await?;
             sqlx::query(
                 "WITH member AS (
                      DELETE FROM raddle_cluster_members WHERE namespace=$1 AND instance=$2
@@ -1012,6 +1026,7 @@ impl Cluster {
                  SELECT namespace,instance,label,'departed',clock_timestamp() FROM member",
             )
                 .bind(&node.namespace).bind(node.instance).execute(&mut *tx).await?;
+            self.reconnect_agents(&mut tx).await?;
             tx.commit().await?;
             Ok(())
         }).await

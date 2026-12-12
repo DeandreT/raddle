@@ -68,7 +68,7 @@ impl Cluster {
             } else {
                 None
             };
-            sqlx::query(
+            let changed = sqlx::query(
                 "UPDATE raddle_cluster_agents SET pinned_node=$3,pinned_owner=$4,
                     owner=CASE WHEN $3 IS NULL OR owner=$4 THEN owner END,
                     lease_until=CASE WHEN $3 IS NULL OR owner=$4 THEN lease_until END
@@ -80,6 +80,9 @@ impl Cluster {
             .bind(pinned_owner)
             .execute(&mut *tx)
             .await?;
+            if changed.rows_affected() != 1 {
+                return Err(ClusterError::StaleLease);
+            }
             tx.commit().await?;
             Ok(())
         })

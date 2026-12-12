@@ -35,6 +35,40 @@ pub struct PostgresAgentHandle {
 }
 
 impl PostgresAgentHandle {
+    /// Joins this local copy only when a newer live assignment supersedes it.
+    /// A vacancy, missing row or hold is not evidence of a running successor.
+    /// This never changes the assignment or sends a remote stop.
+    pub async fn join_surplus(
+        &self,
+        confirmation_timeout: Duration,
+    ) -> Result<bool, PostgresAgentStopError> {
+        if self.joined.borrow().is_some() {
+            return Ok(false);
+        }
+        let superseded = self.cluster.assignments(256).await?.iter().any(|row| {
+            row.agent == self.lease.agent() && row.live && row.epoch > self.lease.epoch()
+        });
+        if !superseded {
+            return Ok(false);
+        }
+        self.stop_and_join(confirmation_timeout).await?;
+        Ok(true)
+    }
+
+    /// Opt-in repair of a lost ordinary placement. Only the still-authorized
+    /// local registration can join its task and obtain a fresh generation.
+    /// Register the returned lease with `Host::postgres_agent` before running it.
+    pub async fn restore_lost_assignment(
+        &self,
+        confirmation_timeout: Duration,
+    ) -> Result<Option<Lease>, PostgresAgentStopError> {
+        if !self.cluster.can_restore_agent(&self.lease).await? {
+            return Ok(None);
+        }
+        self.stop_and_join(confirmation_timeout).await?;
+        Ok(Some(self.cluster.restore_joined_agent(&self.lease).await?))
+    }
+
     /// The issued lease captured by this named local registration.
     #[cfg(feature = "postgres-agent-remote")]
     pub fn lease(&self) -> &Lease {
