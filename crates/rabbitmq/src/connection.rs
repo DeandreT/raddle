@@ -183,6 +183,7 @@ impl Connection {
             channel,
             routes: configured,
             topic_alias: None,
+            retry_missing_queues: false,
             _connection: Arc::clone(&self.inner),
         })
     }
@@ -414,6 +415,7 @@ pub struct Publisher {
     channel: Channel,
     routes: HashMap<String, Route>,
     topic_alias: Option<String>,
+    retry_missing_queues: bool,
     _connection: Arc<lapin::Connection>,
 }
 impl Transport for Publisher {
@@ -467,6 +469,15 @@ impl Transport for Publisher {
 }
 
 impl Publisher {
+    /// Treat a mandatory `NO_ROUTE` return on the default exchange as transient.
+    /// Use this for an outbox whose target queues may be provisioned after a send.
+    /// The caller's retry policy owns the delay and attempt limit.
+    #[must_use]
+    pub fn retry_missing_queues(mut self) -> Self {
+        self.retry_missing_queues = true;
+        self
+    }
+
     /// Samples the confirmed channel for a configured alias without sending traffic.
     /// An available publisher does not prove that the route is bound or a future send will succeed.
     pub fn health(&self, alias: &str) -> Option<EndpointHealth<'_>> {
@@ -691,6 +702,13 @@ impl Publisher {
             .map_err(|_| TransportError::Transient)?;
         match confirm {
             Confirmation::Ack(None) => Ok(()),
+            Confirmation::Ack(Some(returned))
+                if self.retry_missing_queues
+                    && route.exchange.is_empty()
+                    && returned.reply_code == 312 =>
+            {
+                Err(TransportError::Transient)
+            }
             Confirmation::Ack(Some(_)) => Err(TransportError::Rejected),
             Confirmation::Nack(_) => Err(TransportError::Transient),
             Confirmation::NotRequested => Err(TransportError::Rejected),

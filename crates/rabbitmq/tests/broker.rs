@@ -319,6 +319,15 @@ async fn confirms_returns_prefetch_and_explicit_settlement() -> Result<(), Box<d
         );
         routed?;
         assert_eq!(returned, Err(TransportError::Rejected));
+        let publisher = publisher.retry_missing_queues();
+        assert_eq!(
+            publisher.publish("missing", &second).await,
+            Err(TransportError::Transient)
+        );
+        assert_eq!(
+            publisher.publish("unknown", &second).await,
+            Err(TransportError::Rejected)
+        );
         publisher.publish("queue", &second).await?;
         let mut receiver = connection.receiver(&queue, 1).await?;
         let mut held = receiver
