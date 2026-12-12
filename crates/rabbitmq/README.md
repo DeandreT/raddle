@@ -4,6 +4,14 @@ RabbitMQ AMQP 0-9-1 transport for raddle. Configured route aliases use publisher
 confirms and mandatory routing. Receivers use bounded prefetch and explicit
 acknowledgment or rejection.
 
+With `wolverine-interop`, register `wolverine::WolverinePublisher::new(publisher,
+codec)` as a remote MessageBus destination to send an ordinary typed message
+with Wolverine framing and mandatory confirms. On receipt, dispatch the
+decoded envelope through a bound inline ingress before calling
+`delivery.held.complete()`. The `raddle-messaging` example
+`phase2_wolverine_rabbitmq_application` shows both directions on independent
+queues with the `rabbitmq-wolverine-interop` feature.
+
 Commit durable custody before acknowledging an incoming message. An interrupted
 send confirmation is uncertain, so retries retain the original envelope identity.
 Durability also depends on the application's exchanges, bindings, and queue

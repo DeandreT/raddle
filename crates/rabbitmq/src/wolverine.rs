@@ -11,7 +11,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use lapin::BasicProperties;
 use lapin::types::{AMQPValue, FieldTable, LongString, ShortString};
-use raddle::transport::TransportError;
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_serialization::wolverine::metadata::{
     DuplicateHeaderPolicy, PROTOCOL_VERSION_KEY, PROTOCOL_VERSION_VALUE, WireTimestampMode,
@@ -405,6 +405,37 @@ impl WolverineRabbitMqCodec {
             reason,
             count,
         })
+    }
+}
+
+/// Confirmed Wolverine messages on the publisher's configured aliases.
+/// Register this adapter as a remote MessageBus destination.
+pub struct WolverinePublisher {
+    publisher: Arc<Publisher>,
+    codec: WolverineRabbitMqCodec,
+}
+
+impl WolverinePublisher {
+    /// Uses mandatory routing and the supplied endpoint's wire contracts.
+    pub fn new(publisher: Arc<Publisher>, codec: WolverineRabbitMqCodec) -> Self {
+        Self { publisher, codec }
+    }
+}
+
+impl Transport for WolverinePublisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let metadata = WolverineMetadata {
+            correlation_id: envelope.correlation_id().map(|id| id.to_string()),
+            parent_id: envelope.causation_id().map(|id| id.to_string()),
+            ..WolverineMetadata::default()
+        };
+        let frame = self
+            .codec
+            .encode(envelope, &metadata, Utc::now())
+            .map_err(|_| TransportError::Rejected)?;
+        self.publisher
+            .publish_wolverine_native(destination, None, true, &frame.body, &frame.properties)
+            .await
     }
 }
 

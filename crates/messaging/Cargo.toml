@@ -16,6 +16,7 @@ rabbitmq-hosted-system = ["dep:raddle-rabbitmq"]
 rabbitmq-native-ack = ["dep:raddle-rabbitmq"]
 rabbitmq-postgres-recovery = ["dep:raddle-rabbitmq", "raddle-rabbitmq/postgres-recovery"]
 rabbitmq-receive = ["dep:raddle-rabbitmq", "opentelemetry/trace"]
+rabbitmq-wolverine-interop = ["dep:raddle-rabbitmq", "raddle-rabbitmq/wolverine-interop", "dep:raddle-serialization", "raddle-serialization/wolverine-interop"]
 serialization-ingress = ["dep:raddle-serialization"]
 serialization-rpc = ["dep:raddle-serialization"]
 testkit = []
@@ -56,6 +57,10 @@ lapin = { version = "4.12.3", default-features = false, features = ["tokio", "ru
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util", "net", "io-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+
+[[example]]
+name = "phase2_wolverine_rabbitmq_application"
+required-features = ["rabbitmq-wolverine-interop"]
 
 [lints]
 workspace = true
