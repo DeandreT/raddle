@@ -160,10 +160,17 @@ run after the original registration exits.
 
 `PostgresAgentPlacement` evaluates vacancies for a set of these in-process
 routes. Schedule `tick` from the application; only the elected member queues
-starts. It skips held and live assignments, including factories that are
+starts. By default it skips held and live assignments, including factories that are
 still starting, and prefers eligible members with fewer live assignments.
 After the incumbent Host shuts down and its member leaves, the next elected
 pass can fill its vacancies through the same fenced START path.
+
+Use `balance_live_agent` on each evaluator to opt an ordinary agent into
+joined transfers when a member joins. Register the new route with
+`register_route`. A move requires a load difference of at least two, so a
+one-unit transfer reduces the imbalance. Pins and capacity admission still
+apply. Group, companion and store bindings exclude that agent from ordinary
+balancing. The source must join before the destination receives a new fence.
 
 Warm-up members keep their advertised roles and heartbeat, but the evaluator
 does not use them for ordinary vacancies or leadership. PostgreSQL also
