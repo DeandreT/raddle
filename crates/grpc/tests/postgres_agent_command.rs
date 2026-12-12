@@ -36,6 +36,9 @@ const COMMAND: &str = "postgres-agent.command";
 const AGENT: &str = "recovery";
 const WAIT: Duration = Duration::from_secs(15);
 
+#[path = "postgres_agent_command/own_and_peer.rs"]
+mod own_and_peer;
+
 #[derive(Default)]
 struct StartGate {
     entered: Notify,
