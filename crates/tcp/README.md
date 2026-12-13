@@ -85,3 +85,29 @@ reply alias. The response conversation ID is the original envelope ID.
 The paired application is the `wolverine_tcp_peer` example in
 `raddle-messaging`, enabled by its `wolverine-tcp-example` feature. It takes
 `LISTEN_PORT PEER_PORT` and reads `go` and `stop` from standard input.
+
+### Addressed command outcomes
+
+Under the same feature, `wolverine::commands::Commands::<M>::bind` opts a
+dedicated listener into one explicitly mapped command type. Use one command
+per batch on an independently isolated, trusted loopback pair. Neither TCP
+nor a matching address authenticates a process. The stock caller uses
+`IDestinationEndpoint.InvokeAsync(command)` with a reply address. The Rust
+receiver finishes the frame handshake before invoking the handler. Return
+`Outcome::Completed` after the effect or `Outcome::Failed` for a definite
+terminal error. An uncertain result sends neither. Only a fixed failure
+description is returned.
+
+In the other direction `send_command` registers before sending; its
+`PendingCommand::wait` awaits the separate `binary/wolverine` acknowledgement
+within the original deadline. Configure Wolverine's `EnableAutomaticFailureAcks`
+and a terminal error policy for negative outcomes; stock failure text can
+include exception details, so use a safe policy on the trusted peer. Rust
+discards that text. A timeout, cancellation or lost receipt is not evidence
+of failure and does not cause a resend.
+
+Replay protection is process-local: each binding retains up to 65,536
+incoming and outgoing command IDs and received acknowledgement IDs, reserving
+space for outstanding outcomes. Exhaustion refuses new work. There is no
+durable deduplication across restarts. Typed replies, one-way sends and inline
+empty responses are separate protocols.

@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Error, Limits};
 
+pub mod commands;
+
 // The released protocol preserves the original Rhino Queues spelling.
 const RECEIVED: &[u8; 16] = b"R\0e\0c\0i\0e\0v\0e\0d\0";
 const ACKNOWLEDGED: &[u8; 24] = b"A\0c\0k\0n\0o\0w\0l\0e\0d\0g\0e\0d\0";
@@ -299,6 +301,22 @@ impl Receiver {
         consumer: Arc<C>,
         cancellation: CancellationToken,
     ) -> Result<(), Error> {
+        self.run_with(cancellation, move |stream, route| {
+            let consumer = Arc::clone(&consumer);
+            async move { serve(stream, &route, &*consumer).await }
+        })
+        .await
+    }
+
+    async fn run_with<F, Fut>(
+        self,
+        cancellation: CancellationToken,
+        serve_connection: F,
+    ) -> Result<(), Error>
+    where
+        F: Fn(TcpStream, WolverineTcp) -> Fut + Send + Sync,
+        Fut: Future<Output = Result<(), Error>> + Send + 'static,
+    {
         let mut connections = JoinSet::new();
         let result = loop {
             tokio::select! {
@@ -311,10 +329,10 @@ impl Receiver {
                         continue;
                     }
                     let route = self.route.clone();
-                    let consumer = Arc::clone(&consumer);
                     let deadline = Instant::now() + route.0.limits.deadline;
+                    let job = serve_connection(stream, route);
                     connections.spawn(async move {
-                        let _ = timeout_at(deadline, serve(stream, &route, &*consumer)).await;
+                        let _ = timeout_at(deadline, job).await;
                     });
                 }
             }
@@ -352,10 +370,10 @@ async fn send_batch(peer: SocketAddr, batch: &[u8]) -> Result<(), Error> {
     }
 }
 
-async fn receive_batch(
+async fn read_frames(
     stream: &mut TcpStream,
     route: &WolverineTcp,
-) -> Result<Option<Vec<WolverineDecoded>>, Error> {
+) -> Result<Option<Vec<raddle_serialization::wolverine::binary::RawBinaryEnvelope>>, Error> {
     let length = stream.read_i32_le().await.map_err(|_| Error::Uncertain)?;
     if length == 0 {
         return Ok(None);
@@ -373,6 +391,16 @@ async fn receive_batch(
     if frames.is_empty() {
         return Err(Error::Rejected);
     }
+    Ok(Some(frames))
+}
+
+async fn receive_batch(
+    stream: &mut TcpStream,
+    route: &WolverineTcp,
+) -> Result<Option<Vec<WolverineDecoded>>, Error> {
+    let Some(frames) = read_frames(stream, route).await? else {
+        return Ok(None);
+    };
     let binding = &route.0.binding;
     let messages = frames
         .iter()
