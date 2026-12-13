@@ -58,12 +58,31 @@ impl Listener {
     /// This never settles the Kafka record. Complete it after successful handling
     /// or custody; on failure it remains an unfinished offset barrier.
     pub async fn dispatch(&self, record: &Received) -> Result<(), ListenerError> {
+        self.dispatch_inner(record, false).await
+    }
+
+    /// Dispatch a caller-queued record only if its original assignment is still
+    /// current locally. Keep polling the receiver to serve rebalance callbacks.
+    /// This gates endpoint admission, not subsequent execution or settlement.
+    /// Already-started effects may repeat; complete only on the owning receiver.
+    pub async fn dispatch_current(&self, record: &Received) -> Result<(), ListenerError> {
+        self.dispatch_inner(record, true).await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        record: &Received,
+        check_assignment: bool,
+    ) -> Result<(), ListenerError> {
         let message = record.message();
         if message.topic() != self.topic.as_str() {
             return Err(ListenerError::Topic);
         }
         record.validate().map_err(ListenerError::Record)?;
         let envelope = (self.decode)(message).map_err(ListenerError::Decode)?;
+        if check_assignment {
+            record.check_assignment().map_err(ListenerError::Record)?;
+        }
         self.endpoint
             .dispatch(envelope)
             .await

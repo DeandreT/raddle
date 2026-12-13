@@ -130,6 +130,10 @@ struct PendingCommit {
 /// Headers remain untrusted input. Dropping it does not acknowledge custody;
 /// its unfinished partition prefix remains a barrier until assignment recovery.
 pub struct Received {
+    #[cfg(feature = "listener")]
+    receiver_lifetime: std::sync::Weak<()>,
+    #[cfg(feature = "listener")]
+    assignment: std::sync::Weak<BaseConsumer<Context>>,
     owner: Uuid,
     generation: Uuid,
     token: Token,
@@ -139,6 +143,29 @@ pub struct Received {
     failure_copy: Option<(String, Publication)>,
 }
 impl Received {
+    #[cfg(feature = "listener")]
+    pub(crate) fn check_assignment(&self) -> Result<(), Error> {
+        // A cancelled poll or timed-out commit may still own the native client.
+        // Only Receiver owns the marker; dispatch checks never extend its life.
+        if self.receiver_lifetime.strong_count() == 0 {
+            return Err(Error::Stale);
+        }
+        let consumer = self.assignment.upgrade().ok_or(Error::Stale)?;
+        let ownership = &consumer.context().0;
+        ownership.ensure_live()?;
+        if consumer.assignment_lost()
+            || ownership
+                .generations
+                .lock()
+                .map_err(|_| Error::Native)?
+                .get(&self.partition)
+                != Some(&self.generation)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
     /// Exact backend message, including binary keys, headers and null tombstones.
     pub fn message(&self) -> &OwnedMessage {
         &self.message
@@ -168,6 +195,8 @@ pub enum Settlement {
 /// while processing to service membership callbacks; native heartbeats do not
 /// remove Kafka's max-poll requirement. This is not a host-owned handler runner.
 pub struct Receiver {
+    #[cfg(feature = "listener")]
+    lifetime: Arc<()>,
     consumer: Arc<BaseConsumer<Context>>,
     ownership: Arc<Ownership>,
     owner: Uuid,
@@ -208,6 +237,8 @@ impl Receiver {
                 .map_err(|_| Error::Configuration)?;
             Ok(Self {
                 consumer: Arc::new(consumer),
+                #[cfg(feature = "listener")]
+                lifetime: Arc::new(()),
                 ownership,
                 owner: Uuid::new_v4(),
                 limits: settings.limits,
@@ -321,6 +352,10 @@ impl Receiver {
             .observe(message.offset(), ())
             .map_err(|_| Error::Native)?;
         Ok(Received {
+            #[cfg(feature = "listener")]
+            assignment: Arc::downgrade(&self.consumer),
+            #[cfg(feature = "listener")]
+            receiver_lifetime: Arc::downgrade(&self.lifetime),
             owner: self.owner,
             generation,
             token,

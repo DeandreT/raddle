@@ -25,6 +25,8 @@ fn receiver() -> Receiver {
         .unwrap();
     Receiver {
         consumer: Arc::new(consumer),
+        #[cfg(feature = "listener")]
+        lifetime: Arc::new(()),
         ownership,
         owner: Uuid::new_v4(),
         limits: Limits::default(),
@@ -61,6 +63,18 @@ fn own(receiver: &Receiver, partition: i32) -> Uuid {
         .unwrap()
         .insert(("controlled".into(), partition), generation);
     generation
+}
+
+#[cfg(feature = "listener")]
+#[test]
+fn queued_record_loses_admission_even_if_native_work_outlives_receiver() {
+    let mut receiver = receiver();
+    own(&receiver, 0);
+    let queued = receiver.observe(message(0, 0)).unwrap();
+    let native_work = Arc::clone(&receiver.consumer);
+    drop(receiver);
+    assert_eq!(queued.check_assignment(), Err(Error::Stale));
+    drop(native_work);
 }
 
 #[test]
