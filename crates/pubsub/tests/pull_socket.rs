@@ -804,6 +804,88 @@ async fn streaming_pull_reopens_after_disconnect_and_closes_when_idle() {
 #[ignore = "requires a fresh disposable PostgreSQL database via RADDLE_PUBSUB_TEST_PG_SOCKET"]
 async fn streaming_ordered_custody_defers_same_key_when_predecessor_ack_is_lost() {
     let (pool, store) = database("ordering").await;
+    let (fixture, channel, stop, task) = serve(&pool).await;
+    let mut subscriber = Subscriber::<Order>::new(channel, A, "tenant-a", "orders", store)
+        .unwrap()
+        .with_ordered_custody();
+    let auth = "Bearer local-a".parse().unwrap();
+    fixture.state.lock().unwrap().lose_stream_ack_for = Some("stream-retry".into());
+    fixture.enqueue_keyed(A, "stream-retry", "head", "held-key");
+    fixture.enqueue_keyed(A, "follower", "follower", "held-key");
+    fixture.enqueue_keyed(A, "neighbor", "neighbor", "independent-key");
+    let mut stream = subscriber.open_stream(Some(&auth)).await.unwrap();
+    let reports = timeout(Duration::from_secs(10), stream.receive_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reports.len(), 3);
+    assert_report(
+        &reports[0],
+        "stream-retry",
+        Custody::Committed,
+        Err(Code::Unavailable),
+    );
+    assert_report(&reports[1], "follower", Custody::Deferred, Ok(()));
+    assert_report(&reports[2], "neighbor", Custody::Committed, Ok(()));
+    let rows = || async {
+        sqlx::query_scalar::<_, String>("SELECT key FROM raddle_idempotency ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows().await, ["neighbor", "stream-retry"]);
+    assert!(matches!(
+        timeout(Duration::from_secs(8), stream.receive_next())
+            .await
+            .unwrap(),
+        Err(raddle_pubsub::Error::Stream(Code::Unavailable))
+    ));
+    drop(stream);
+
+    let mut reopened = subscriber.open_stream(Some(&auth)).await.unwrap();
+    let reports = timeout(Duration::from_secs(10), reopened.receive_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(reports.len(), 2);
+    assert_report(&reports[0], "stream-retry", Custody::Committed, Ok(()));
+    assert_report(&reports[1], "follower", Custody::Committed, Ok(()));
+    assert_eq!(rows().await, ["follower", "neighbor", "stream-retry"]);
+    {
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.retry_requested, [(A.into(), "follower".into(), 1)]);
+        assert_eq!(
+            state.acknowledged,
+            [
+                (A.into(), "neighbor".into(), 1),
+                (A.into(), "stream-retry".into(), 2),
+                (A.into(), "follower".into(), 2),
+            ]
+        );
+    }
+    drop(reopened);
+    timeout(Duration::from_secs(8), fixture.stream_closed.notified())
+        .await
+        .unwrap();
+    drop(subscriber);
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(8), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    pool.close().await;
+    println!(
+        "an unconfirmed head ACK deferred same-key custody while an unrelated key committed; reopen acknowledged head then follower with three unique receipts"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh ordering_application PostgreSQL database via RADDLE_PUBSUB_TEST_PG_SOCKET"]
+async fn streaming_ordered_custody_applies_follower_once_after_predecessor_ack_recovers() {
+    let (pool, store) = database("ordering_application").await;
     sqlx::query("CREATE TABLE applied_orders (message_id uuid PRIMARY KEY, tenant text NOT NULL, name text NOT NULL)")
         .execute(&pool)
         .await
