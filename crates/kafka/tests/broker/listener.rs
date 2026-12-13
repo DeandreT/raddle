@@ -227,3 +227,191 @@ async fn typed_raw_json_listener_dispatches_plain_producer_records() {
     admin.delete_managed(&specs).await.unwrap();
     admin.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Kafka 4 via RADDLE_KAFKA_TEST_BROKERS"]
+async fn cooperative_handoff_fences_queued_dispatch_and_late_completion() {
+    use raddle_kafka::{Error, Topic};
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio::time::timeout;
+
+    fn orders(
+        topic: &Topic,
+        gate: Arc<Semaphore>,
+        effects: mpsc::UnboundedSender<(u32, Uuid)>,
+    ) -> Listener {
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        let (queue, _runner) = LocalQueue::new(QueueSettings {
+            mode: QueueMode::Inline,
+            capacity: 2,
+            parallelism: 2,
+        })
+        .unwrap();
+        bus.local("orders", queue).unwrap();
+        bus.handle::<Order, _, _>("orders", move |order, context| {
+            let effects = effects.clone();
+            let gate = gate.clone();
+            async move {
+                assert_eq!(context.origin().tenant(), "configured-tenant");
+                assert_eq!(context.origin().source(), "kafka-orders");
+                effects
+                    .send((order.number, context.envelope().id()))
+                    .unwrap();
+                if order.number.is_multiple_of(2) {
+                    gate.acquire().await.unwrap().forget();
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+        let origin =
+            TrustedOrigin::authenticated("configured-tenant", "kafka-orders", None).unwrap();
+        Listener::new(
+            topic.clone(),
+            bus.build().receiving_endpoint("orders", origin).unwrap(),
+        )
+    }
+
+    let topic = name("listener-handoff");
+    let specs = [TopicSpec::managed(topic.clone(), 2, 1).unwrap()];
+    let admin = Admin::connect(&settings()).await.unwrap();
+    admin.declare(&specs).await.unwrap();
+    let group = format!("raddle-handoff-{}", Uuid::new_v4());
+    let subscribe = || {
+        ConsumerSettings::try_new(
+            &group,
+            vec![topic.clone()],
+            Membership::Cooperative,
+            None,
+            CommitStrategy::PerMessage,
+        )
+        .unwrap()
+        .from_beginning()
+    };
+    let producer: FutureProducer = config().create().unwrap();
+    let mut originals = Vec::new();
+    for number in 0..4_u32 {
+        let envelope = Envelope::encode(&Order { number }).unwrap();
+        let bytes = envelope.to_vec().unwrap();
+        let partition = (number / 2) as i32;
+        let sent = producer
+            .send(
+                FutureRecord::<str, _>::to(topic.as_str())
+                    .partition(partition)
+                    .payload(&bytes),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (sent.partition, sent.offset),
+            (partition, i64::from(number % 2))
+        );
+        originals.push((number, envelope.id(), bytes));
+    }
+    let mut first = Receiver::connect(settings(), subscribe()).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(next(&mut first).await);
+    }
+    held.sort_by_key(|r| (r.message().partition(), r.message().offset()));
+    for (i, r) in held.iter().enumerate() {
+        assert_eq!(
+            (r.message().partition(), r.message().offset()),
+            ((i / 2) as i32, (i % 2) as i64)
+        );
+        assert_eq!(r.message().payload(), Some(originals[i].2.as_slice()));
+    }
+    // Each partition has an inline handler in progress and one caller-queued
+    // follower. Don't assume which partition the broker will move.
+    let gate = Arc::new(Semaphore::new(0));
+    let (tx, mut old_effects) = mpsc::unbounded_channel();
+    let old = orders(&topic, gate.clone(), tx);
+    let effect = |i: usize| (originals[i].0, originals[i].1);
+    let transfer = async {
+        let mut started = [
+            old_effects.recv().await.unwrap(),
+            old_effects.recv().await.unwrap(),
+        ];
+        started.sort_by_key(|entry| entry.0);
+        assert_eq!(started, [effect(0), effect(2)]);
+        let mut second = Receiver::connect(settings(), subscribe()).await.unwrap();
+        let mut recovered = Vec::new();
+        while recovered.len() < 2 {
+            assert!(first.receive().await.unwrap().is_none());
+            if let Some(record) = second.receive().await.unwrap() {
+                recovered.push(record);
+            }
+        }
+        assert!(first.receive().await.unwrap().is_none());
+        gate.add_permits(2);
+        (second, recovered)
+    };
+    let (left, right, (mut second, recovered)) = timeout(Duration::from_secs(60), async {
+        tokio::join!(
+            old.dispatch_current(&held[0]),
+            old.dispatch_current(&held[2]),
+            transfer
+        )
+    })
+    .await
+    .unwrap();
+    left.unwrap();
+    right.unwrap();
+    let moved = recovered[0].message().partition();
+    assert!(matches!(moved, 0 | 1));
+    let i = moved as usize * 2;
+    let keep = 2 - i;
+    assert!(matches!(
+        old.dispatch_current(&held[i + 1]).await,
+        Err(ListenerError::Record(Error::Stale))
+    ));
+    assert!(old_effects.try_recv().is_err());
+    assert_eq!(first.complete(&held[i]).await, Err(Error::Stale));
+    assert_eq!(first.complete(&held[i + 1]).await, Err(Error::Stale));
+    assert_eq!(committed(&group, &topic, moved).await, None);
+    assert_eq!(
+        first.complete(&held[keep]).await.unwrap(),
+        Settlement::Committed
+    );
+    old.dispatch_current(&held[keep + 1]).await.unwrap();
+    assert_eq!(old_effects.try_recv().unwrap(), effect(keep + 1));
+    assert_eq!(
+        first.complete(&held[keep + 1]).await.unwrap(),
+        Settlement::Committed
+    );
+
+    // The already-started effect is visible again on the successor. Only
+    // offset settlement is fenced; the old effect was not rolled back.
+    let (tx, mut new_effects) = mpsc::unbounded_channel();
+    let replacement = orders(&topic, Arc::new(Semaphore::new(1)), tx);
+    for (offset, record) in recovered.iter().enumerate() {
+        let message = record.message();
+        assert_eq!(
+            (message.topic(), message.partition(), message.offset()),
+            (topic.as_str(), moved, offset as i64)
+        );
+        assert_eq!(message.payload(), Some(originals[i + offset].2.as_slice()));
+        replacement.dispatch_current(record).await.unwrap();
+        assert_eq!(new_effects.try_recv().unwrap(), effect(i + offset));
+        assert_eq!(
+            second.complete(record).await.unwrap(),
+            Settlement::Committed
+        );
+        let position = committed(&group, &topic, moved).await;
+        assert_eq!(position, Some(offset as i64 + 1));
+        println!(
+            "group={group} topic={} partition={moved} offset={offset} original={} committed={position:?}",
+            topic.as_str(),
+            originals[i + offset].1
+        );
+    }
+    assert_eq!(committed(&group, &topic, 1 - moved).await, Some(2));
+    println!(
+        "old_effect_returned=true queued_refused=true stale_completions=2 prior_commit=None retained_commit=2"
+    );
+    second.shutdown().await.unwrap();
+    first.shutdown().await.unwrap();
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
+}

@@ -180,6 +180,14 @@ receiver instead. Ordinary application validation failures keep their known
 per-record barriers and do not enter this shared native failure state. Partition-
 scoped recovery for opaque SDK errors is not provided by this profile.
 
+For records waiting in an application lane, use `Listener::dispatch_current`
+when the lane opens. It checks the original receiver's observed partition
+generation before endpoint admission. Continue polling during handler work.
+This is not a broker lease, a fence inside a downstream queue, or a way to
+undo effects. A revoked handler can finish and the same original can run again;
+use idempotent effects or durable custody. `Receiver::complete` separately
+checks settlement authority.
+
 ### Listening for plain JSON
 
 Enable `listener` to bind a polled Kafka topic to an application's
