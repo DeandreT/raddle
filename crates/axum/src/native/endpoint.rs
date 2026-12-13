@@ -82,8 +82,8 @@ pub trait Endpoint: Send + Sync + 'static {
     ) -> impl Future<Output = Validation> + Send {
         async { Validation::NoProblems }
     }
-    /// Executes application behavior. Any replay scope is already the same scope
-    /// used by claim/response recording; use `context.scope()` for business writes.
+    /// Executes application behavior. PostgreSQL replay enrolls business writes
+    /// through `context.scope()`; SQLite claims do not enroll business writes.
     fn handle(
         &self,
         context: &mut EndpointContext,
@@ -325,7 +325,7 @@ impl<E: Endpoint> EndpointRegistration<E> {
         contract.validate()?;
         let forwarding = endpoint.forwarding();
         for declaration in &forwarding {
-            declaration.validate(contract.replay.is_some())?;
+            declaration.validate(contract.replay_required().is_some())?;
         }
         let writers = endpoint.writers();
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {
@@ -339,7 +339,7 @@ impl<E: Endpoint> EndpointRegistration<E> {
         {
             return Err(Problem::invalid("resource writer"));
         }
-        if contract.replay.is_some()
+        if contract.replay_required().is_some()
             && (!writers.is_empty()
                 || contract.responses.iter().all(|kind| {
                     matches!(
@@ -563,7 +563,7 @@ async fn execute_inner<E: Endpoint>(
         }
     }
     // Capture exact bytes before application binding can normalize the request.
-    let fingerprint = if contract.replay.is_some() {
+    let fingerprint = if contract.replay_required().is_some() {
         let method = contract.method.as_str().as_bytes();
         let uri = input.uri.clone();
         let raw = input.capture().await?;
@@ -760,6 +760,9 @@ async fn begin_claimed_work(
     }
 }
 
+#[cfg(feature = "sqlite-replay")]
+use super::sqlite_replay::Start;
+
 async fn execute_work<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
@@ -768,15 +771,37 @@ async fn execute_work<E: Endpoint>(
     fingerprint: Option<[u8; 32]>,
     writers: &[ResourceWriter<E::Resource>],
 ) -> Result<Response, Problem> {
+    #[cfg(feature = "sqlite-replay")]
+    let sqlite = if let Some(policy) = &contract.sqlite_replay {
+        match policy
+            .start(
+                contract,
+                context,
+                fingerprint.ok_or_else(Problem::internal)?,
+            )
+            .await?
+        {
+            Start::Replay(response) => return replayed(response),
+            Start::Claimed(claim) => Some(claim),
+        }
+    } else {
+        None
+    };
     let mut replay = match start_replay(contract, context, fingerprint).await? {
         ReplayStart::Return(response) => return Ok(response),
         ReplayStart::Run(replay) => replay,
     };
     let result = async {
-        let mut output = endpoint
-            .handle(context, bound)
-            .await
-            .map_err(|error| endpoint.map_error(error))?;
+        let mut output = match endpoint.handle(context, bound).await {
+            Ok(output) => output,
+            Err(error) => {
+                #[cfg(feature = "sqlite-replay")]
+                if let Some(claim) = sqlite {
+                    claim.release().await?;
+                }
+                return Err(endpoint.map_error(error));
+            }
+        };
         endpoint.after(context, &mut output).await?;
         if !contract.responses.contains(&output.response.kind()) {
             return Err(Problem::internal().detail("Undeclared endpoint response"));
@@ -794,6 +819,19 @@ async fn execute_work<E: Endpoint>(
             .response
             .headers_mut()
             .extend(context.response_headers.clone());
+        #[cfg(feature = "sqlite-replay")]
+        if let Some(claim) = sqlite {
+            if rendered.response.status().as_u16() >= 400 {
+                claim.release().await?;
+                return Ok(rendered.response);
+            }
+            if !rendered.replayable {
+                return Ok(rendered.response);
+            }
+            let (response, stored) = capture_response(rendered.response).await?;
+            claim.record(stored.ok_or_else(Problem::internal)?).await?;
+            return Ok(response);
+        }
         let Some(replay) = replay.as_mut() else {
             if let Some(scope) = context.scope.take()
                 && rendered.response.status().as_u16() < 400

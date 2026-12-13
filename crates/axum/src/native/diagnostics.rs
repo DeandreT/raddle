@@ -126,7 +126,7 @@ pub enum HttpForwardingPhase {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum HttpReplayCapability {
-    /// A separate committed claim precedes the scoped business transaction.
+    /// A separate committed claim precedes business work.
     SeparateClaim,
     /// Claim, business work and response use the same transaction.
     SameTransaction,
@@ -160,9 +160,11 @@ impl HttpEndpointDescriptor {
             session_csrf: matches!(contract.csrf, CsrfPolicy::Session(_)),
             rate_policy: contract.rate.as_ref().map(|policy| policy.name.clone()),
             output_cache: contract.output_cache.is_some(),
-            replay: contract.replay.as_ref().map(|policy| match policy.mode {
-                ReplayMode::SeparateClaim => HttpReplayCapability::SeparateClaim,
-                ReplayMode::SameTransaction => HttpReplayCapability::SameTransaction,
+            replay: contract.replay_required().map(|_| {
+                match contract.replay.as_ref().map(|p| p.mode) {
+                    Some(ReplayMode::SameTransaction) => HttpReplayCapability::SameTransaction,
+                    _ => HttpReplayCapability::SeparateClaim,
+                }
             }),
             forwarding: forwarding.to_vec(),
         }

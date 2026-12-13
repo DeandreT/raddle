@@ -813,8 +813,8 @@ fn operation<E: Endpoint>(
     {
         parameters.push(json!({"name":"If-None-Match","in":"header","required":false,"schema":{"type":"string"}}));
     }
-    if contract.replay.is_some() {
-        parameters.push(json!({"name":"Idempotency-Key","in":"header","required":contract.replay.as_ref().is_some_and(|policy|policy.required),"schema":{"type":"string","minLength":1,"maxLength":128}}));
+    if let Some(required) = contract.replay_required() {
+        parameters.push(json!({"name":"Idempotency-Key","in":"header","required":required,"schema":{"type":"string","minLength":1,"maxLength":128}}));
     }
     if matches!(contract.csrf, super::CsrfPolicy::Session(_)) {
         parameters.push(
