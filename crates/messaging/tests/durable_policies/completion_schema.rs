@@ -26,7 +26,7 @@ struct Handler {
     errors: Mutex<Vec<(bool, String)>>,
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn local_shared_commit_schema_failure_is_not_suppressed_as_uncertainty(pool: PgPool) {
     schema(&pool).await;
@@ -191,7 +191,7 @@ async fn wait_completed(store: &Store, id: uuid::Uuid, handler: &Handler, dispos
     .unwrap();
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn missing_completion_column_stops_never_host_and_recovery_requires_restoration_and_audit(
     pool: PgPool,
