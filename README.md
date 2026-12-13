@@ -14,6 +14,20 @@ retain responsibility for joining their tasks. The local runtime is volatile;
 it does **not** persist messages, retry handlers, or promise delivery after a
 process exits.
 
+From the repository root, run the [request/event example](crates/core/examples/local.rs)
+with `cargo run -p raddle --example local`.
+
+For a separate binary crate next to a checkout named `raddle`, add these
+dependencies to `Cargo.toml`:
+
+```toml
+[dependencies]
+raddle = { path = "../raddle/crates/core" }
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+Use this `src/main.rs` and run `cargo run` from the binary crate:
+
 ```rust
 use std::convert::Infallible;
 
@@ -30,16 +44,18 @@ async fn greet(request: Greeting) -> Result<String, Infallible> {
     Ok(format!("Hello, {}!", request.0))
 }
 
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let mut builder = RuntimeBuilder::default();
-builder.handle(greet)?;
-let runtime = builder.build();
-assert_eq!(runtime.invoke(Greeting("world".into())).await?, "Hello, world!");
-# Ok(())
-# }
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut builder = RuntimeBuilder::default();
+    builder.handle(greet)?;
+    let runtime = builder.build();
+    let greeting = runtime.invoke(Greeting("world".into())).await?;
+    println!("{greeting}");
+    runtime.close();
+    Ok(())
+}
 ```
 
-Run the complete request/event example with `cargo run -p raddle --example local`.
 See the crate documentation for concurrency, fan-out, cancellation, and shutdown
 contracts. [Architecture](docs/architecture.md) describes the adapter boundaries.
 
