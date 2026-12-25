@@ -13,6 +13,25 @@ scope to include earlier, uncommitted writes in that transaction.
 SQLite has one active writer. Keep handlers short and free of network effects;
 use PostgreSQL when parallel writers or its saga-dispatch features are needed.
 
+## Opt-in local grouping
+
+Migrate the file and upgrade **all** claimers before enabling grouped
+admission; old claimers do not exclude grouped rows. Bind a `LocalSender`
+and its ordinary `Worker` to the same `grouping::Grouping`. For
+transactional staging, use `Grouping::prepare` with
+resolved dispatch metadata and pass it to `Scope::stage_grouped`. The caller
+supplies the trusted tenant and the exemption decision. Drain pending legacy
+jobs before enrolling a subscription. Enrollment and slot counts do not change
+on reopen, replay or worker replacement.
+
+An available slot is required before claiming an ordinary grouped job. The
+lease fences that slot across subscriptions and connections in the same file.
+Distinct slots can hold claims concurrently; SQLite still serializes handler
+writes. An expired grouped job cannot start after a writer wait. An already
+admitted handler still completes under the ordinary generation and lease rules.
+Legacy dead letters at an enrolled subscription remain visible but cannot
+replay into the new grouping domain.
+
 ## Replayable response claims
 
 `Store::enable_response_claims` explicitly provisions response claims in the

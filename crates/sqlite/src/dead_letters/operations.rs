@@ -3,7 +3,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 use uuid::Uuid;
 
 use super::{Collection, Filter, restrict, validate, validate_batch};
-use crate::{Error, Store};
+use crate::{Error, Store, clock::Clock};
 
 /// A retained operator action on a physical delivery.
 #[derive(Debug, Eq, PartialEq)]
@@ -66,14 +66,18 @@ impl Store {
         if actor.is_empty() || actor.len() > 128 || reason.is_empty() || reason.len() > 1024 {
             return Err(Error::Invalid("invalid audit"));
         }
-        let now = now.timestamp_millis();
+        let clock = Clock::new(now);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Writer delay can expire custody, but does not change the caller's replay timestamp.
+        let eligible_at = clock.now()?;
+        let now = now.timestamp_millis();
         let mut selection = QueryBuilder::new("SELECT id FROM raddle_jobs");
         restrict(&mut selection, tenant, filter, Collection::Active);
         selection
             .push(" AND (expires_at IS NULL OR expires_at>")
-            .push_bind(now)
-            .push(")");
+            .push_bind(eligible_at)
+            .push(")")
+            .push(crate::grouping::REPLAY_COMPATIBLE);
         let ids = selected(&mut tx, selection, limit).await?;
         if ids.is_empty() {
             tx.commit().await?;

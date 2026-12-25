@@ -196,6 +196,32 @@ impl<'connection> Scope<'connection> {
             .await
     }
 
+    /// Stages immutable ordinary local grouping custody alongside application writes.
+    /// A failed or cancelled staging operation leaves the scope rollback-only.
+    pub async fn stage_grouped(
+        &mut self,
+        source: &str,
+        prepared: &crate::grouping::Prepared<'_>,
+    ) -> Result<Uuid, Error> {
+        let operation = self.write_operation()?;
+        let result = operation
+            .scope
+            .stage_inner(
+                source,
+                prepared.tenant,
+                prepared.envelope,
+                std::slice::from_ref(prepared.delivery),
+                StageMode::Ordinary,
+                Some(prepared),
+            )
+            .await
+            .and_then(|ids| match ids.as_slice() {
+                [id] => Ok(*id),
+                _ => Err(Error::Invalid("expected one grouped delivery")),
+            });
+        operation.finish(result)
+    }
+
     async fn stage_deliveries(
         &mut self,
         source: &str,
@@ -207,7 +233,7 @@ impl<'connection> Scope<'connection> {
         let operation = self.write_operation()?;
         let result = operation
             .scope
-            .stage_inner(source, tenant, envelope, deliveries, mode)
+            .stage_inner(source, tenant, envelope, deliveries, mode, None)
             .await;
         operation.finish(result)
     }
@@ -218,8 +244,13 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
         mode: StageMode,
+        grouping: Option<&crate::grouping::Prepared<'_>>,
     ) -> Result<Vec<Uuid>, Error> {
-        envelope.require_legacy_dispatch()?;
+        let domain = grouping.map(|value| value.grouping.domain());
+        let slot = grouping.and_then(|value| value.slot);
+        if grouping.is_none() {
+            envelope.require_legacy_dispatch()?;
+        }
         if source.is_empty()
             || source.len() > 128
             || tenant.is_empty()
@@ -254,6 +285,18 @@ impl<'connection> Scope<'connection> {
         let mut added = false;
         for delivery in deliveries {
             delivery.validate()?;
+            if let Some(grouping) = grouping {
+                grouping
+                    .grouping
+                    .enroll(self.transaction.connection(), &delivery.destination)
+                    .await?;
+            } else if delivery.kind == crate::DeliveryKind::Local {
+                crate::grouping::require_legacy(
+                    self.transaction.connection(),
+                    &delivery.destination,
+                )
+                .await?;
+            }
             let mut digest = Sha256::new();
             digest.update(&bytes);
             digest.update(
@@ -267,6 +310,11 @@ impl<'connection> Scope<'connection> {
             );
             if scheduled {
                 digest.update(b"\0raddle.sqlite.scheduled");
+            }
+            if let Some(domain) = domain {
+                digest.update(b"\0raddle.sqlite.grouping.v1\0");
+                digest.update(domain.as_bytes());
+                digest.update(slot.unwrap_or(-1).to_be_bytes());
             }
             let fingerprint = digest.finalize().to_vec();
             let existing=sqlx::query("SELECT id,fingerprint,envelope,expires_at,partition_key,max_attempts,scheduled_contract FROM raddle_jobs WHERE source=? AND tenant=? AND destination=? AND kind=? AND message_id=?")
@@ -296,8 +344,30 @@ impl<'connection> Scope<'connection> {
                 continue;
             }
             let id = Uuid::new_v4();
-            sqlx::query("INSERT INTO raddle_jobs(id,source,tenant,destination,kind,message_id,envelope,fingerprint,available_at,expires_at,partition_key,max_attempts,scheduled_contract,scheduled_saga) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-                .bind(id.to_string()).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id().to_string()).bind(&bytes).bind(fingerprint).bind(delivery.available_at.timestamp_millis()).bind(delivery.expires_at.map(|time|time.timestamp_millis())).bind(&delivery.partition_key).bind(i64::from(delivery.max_attempts)).bind(contract).bind(saga).execute(self.transaction.connection()).await?;
+            let insert = if domain.is_some() {
+                "INSERT INTO raddle_jobs(id,source,tenant,destination,kind,message_id,envelope,fingerprint,available_at,expires_at,partition_key,max_attempts,scheduled_contract,scheduled_saga,grouping_domain,grouping_slot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            } else {
+                "INSERT INTO raddle_jobs(id,source,tenant,destination,kind,message_id,envelope,fingerprint,available_at,expires_at,partition_key,max_attempts,scheduled_contract,scheduled_saga) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+            };
+            let mut insert = sqlx::query(insert)
+                .bind(id.to_string())
+                .bind(source)
+                .bind(tenant)
+                .bind(&delivery.destination)
+                .bind(delivery.kind.as_str())
+                .bind(envelope.id().to_string())
+                .bind(&bytes)
+                .bind(fingerprint)
+                .bind(delivery.available_at.timestamp_millis())
+                .bind(delivery.expires_at.map(|time| time.timestamp_millis()))
+                .bind(&delivery.partition_key)
+                .bind(i64::from(delivery.max_attempts))
+                .bind(contract)
+                .bind(saga);
+            if let Some(domain) = domain {
+                insert = insert.bind(domain).bind(slot);
+            }
+            insert.execute(self.transaction.connection()).await?;
             ids.push(id);
             added = true;
         }
