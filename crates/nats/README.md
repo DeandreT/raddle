@@ -9,6 +9,14 @@ Explicit Core NATS and JetStream messaging. Core socket flushing is unconfirmed;
 JetStream publishing waits for the broker's correlated PubAck. Neither attests
 business completion or application database custody.
 
+With `wolverine-interop`, register `wolverine::WolverinePublisher::new(js, codec)`
+as a remote MessageBus destination for confirmed Wolverine-framed JetStream
+sends. This one-way adapter rejects native RPC headers and carries envelope
+correlation and causation as `correlation-id` and `parent-id`.
+The `phase2_wolverine_nats_peer` example's `application` mode also
+dispatches the opposite original through a bound inline ingress before
+double-acknowledging its pull delivery.
+
 Configure trusted client/tenant namespaces separately from envelope headers.
 Broker deduplication is scoped and opt-in, with the broker's finite window.
 Consumers retain native receipts across decoding failures and require explicit
