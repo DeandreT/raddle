@@ -1,4 +1,5 @@
 /target/
+/benchmarks/target/
 /conformance/target/
 /fuzz/target/
 /fuzz/corpus/
