@@ -525,6 +525,16 @@ async fn qualify_joined_relocation(pool: PgPool) {
     evaluator
         .register_projection_store(PROJECTION, STORE)
         .unwrap();
+    // A pending return of the projection to the source removes the incentive
+    // to stop maintenance, even though the projection lease is at destination.
+    let planned = evaluator
+        .tick_with_projection_plan(&[(PROJECTION, &source.node)])
+        .await
+        .unwrap();
+    assert_eq!((planned.queued, planned.relocated), (0, 0));
+    assert!(planned.relocation_unconfirmed.is_empty());
+    assert_eq!(state(&source_host.0, MAINTENANCE), ServiceState::Ready);
+    // Without a plan the live projection counts again, including the join gate.
     let blocked = evaluator.tick().await.unwrap();
     gate.entered.notified().await;
     assert_eq!((blocked.queued, blocked.relocated), (0, 0));
@@ -598,6 +608,81 @@ async fn qualify_joined_relocation(pool: PgPool) {
     println!(
         "equal affinity retained epoch 1; unconfirmed source still held its fence; joined source preceded epoch 2 and the second fenced retention"
     );
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn durability_follows_the_planned_projection_without_transferring_its_lease(pool: PgPool) {
+    sqlx::query(
+        "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let options = ClusterOptions::new(
+        "planned-affinity",
+        &["worker"],
+        ["projection", "durability", "extra-a", "extra-b"]
+            .into_iter()
+            .map(|name| AgentSpec::new(name, "worker").unwrap())
+            .chain([AgentSpec::leader("worker").unwrap()])
+            .collect(),
+    )
+    .unwrap()
+    .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
+    .unwrap();
+    let first = FixtureNode::new(&pool, &options, "first", &["worker"]).await;
+    let second = FixtureNode::new(&pool, &options, "second", &["worker"]).await;
+    // Both the committed projection and lower load favor first. Only the
+    // desired placement favors second, which has no projection lease yet.
+    for (member, agent) in [
+        (&first, "projection"),
+        (&second, "extra-a"),
+        (&second, "extra-b"),
+    ] {
+        member
+            .cluster
+            .acquire(&member.node, agent)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let before = assignment(&first.cluster, "projection").await;
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let mut first_host = Host::new(WAIT).unwrap();
+    let mut second_host = Host::new(WAIT).unwrap();
+    let routes = vec![
+        first.startable(&mut first_host, "durability", None, &started),
+        second.startable(&mut second_host, "durability", None, &started),
+    ];
+    let mut evaluator =
+        PostgresAgentPlacement::new(first.cluster.clone(), first.node.clone(), routes);
+    evaluator
+        .register_projection_store("projection", "orders")
+        .unwrap();
+    evaluator
+        .prefer_projection_store("durability", "orders")
+        .unwrap();
+    let first_host = first.spawn(first_host);
+    let second_host = second.spawn(second_host);
+    let vote = ("projection", &second.node);
+    assert!(matches!(
+        evaluator.tick_with_projection_plan(&[vote, vote]).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    assert!(!assignment(&first.cluster, "durability").await.live);
+    let pass = evaluator.tick_with_projection_plan(&[vote]).await.unwrap();
+    assert_eq!((pass.queued, pass.relocated), (1, 0));
+    let lease = tokio::time::timeout(WAIT, starts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((lease.owner(), lease.epoch()), (second.node.instance(), 1));
+    assert_same_placement(&before, &assignment(&first.cluster, "projection").await);
+    assert_eq!(evaluator.tick().await.unwrap().queued, 0);
+    assert!(starts.try_recv().is_err());
+    stop(first_host).await;
+    stop(second_host).await;
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]
