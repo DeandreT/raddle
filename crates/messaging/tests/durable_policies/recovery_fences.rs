@@ -216,20 +216,22 @@ async fn case(pool: &PgPool, shift: i64, wait: Wait, expires: bool, renew: bool)
     }
     single.close().await;
 }
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn expired_recovery_after_pool_or_row_wait_never_mutates_taint_custody_or_audit(
     pool: PgPool,
 ) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     for shift in [5, 0, -5] {
         for wait in [Wait::Row, Wait::Pool] {
             case(&pool, shift, wait, true, false).await;
         }
     }
 }
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn valid_recovery_advances_supplied_clock_after_pool_and_row_waits(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     for shift in [-5, 0, 5] {
         for wait in [Wait::Pool, Wait::Row] {
             case(&pool, shift, wait, false, false).await;
@@ -237,9 +239,10 @@ async fn valid_recovery_advances_supplied_clock_after_pool_and_row_waits(pool: P
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn renewed_lease_during_recovery_wait_refuses_mutation_in_both_clock_domains(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     for shift in [-5, 5] {
         for wait in [Wait::Row, Wait::Pool] {
             case(&pool, shift, wait, false, true).await;
@@ -247,9 +250,10 @@ async fn renewed_lease_during_recovery_wait_refuses_mutation_in_both_clock_domai
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn recovery_shared_pool_failure_propagates_instead_of_false_denial(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     let own = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .connect_with(pool.connect_options().as_ref().clone())

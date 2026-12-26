@@ -116,13 +116,13 @@ async fn matrix(pool: PgPool, poison: Poison) {
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn validation_poison_success_obeys_typed_bounded_policy_in_both_owners(pool: PgPool) {
     matrix(pool, Poison::Invalid).await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn cancelled_idempotent_inner_stage_success_is_local_in_both_owners_and_completion_paths(
     pool: PgPool,
@@ -130,7 +130,7 @@ async fn cancelled_idempotent_inner_stage_success_is_local_in_both_owners_and_co
     matrix(pool, Poison::CancelIdempotent).await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn cancelled_multi_delivery_inner_stage_success_is_local_in_both_owners_and_completion_paths(
     pool: PgPool,
@@ -138,19 +138,19 @@ async fn cancelled_multi_delivery_inner_stage_success_is_local_in_both_owners_an
     matrix(pool, Poison::CancelBatch).await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn swallowed_grouped_child_refusal_obeys_typed_policy_in_both_owners(pool: PgPool) {
     matrix(pool, Poison::Dispatch { grouped: true }).await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn swallowed_resolved_none_child_refusal_obeys_typed_policy_in_both_owners(pool: PgPool) {
     matrix(pool, Poison::Dispatch { grouped: false }).await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn exact_rollback_only_terminal_policy_can_discard_without_committing_root(pool: PgPool) {
     let store = setup(&pool).await;
@@ -201,7 +201,7 @@ async fn exact_rollback_only_terminal_policy_can_discard_without_committing_root
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn confirmed_abort_does_not_override_never_replay_authorization(pool: PgPool) {
     let store = setup(&pool).await;

@@ -316,13 +316,14 @@ async fn stage_envelope(store: &Store, name: &str, envelope: &Envelope) -> Uuid 
     id
 }
 async fn schema(pool: &PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query("CREATE TABLE business(id integer UNIQUE DEFERRABLE INITIALLY DEFERRED)")
         .execute(pool)
         .await
         .unwrap();
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn tracking_reports_committed_policy_retry_separately_from_terminal_outcomes(pool: PgPool) {
     schema(&pool).await;
@@ -403,7 +404,7 @@ async fn tracking_reports_committed_policy_retry_separately_from_terminal_outcom
     assert!(session.history().records.is_empty());
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn retries_rollback_sql_and_replay_only_failed_first_middle_last(pool: PgPool) {
     schema(&pool).await;
@@ -472,7 +473,7 @@ async fn retries_rollback_sql_and_replay_only_failed_first_middle_last(pool: PgP
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn immediate_continuation_runs_original_pipeline_and_cleanup_each_attempt(pool: PgPool) {
     schema(&pool).await;
@@ -528,7 +529,7 @@ impl Flush for FailedFlush {
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn real_host_committed_parent_is_not_retried_on_flush_failure(pool: PgPool) {
     schema(&pool).await;
@@ -599,7 +600,7 @@ impl raddle::transport::Transport for Confirmed {
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn real_host_shutdown_joins_rollback_finally_and_does_not_trip_circuit(pool: PgPool) {
     schema(&pool).await;
@@ -646,7 +647,7 @@ async fn real_host_shutdown_joins_rollback_finally_and_does_not_trip_circuit(poo
     assert!(!paused);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn commit_io_failure_retains_custody_without_blocking_healthy_siblings(pool: PgPool) {
     schema(&pool).await;
@@ -734,7 +735,7 @@ async fn commit_io_failure_retains_custody_without_blocking_healthy_siblings(poo
     );
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn buffered_bus_scoped_policy_retries_and_host_cancellation_join_original_cleanup(
     pool: PgPool,
@@ -851,7 +852,7 @@ async fn buffered_bus_scoped_policy_retries_and_host_cancellation_join_original_
     assert_eq!(rows, vec![8]);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn policy_circuit_pauses_only_its_endpoint_before_inline_retry(pool: PgPool) {
     schema(&pool).await;
@@ -904,7 +905,7 @@ async fn policy_circuit_pauses_only_its_endpoint_before_inline_retry(pool: PgPoo
     assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn refused_replay_and_lost_terminal_transition_never_open_automatic_retry_gap(pool: PgPool) {
     schema(&pool).await;
@@ -941,10 +942,11 @@ async fn refused_replay_and_lost_terminal_transition_never_open_automatic_retry_
     assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn policy_settlement_rechecks_elapsed_caller_clock_after_row_lock_wait(pool: PgPool) {
     let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
     let id = stage(&store, "expiry", 1).await;
     let now = Utc::now();
     let claim = store
@@ -994,10 +996,11 @@ async fn policy_settlement_rechecks_elapsed_caller_clock_after_row_lock_wait(poo
     );
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn policy_execution_rechecks_elapsed_caller_clock_after_pool_wait(pool: PgPool) {
     let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
     let id = stage(&store, "pool-expiry", 1).await;
     let single = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
@@ -1030,7 +1033,7 @@ async fn policy_execution_rechecks_elapsed_caller_clock_after_pool_wait(pool: Pg
     single.close().await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn rollback_io_failure_is_not_reclassified_as_a_retryable_handler_error(pool: PgPool) {
     schema(&pool).await;
@@ -1074,7 +1077,7 @@ async fn rollback_io_failure_is_not_reclassified_as_a_retryable_handler_error(po
     assert_eq!(rows, 0);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn unsafe_replay_refusal_is_persisted_without_repeating_the_handler(pool: PgPool) {
     schema(&pool).await;
@@ -1098,7 +1101,7 @@ async fn unsafe_replay_refusal_is_persisted_without_repeating_the_handler(pool: 
     assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn quota_is_reacquired_before_each_durable_inline_retry_without_advancing_denied_attempts(
     pool: PgPool,
@@ -1150,7 +1153,7 @@ async fn quota_is_reacquired_before_each_durable_inline_retry_without_advancing_
     assert!(paused);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn malformed_returned_intent_is_order_local_after_proven_rollback_in_both_owners(
     pool: PgPool,

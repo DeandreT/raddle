@@ -280,7 +280,7 @@ async fn setup(pool: &PgPool) {
     sqlx::raw_sql("CREATE FUNCTION lose_test_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF current_setting('raddle.test_commit_fault',true)='yes' THEN PERFORM pg_terminate_backend(pg_backend_pid()); END IF; RETURN NEW; END $$; CREATE CONSTRAINT TRIGGER lose_test_commit AFTER INSERT ON business DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION lose_test_commit();").execute(pool).await.unwrap();
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn durable_uncertainty_keeps_never_host_current_and_new_work_alive_and_recovery_audited(
     pool: PgPool,
@@ -442,7 +442,7 @@ async fn durable_uncertainty_keeps_never_host_current_and_new_work_alive_and_rec
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn local_uncertainty_retains_volatile_custody_without_stopping_never_host_or_replaying_siblings(
     pool: PgPool,
@@ -564,7 +564,7 @@ async fn secondary(pool: &PgPool) -> PgPool {
         .unwrap()
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn genuine_shared_claim_pool_failure_still_propagates_after_an_uncertain_attempt(
     pool: PgPool,
@@ -605,7 +605,7 @@ async fn genuine_shared_claim_pool_failure_still_propagates_after_an_uncertain_a
     assert_eq!(handler.inner.calls.load(Ordering::SeqCst), 2);
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn genuine_shared_scope_admission_failure_still_propagates_in_the_local_runner(pool: PgPool) {
     setup(&pool).await;

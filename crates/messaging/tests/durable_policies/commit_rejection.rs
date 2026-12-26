@@ -60,7 +60,7 @@ async fn wait_settled(
     .unwrap();
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn deferred_unique_rejection_is_order_local_for_both_host_runners_and_later_arrivals(
     pool: PgPool,
@@ -273,7 +273,7 @@ async fn deferred_unique_rejection_is_order_local_for_both_host_runners_and_late
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn postgres_unknown_completion_sqlstate_is_not_a_known_commit_rejection(pool: PgPool) {
     schema(&pool).await;
@@ -311,7 +311,7 @@ async fn postgres_unknown_completion_sqlstate_is_not_a_known_commit_rejection(po
     );
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn local_host_postcommit_flush_failure_never_replays_committed_root(pool: PgPool) {
     schema(&pool).await;
