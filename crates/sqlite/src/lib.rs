@@ -10,6 +10,7 @@ pub mod dead_letters;
 pub mod events;
 mod execution;
 pub mod external_tables;
+pub mod grouping;
 mod logical_deduplication;
 mod model;
 pub mod native_queue;

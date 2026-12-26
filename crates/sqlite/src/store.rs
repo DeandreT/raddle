@@ -165,7 +165,7 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(kind, None, limit, lease, now).await
+        self.claim_inner(kind, None, limit, lease, now, None).await
     }
 
     /// Claims one configured destination, including its expiry/exhaustion sweep.
@@ -180,18 +180,41 @@ impl Store {
     ) -> Result<Vec<Claim>, Error> {
         raddle::SubscriptionName::try_new(destination)
             .map_err(|_| Error::Invalid("invalid destination"))?;
-        self.claim_inner(kind, Some(&[destination]), limit, lease, now)
+        self.claim_inner(kind, Some(&[destination]), limit, lease, now, None)
             .await
+    }
+
+    /// Claims one ordinary local delivery only after its file-wide slot is free.
+    /// A busy slot does not increment attempts, generation or lease.
+    pub async fn claim_grouped_for(
+        &self,
+        destination: &str,
+        grouping: &crate::grouping::Grouping,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Claim>, Error> {
+        Ok(self
+            .claim_registered(&[destination], Some(grouping), lease, now)
+            .await?
+            .pop())
     }
 
     pub(crate) async fn claim_registered(
         &self,
         destinations: &[&str],
+        grouping: Option<&crate::grouping::Grouping>,
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(DeliveryKind::Local, Some(destinations), 1, lease, now)
-            .await
+        self.claim_inner(
+            DeliveryKind::Local,
+            Some(destinations),
+            1,
+            lease,
+            now,
+            grouping,
+        )
+        .await
     }
 
     async fn claim_inner(
@@ -201,6 +224,7 @@ impl Store {
         limit: u32,
         lease: Duration,
         now: DateTime<Utc>,
+        grouping: Option<&crate::grouping::Grouping>,
     ) -> Result<Vec<Claim>, Error> {
         let clock = Clock::new(now);
         if !(1..=256).contains(&limit)
@@ -212,6 +236,11 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(grouping) = grouping {
+            for destination in destinations.into_iter().flatten() {
+                grouping.enroll(&mut transaction, destination).await?;
+            }
+        }
         let now = clock.now()?;
         let until = now
             .checked_add(lease.as_millis() as i64)
@@ -224,6 +253,9 @@ impl Store {
             .push(" WHERE kind=")
             .push_bind(kind.as_str());
         restrict_destinations(&mut expired, "destination", destinations);
+        expired
+            .push(" AND grouping_domain IS ")
+            .push_bind(grouping.map(|value| value.domain()));
         expired.push(" AND (expires_at<=").push_bind(now)
             .push(" OR attempts>=max_attempts) AND (status='ready' OR (status='active' AND lease_until<=")
             .push_bind(now).push("))");
@@ -236,6 +268,16 @@ impl Store {
             .push(" WHERE id IN (SELECT j.id FROM raddle_jobs j WHERE j.kind=")
             .push_bind(kind.as_str());
         restrict_destinations(&mut selection, "j.destination", destinations);
+        selection
+            .push(" AND j.grouping_domain IS ")
+            .push_bind(grouping.map(|value| value.domain()));
+        if grouping.is_some() {
+            // BEGIN IMMEDIATE covers both the slot check and the claim mutation.
+            // The active generation's lease represents the slot across all connections.
+            selection.push(" AND (j.grouping_slot IS NULL OR NOT EXISTS(SELECT 1 FROM raddle_jobs held \
+                WHERE held.grouping_domain=j.grouping_domain AND held.grouping_slot=j.grouping_slot \
+                AND held.status='active' AND held.lease_until>").push_bind(now).push("))");
+        }
         selection.push(" AND j.available_at<=").push_bind(now)
             .push(" AND (j.status='ready' OR (j.status='active' AND j.lease_until<=")
             .push_bind(now)
@@ -292,12 +334,39 @@ impl Store {
         claim: &Claim,
         now: i64,
     ) -> Result<Scope<'static>, Error> {
-        let held:Option<String>=sqlx::query_scalar("SELECT id FROM raddle_jobs WHERE id=? AND generation=? AND status='active' AND lease_until>?")
-            .bind(&claim.id).bind(claim.generation).bind(now).fetch_optional(scope.connection()).await?;
-        if held.is_none() {
-            return Err(Error::StaleClaim);
+        let expired: Option<bool> = sqlx::query_scalar(
+            "SELECT kind='local' AND grouping_domain IS NOT NULL AND COALESCE(expires_at<=?,0) \
+             FROM raddle_jobs WHERE id=? AND generation=? AND status='active' AND lease_until>?",
+        )
+        .bind(now)
+        .bind(&claim.id)
+        .bind(claim.generation)
+        .bind(now)
+        .fetch_optional(scope.connection())
+        .await?;
+        match expired {
+            None => Err(Error::StaleClaim),
+            Some(false) => Ok(scope.with_claim(claim.clone())),
+            Some(true) => {
+                sqlx::query(
+                    "UPDATE raddle_jobs SET status='dead',last_error='expired-or-exhausted', \
+                             lease_until=NULL,failed_at=? WHERE id=? AND generation=?",
+                )
+                .bind(now)
+                .bind(&claim.id)
+                .bind(claim.generation)
+                .execute(scope.connection())
+                .await?;
+                // No claim is attached yet: commit only the expiry disposition.
+                scope
+                    .commit(
+                        DateTime::from_timestamp_millis(now)
+                            .ok_or(Error::Invalid("invalid execution clock"))?,
+                    )
+                    .await?;
+                Err(Error::StaleClaim)
+            }
         }
-        Ok(scope.with_claim(claim.clone()))
     }
     /// Completes an acknowledged outgoing delivery only while its generation is owned.
     pub async fn complete(&self, claim: &Claim, now: DateTime<Utc>) -> Result<(), Error> {

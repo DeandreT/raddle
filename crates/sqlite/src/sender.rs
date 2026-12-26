@@ -1,12 +1,14 @@
 use chrono::Utc;
 use raddle::{
     SubscriptionName,
+    grouping::Dispatch,
     wire::{Envelope, WireMessage},
 };
 use uuid::Uuid;
 
 use crate::{Delivery, DeliveryKind, Error, Store, logical_deduplication::ID_HEADER};
 
+type DispatchRule<M> = Box<dyn Fn(&M) -> (Dispatch, bool) + Send + Sync>;
 type LogicalIdRule<M> = Box<dyn Fn(&M) -> Option<String> + Send + Sync>;
 
 /// Typed sender registered for one local SQLite subscription and trusted origin.
@@ -19,6 +21,7 @@ pub struct LocalSender<M> {
     tenant: String,
     subscription: SubscriptionName,
     logical_ids: Vec<LogicalIdRule<M>>,
+    grouping: Option<(crate::grouping::Grouping, DispatchRule<M>)>,
 }
 
 impl<M: WireMessage> LocalSender<M> {
@@ -42,6 +45,7 @@ impl<M: WireMessage> LocalSender<M> {
             tenant: tenant.to_owned(),
             subscription,
             logical_ids: Vec::new(),
+            grouping: None,
         })
     }
 
@@ -52,6 +56,17 @@ impl<M: WireMessage> LocalSender<M> {
         rule: impl Fn(&M) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.logical_ids.push(Box::new(rule));
+        self
+    }
+
+    /// Uses the caller's resolved dispatch and per-message exemption decision.
+    /// Unresolved metadata is rejected before custody; `true` exempts only slot ownership.
+    pub fn with_grouping(
+        mut self,
+        grouping: crate::grouping::Grouping,
+        dispatch: impl Fn(&M) -> (Dispatch, bool) + Send + Sync + 'static,
+    ) -> Self {
+        self.grouping = Some((grouping, Box::new(dispatch)));
         self
     }
 
@@ -79,8 +94,17 @@ impl<M: WireMessage> LocalSender<M> {
             None => envelope,
         };
 
-        let mut scope = self.store.begin().await?;
         let delivery = Delivery::new(DeliveryKind::Local, self.subscription.as_str(), Utc::now());
+        if let Some((grouping, resolve)) = &self.grouping {
+            let (dispatch, exempt) = resolve(message);
+            let envelope = envelope.with_dispatch(dispatch)?;
+            let prepared = grouping.prepare(&self.tenant, &envelope, &delivery, exempt)?;
+            let mut scope = self.store.begin().await?;
+            let job = scope.stage_grouped(&self.source, &prepared).await?;
+            scope.commit(Utc::now()).await?;
+            return Ok(job);
+        }
+        let mut scope = self.store.begin().await?;
         let jobs = scope
             .stage(&self.source, &self.tenant, &envelope, &[delivery])
             .await?;

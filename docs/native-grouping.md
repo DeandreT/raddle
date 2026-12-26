@@ -179,7 +179,18 @@ when the child's outgoing key is absent (an explicitly empty key wins). It does
 not change the child's grouping rule or its SQL predecessor key. Compound handler
 and legacy `Outgoing` APIs retain their existing boundaries.
 
-Buffered and PostgreSQL grouping are separate execution profiles. SQLite, HTTP
+SQLite supports prepared grouping for explicitly enrolled ordinary local
+jobs. A file-wide slot is checked before consuming an attempt; SQLite still
+serializes the write transactions that run handlers. Grouped children can be
+staged on the same scope as the parent. An explicit SQL predecessor key still
+blocks successors even when a retry leaves the execution slot free.
+
+Migrate the file and upgrade **all** claimers before enabling grouped admission
+because old claimers do not exclude grouped rows. Drain pending legacy jobs at
+an alias before enrolling it or choose a new alias. Old dead letters at an
+enrolled alias remain visible but cannot replay into the grouped domain.
+
+Buffered, PostgreSQL and SQLite grouping are separate execution profiles. HTTP
 full-response custody, volatile policy queues, remote outbox, native broker
 acknowledgements, and metadata-losing codecs still refuse prepared grouping.
 The PostgreSQL domain is shared across nodes using its canonical job store;
