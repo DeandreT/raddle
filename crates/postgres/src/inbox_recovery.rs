@@ -70,11 +70,12 @@ impl Store {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
+        // Replay resets attempts but retains the generation from the first claim.
         let rows: Vec<(uuid::Uuid, i64)> = sqlx::query_as(&format!(
             "SELECT j.id,count(*) OVER () FROM raddle_jobs j
              WHERE j.tenant=$1 AND j.destination=$2 AND j.kind='local'
                AND {DORMANT_INBOX} AND {ORDINARY_INBOX_CUSTODY}
-               AND (j.scheduled_contract IS NULL OR j.attempts>0)
+               AND (j.scheduled_contract IS NULL OR j.generation>0 OR j.attempts>0)
                AND j.available_at<=statement_timestamp() AND j.attempts<j.max_attempts
                AND (j.expires_at IS NULL OR j.expires_at>statement_timestamp())
              ORDER BY j.sequence LIMIT $3"
