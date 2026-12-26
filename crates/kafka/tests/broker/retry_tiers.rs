@@ -366,18 +366,25 @@ async fn only_failed_first_middle_last_members_reach_retry_and_dead_letter() {
     // Three caller-held windows. Select failures by typed content, not by position.
     for (window, expected) in originals.chunks_exact(3).enumerate() {
         let mut batch = Vec::new();
-        for bytes in expected {
+        for (member, bytes) in expected.iter().enumerate() {
             let record = next_eligible(&mut source).await;
-            assert_eq!(record.message().payload(), Some(bytes.as_slice()));
+            let msg = record.message();
+            assert_eq!(
+                (msg.topic(), msg.partition(), msg.offset()),
+                (input.as_str(), 0, (window * 3 + member) as i64)
+            );
+            assert_eq!(msg.payload(), Some(bytes.as_slice()));
             batch.push(record);
         }
         let mut failed = None;
-        for record in &batch {
+        for (member, record) in batch.iter().enumerate() {
             let msg = record.message();
             let envelope =
                 Envelope::from_slice(msg.payload().unwrap(), Default::default()).unwrap();
-            if envelope.decode::<Input>().unwrap().0.is_multiple_of(4) {
-                assert!(failed.replace(msg.offset()).is_none());
+            let value = envelope.decode::<Input>().unwrap().0;
+            assert_eq!(value as usize, window * 3 + member);
+            if value.is_multiple_of(4) {
+                assert!(failed.replace((member, msg.offset())).is_none());
             } else {
                 let outcome = source.complete(record).await.unwrap();
                 assert_eq!(
@@ -391,13 +398,14 @@ async fn only_failed_first_middle_last_members_reach_retry_and_dead_letter() {
             }
         }
         let offset = (window * 4) as i64;
-        assert_eq!(failed, Some(offset));
+        let (member, failed_offset) = failed.unwrap();
+        assert_eq!((member, failed_offset), (window, offset));
         assert_eq!(
             custody::committed(&group, &input, 0).await,
             (offset > 0).then_some(offset)
         );
         let copy = source
-            .handoff(&mut batch[window], failure())
+            .handoff(&mut batch[member], failure())
             .await
             .unwrap()
             .unwrap();
@@ -426,6 +434,8 @@ async fn only_failed_first_middle_last_members_reach_retry_and_dead_letter() {
             Some(originals[offset].as_slice())
         );
         let metadata = state(&record);
+        assert_eq!(metadata["origin"]["topic"], input.as_str());
+        assert_eq!(metadata["origin"]["partition"], 0);
         assert_eq!(metadata["origin"]["offset"], offset);
         assert_eq!(metadata["stage"], 1);
         let copy = retry
