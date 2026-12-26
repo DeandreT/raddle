@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+system-queues = []
 postgres-recovery = ["dep:raddle-host", "dep:raddle-postgres"]
 wolverine-interop = ["raddle-serialization/wolverine-interop"]
 

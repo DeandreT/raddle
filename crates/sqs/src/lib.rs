@@ -8,6 +8,8 @@ mod postgres_recovery;
 mod publisher;
 mod receiver;
 mod standard;
+#[cfg(feature = "system-queues")]
+pub mod system;
 mod topology;
 mod wire;
 #[cfg(feature = "wolverine-interop")]
