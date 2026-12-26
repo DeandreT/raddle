@@ -4,13 +4,14 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use raddle_kafka::{
-    Admin, CommitStrategy, ConsumerSettings, Error, Membership, Receiver, Settlement, TopicSpec,
+    Admin, ClientSettings, CommitStrategy, ConfigurationWarning, ConsumerSettings, Error, Limits,
+    Membership, Publisher, Receiver, Record, Settlement, TopicSpec,
 };
 use rdkafka::message::Message;
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use uuid::Uuid;
 
-use super::{config, custody::committed, name, next, settings};
+use super::{config, custody::committed, name, next, route, settings};
 
 async fn cli(script: &str, arguments: Vec<String>) -> String {
     let container = std::env::var("RADDLE_KAFKA_TEST_CONTAINER").unwrap();
@@ -386,4 +387,93 @@ async fn replacement_of_static_classic_member_preserves_its_uncommitted_original
     println!(
         "broker observed one static instance; old member settlement {stale:?}, shutdown {old_close:?}; offset stayed absent until replacement recovered both originals and committed 2"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires owned Kafka 4 container via conformance/kafka/run.py"]
+async fn endpoint_settings_join_inherited_consumer_and_explicit_classic_groups() {
+    let topic = name("endpoint-membership");
+    let consumer_group = name("endpoint-consumer");
+    let classic_group = name("endpoint-classic");
+    let specs = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
+    let admin = Admin::connect(&settings()).await.unwrap();
+    admin.declare(&specs).await.unwrap();
+    let publisher = Publisher::connect(settings(), route(&topic)).await.unwrap();
+    let payload = b"endpoint membership";
+    publisher
+        .publish_record("input", Record::value(None, payload, &[]))
+        .await
+        .unwrap();
+
+    let mut native = config();
+    native
+        .set("group.id", consumer_group.as_str())
+        .set("group.protocol", "consumer")
+        .set("partition.assignment.strategy", "range")
+        .set("session.timeout.ms", "45000");
+    let transport = ClientSettings::try_new(native, Limits::default()).unwrap();
+    for (group_override, membership, group, group_type, warnings) in [
+        (
+            Some(classic_group.as_str()),
+            Some(Membership::Classic),
+            &classic_group,
+            "Classic",
+            &[][..],
+        ),
+        (
+            None,
+            None,
+            &consumer_group,
+            "Consumer",
+            &[
+                ConfigurationWarning::RemovedClassicSetting("partition.assignment.strategy"),
+                ConfigurationWarning::RemovedClassicSetting("session.timeout.ms"),
+            ][..],
+        ),
+    ] {
+        // Resolving Classic first must not change what the next sibling inherits.
+        let (client, subscription) = transport
+            .consumer_endpoint(
+                group_override,
+                vec![topic.clone()],
+                membership,
+                None,
+                CommitStrategy::PerMessage,
+            )
+            .unwrap();
+        let mut receiver = Receiver::connect(client, subscription.from_beginning())
+            .await
+            .unwrap();
+        assert_eq!(receiver.configuration_warnings(), warnings);
+        let original = next(&mut receiver).await;
+        assert_eq!(original.message().topic(), topic.as_str());
+        assert_eq!(
+            (original.message().partition(), original.message().offset()),
+            (0, 0)
+        );
+        assert_eq!(original.message().payload(), Some(payload.as_slice()));
+        assert_eq!(committed(group.as_str(), &topic, 0).await, None);
+        assert_eq!(
+            receiver.complete(&original).await.unwrap(),
+            Settlement::Committed
+        );
+        let position = committed(group.as_str(), &topic, 0).await;
+        assert_eq!(position, Some(1));
+        let groups = cli("kafka-groups.sh", vec!["--list".into()]).await;
+        assert!(
+            groups.lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some(group.as_str()) && fields.next() == Some(group_type)
+            }),
+            "{groups}"
+        );
+        println!(
+            "group={} type={group_type} partition=0 offset=0 committed={position:?} warnings={warnings:?}",
+            group.as_str()
+        );
+        receiver.shutdown().await.unwrap();
+    }
+    publisher.shutdown().await.unwrap();
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
 }
