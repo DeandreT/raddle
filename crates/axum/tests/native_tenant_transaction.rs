@@ -94,7 +94,7 @@ impl Endpoint for Notes {
                 Err(error) => panic!("unexpected append failure: {error}"),
             }
             let writer = ctx.scope()?;
-            writer
+            let jobs = writer
                 .stage(
                     "notes",
                     &tenant,
@@ -103,6 +103,20 @@ impl Endpoint for Notes {
                 )
                 .await
                 .unwrap();
+            let [job_id] = jobs.as_slice() else {
+                panic!("expected one staged delivery");
+            };
+            let staged: Uuid = sqlx::query_scalar(
+                "SELECT id FROM raddle_jobs WHERE tenant=$1 AND message_id=$2
+                 AND source='notes' AND kind='remote' AND destination='notify'",
+            )
+            .bind(&tenant)
+            .bind(outgoing.id())
+            .fetch_one(writer.connection())
+            .await
+            .unwrap();
+            assert_eq!(staged, *job_id);
+            assert_ne!(staged, outgoing.id());
             let outbox: (i32, i64, String) = sqlx::query_as(identity)
                 .fetch_one(writer.connection())
                 .await
@@ -150,7 +164,10 @@ async fn exercise(pool: PgPool) {
             ],
             |principal, tenant| {
                 Box::pin(async move {
-                    if principal.subject() == tenant {
+                    if matches!(
+                        (principal.subject(), tenant),
+                        ("alice", "green") | ("bob", "blue")
+                    ) {
                         TenantAccess::Allowed
                     } else {
                         TenantAccess::Denied
@@ -176,8 +193,8 @@ async fn exercise(pool: PgPool) {
     let endpoint = EndpointRegistration::prepare(&mut runtime, contract, Notes(stream)).unwrap();
     let mut api = NativeApiBuilder::new(runtime.build(), |headers: &HeaderMap| {
         let member = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            Some("Bearer green-member") => "green",
-            Some("Bearer blue-member") => "blue",
+            Some("Bearer green-member") => "alice",
+            Some("Bearer blue-member") => "bob",
             _ => return Err(ApiError::unauthorized()),
         };
         Principal::try_new("home", member, [Permission::Invoke])
@@ -248,9 +265,10 @@ async fn exercise(pool: PgPool) {
     );
 }
 
-async fn history(pool: &PgPool, stream: Uuid) -> Vec<(Uuid, Uuid)> {
-    let rows: Vec<(String, Uuid, Uuid, Vec<u8>, bool)> = sqlx::query_as(
-        "SELECT e.tenant, e.event_id, j.message_id, j.envelope, e.xmin = j.xmin
+async fn history(pool: &PgPool, stream: Uuid) -> Vec<(Uuid, Uuid, Uuid)> {
+    type Row = (String, Uuid, Uuid, Uuid, Vec<u8>, bool);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT e.tenant, e.event_id, j.id, j.message_id, j.envelope, e.xmin = j.xmin
          FROM raddle_events e JOIN raddle_jobs j ON e.tenant=j.tenant
          WHERE e.stream_id=$1 AND e.revision=1 AND j.kind='remote' AND j.destination='notify' AND j.status='ready'
          ORDER BY e.tenant",
@@ -261,7 +279,7 @@ async fn history(pool: &PgPool, stream: Uuid) -> Vec<(Uuid, Uuid)> {
     .unwrap();
     assert_eq!(rows.len(), 2);
     let mut ids = Vec::new();
-    for ((tenant, event_id, message_id, bytes, same_tx), (owner, text)) in
+    for ((tenant, event_id, job_id, message_id, bytes, same_tx), (owner, text)) in
         rows.into_iter().zip([("blue", "sky"), ("green", "fern")])
     {
         assert!(same_tx);
@@ -271,7 +289,8 @@ async fn history(pool: &PgPool, stream: Uuid) -> Vec<(Uuid, Uuid)> {
         assert_eq!(message.correlation_id(), Some(stream));
         assert_eq!(message.causation_id(), Some(event_id));
         assert_eq!(message.decode::<Note>().unwrap().0, text);
-        ids.push((event_id, message_id));
+        assert_ne!(job_id, message_id);
+        ids.push((event_id, job_id, message_id));
     }
     let counts: (i64, i64) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM raddle_events), (SELECT count(*) FROM raddle_jobs)",
