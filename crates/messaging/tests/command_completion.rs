@@ -327,15 +327,20 @@ async fn exercise() {
             assert_eq!(recorded.try_recv().unwrap(), ("remote", id));
         }
         if let Some(call) = call {
+            let mut wire = serde_json::to_value(&ack).unwrap();
+            let outer = wire.as_object_mut().unwrap();
+            assert!(outer.remove("causation_id").is_some());
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            let missing = Envelope::from_slice(&bytes, Default::default()).unwrap();
+            assert_eq!(missing.correlation_id(), Some(token));
+            assert_eq!(missing.causation_id(), None);
             let wrong_cause = ack.clone().correlated(token, ack.id()).unwrap();
             assert_ne!(wrong_cause.causation_id(), Some(request_id));
-            assert!(
-                !invoker
-                    .accept_reply(&origin("server"), wrong_cause)
-                    .unwrap()
-            );
-            assert_eq!(invoker.pending().unwrap(), 1);
-            assert!(!call.is_finished());
+            for invalid in [missing, wrong_cause] {
+                assert!(!invoker.accept_reply(&origin("server"), invalid).unwrap());
+                assert_eq!(invoker.pending().unwrap(), 1);
+                assert!(!call.is_finished());
+            }
             assert!(invoker.accept_reply(&origin("server"), ack).unwrap());
             let result = call.await.unwrap();
             if id == 2 {
