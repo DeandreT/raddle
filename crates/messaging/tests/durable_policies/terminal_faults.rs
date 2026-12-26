@@ -7,13 +7,15 @@ use raddle::transport::{Transport, TransportError};
 use raddle_policies::{FailureDisposition, Fault, FaultOptions};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 const BOUND: Duration = Duration::from_secs(30);
-const LEASE: Duration = Duration::from_secs(60);
+const NOTIFICATION_BUDGET: Duration = Duration::from_secs(45);
+const DEADLINE_MARGIN: Duration = Duration::from_secs(1);
 const DESTINATION: &str = "notifications";
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -40,6 +42,7 @@ async fn settlement(pool: &PgPool, id: Uuid) -> Settlement {
 }
 
 struct Observation {
+    entered_at: Instant,
     destination: String,
     tenant: Option<String>,
     envelope: Envelope,
@@ -50,6 +53,7 @@ struct FaultProbe {
     pool: PgPool,
     original: Uuid,
     sends: mpsc::UnboundedSender<Observation>,
+    attempts: Arc<AtomicUsize>,
     cancelled: Option<Arc<AtomicBool>>,
 }
 
@@ -63,6 +67,7 @@ impl Drop for PendingSend<'_> {
 
 impl Transport for FaultProbe {
     async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         panic!("terminal notifications must carry trusted tenant scope");
     }
 
@@ -72,10 +77,13 @@ impl Transport for FaultProbe {
         tenant: Option<&str>,
         envelope: &Envelope,
     ) -> Result<(), TransportError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let entered_at = Instant::now();
         let settled = settlement(&self.pool, self.original).await;
         let pending = self.cancelled.as_deref().map(PendingSend);
         self.sends
             .send(Observation {
+                entered_at,
                 destination: destination.to_owned(),
                 tenant: tenant.map(str::to_owned),
                 envelope: envelope.clone(),
@@ -105,7 +113,7 @@ fn endpoint(
     });
     let mut endpoint =
         DurableEndpoint::new(store.clone(), name, 1, RetryPolicy::default()).unwrap();
-    endpoint.timeout(LEASE).unwrap();
+    endpoint.timeout(NOTIFICATION_BUDGET).unwrap();
     endpoint.policies(EndpointPolicies::new(policies)).unwrap();
     endpoint
         .handle_policy_with_faults::<Work, _, _>(
@@ -118,6 +126,13 @@ fn endpoint(
         )
         .unwrap();
     endpoint
+}
+
+fn original_with_tenant_hint(value: i32) -> Envelope {
+    Envelope::encode(&Work(value))
+        .unwrap()
+        .with_header("tenant".into(), "untrusted-tenant".into())
+        .unwrap()
 }
 
 fn assert_fault(
@@ -134,6 +149,10 @@ fn assert_fault(
     assert_eq!(fault.source_contract, Work::NAME);
     assert_eq!(fault.source, name);
     assert_eq!(fault.tenant.as_deref(), Some("tenant"));
+    assert_eq!(
+        fault.headers.get("tenant").map(String::as_str),
+        Some("untrusted-tenant")
+    );
     assert_eq!(fault.disposition, disposition);
     assert_eq!((fault.attempts.handling, fault.attempts.sending), (1, 0));
 }
@@ -176,10 +195,11 @@ async fn durable_discard_fault_requires_explicit_opt_in(pool: PgPool) {
     schema(&pool).await;
     let store = Store::new(pool.clone());
     for (name, value, include_discard) in [("quiet", 10, false), ("notify", 20, true)] {
-        let original = Envelope::encode(&Work(value)).unwrap();
+        let original = original_with_tenant_hint(value);
         let id = stage_envelope(&store, name, &original).await;
         let handler = Arc::new(Handler::new(value));
         let (sends, mut received) = mpsc::unbounded_channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
         let options = if include_discard {
             FaultOptions {
                 enabled: true,
@@ -200,11 +220,14 @@ async fn durable_discard_fault_requires_explicit_opt_in(pool: PgPool) {
                 pool: pool.clone(),
                 original: id,
                 sends,
+                attempts: Arc::clone(&attempts),
                 cancelled: None,
             },
             options,
         );
         assert_eq!(run_one(&endpoint).await, 1);
+        let expected_attempts = usize::from(include_discard);
+        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
         let state = settlement(&pool, id).await;
         assert_terminal(&state, "completed", "policy-discard");
         if include_discard {
@@ -213,6 +236,7 @@ async fn durable_discard_fault_requires_explicit_opt_in(pool: PgPool) {
             assert_eq!(sent.settled, state);
         }
         assert_progress(&store, &endpoint, &handler, name, value + 1).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
         assert!(matches!(
             received.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
@@ -232,10 +256,11 @@ async fn timed_out_durable_fault_send_does_not_reopen_custody(pool: PgPool) {
     schema(&pool).await;
     let store = Store::new(pool.clone());
     let name = "fault-timeout";
-    let original = Envelope::encode(&Work(30)).unwrap();
+    let original = original_with_tenant_hint(30);
     let id = stage_envelope(&store, name, &original).await;
     let handler = Arc::new(Handler::new(30));
     let cancelled = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
     let (sends, mut received) = mpsc::unbounded_channel();
     let endpoint = endpoint(
         &store,
@@ -246,6 +271,7 @@ async fn timed_out_durable_fault_send_does_not_reopen_custody(pool: PgPool) {
             pool: pool.clone(),
             original: id,
             sends,
+            attempts: Arc::clone(&attempts),
             cancelled: Some(Arc::clone(&cancelled)),
         },
         FaultOptions {
@@ -264,16 +290,38 @@ async fn timed_out_durable_fault_send_does_not_reopen_custody(pool: PgPool) {
     .unwrap();
     assert_fault(&sent, name, &original, FailureDisposition::DeadLetter);
     assert_terminal(&sent.settled, "dead", "policy-dead-letter");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert!(!cancelled.load(Ordering::SeqCst));
-    // SQL and publication entry have completed. Accelerate only the pending
-    // notification's deadline, then resume before further database work.
+    // The endpoint starts its timer before calling the transport. Anchor to
+    // transport entry, not the later observation after its real SQL read.
+    let deadline = sent.entered_at + NOTIFICATION_BUDGET;
     tokio::time::pause();
-    tokio::time::advance(LEASE + Duration::from_millis(1)).await;
+    tokio::time::advance((deadline - DEADLINE_MARGIN) - Instant::now()).await;
+    let pending = futures_util::poll!(&mut run).is_pending();
+    let cancelled_early = cancelled.load(Ordering::SeqCst);
+    let result = if pending {
+        tokio::time::advance((deadline + DEADLINE_MARGIN) - Instant::now()).await;
+        Some(tokio::time::timeout(DEADLINE_MARGIN, &mut run).await)
+    } else {
+        None
+    };
     tokio::time::resume();
-    assert_eq!(tokio::time::timeout(BOUND, run).await.unwrap().unwrap(), 1);
+    assert!(
+        pending,
+        "fault send finished before its configured deadline"
+    );
+    assert!(!cancelled_early);
+    assert_eq!(
+        result
+            .unwrap()
+            .expect("fault send survived its configured deadline")
+            .unwrap(),
+        1
+    );
     assert!(cancelled.load(Ordering::SeqCst));
 
     assert_progress(&store, &endpoint, &handler, name, 31).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert!(matches!(
         received.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
