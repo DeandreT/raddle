@@ -279,24 +279,17 @@ impl WolverineNatsCodec {
         let raw_pairs = out_meta.to_broker_headers(true)?;
         let mut headers = HeaderMap::new();
         for (key, value) in raw_pairs {
-            if key.starts_with(CONTROL_HEADER_PREFIX) {
+            if crate::jetstream::control_header(&key) {
                 return Err(WolverineError::Reserved);
             }
             let clean = sanitize_nats_header_value(&value)?;
             headers.insert(key, clean);
         }
 
-        let msg_id = out_meta
-            .foreign_headers
-            .get("Nats-Msg-Id")
-            .cloned()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| envelope.id().to_string());
-
         Ok(WolverineNatsMessage {
             headers,
             body,
-            msg_id,
+            msg_id: envelope.id().to_string(),
             reply_to: reply_subject.map(str::to_owned),
         })
     }
@@ -342,6 +335,9 @@ impl WolverineNatsCodec {
             }
         }
 
+        // Broker identity remains on the original delivery. Never turn a received
+        // publication key into an instruction when forwarding the decoded sidecar.
+        pairs.retain(|(key, _)| !key.eq_ignore_ascii_case("Nats-Msg-Id"));
         let mut meta = WolverineMetadata::from_wire_headers(
             pairs,
             WireTimestampMode::Broker,
@@ -628,7 +624,8 @@ impl WolverineNatsPeer {
             .await
     }
 
-    /// Publishes one Wolverine message to JetStream with explicit raw `Nats-Msg-Id`.
+    /// Publishes with the original UUID unless the caller supplies a canonical
+    /// `Nats-Msg-Id` in outbound metadata. Only direct JetStream sends opt in.
     pub async fn send_jetstream(
         &self,
         js: &JetStream,
@@ -637,12 +634,19 @@ impl WolverineNatsPeer {
         meta: &WolverineMetadata,
         reply_subject: Option<&str>,
     ) -> Result<Receipt, Error> {
+        let mut outbound = meta.clone();
+        let explicit = outbound.foreign_headers.remove("Nats-Msg-Id");
         let msg = self
             .codec
-            .encode(envelope, meta, reply_subject)
+            .encode(envelope, &outbound, reply_subject)
             .map_err(|_| Error::Invalid("wolverine encode"))?;
-        js.send_wolverine(alias, msg.headers, Some(msg.msg_id), msg.body)
-            .await
+        js.send_wolverine(
+            alias,
+            msg.headers,
+            Some(explicit.unwrap_or(msg.msg_id)),
+            msg.body,
+        )
+        .await
     }
 
     /// Schedules one Wolverine message natively on JetStream (`@at <rfc3339>`).
