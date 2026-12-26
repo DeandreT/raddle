@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use async_nats::HeaderMap;
 use chrono::{DateTime, Utc};
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_serialization::wolverine::identity::jetstream_message_identity;
 use raddle_serialization::wolverine::metadata::{
@@ -94,6 +95,108 @@ pub struct WolverineNatsFailure<'a> {
     pub failed_at_ms: i64,
     /// Total processing attempts, including this failure.
     pub attempts: u32,
+}
+
+/// Confirmed one-way JetStream MessageBus publisher using Wolverine wire framing.
+pub struct WolverinePublisher {
+    stream: JetStream,
+    codec: WolverineNatsCodec,
+}
+
+impl WolverinePublisher {
+    /// Binds ordinary sends to the configured JetStream route aliases.
+    pub fn new(stream: JetStream, codec: WolverineNatsCodec) -> Self {
+        Self { stream, codec }
+    }
+
+    fn one_way_metadata(
+        envelope: &Envelope,
+        mut metadata: WolverineMetadata,
+    ) -> Result<WolverineMetadata, TransportError> {
+        // Check the original before the one-way codec discards native RPC headers.
+        if [
+            "raddle-reply-to",
+            "raddle-request-token",
+            "raddle-reply-mode",
+        ]
+        .iter()
+        .any(|key| envelope.headers().contains_key(*key))
+        {
+            return Err(TransportError::Rejected);
+        }
+        if metadata.correlation_id.is_none() {
+            metadata.correlation_id = envelope.correlation_id().map(|id| id.to_string());
+        }
+        if metadata.parent_id.is_none() {
+            metadata.parent_id = envelope.causation_id().map(|id| id.to_string());
+        }
+        Ok(metadata)
+    }
+}
+
+impl Transport for WolverinePublisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let metadata = Self::one_way_metadata(envelope, WolverineMetadata::default())?;
+        let frame = self
+            .codec
+            .encode(envelope, &metadata, None)
+            .map_err(|_| TransportError::Rejected)?;
+        self.stream
+            .send_wolverine(destination, frame.headers, Some(frame.msg_id), frame.body)
+            .await
+            .map(|_| ())
+            .map_err(crate::jetstream::publication_error)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_way_headers_do_not_replace_typed_metadata_or_enable_rpc()
+-> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Reading(u32);
+    impl raddle::wire::WireMessage for Reading {
+        const NAME: &'static str = "interop.reading";
+        const VERSION: u32 = 1;
+    }
+    let plain = Envelope::encode(&Reading(1))?
+        .with_header("correlation-id".into(), "loose".into())?
+        .with_header("parent-id".into(), "loose".into())?;
+    let project = WolverinePublisher::one_way_metadata;
+    let absent = project(&plain, WolverineMetadata::default())?;
+    assert!(absent.correlation_id.is_none() && absent.parent_id.is_none());
+    let (correlation, parent) = (Uuid::new_v4(), Uuid::new_v4());
+    let original = plain.correlated(correlation, parent)?;
+    for key in [
+        "raddle-reply-to",
+        "raddle-request-token",
+        "raddle-reply-mode",
+    ] {
+        let marked = original.clone().with_header(key.into(), "present".into())?;
+        assert!(matches!(
+            project(&marked, WolverineMetadata::default()),
+            Err(TransportError::Rejected)
+        ));
+    }
+    let a = project(
+        &original,
+        WolverineMetadata {
+            correlation_id: Some("explicit".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(a.correlation_id.as_deref(), Some("explicit"));
+    assert_eq!(a.parent_id, Some(parent.to_string()));
+    let b = project(
+        &original,
+        WolverineMetadata {
+            parent_id: Some("explicit".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(b.correlation_id, Some(correlation.to_string()));
+    assert_eq!(b.parent_id.as_deref(), Some("explicit"));
+    Ok(())
 }
 
 /// Bidirectional Wolverine V6.62.0 Core NATS and JetStream wire codec matching
