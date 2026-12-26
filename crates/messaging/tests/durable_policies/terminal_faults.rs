@@ -311,13 +311,10 @@ async fn timed_out_durable_fault_send_does_not_reopen_custody(pool: PgPool) {
         "fault send finished before its configured deadline"
     );
     assert!(!cancelled_early);
-    assert_eq!(
-        result
-            .unwrap()
-            .expect("fault send survived its configured deadline")
-            .unwrap(),
-        1
-    );
+    let Ok(completed) = result.unwrap() else {
+        panic!("fault send survived its configured deadline");
+    };
+    assert_eq!(completed.unwrap(), 1);
     assert!(cancelled.load(Ordering::SeqCst));
 
     assert_progress(&store, &endpoint, &handler, name, 31).await;
