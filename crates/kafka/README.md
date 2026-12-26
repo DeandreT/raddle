@@ -105,8 +105,18 @@ removal, retaining static identity and unrelated options. Report these through
 the application's diagnostics (`Receiver::configuration_warnings` retains them
 after connection). Explicit classic/cooperative selection preserves compatible
 classic settings; contradictory explicit protocols/assignors still fail. This
-explicit membership API does not implement transport-to-endpoint inheritance or
-automatic instance-ID discovery.
+strict behavior applies to `ConsumerSettings::try_new`.
+
+For per-topic defaults, `ClientSettings::consumer_endpoint` returns the client
+and subscription to pass together to `Receiver::connect`. Omitted group and
+membership inherit `group.id` and `group.protocol` independently. A group is
+required; an absent protocol means classic (cooperative only with explicit
+`cooperative-sticky`). An endpoint can select Classic even on a Consumer
+transport. Use separate groups for different protocols outside a coordinated
+migration. Static IDs are operator-supplied and must be stable and unique per
+member. Do not share a transport-level static ID among simultaneous members
+of one group. No environment lookup, client startup or broker call is needed
+to construct the pair or inspect `subscription.resolve(&client)`.
 
 Poll `receive()` regularly while processing to service rebalance callbacks. It
 returns one native record or `None` after a short poll, not an end-of-stream marker.
