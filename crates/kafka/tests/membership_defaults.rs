@@ -3,8 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 use raddle_kafka::{
-    ClientSettings, CommitStrategy, ConfigurationWarning, ConsumerSettings, Limits, Membership,
-    Topic,
+    ClientSettings, CommitStrategy, ConfigurationWarning, ConsumerSettings, Error, Limits,
+    Membership, Topic,
 };
 use rdkafka::config::ClientConfig;
 
@@ -131,4 +131,25 @@ fn classic_default_and_explicit_protocol_keep_native_validation() {
             .consumer_endpoint(None, orders(), None, None, CommitStrategy::PerMessage)
             .is_err()
     );
+}
+
+#[test]
+fn explicit_membership_ignores_only_the_unused_protocol_default() {
+    let transport = transport(&[("group.id", "warehouse"), ("group.protocol", "unsupported")]);
+    let (client, subscription) = transport
+        .consumer_endpoint(
+            None,
+            orders(),
+            Some(Membership::Classic),
+            None,
+            CommitStrategy::PerMessage,
+        )
+        .unwrap();
+    let resolved = subscription.resolve(&client).unwrap();
+    assert_eq!(resolved.native().get("group.id"), Some("warehouse"));
+    assert_eq!(resolved.native().get("group.protocol"), Some("classic"));
+    assert!(matches!(
+        transport.consumer_endpoint(None, orders(), None, None, CommitStrategy::PerMessage),
+        Err(Error::Configuration)
+    ));
 }

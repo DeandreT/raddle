@@ -87,21 +87,19 @@ impl ClientSettings {
         let group = group
             .or_else(|| self.native.get("group.id"))
             .ok_or(Error::Configuration)?;
-        let inherited = match self.native.get("group.protocol") {
-            Some("consumer") => Membership::Consumer,
-            None | Some("classic") => match self.native.get("partition.assignment.strategy") {
-                Some("cooperative-sticky") => Membership::Cooperative,
-                _ => Membership::Classic,
+        let membership = match membership {
+            Some(explicit) => explicit,
+            None => match self.native.get("group.protocol") {
+                Some("consumer") => Membership::Consumer,
+                None | Some("classic") => match self.native.get("partition.assignment.strategy") {
+                    Some("cooperative-sticky") => Membership::Cooperative,
+                    _ => Membership::Classic,
+                },
+                _ => return Err(Error::Configuration),
             },
-            _ => return Err(Error::Configuration),
         };
-        let subscription = ConsumerSettings::try_new(
-            group,
-            topics,
-            membership.unwrap_or(inherited),
-            instance,
-            strategy,
-        )?;
+        let subscription =
+            ConsumerSettings::try_new(group, topics, membership, instance, strategy)?;
         // Only these two transport defaults are superseded. The ordinary resolver
         // installs their final values and validates the remaining native settings.
         let mut native = self.native.clone();
