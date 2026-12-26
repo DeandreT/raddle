@@ -1194,9 +1194,12 @@ impl MessageBus {
         let timeout = options.timeout.unwrap_or(self.deadline::<M>()?);
         validate_timeout(timeout)?;
         validate_timeout(options.remote_timeout)?;
+        let deadline = tokio::time::Instant::now() + timeout;
         let execution = async {
             if self.0.runtime.has_request::<M>() {
-                return self.invoke_local(message, context.envelope()).await;
+                return self
+                    .invoke_local(message, context.envelope(), deadline)
+                    .await;
             }
             if !options.allow_remote || !self.0.allow_remote {
                 return Err(BusError::RemoteDisabled.into());
@@ -1226,7 +1229,7 @@ impl MessageBus {
         tokio::select! {
             biased;
             () = context.cancellation().cancelled() => Err(InvokeError::Cancelled),
-            result = tokio::time::timeout(timeout, execution) => result.unwrap_or(Err(InvokeError::TimedOut)),
+            result = tokio::time::timeout_at(deadline, execution) => result.unwrap_or(Err(InvokeError::TimedOut)),
         }
     }
 

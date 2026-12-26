@@ -15,6 +15,44 @@ impl Request for Work {
     type Error = FailedWork;
 }
 
+#[tokio::test(start_paused = true)]
+async fn cooldown_at_invocation_deadline_does_not_start_a_second_attempt() {
+    let timeout = Duration::from_secs(1);
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<FailedWork>(),
+        plan: Plan::new(
+            vec![Step::new(Action::Cooldown(timeout))],
+            Tail::Terminal(Action::DeadLetter),
+            Jitter::None,
+        )
+        .unwrap(),
+    });
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(move |work: Work| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Err(FailedWork(work.0)) }
+        })
+        .unwrap();
+    let mut builder = BusBuilder::new(runtime.build());
+    builder
+        .local_invoke_policy::<Work>(policies, ReplaySafety::Idempotent)
+        .unwrap();
+    let options = InvokeOptions {
+        timeout: Some(timeout),
+        ..Default::default()
+    };
+    let bus = builder.build();
+    assert!(matches!(
+        bus.invoke_with(Work(0), origin(), options).await,
+        Err(InvokeError::TimedOut)
+    ));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn same_recovery_rule_retries_inline_and_in_host_queue_with_distinct_terminal_outcomes() {
     let plan = |actions: &[Action]| {
