@@ -14,6 +14,49 @@ Opt-in [buffered native grouping](../../docs/native-grouping.md) adds logical
 group resolution and finite process-local slots over the same publication
 resolver. Unsupported custody and codec profiles are explicitly refused.
 
+## Waiting for command completion
+
+For a `WireMessage` command with no business result, register a request
+handler that returns the built-in marker after its work succeeds:
+
+```rust,ignore
+use raddle::Request;
+use raddle_messaging::CommandCompleted;
+
+impl Request for Record {
+    type Reply = CommandCompleted;
+    type Error = std::io::Error;
+}
+
+runtime.handle(|record: Record| async move {
+    record.save().await?;
+    Ok(CommandCompleted)
+})?;
+```
+
+`bus.send_and_wait(record, origin).await` calls `invoke` and maps success to
+`Ok(())`. A registered local request handler wins; its errors stay typed
+in `InvokeError::Local`. For remote use, register `RemoteResponder::handle::<Record>()`
+on the peer and configure the caller's invocation route and `ReplyHubInvoker`.
+For native v1, a successful reply body contains a `raddle.command-completed`
+v1 envelope with a JSON `null` payload. A valid negative reply has no body
+and yields `InvokeError::Bus(BusError::RemoteFailure)`. If no reply arrives,
+the wait can time out. `MissingResponse` belongs to the separate
+`send_requiring_response` API, which creates no waiter.
+
+Custom native v1 peers must set both IDs on the **outer** `raddle.native-reply`
+envelope for success and failure. Copy the request's `raddle-request-token`
+into `correlation_id` and its envelope ID into `causation_id`. `RemoteResponder`
+already does this. `accept_reply` now ignores replies with missing or mismatched
+causation and leaves the waiter pending.
+
+`invoke_with` and `invoke_context` provide custom deadlines and cancellation.
+Timeout returns `TimedOut`; explicit cancellation returns `Cancelled`.
+Dropping the wait releases its native reply registration. None of these
+undoes remote work. Completion does not imply final broker settlement.
+Plain `send` waits only for admission or transport confirmation, and
+`handle_returning` with `Ok(())` still produces zero messages.
+
 ## Opt-in message start logging
 
 Use `BusBuilder::handle_with_start_audit` in place of `handle` to register a

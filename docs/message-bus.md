@@ -231,6 +231,21 @@ contract name before the waiter is consumed. Malformed or wrong-contract inner
 replies leave that waiter and its capacity reservation intact; a valid negative
 acknowledgement still completes the wait with `RemoteFailure`.
 
+**Custom native v1 responders:** Earlier callers accepted replies with absent
+or incorrect causation. For both positive and negative replies, set the
+**outer** `raddle.native-reply` envelope's `correlation_id` to the fresh UUID
+from `raddle-request-token` and `causation_id` to the original request
+envelope's ID. `RemoteResponder` already sets both. Missing or mismatched
+causation now makes `accept_reply` return `Ok(false)`. The waiter stays
+pending for a valid reply. Selected v2 already required this match.
+
+For `send_and_wait`, a native v1 success carries an inner
+`raddle.command-completed` v1 envelope with a JSON `null` payload.
+An absent body on a valid reply signals `RemoteFailure`. Silence can lead
+to a timeout. The separate `send_requiring_response` API creates no waiter.
+If the handler returns no matching response, the receiver publishes
+`MissingResponse` to the configured reply endpoint.
+
 `RemoteResponder<T>` explicitly registers typed request/reply pairs against a
 local runtime. It validates the request's reply alias against its configured
 allowlist and emits a correlated positive/negative acknowledgement. Settle an
