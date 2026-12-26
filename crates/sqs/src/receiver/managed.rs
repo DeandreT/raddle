@@ -79,6 +79,38 @@ impl ListenerControl {
 
 struct Running(watch::Sender<ListenerSnapshot>);
 
+impl Running {
+    fn begin_poll(&self) -> Option<u64> {
+        let mut poll = None;
+        self.0.send_if_modified(|s| {
+            if s.status != ListenerStatus::Accepting {
+                return false;
+            }
+            s.in_flight = true;
+            poll = Some(s.generation);
+            true
+        });
+        poll
+    }
+
+    fn finish_poll<T>(&self, generation: u64, result: &Result<Vec<T>, super::Error>) -> bool {
+        let mut current = false;
+        // Admission and stop share the same watch write lock. A stop/start
+        // during receive invalidates the result even if accepting again.
+        self.0.send_modify(|s| {
+            current = s.generation == generation;
+            if let Ok(items) = result {
+                s.last_activity = Some(Utc::now());
+                if !items.is_empty() {
+                    s.last_delivery = s.last_activity;
+                }
+            }
+            s.in_flight = current && result.as_ref().is_ok_and(|items| !items.is_empty());
+        });
+        current
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         self.0.send_modify(|s| {
@@ -132,16 +164,7 @@ impl Receiver {
                 state.send_modify(|s| s.status = ListenerStatus::Accepting);
                 context.set_ready(true);
                 loop {
-                    let mut poll = None;
-                    state.send_if_modified(|s| {
-                        if s.status != ListenerStatus::Accepting {
-                            return false;
-                        }
-                        s.in_flight = true;
-                        poll = Some(s.generation);
-                        true
-                    });
-                    let Some(generation) = poll else {
+                    let Some(generation) = running.begin_poll() else {
                         tokio::select! {
                             _ = context.cancelled() => break,
                             _ = changes.wait_for(|s| s.status == ListenerStatus::Accepting) => continue,
@@ -152,20 +175,7 @@ impl Receiver {
                         _ = context.cancelled() => break,
                         result = receiver.receive() => result,
                     };
-                    let mut current = false;
-                    // Admission and stop share the same watch write lock. A stop/start
-                    // during receive invalidates the result even if accepting again.
-                    state.send_modify(|s| {
-                        current = s.generation == generation;
-                        if let Ok(items) = &result {
-                            s.last_activity = Some(Utc::now());
-                            if !items.is_empty() {
-                                s.last_delivery = s.last_activity;
-                            }
-                        }
-                        s.in_flight = current && result.as_ref().is_ok_and(|items| !items.is_empty());
-                    });
-                    if current {
+                    if running.finish_poll(generation, &result) {
                         let mut items = result.map_err(|_| ServiceFailure::Transient)?;
                         if let Some(mut item) = items.pop() {
                             receiver.process(&mut item, async |envelope| handler(envelope.clone()).await)
@@ -178,5 +188,38 @@ impl Receiver {
             }
         })?;
         Ok(control)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListenerControl, ListenerSnapshot, ListenerStatus, Running, watch};
+
+    #[test]
+    fn immediate_restart_fences_only_the_old_poll() -> Result<(), &'static str> {
+        let (state, _changes) = watch::channel(ListenerSnapshot {
+            status: ListenerStatus::Accepting,
+            generation: 0,
+            in_flight: false,
+            last_activity: None,
+            last_delivery: None,
+        });
+        let control = ListenerControl(state.clone());
+        let running = Running(state);
+        let old = running.begin_poll().ok_or("initial poll refused")?;
+        control.stop();
+        control.start();
+        assert_eq!(control.snapshot().status, ListenerStatus::Accepting);
+
+        let received = Ok(vec![1_u8]);
+        assert!(!running.finish_poll(old, &received));
+        let fenced = control.snapshot();
+        assert!(!fenced.in_flight);
+        assert!(fenced.last_delivery.is_some());
+
+        let fresh = running.begin_poll().ok_or("resumed poll refused")?;
+        assert!(running.finish_poll(fresh, &received));
+        assert!(control.snapshot().in_flight);
+        Ok(())
     }
 }
