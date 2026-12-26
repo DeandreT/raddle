@@ -242,3 +242,31 @@ A full batch does not by itself mean a later pass has work. An admitted batch
 settles before the pass returns, even if the batch-start deadline has elapsed.
 Do not run the continuous worker and reportable recovery together against the
 same store.
+
+## Run one serverless pass
+
+An application can parse `storage flush` with `StorageFlush::parse` and pass
+its own registered `DurabilityStore` slice to `StorageFlush::run`. This calls
+`HostHandle::run_durability_pass` once in `ServerlessWithOutbox` mode.
+`--max-duration` (`-d`) takes whole seconds, 1–3600, default 30.
+`--batch-size` (`-b`) takes items per claim, 1–256, default 100. A pass can
+claim multiple batches. Direct callers can use `StorageFlush::default()` or
+`StorageFlush::new` with a duration down to one millisecond.
+
+The `storage_flush` example owns a local orders handler and an indexing step.
+It requires `RADDLE_ORDERS_MODE=serverless-with-outbox` and
+`RADDLE_ORDERS_DATABASE_URL` pointing to a dedicated disposable PostgreSQL
+Unix socket database with the store migrations, `fulfilled(id integer primary
+key, note text not null)` and `order_index(id integer primary key)` installed.
+Use only local `orders` deliveries there. It does not discover handlers or
+provision tables.
+
+```text
+cargo run -p raddle-host --example storage_flush -- storage flush -d 30 -b 100
+```
+
+The command joins the host and closes the pool before printing its ordered
+report. Exit 2 means invalid arguments; exit 1 means startup, mode, pass,
+deadline or shutdown failure. Skips and remaining work alone are successful.
+Processed counts are not delivery confirmations. A later stage failure does
+not undo committed jobs, and a timeout does not establish rollback.
