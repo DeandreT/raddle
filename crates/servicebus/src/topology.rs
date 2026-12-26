@@ -60,6 +60,16 @@ pub enum Definition {
         /// Enables duplicate detection for this history window when set.
         duplicate_history_seconds: Option<u32>,
     },
+    /// A node's response queue. Requires five-minute broker idle deletion.
+    ResponseQueue {
+        /// Application-selected physical name, including any scope.
+        name: String,
+    },
+    /// A node's control queue. Requires five-minute broker idle deletion.
+    ControlQueue {
+        /// Application-selected physical name, including any scope.
+        name: String,
+    },
     /// A publish-only topic.
     Topic {
         /// The topic name.
@@ -105,12 +115,18 @@ impl Definition {
     fn name(&self) -> &str {
         match self {
             Self::Queue { name, .. }
+            | Self::ResponseQueue { name }
+            | Self::ControlQueue { name }
             | Self::Topic { name, .. }
             | Self::ExternalTopic { name }
             | Self::Subscription { name, .. }
             | Self::SubscriptionWithSqlRule { name, .. }
             | Self::OwnedSubscriptionWithSqlRule { name, .. } => name,
         }
+    }
+
+    fn requires_idle_deletion(&self) -> bool {
+        matches!(self, Self::ResponseQueue { .. } | Self::ControlQueue { .. })
     }
 
     fn topic(&self) -> Option<&str> {
@@ -140,7 +156,9 @@ impl Definition {
                 duplicate_history_seconds,
                 ..
             } => *duplicate_history_seconds,
-            Self::Subscription { .. }
+            Self::ResponseQueue { .. }
+            | Self::ControlQueue { .. }
+            | Self::Subscription { .. }
             | Self::SubscriptionWithSqlRule { .. }
             | Self::OwnedSubscriptionWithSqlRule { .. }
             | Self::ExternalTopic { .. } => None,
@@ -149,7 +167,9 @@ impl Definition {
 
     fn description(&self) -> &'static str {
         match self {
-            Self::Queue { .. } => "QueueDescription",
+            Self::Queue { .. } | Self::ResponseQueue { .. } | Self::ControlQueue { .. } => {
+                "QueueDescription"
+            }
             Self::Topic { .. } | Self::ExternalTopic { .. } => "TopicDescription",
             Self::Subscription { .. }
             | Self::SubscriptionWithSqlRule { .. }
@@ -160,7 +180,17 @@ impl Definition {
     fn create_body(&self) -> String {
         let description = self.description();
         let mut fields = String::new();
-        if !matches!(self, Self::Topic { .. }) {
+        if self.requires_idle_deletion() {
+            // Keep the element order of the Service Bus administration SDK.
+            fields.push_str(
+                "<LockDuration>PT1M</LockDuration>\
+                 <RequiresDuplicateDetection>false</RequiresDuplicateDetection>\
+                 <RequiresSession>false</RequiresSession>\
+                 <DeadLetteringOnMessageExpiration>false</DeadLetteringOnMessageExpiration>\
+                 <MaxDeliveryCount>10</MaxDeliveryCount>\
+                 <AutoDeleteOnIdle>PT5M</AutoDeleteOnIdle>",
+            );
+        } else if !matches!(self, Self::Topic { .. }) {
             fields.push_str(
                 "<LockDuration>PT1M</LockDuration><RequiresSession>false</RequiresSession>\
                  <MaxDeliveryCount>10</MaxDeliveryCount>\
@@ -182,7 +212,7 @@ impl Definition {
                 "<RequiresDuplicateDetection>true</RequiresDuplicateDetection>\
                  <DuplicateDetectionHistoryTimeWindow>PT{seconds}S</DuplicateDetectionHistoryTimeWindow>",
             ));
-        } else {
+        } else if !self.requires_idle_deletion() {
             fields.push_str("<RequiresDuplicateDetection>false</RequiresDuplicateDetection>");
         }
         format!(
@@ -253,7 +283,10 @@ impl Topology {
         }
         definitions.sort_by_key(|entity| match entity {
             Definition::ExternalTopic { .. } => 0,
-            Definition::Topic { .. } | Definition::Queue { .. } => 1,
+            Definition::Topic { .. }
+            | Definition::Queue { .. }
+            | Definition::ResponseQueue { .. }
+            | Definition::ControlQueue { .. } => 1,
             Definition::Subscription { .. }
             | Definition::SubscriptionWithSqlRule { .. }
             | Definition::OwnedSubscriptionWithSqlRule { .. } => 2,
@@ -321,6 +354,24 @@ pub enum TopologyError {
     /// The endpoint rejected the request.
     #[error("Service Bus definition endpoint returned HTTP {0}")]
     Status(u16),
+    /// The management endpoint refused a scoped system queue operation.
+    #[error(
+        "Service Bus queue '{name}' returned HTTP {status}; check Manage permission and support for AutoDeleteOnIdle=PT5M"
+    )]
+    SystemQueueStatus {
+        /// Configured physical queue.
+        name: String,
+        /// Management HTTP status.
+        status: u16,
+    },
+    /// The broker did not confirm the required queue idle lifetime.
+    #[error(
+        "Service Bus queue '{name}' must report AutoDeleteOnIdle=PT5M; verify broker support or provision a matching queue"
+    )]
+    IdleLifetimeMismatch {
+        /// Configured physical queue.
+        name: String,
+    },
     /// The response did not describe the selected ordinary entity and options.
     #[error("Service Bus definition does not match the configured topology")]
     DefinitionMismatch,
@@ -390,7 +441,15 @@ impl AtomAdministration {
             ));
         }
         for entity in &topology.0 {
-            self.ensure_definition(entity, bearer).await?;
+            match self.ensure_definition(entity, bearer).await {
+                Err(TopologyError::Status(status)) if entity.requires_idle_deletion() => {
+                    return Err(TopologyError::SystemQueueStatus {
+                        name: entity.name().to_owned(),
+                        status,
+                    });
+                }
+                result => result?,
+            }
         }
         Ok(())
     }
@@ -445,12 +504,14 @@ impl AtomAdministration {
             .await
             .map_err(|_| TopologyError::Request)?;
         match created.status() {
-            StatusCode::CREATED => {
+            StatusCode::CREATED if !entity.requires_idle_deletion() => {
                 self.check_definition(created, entity, url, bearer, false)
                     .await
             }
-            StatusCode::CONFLICT => {
-                // Another startup may have created it between our GET and PUT.
+            StatusCode::CREATED | StatusCode::CONFLICT => {
+                // A competing creator can win. For idle queues also verify the
+                // stored definition after our own create, not just a PUT echo.
+                drop(created);
                 let existing = read().send().await.map_err(|_| TopologyError::Request)?;
                 if existing.status() != StatusCode::OK {
                     return Err(TopologyError::Status(existing.status().as_u16()));
@@ -592,7 +653,11 @@ fn sql_rule_expression<'a>(feed: Node<'a, '_>) -> Result<&'a str, TopologyError>
 
 async fn check_response(response: Response, entity: &Definition) -> Result<(), TopologyError> {
     let body = read_xml(response).await?;
-    let document = parse_xml(&body)?;
+    check_document(&body, entity)
+}
+
+fn check_document(body: &[u8], entity: &Definition) -> Result<(), TopologyError> {
+    let document = parse_xml(body)?;
     let root = document.root_element();
     let description = child(child(root, ATOM, "content")?, CONNECT, entity.description())?;
     if !root.has_tag_name((ATOM, "entry"))
@@ -602,6 +667,22 @@ async fn check_response(response: Response, entity: &Definition) -> Result<(), T
     }
     if matches!(entity, Definition::ExternalTopic { .. }) {
         return Ok(());
+    }
+    if entity.requires_idle_deletion() {
+        let lifetime = child(description, CONNECT, "AutoDeleteOnIdle")
+            .ok()
+            .filter(|node| node.attributes().len() == 0 && node.children().count() == 1)
+            .and_then(|node| node.text())
+            .and_then(|value| {
+                jiff::fmt::temporal::SpanParser::new()
+                    .parse_duration(value)
+                    .ok()
+            });
+        if lifetime != Some(jiff::SignedDuration::from_secs(300)) {
+            return Err(TopologyError::IdleLifetimeMismatch {
+                name: entity.name().to_owned(),
+            });
+        }
     }
     if !matches!(entity, Definition::Topic { .. })
         && child(description, CONNECT, "RequiresSession")?.text() != Some("false")
@@ -644,5 +725,49 @@ fn child<'a, 'input>(
     match (matching.next(), matching.next()) {
         (Some(node), None) => Ok(node),
         _ => Err(TopologyError::DefinitionMismatch),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_deletion_is_explicit_and_verified_in_the_queue_namespace() -> Result<(), TopologyError>
+    {
+        let name = "acct.response.node".to_owned();
+        let ordinary = Definition::Queue {
+            name: name.clone(),
+            duplicate_history_seconds: None,
+        };
+        assert!(!ordinary.create_body().contains("AutoDeleteOnIdle"));
+        for entity in [
+            Definition::ResponseQueue { name: name.clone() },
+            Definition::ControlQueue { name: name.clone() },
+        ] {
+            assert!(Topology::new([ordinary.clone(), entity.clone()]).is_err());
+            let request = entity.create_body();
+            let idle = "<AutoDeleteOnIdle>PT5M</AutoDeleteOnIdle>";
+            assert_eq!(request.matches(idle).count(), 1);
+            let entry = request.replace("<content ", &format!("<title>{name}</title><content "));
+            check_document(entry.as_bytes(), &entity)?;
+            check_document(entry.replace("PT5M", "PT300S").as_bytes(), &entity)?;
+            for invalid in [
+                String::new(),
+                idle.repeat(2),
+                idle.replace("PT5M", "PT6M"),
+                idle.replace("PT5M", "5 minutes"),
+                idle.replace(
+                    "<AutoDeleteOnIdle>",
+                    "<AutoDeleteOnIdle xmlns=\"urn:other\">",
+                ),
+            ] {
+                assert!(matches!(
+                    check_document(entry.replace(idle, &invalid).as_bytes(), &entity),
+                    Err(TopologyError::IdleLifetimeMismatch { .. })
+                ));
+            }
+        }
+        Ok(())
     }
 }

@@ -374,6 +374,27 @@ or provision identities.
 
 [atom]: https://github.com/DeandreT/switchyard/blob/f1a8860023b24601558a90977af373cd6e7345a4/docs/atom-entity-administration.md
 
+### Node response and control queue lifetimes
+
+Use `Definition::ResponseQueue { name }` or `Definition::ControlQueue { name }`
+only for a dedicated node queue. Supply the physical name (for example,
+`prefix.resolve("response.node", None)?`). These definitions request five
+minutes of broker idle time before automatic deletion (`AutoDeleteOnIdle=PT5M`).
+This is not a message TTL. Use `Definition::Queue` for application, retry and
+dead-letter queues. A prefix alone never enables idle deletion.
+
+`ensure` reads the stored definition on reuse, after creation and after a
+create conflict. A missing or different idle lifetime fails startup with
+`IdleLifetimeMismatch`. `SystemQueueStatus` reports the HTTP status if the
+endpoint refuses the operation. Check Manage rights and broker support;
+there is no fallback to creating a permanent queue. A failed verification
+can leave the created queue in place. The client never updates or deletes
+these queues, including on disconnect.
+
+For data-only applications, omit `ensure` and have the owner provision the
+queues. The ordinary Switchyard Atom profile at `b78c3909` does not support
+`AutoDeleteOnIdle`; its ordinary queue tests do not demonstrate idle expiry.
+
 ## Subscription rules
 
 `Connection::subscription_rules` opens the management link to an existing
