@@ -610,9 +610,10 @@ async fn qualify_joined_relocation(pool: PgPool) {
     );
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn durability_follows_the_planned_projection_without_transferring_its_lease(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query(
         "CREATE TABLE effects(agent text, epoch bigint, owner uuid, PRIMARY KEY(agent,epoch))",
     )
