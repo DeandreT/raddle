@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
+use raddle::transport::Transport;
 use raddle::wire::WireMessage;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
 use raddle_postgres::grouping::{Grouping, Mode};
@@ -42,8 +43,20 @@ type PolicyHandler = Box<
         + Sync,
 >;
 
+pub(crate) struct SettledFailure<'a> {
+    pub(crate) envelope: &'a raddle::wire::Envelope,
+    pub(crate) tenant: &'a str,
+    pub(crate) source: &'a str,
+    pub(crate) handling: u64,
+    pub(crate) disposition: raddle_policies::FailureDisposition,
+    pub(crate) error: &'a (dyn std::error::Error + Send + Sync + 'static),
+}
+
+type NotifyFault = Box<dyn for<'a> Fn(SettledFailure<'a>) -> BoxFuture<'a, ()> + Send + Sync>;
+
 pub(crate) struct PolicyRegistration {
     pub(crate) handler: PolicyHandler,
+    pub(crate) fault: Option<NotifyFault>,
     pub(crate) replay: raddle_policies::ReplaySafety,
     exception_hooks: bool,
 }
@@ -250,7 +263,80 @@ impl DurableEndpoint {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
-        self.register_policy::<M, H>(handler, flush, replay, None)
+        self.register_policy::<M, H>(handler, flush, replay, None, None)
+    }
+
+    /// Opts a typed handler into one best-effort `Fault<M>` send after committed
+    /// dead-letter or selected discard. No error text is copied. Publication
+    /// failure or timeout cannot reopen custody; delivery is not guaranteed.
+    pub fn handle_policy_with_faults<M, H, T>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        destination: &str,
+        transport: T,
+        options: raddle_policies::FaultOptions,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+        T: Transport + 'static,
+    {
+        use raddle_policies::{AttemptCounters, ExceptionNode, FailureOrigin, Fault};
+
+        if matches!(
+            M::NAME,
+            "raddle.fault" | raddle_postgres::HandlerFault::NAME
+        ) {
+            return Err(Error::Invalid("recursive policy fault"));
+        }
+        raddle::SubscriptionName::try_new(destination)
+            .map_err(|_| Error::Invalid("invalid fault destination"))?;
+        let destination = destination.to_owned();
+        let transport = Arc::new(transport);
+        let notify: NotifyFault = Box::new(move |failure| {
+            let transport = transport.clone();
+            let destination = destination.clone();
+            Box::pin(async move {
+                if !failure.error.is::<H::Error>()
+                    || !options.should_emit(
+                        failure.disposition,
+                        FailureOrigin::Handler,
+                        false,
+                        failure.envelope,
+                    )
+                {
+                    return;
+                }
+                let notification = Fault::<M>::from_envelope(
+                    failure.envelope,
+                    AttemptCounters {
+                        handling: failure.handling,
+                        sending: 0,
+                    },
+                    Utc::now().timestamp_millis(),
+                    failure.source.to_owned(),
+                    Some(failure.tenant.to_owned()),
+                    failure.disposition,
+                    ExceptionNode {
+                        summary: "handler failed".into(),
+                        cause: None,
+                    },
+                )
+                .and_then(|fault| raddle::wire::Envelope::encode(&fault));
+                if let Ok(envelope) = notification
+                    && transport
+                        .publish_scoped(&destination, Some(failure.tenant), &envelope)
+                        .await
+                        .is_ok()
+                {
+                    return;
+                }
+                tracing::warn!(message_id = %failure.envelope.id(), "terminal policy fault failed");
+            })
+        });
+        self.register_policy::<M, H>(handler, flush, replay, None, Some(notify))
     }
 
     /// Registers ordered, typed application-error hooks on an ordinary
@@ -273,7 +359,7 @@ impl DurableEndpoint {
                 "exception hooks require ordinary durable custody",
             ));
         }
-        self.register_policy::<M, H>(handler, flush, replay, Some(Arc::new(hooks)))
+        self.register_policy::<M, H>(handler, flush, replay, Some(Arc::new(hooks)), None)
     }
 
     fn register_policy<M, H>(
@@ -282,6 +368,7 @@ impl DurableEndpoint {
         flush: Arc<dyn Flush>,
         replay: raddle_policies::ReplaySafety,
         hooks: Option<Arc<ExceptionHooks<H::Error>>>,
+        fault: Option<NotifyFault>,
     ) -> Result<(), Error>
     where
         M: WireMessage,
@@ -301,6 +388,7 @@ impl DurableEndpoint {
         self.policy_handlers.insert(
             key,
             PolicyRegistration {
+                fault,
                 replay,
                 exception_hooks: hooks.is_some(),
                 handler: Box::new(move |scope, context, deadline, claim, on_decoded| {
