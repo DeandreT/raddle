@@ -137,7 +137,8 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Runs only after a confirmed enrolled business commit. An error here cannot
     /// roll back committed work and must retain the response claim. In separate
     /// claim mode this precedes recording; in same-transaction mode it follows
-    /// atomic response recording. Do not use this hook for transactional writes.
+    /// atomic response recording. SQLite replay does not enroll a business
+    /// scope or run this hook. Do not use this hook for transactional writes.
     fn after_commit(
         &self,
         _context: &mut EndpointContext,
@@ -325,7 +326,7 @@ impl<E: Endpoint> EndpointRegistration<E> {
         contract.validate()?;
         let forwarding = endpoint.forwarding();
         for declaration in &forwarding {
-            declaration.validate(contract.replay_required().is_some())?;
+            declaration.validate(contract.replay.is_some())?;
         }
         let writers = endpoint.writers();
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {

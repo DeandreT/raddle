@@ -24,9 +24,11 @@ retention period. Authenticated POSTs require an `Idempotency-Key` scoped to
 the effective tenant, subject, version and route. An unanswered duplicate
 returns 409; a changed request fingerprint returns 422. Completed JSON
 responses replay the status, body and Location. Claims and answers commit
-separately from application effects. Reap expired claims explicitly with
-`delete_expired`; a superseded handler cannot change its successor's claim,
-but expiry cannot undo external effects.
+separately from application effects. `AfterCommit` forwarding requires an
+enrolled PostgreSQL business transaction. Registration allows it with either
+PostgreSQL replay mode and rejects it with SQLite replay. Reap expired claims
+explicitly with `delete_expired`; a superseded handler cannot change its
+successor's claim, but expiry cannot undo external effects.
 
 Authenticated Axum ingress over raddle's execution contracts. Typed synchronous
 requests use the local runtime; durable acceptance uses the PostgreSQL store.

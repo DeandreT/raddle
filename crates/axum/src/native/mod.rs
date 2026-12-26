@@ -18,6 +18,8 @@ mod input;
 mod offline_openapi;
 mod problem;
 mod rate;
+#[cfg(all(test, feature = "sqlite-replay"))]
+mod registration_tests;
 mod response;
 mod router;
 mod session;
