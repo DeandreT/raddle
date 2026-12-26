@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 
 #[path = "accounts/cross_account_mirror.rs"]
 mod cross_account_mirror;
+#[cfg(feature = "host-native-ack")]
+#[path = "accounts/inbound_tenant.rs"]
+mod inbound_tenant;
 
 const WAIT: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_millis(100);

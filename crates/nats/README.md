@@ -15,6 +15,27 @@ Consumers retain native receipts across decoding failures and require explicit
 settlement after handling or inbox commit. For caller-polled consumers, the
 application owns lease renewal and the receiving lifecycle.
 
+`NativeAck::attach` always uses the configured `Source`. For a shared application
+endpoint whose publishers are authorized for **every** mapped tenant, opt into
+`attach_with_tenants` with explicit `(tenant-id value, application tenant)` pairs.
+Both use the same name rules as `Source`. Use the handler's second argument for
+application tenancy, never the original envelope's `tenant` or `tenant-id` data.
+The native header name is matched ASCII case-insensitively across all values;
+values match exactly after the NATS client trims surrounding whitespace.
+An absent header falls back to the source tenant. Unknown, empty or repeated
+claims skip the handler and take the configured DLQ path, including its existing
+failed-copy retry. Supply a separate DLQ stream in the same account. At startup
+the listener verifies both streams, refusing a worker stream with sources or a
+mirror and a DLQ stream that mirrors or republishes. Keep that topology in place
+while the listener runs. Each copy requires the named DLQ stream at the broker,
+so a subject rewrite into the worker stream fails the copy and keeps the original
+eligible for retry. The receiving connection, source, lane identity and
+settlement stay fixed. A mapping grants no access to another broker account.
+
+Unlike Wolverine's default `TrustTenantIdHeader`, this is an endpoint opt-in
+for hosted JetStream pull only, with no automatic subject-prefix extraction or
+arbitrary tenant selection. Keep dedicated single-tenant listeners on `attach`.
+
 With `host-native-ack`, use `JetStream::native_ack(...).attach(...)` to register
 an external pull service on a Host using a caller-opened connection.
 `Host::suppress_external_startup()` skips the service, including pull consumer

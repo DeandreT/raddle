@@ -190,6 +190,14 @@ impl HeldMessage {
     /// Confirms a raw copy to an allowlisted DLQ route before terminating the source.
     /// A failed copy retains source ownership; a cancellation can leave a duplicate copy.
     pub async fn dead_letter(&mut self, alias: &str) -> Result<Receipt, Error> {
+        self.dead_letter_to(alias, None).await
+    }
+
+    pub(crate) async fn dead_letter_to(
+        &mut self,
+        alias: &str,
+        expected_stream: Option<&str>,
+    ) -> Result<Receipt, Error> {
         self.owned()?;
         let subject = self
             .jetstream
@@ -203,7 +211,7 @@ impl HeldMessage {
         if self.payload_too_large {
             return Err(Error::Invalid("DLQ payload too large"));
         }
-        let message = PublishMessage::build()
+        let mut message = PublishMessage::build()
             .payload(self.message.payload.clone())
             .message_id(crate::config::dedup_key(
                 &self.source,
@@ -218,7 +226,13 @@ impl HeldMessage {
             .header("Raddle-Source-Stream", self.position.stream.as_str())
             .header("Raddle-Source-Sequence", self.position.sequence.to_string())
             .header("Raddle-Delivery-Attempt", self.position.attempt.to_string());
+        if let Some(stream) = expected_stream {
+            message = message.expected_stream(stream);
+        }
         let receipt = self.jetstream.publish_message(subject, message).await?;
+        if expected_stream.is_some_and(|stream| receipt.stream != stream) {
+            return Err(Error::Uncertain);
+        }
         self.settle(AckKind::Term).await?;
         Ok(receipt)
     }
