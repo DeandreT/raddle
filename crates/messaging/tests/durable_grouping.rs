@@ -29,6 +29,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
+#[path = "durable_grouping/crash.rs"]
+mod crash;
 #[path = "durable_grouping/tenant_batches.rs"]
 mod tenant_batches;
 
