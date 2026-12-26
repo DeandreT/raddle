@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use raddle_kafka::{
     Admin, ClientSettings, CommitStrategy, ConfigurationWarning, ConsumerSettings, Error, Limits,
-    Membership, Publisher, Receiver, Record, Settlement, TopicSpec,
+    Membership, Publisher, Receiver, Record, Settlement, TopicSpec, TopologyOutcome,
 };
 use rdkafka::message::Message;
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -397,7 +397,12 @@ async fn endpoint_settings_join_inherited_consumer_and_explicit_classic_groups()
     let classic_group = name("endpoint-classic");
     let specs = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
     let admin = Admin::connect(&settings()).await.unwrap();
-    admin.declare(&specs).await.unwrap();
+    let outcomes = admin.declare(&specs).await.unwrap();
+    let [outcome] = outcomes.as_slice() else {
+        panic!("expected one topic outcome");
+    };
+    assert_eq!(outcome.topic, topic);
+    assert_eq!(outcome.result, Ok(TopologyOutcome::Created));
     let publisher = Publisher::connect(settings(), route(&topic)).await.unwrap();
     let payload = b"endpoint membership";
     publisher
@@ -474,6 +479,15 @@ async fn endpoint_settings_join_inherited_consumer_and_explicit_classic_groups()
         receiver.shutdown().await.unwrap();
     }
     publisher.shutdown().await.unwrap();
-    admin.delete_managed(&specs).await.unwrap();
+    let outcomes = admin.delete_managed(&specs).await.unwrap();
+    let [outcome] = outcomes.as_slice() else {
+        panic!("expected one topic outcome");
+    };
+    assert_eq!(outcome.topic, topic);
+    assert_eq!(outcome.result, Ok(TopologyOutcome::Deleted));
     admin.shutdown().await.unwrap();
+    println!(
+        "endpoint membership topic={} created deleted clients joined",
+        topic.as_str()
+    );
 }
