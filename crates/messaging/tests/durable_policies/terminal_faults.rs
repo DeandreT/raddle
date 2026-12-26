@@ -338,3 +338,129 @@ async fn timed_out_durable_fault_send_does_not_reopen_custody(pool: PgPool) {
         .unwrap();
     assert_eq!(count, 2);
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn hosted_recovery_exhaustion_publishes_one_fault_before_following_work(pool: PgPool) {
+    use super::{BoxFuture, CommitReceipt, Flush, Host, Notify, PostCommitError};
+
+    struct Committed(Notify);
+    impl Flush for Committed {
+        fn flush<'a>(&'a self, _: &'a CommitReceipt) -> BoxFuture<'a, Result<(), PostCommitError>> {
+            Box::pin(async move {
+                self.0.notify_one();
+                Ok(())
+            })
+        }
+    }
+
+    schema(&pool).await;
+    let store = Store::new(pool.clone());
+    let name = "hosted-recovery-fault";
+    let original = original_with_tenant_hint(42);
+    let id = stage_envelope(&store, name, &original).await;
+    let handler = Arc::new(Handler::new(42));
+    let repairs = Arc::new(AtomicUsize::new(0));
+    let mut policies = PolicySet::default();
+    let (failed, recovered, db) = (handler.clone(), repairs.clone(), pool.clone());
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<TypedFailure>(),
+        plan: Plan::do_then_retry(3, move |error| {
+            assert!(error.is::<TypedFailure>());
+            let (failed, recovered, db) = (failed.clone(), recovered.clone(), db.clone());
+            Box::pin(async move {
+                // Handler signals only after the business INSERT succeeded.
+                failed.entered.notified().await;
+                let attempt = recovered.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(failed.disposed.load(Ordering::SeqCst), attempt);
+                assert_eq!(settlement(&db, id).await.handling, attempt as i64);
+                let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM business")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(rows, 0);
+                Ok(())
+            })
+        })
+        .unwrap(),
+    });
+    let committed = Arc::new(Committed(Notify::new()));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (sends, mut received) = mpsc::unbounded_channel();
+    let mut worker = DurableEndpoint::new(store.clone(), name, 1, RetryPolicy::default()).unwrap();
+    worker.policies(EndpointPolicies::new(policies)).unwrap();
+    worker
+        .handle_policy_with_faults::<Work, _, _>(
+            handler.clone(),
+            committed.clone(),
+            ReplaySafety::Transactional,
+            DESTINATION,
+            FaultProbe {
+                pool: pool.clone(),
+                original: id,
+                sends,
+                attempts: attempts.clone(),
+                cancelled: None,
+            },
+            FaultOptions {
+                enabled: true,
+                ..FaultOptions::default()
+            },
+        )
+        .unwrap();
+    let mut host = Host::new(BOUND).unwrap();
+    worker.attach(&mut host, Duration::from_millis(25)).unwrap();
+    let stop = host.handle();
+    let follow = async {
+        let sent = received.recv().await.unwrap();
+        handler.entered.notified().await;
+        assert_eq!(repairs.load(Ordering::SeqCst), 2);
+        assert_eq!(handler.exceptions.load(Ordering::SeqCst), 3);
+        assert_eq!(handler.disposed.load(Ordering::SeqCst), 3);
+        assert_eq!(sent.settled.status, "dead");
+        assert_eq!(
+            sent.settled.last_error.as_deref(),
+            Some("policy-dead-letter")
+        );
+        assert!(sent.settled.released && !sent.settled.uncertain);
+        assert_eq!(sent.settled.handling, 3);
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM business")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(sent.destination, DESTINATION);
+        assert_eq!(sent.tenant.as_deref(), Some("tenant"));
+        let fault: Fault<Work> = sent.envelope.decode().unwrap();
+        assert_eq!(fault.message_id, original.id());
+        assert_eq!(fault.message.0, 42);
+        assert_eq!(fault.source_contract, Work::NAME);
+        assert_eq!(fault.source, name);
+        assert_eq!(fault.tenant.as_deref(), Some("tenant"));
+        assert_eq!(fault.disposition, FailureDisposition::DeadLetter);
+        assert_eq!((fault.attempts.handling, fault.attempts.sending), (3, 0));
+
+        let good = stage(&store, name, 7).await;
+        committed.0.notified().await;
+        stop.shutdown();
+        (sent, good)
+    };
+    let (result, (sent, good)) =
+        tokio::time::timeout(BOUND, async { tokio::join!(host.run(), follow) })
+            .await
+            .unwrap();
+    result.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(settlement(&pool, id).await, sent.settled);
+    let good = store.inspect("tenant", good).await.unwrap().unwrap();
+    assert_eq!(good.status, JobStatus::Completed);
+    assert_eq!(good.attempts, 1);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(handler.disposed.load(Ordering::SeqCst), 4);
+    assert_eq!(handler.after_commit.load(Ordering::SeqCst), 1);
+    let rows: Vec<i32> = sqlx::query_scalar("SELECT id FROM business")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, [7]);
+}
