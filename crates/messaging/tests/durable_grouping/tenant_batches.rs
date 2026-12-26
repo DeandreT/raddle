@@ -95,9 +95,10 @@ async fn outcomes(pool: &PgPool) -> Vec<(String, String, Vec<i32>)> {
     .unwrap()
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn tenant_batches_with_identical_groups_and_ids_retry_and_settle_independently(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query(
         "CREATE TABLE batch_effects(tenant text, value integer, PRIMARY KEY(tenant,value))",
     )
