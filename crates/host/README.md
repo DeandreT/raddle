@@ -186,6 +186,12 @@ vacancy in with `prefer_projection_store`. The evaluator counts live leases for
 that store, including a factory that has not reported ready. A preferred owner
 still needs an eligible START route. Use a stable application-wide store key.
 
+If your projection planner runs first, pass its complete desired assignments to
+`tick_with_projection_plan(&[("orders-view", &target)])` instead of `tick`.
+Only listed projections count toward store affinity for that pass. This does
+not transfer projection leases or change measured load. The next ordinary
+`tick` uses live leases again.
+
 Opt a durability agent into live moves with `relocate_for_projection_store`.
 Equal affinity leaves the current owner in place. The evaluator reserves an
 eligible destination's START route, validates leadership and the current
