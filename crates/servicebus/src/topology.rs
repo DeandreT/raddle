@@ -383,6 +383,8 @@ impl AtomAdministration {
     /// An error can leave a partially applied plan. A later call can inspect
     /// and resume it; callers must keep concurrent changes out of their topology.
     pub async fn ensure(&self, topology: &Topology, bearer: &str) -> Result<(), TopologyError> {
+        #[cfg(all(test, feature = "emulator"))]
+        crate::response_ownership::ENSURES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if bearer.is_empty() || bearer.len() > 8192 || !bearer.bytes().all(|b| b.is_ascii_graphic())
         {
             return Err(TopologyError::Invalid(
