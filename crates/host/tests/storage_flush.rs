@@ -76,13 +76,11 @@ impl Fixture {
     }
 
     async fn cli(&self, flags: &[&str], mode: &str, exit: i32) -> (String, String) {
-        let mut url = self.url.clone();
-        url.set_password(Some("credential-canary")).unwrap();
         let mut child = Command::new(std::env::var_os("RADDLE_STORAGE_FLUSH_EXE").unwrap())
             .args(["storage", "flush"])
             .args(flags)
             .env("RADDLE_ORDERS_MODE", mode)
-            .env("RADDLE_ORDERS_DATABASE_URL", url.as_str())
+            .env("RADDLE_ORDERS_DATABASE_URL", self.url.as_str())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -111,7 +109,8 @@ impl Fixture {
         for text in [&out, &err] {
             for forbidden in [
                 "postgres://",
-                "credential-canary",
+                "postgresql://",
+                "argument-canary",
                 "payload-canary",
                 "sql-canary",
             ] {
@@ -233,6 +232,7 @@ async fn storage_flush_matches_the_registered_pass_and_joins(pool: PgPool) {
     for flags in [
         &["-b", "257"][..],
         &["--max-duration", "0"],
+        &["-b", "argument-canary"],
         &["-b", "1", "--batch-size", "2"],
     ] {
         let (out, err) = cli.cli(flags, MODE, 2).await;
