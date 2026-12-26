@@ -62,7 +62,14 @@ typed message and preserves the original Wolverine UUID. The local tenant,
 destination and expected wire type remain fixed by the subscriber binding.
 The broker message ID and immutable frame fingerprint fence retries; controls,
 messages without an original UUID and Shape 2 batches do not enter this inbox.
-`WolverinePubSubPeer` remains the separate wire helper for Shape 2 and for
+
+For a dedicated Shape 2 subscription use `Subscriber::with_wolverine_batch_custody(codec)`.
+Each `batched="1"` binary frame must contain distinct original UUIDs, all
+decodable as the configured type. The subscriber stages one receipt and local
+job per member in one PostgreSQL transaction before acknowledging the broker
+message. Receipt keys use the provider ID and member position, with the whole
+frame fingerprint guarding against changed content on redelivery. Worker
+effects execute separately. `WolverinePubSubPeer` remains the wire helper for
 caller-controlled settlement.
 
 ### Typed invocation with Wolverine 6.62.0

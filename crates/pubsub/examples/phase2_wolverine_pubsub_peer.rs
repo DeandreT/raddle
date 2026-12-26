@@ -568,7 +568,22 @@ impl Subscriber for LoopbackBroker {
             .lock()
             .map_err(|_| Status::internal("broker state lock poisoned"))?;
         for ack_id in req.ack_ids {
-            state.in_flight.remove(&ack_id);
+            if let Some((subscription, mut queued)) = state.in_flight.remove(&ack_id)
+                && self.custody.is_some()
+                && queued.attempt == 2
+                && queued.message.attributes.contains_key(BATCHED_ATTRIBUTE)
+            {
+                // Fail the first ACK RPC after observing committed batch custody.
+                // The broker retains the same immutable message for redelivery.
+                queued.attempt += 1;
+                state
+                    .pending
+                    .entry(subscription)
+                    .or_default()
+                    .push_back(queued);
+                Self::log_json(serde_json::json!({"event":"batch_ack_refused","handle":ack_id}));
+                return Err(Status::unavailable("fixture refused first batch ACK"));
+            }
         }
         Ok(Response::new(()))
     }

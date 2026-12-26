@@ -89,10 +89,12 @@ enum CustodyBinding {
     Grouped(Grouping),
     #[cfg(feature = "wolverine-interop")]
     Wolverine(WolverinePubSubCodec),
+    #[cfg(feature = "wolverine-interop")]
+    WolverineBatch(WolverinePubSubCodec),
 }
 
 /// Pulls typed JSON, opt-in grouped canonical envelopes, or opt-in Wolverine
-/// single-message envelopes for one subscription.
+/// single-message or binary batch envelopes for one subscription.
 ///
 /// The constructor pins the exact subscription, trusted local tenant, durable
 /// destination and store. No values in the broker message change that binding.
@@ -166,6 +168,16 @@ impl<M: WireMessage> Subscriber<M> {
     #[cfg(feature = "wolverine-interop")]
     pub fn with_wolverine_custody(mut self, codec: WolverinePubSubCodec) -> Self {
         self.binding = CustodyBinding::Wolverine(codec);
+        self
+    }
+
+    /// Selects Wolverine Shape 2 binary batches on a dedicated trusted
+    /// subscription. Each broker message is one PostgreSQL transaction and
+    /// one settlement; every member must be a distinct original of type `M`.
+    /// This explicitly enables batch decoding and replaces other custody modes.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn with_wolverine_batch_custody(mut self, codec: WolverinePubSubCodec) -> Self {
+        self.binding = CustodyBinding::WolverineBatch(codec.with_allow_batched_decode(true));
         self
     }
 
@@ -402,6 +414,21 @@ impl<M: WireMessage> Subscriber<M> {
 
     async fn admit(&self, item: ReceivedMessage) -> (String, Option<String>, Custody) {
         let message_id = delivery_message_id(&item);
+        #[cfg(feature = "wolverine-interop")]
+        if let CustodyBinding::WolverineBatch(codec) = &self.binding {
+            let custody = match item
+                .message
+                .and_then(|message| wolverine_batch::<M>(codec, &self.subscription, &message))
+            {
+                Some(batch) => match timeout(STORE_TIMEOUT, self.commit_batch(&batch)).await {
+                    Ok(Ok(())) => Custody::Committed,
+                    Ok(Err(StoreError::IdentityConflict)) => Custody::Conflict,
+                    _ => Custody::Unavailable,
+                },
+                None => Custody::Invalid,
+            };
+            return (item.ack_id, message_id, custody);
+        }
         let custody = match item
             .message
             .and_then(|message| self.envelope(message, false))
@@ -564,6 +591,22 @@ impl<M: WireMessage> Subscriber<M> {
         .ok()
     }
 
+    #[cfg(feature = "wolverine-interop")]
+    async fn commit_batch(&self, batch: &[(String, Envelope)]) -> Result<(), StoreError> {
+        let now = Utc::now();
+        let mut scope = self.store.begin().await?;
+        let deliveries = [Delivery::new(DeliveryKind::Local, &self.destination, now)];
+        for (key, envelope) in batch {
+            let original = scope
+                .stage_idempotent(&self.source, &self.tenant, key, envelope, &deliveries)
+                .await?;
+            if original != envelope.id() {
+                return Err(StoreError::IdentityConflict);
+            }
+        }
+        scope.commit(now).await
+    }
+
     async fn commit(&self, envelope: &Envelope) -> Result<(), StoreError> {
         let now = Utc::now();
         let mut scope = self.store.begin().await?;
@@ -610,6 +653,62 @@ impl<M: WireMessage> Subscriber<M> {
         }
         request
     }
+}
+
+#[cfg(feature = "wolverine-interop")]
+fn wolverine_batch<M: WireMessage>(
+    codec: &WolverinePubSubCodec,
+    subscription: &str,
+    message: &PubsubMessage,
+) -> Option<Vec<(String, Envelope)>> {
+    if !bounded_id(&message.message_id)
+        || message.data.len() > EnvelopeLimits::default().max_bytes
+        || !message.attributes.contains_key(BATCHED_ATTRIBUTE)
+    {
+        return None;
+    }
+    let timestamp = message.publish_time?;
+    let nanos = u32::try_from(timestamp.nanos).ok()?;
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
+    let published = DateTime::from_timestamp(timestamp.seconds, nanos)?;
+    let decoded = codec
+        .decode(
+            subscription,
+            &message.message_id,
+            &message.data,
+            &message.attributes,
+            Some(published),
+        )
+        .ok()?;
+    if decoded.is_empty() {
+        return None;
+    }
+    // Key by provider ID and ordinal, never by the changing ACK handle or by
+    // content. A changed frame (including reorder/truncation) conflicts at slot 0.
+    let provider = Sha256::digest(message.message_id.as_bytes());
+    let fingerprint = content_fingerprint(message, published)?;
+    let mut ids = BTreeSet::new();
+    let mut batch = Vec::with_capacity(decoded.len());
+    for (index, item) in decoded.into_iter().enumerate() {
+        let WolverineDecoded::Message(item) = item else {
+            return None;
+        };
+        let envelope = item.envelope;
+        if item.metadata.id != Some(envelope.id()) || !ids.insert(envelope.id()) {
+            return None;
+        }
+        envelope.require_legacy_dispatch().ok()?;
+        envelope.decode::<M>().ok()?;
+        let envelope = envelope
+            .with_header("pubsub-message-id".into(), message.message_id.clone())
+            .ok()?
+            .with_header("pubsub-content-sha256".into(), fingerprint.clone())
+            .ok()?;
+        batch.push((format!("batch:{provider:x}:{index}"), envelope));
+    }
+    Some(batch)
 }
 
 fn content_fingerprint(message: &PubsubMessage, created_at: DateTime<Utc>) -> Option<String> {
