@@ -7,7 +7,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use raddle::grouping::{Dispatch, GroupId};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::grouping::{Grouping, Mode};
-use raddle_postgres::{Delivery, DeliveryKind, Error, JobStatus, RetryPolicy, Store, Worker};
+use raddle_postgres::{
+    Delivery, DeliveryKind, Error, FailureDisposition, JobStatus, RetryPolicy, Store, Worker,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -36,6 +38,174 @@ async fn stage(store: &Store, tenant: &str, route: Delivery) -> Uuid {
         .unwrap()[0];
     scope.commit(now).await.unwrap();
     id
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn ready_inbox_counts_only_unowned_incoming_at_the_requested_address(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let orders = || Delivery::new(DeliveryKind::Local, "orders", at);
+    for _ in 0..2 {
+        stage(&store, "north", orders()).await;
+    }
+    let held = store
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            2,
+            Duration::from_secs(60),
+            at,
+        )
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 2);
+    store
+        .execution(&held[0], at)
+        .await
+        .unwrap()
+        .commit(at)
+        .await
+        .unwrap();
+    let first = stage(&store, "north", orders()).await;
+    stage(
+        &store,
+        "north",
+        Delivery::new(DeliveryKind::Remote, "orders", at),
+    )
+    .await;
+    stage(
+        &store,
+        "north",
+        Delivery::new(DeliveryKind::Local, "audit", at),
+    )
+    .await;
+    let other = stage(&store, "south", orders()).await;
+    stage(
+        &store,
+        "north",
+        Delivery::new(DeliveryKind::Local, "orders", at + TimeDelta::hours(1)),
+    )
+    .await;
+    let second = stage(&store, "north", orders()).await;
+    let third = stage(&store, "north", orders()).await;
+    let snapshot = "SELECT to_jsonb(j) FROM raddle_jobs j ORDER BY sequence";
+    let before = sqlx::query_scalar::<_, serde_json::Value>(snapshot)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let page = store.ready_inbox("north", "orders", 2).await.unwrap();
+    assert_eq!(page.total, 3);
+    assert_eq!(page.ids, [first, second]);
+    assert_eq!(
+        store.ready_inbox("north", "orders", 256).await.unwrap().ids,
+        [first, second, third]
+    );
+    assert_eq!(
+        store.ready_inbox("south", "orders", 1).await.unwrap().ids,
+        [other]
+    );
+    assert_eq!(
+        store
+            .ready_inbox("north", "missing", 1)
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    for limit in [0, 257] {
+        assert!(matches!(
+            store.ready_inbox("north", "orders", limit).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, serde_json::Value>(snapshot)
+            .fetch_all(&pool)
+            .await
+            .unwrap(),
+        before
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn ready_inbox_includes_replayed_bookings_but_not_due_unclaimed_bookings(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let due = now + TimeDelta::seconds(2);
+    let mut scope = store.begin().await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let booked = scope
+            .stage_scheduled(
+                "source",
+                "north",
+                &Envelope::encode(&Work).unwrap(),
+                &[Delivery::new(DeliveryKind::Local, "orders", due)],
+            )
+            .await
+            .unwrap();
+        ids.extend(booked);
+    }
+    scope.commit(now).await.unwrap();
+
+    sqlx::query("SELECT pg_sleep_until($1)")
+        .bind(due)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claims = store
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            1,
+            Duration::from_secs(60),
+            due,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].id(), ids[0]);
+    store
+        .fail(
+            &claims[0],
+            FailureDisposition::Reject,
+            RetryPolicy::default(),
+            "rejected",
+            due,
+        )
+        .await
+        .unwrap();
+    let dead = store.inspect("north", ids[0]).await.unwrap().unwrap();
+    assert_eq!(dead.status, JobStatus::Dead);
+    assert!(
+        store
+            .replay("north", ids[0], "operator", "retry", due)
+            .await
+            .unwrap()
+    );
+    let replayed = store.inspect("north", ids[0]).await.unwrap().unwrap();
+    assert_eq!((replayed.status, replayed.attempts), (JobStatus::Ready, 0));
+    let unclaimed: bool = sqlx::query_scalar(
+        "SELECT scheduled_contract IS NOT NULL AND available_at<=statement_timestamp()
+                AND status='ready' AND generation=0 AND attempts=0
+         FROM raddle_jobs WHERE id=$1",
+    )
+    .bind(ids[1])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(unclaimed);
+    let page = store.ready_inbox("north", "orders", 2).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.ids, [ids[0]]);
 }
 
 #[sqlx::test(migrations = false)]
