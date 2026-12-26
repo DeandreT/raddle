@@ -10,10 +10,16 @@ mod cache;
 mod contract;
 mod diagnostics;
 mod endpoint;
+#[cfg(feature = "sqlite-replay")]
+mod sqlite_replay;
+#[cfg(feature = "sqlite-replay")]
+pub use sqlite_replay::SqliteReplayPolicy;
 mod input;
 mod offline_openapi;
 mod problem;
 mod rate;
+#[cfg(all(test, feature = "sqlite-replay"))]
+mod registration_tests;
 mod response;
 mod router;
 mod session;

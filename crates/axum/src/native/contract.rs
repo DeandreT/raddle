@@ -178,9 +178,20 @@ pub struct EndpointContract {
     pub versioning: Option<Versioning>,
     /// PostgreSQL persisted response replay, separate from durable 202 acceptance.
     pub replay: Option<super::endpoint::ReplayPolicy>,
+    /// Separately committed SQLite claims for authenticated POSTs.
+    #[cfg(feature = "sqlite-replay")]
+    pub sqlite_replay: Option<super::SqliteReplayPolicy>,
 }
 
 impl EndpointContract {
+    pub(super) fn replay_required(&self) -> Option<bool> {
+        #[cfg(feature = "sqlite-replay")]
+        if self.sqlite_replay.is_some() {
+            return Some(true);
+        }
+        self.replay.as_ref().map(|policy| policy.required)
+    }
+
     /// Generates a named route link with percent-encoded captures. Missing optional
     /// terminal captures are removed; wildcard captures preserve path separators.
     pub fn link(&self, values: &std::collections::BTreeMap<&str, &str>) -> Result<String, Problem> {
@@ -250,6 +261,8 @@ impl EndpointContract {
             rate: None,
             versioning: None,
             replay: None,
+            #[cfg(feature = "sqlite-replay")]
+            sqlite_replay: None,
         }
     }
 
@@ -437,7 +450,7 @@ impl EndpointContract {
             && (self.method != HttpMethod::Get
                 || self.output_cache.is_some()
                 || self.response_cache.is_some()
-                || self.replay.is_some()
+                || self.replay_required().is_some()
                 || !(self.responses.contains(&ResponseKind::Json)
                     || (self.responses.contains(&ResponseKind::Started)
                         && self.response_metadata.get("200").is_some_and(|response| {
@@ -451,6 +464,12 @@ impl EndpointContract {
         }
         if let Some(replay) = &self.replay {
             replay.validate()?;
+        }
+        #[cfg(feature = "sqlite-replay")]
+        if let Some(policy) = &self.sqlite_replay {
+            policy.validate(self)?;
+        }
+        if self.replay_required().is_some() {
             if self.output_cache.is_some() {
                 return Err(Problem::invalid(
                     "output cache and response replay cannot share an endpoint",
