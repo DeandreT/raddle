@@ -161,5 +161,17 @@ cargo build --workspace --all-targets --locked
 cargo doc --workspace --no-deps --locked
 ```
 
+To measure typed envelope decoding with Criterion, run the standalone benchmark
+using the repository's pinned Rust toolchain:
+
+```sh
+cargo bench --manifest-path benchmarks/Cargo.toml --locked --bench envelope_decode
+```
+
+Append `-- --test` for a smoke run, or use the command as shown for timing
+estimates on a quiet host. The benchmark measures wire validation and typed
+payload decoding from the same serialized message each iteration. It has its
+own lockfile and is separate from workspace checks and release parity measurements.
+
 Follow [CONTRIBUTING.md](CONTRIBUTING.md). Work is tracked in GitHub issues and
 delivered through pull requests, qualified locally against their exact head.
