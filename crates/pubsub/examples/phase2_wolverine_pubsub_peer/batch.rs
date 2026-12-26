@@ -36,7 +36,16 @@ pub(super) const REFUSE_SECOND: &str = "
 #[derive(Default)]
 pub(super) struct Probe {
     original: OnceLock<PubsubMessage>,
+    committed: OnceLock<Vec<StoredMember>>,
     handles: Mutex<Vec<String>>,
+}
+
+// Vector position is the receipt ordinal. Compare the actual bytea, not its decoding.
+#[derive(PartialEq)]
+struct StoredMember {
+    wire_id: Uuid,
+    job_id: Uuid,
+    envelope: Vec<u8>,
 }
 
 type Readings = BTreeMap<Uuid, PutReading>;
@@ -112,14 +121,15 @@ impl Probe {
         }
         let frames = binary::decode_batch(&message.data, Default::default())?;
         let mut joined = Vec::new();
+        let mut jobs = Vec::new();
         for (index, frame) in frames.iter().enumerate() {
             let id = WolverineMetadata::from_binary_envelope(frame, Default::default())?
                 .id
                 .ok_or("missing wire identity")?;
             let reading: PutReading = serde_json::from_slice(&frame.body)?;
             if acknowledge {
-                let (bytes, status, attempts): (Vec<u8>, String, i32) = sqlx::query_as(
-                    "SELECT j.envelope,j.status,j.attempts FROM raddle_idempotency i
+                let (job_id, bytes, status, tries): (Uuid, Vec<u8>, String, i32) = sqlx::query_as(
+                    "SELECT j.id,j.envelope,j.status,j.attempts FROM raddle_idempotency i
                      JOIN raddle_jobs j USING(tenant,source,message_id)
                      WHERE i.tenant=$1 AND i.source=$2 AND i.key=$3 AND i.message_id=$4
                        AND j.destination=$5 AND j.kind='local'",
@@ -143,15 +153,38 @@ impl Probe {
                 } else {
                     ("completed", 1)
                 };
-                if stored.id() != id
+                if job_id.is_nil()
+                    || stored.id() != id
                     || stored.decode::<PutReading>()? != reading
                     || stored.headers().get("pubsub-message-id") != Some(&message.message_id)
-                    || (status.as_str(), attempts) != state
+                    || (status.as_str(), tries) != state
                 {
                     return Err("inbox job did not match the released batch member".into());
                 }
+                joined.push(json!({
+                    "id":id,"body":reading,"job_id":job_id,
+                    "envelope_sha256":format!("{:x}", Sha256::digest(&bytes))
+                }));
+                jobs.push(StoredMember {
+                    wire_id: id,
+                    job_id,
+                    envelope: bytes,
+                });
+            } else {
+                joined.push(json!({"id":id,"body":reading}));
             }
-            joined.push(json!({"id":id,"body":reading}));
+        }
+        if acknowledge {
+            if !matches!(&jobs[..], [a, b] if a.job_id != b.job_id && a.wire_id != b.wire_id) {
+                return Err("expected two distinct batch jobs and wire identities".into());
+            }
+            if queued.attempt == 2 {
+                self.committed
+                    .set(jobs)
+                    .map_err(|_| "duplicate batch commit observation")?;
+            } else if self.committed.get() != Some(&jobs) {
+                return Err("batch job or stored envelope changed after ACK refusal".into());
+            }
         }
         let mut handles = self.handles.lock().map_err(|_| "handle lock poisoned")?;
         if handles.len() + 1 != queued.attempt as usize || handles.iter().any(|h| h == handle) {
