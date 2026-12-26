@@ -115,8 +115,8 @@ async fn legacy_host_keeps_polling_after_confirmed_rollback_only(pool: PgPool) {
         })
     })
     .await
-    .expect("legacy worker did not settle and drain")
-    .expect("legacy Host stopped with an error");
+    .unwrap_or_else(|err| panic!("legacy worker did not settle and drain: {err:?}"))
+    .unwrap_or_else(|err| panic!("legacy Host stopped with an error: {err:?}"));
     assert_eq!(
         *handler.calls.lock().await,
         BTreeMap::from([(0, 3), (1, 1), (2, 1)])
