@@ -309,3 +309,170 @@ async fn retry_floors_survive_reopen_and_two_tiers_allow_only_three_total_attemp
         "two retry floors survived consumer reopen; source neighbor progressed; first original succeeded on third attempt and only exhausted original landed in the DLQ"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated Kafka 4 via RADDLE_KAFKA_TEST_BROKERS"]
+async fn only_failed_first_middle_last_members_reach_retry_and_dead_letter() {
+    let input = name("members");
+    let dead = name("members-dead");
+    let plan = Arc::new(
+        RetryPlan::new(
+            input.clone(),
+            &[Duration::from_secs(1)],
+            dead.clone(),
+            "Retryable",
+        )
+        .unwrap(),
+    );
+    let tier = plan.retry_topics().next().unwrap();
+    let specs = [&input, tier, &dead].map(|t| TopicSpec::managed(t.clone(), 1, 1).unwrap());
+    let admin = Admin::connect(&settings()).await.unwrap();
+    for result in admin.declare(&specs).await.unwrap() {
+        assert_eq!(result.result, Ok(TopologyOutcome::Created));
+    }
+    let group = Uuid::new_v4().to_string();
+    let subscription = |topic: &Topic| {
+        ConsumerSettings::try_new(
+            &group,
+            vec![topic.clone()],
+            Membership::Classic,
+            None,
+            CommitStrategy::PerMessage,
+        )
+        .unwrap()
+        .from_beginning()
+    };
+    let mut source = plan
+        .connect(
+            settings(),
+            subscription(&input),
+            RetryPlacement::DefaultCluster,
+        )
+        .await
+        .unwrap();
+    let publisher = Publisher::connect(settings(), route(&input)).await.unwrap();
+    let mut originals = Vec::new();
+    for value in 0..9 {
+        let bytes = Envelope::encode(&Input(value)).unwrap().to_vec().unwrap();
+        let ack = publisher
+            .publish_record("input", Record::value(Some(b"members"), &bytes, &[]))
+            .await
+            .unwrap();
+        assert_eq!((ack.partition, ack.offset), (0, i64::from(value)));
+        originals.push(bytes);
+    }
+    publisher.shutdown().await.unwrap();
+
+    // Three caller-held windows. Select failures by typed content, not by position.
+    for (window, expected) in originals.chunks_exact(3).enumerate() {
+        let mut batch = Vec::new();
+        for bytes in expected {
+            let record = next_eligible(&mut source).await;
+            assert_eq!(record.message().payload(), Some(bytes.as_slice()));
+            batch.push(record);
+        }
+        let mut failed = None;
+        for record in &batch {
+            let msg = record.message();
+            let envelope =
+                Envelope::from_slice(msg.payload().unwrap(), Default::default()).unwrap();
+            if envelope.decode::<Input>().unwrap().0.is_multiple_of(4) {
+                assert!(failed.replace(msg.offset()).is_none());
+            } else {
+                let outcome = source.complete(record).await.unwrap();
+                assert_eq!(
+                    outcome,
+                    if failed.is_some() {
+                        Settlement::Deferred
+                    } else {
+                        Settlement::Committed
+                    }
+                );
+            }
+        }
+        let offset = (window * 4) as i64;
+        assert_eq!(failed, Some(offset));
+        assert_eq!(
+            custody::committed(&group, &input, 0).await,
+            (offset > 0).then_some(offset)
+        );
+        let copy = source
+            .handoff(&mut batch[window], failure())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.publication.offset, window as i64);
+        assert_eq!(copy.settlement, Ok(Settlement::Committed));
+        assert_eq!(
+            custody::committed(&group, &input, 0).await,
+            Some((window as i64 + 1) * 3)
+        );
+    }
+    source.shutdown().await.unwrap();
+
+    let mut retry = plan
+        .connect(
+            settings(),
+            subscription(tier),
+            RetryPlacement::DefaultCluster,
+        )
+        .await
+        .unwrap();
+    for (index, offset) in [0_usize, 4, 8].into_iter().enumerate() {
+        let mut record = next_eligible(&mut retry).await;
+        assert_eq!(record.message().offset(), index as i64);
+        assert_eq!(
+            record.message().payload(),
+            Some(originals[offset].as_slice())
+        );
+        let metadata = state(&record);
+        assert_eq!(metadata["origin"]["offset"], offset);
+        assert_eq!(metadata["stage"], 1);
+        let copy = retry
+            .handoff(&mut record, failure())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.publication.offset, index as i64);
+        assert_eq!(copy.settlement, Ok(Settlement::Committed));
+    }
+    assert_eq!(custody::committed(&group, tier, 0).await, Some(3));
+    retry.shutdown().await.unwrap();
+
+    let observer: BaseConsumer = config()
+        .set("group.id", format!("members-observer-{group}"))
+        .set("enable.auto.commit", "false")
+        .create()
+        .unwrap();
+    for topic in [tier, &dead] {
+        assert_eq!(
+            observer
+                .fetch_watermarks(topic.as_str(), 0, Duration::from_secs(10))
+                .unwrap(),
+            (0, 3)
+        );
+    }
+    let mut assignment = TopicPartitionList::new();
+    assignment
+        .add_partition_offset(dead.as_str(), 0, Offset::Beginning)
+        .unwrap();
+    observer.assign(&assignment).unwrap();
+    for offset in [0_usize, 4, 8] {
+        let copy = observer.poll(Duration::from_secs(10)).unwrap().unwrap();
+        assert_eq!(copy.payload(), Some(originals[offset].as_slice()));
+        assert_eq!(copy.key(), Some(b"members".as_slice()));
+        let headers: BTreeMap<_, _> = copy
+            .headers()
+            .unwrap()
+            .iter()
+            .map(|h| (h.key, std::str::from_utf8(h.value.unwrap()).unwrap()))
+            .collect();
+        assert_eq!(headers["original-destination"], input.as_str());
+        assert_eq!(headers["original-partition"], "0");
+        assert_eq!(headers["original-offset"], offset.to_string());
+        assert_eq!(headers["attempts"], "2");
+    }
+    drop(observer);
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
+}
