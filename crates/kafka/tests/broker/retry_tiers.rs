@@ -363,6 +363,9 @@ async fn only_failed_first_middle_last_members_reach_retry_and_dead_letter() {
     }
     publisher.shutdown().await.unwrap();
 
+    // Give the three source failures one retry floor so eligibility preserves delivery order.
+    let source_failure = failure();
+
     // Three caller-held windows. Select failures by typed content, not by position.
     for (window, expected) in originals.chunks_exact(3).enumerate() {
         let mut batch = Vec::new();
@@ -405,7 +408,7 @@ async fn only_failed_first_middle_last_members_reach_retry_and_dead_letter() {
             (offset > 0).then_some(offset)
         );
         let copy = source
-            .handoff(&mut batch[member], failure())
+            .handoff(&mut batch[member], source_failure)
             .await
             .unwrap()
             .unwrap();
@@ -483,6 +486,11 @@ async fn only_failed_first_middle_last_members_reach_retry_and_dead_letter() {
         assert_eq!(headers["attempts"], "2");
     }
     drop(observer);
-    admin.delete_managed(&specs).await.unwrap();
+    let deleted = admin.delete_managed(&specs).await.unwrap();
+    assert_eq!(deleted.len(), specs.len());
+    for (outcome, spec) in deleted.iter().zip(&specs) {
+        assert_eq!(&outcome.topic, spec.topic());
+        assert_eq!(outcome.result, Ok(TopologyOutcome::Deleted));
+    }
     admin.shutdown().await.unwrap();
 }
