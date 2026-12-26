@@ -40,6 +40,8 @@ mod policy_clock;
 mod recovery_fences;
 #[path = "durable_policies/rollback_only.rs"]
 mod rollback_only;
+#[path = "durable_policies/terminal_faults.rs"]
+mod terminal_faults;
 #[path = "durable_policies/uncertainty_isolation.rs"]
 mod uncertainty_isolation;
 
