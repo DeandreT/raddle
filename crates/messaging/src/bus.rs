@@ -26,6 +26,7 @@ mod destinations;
 pub mod diagnostics;
 pub use destinations::{EndpointUriError, TopicDeliveryOptions};
 mod hosted_publish;
+mod inline;
 #[cfg(feature = "rabbitmq-receive")]
 mod rabbit_receive;
 #[cfg(feature = "rabbitmq-native-ack")]
@@ -383,6 +384,8 @@ pub struct BusBuilder {
     response_routes: BTreeMap<(String, String), String>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
+    invocation_policies:
+        BTreeMap<std::any::TypeId, (raddle_policies::PolicySet, raddle_policies::ReplaySafety)>,
     allow_remote: bool,
     propagated: BTreeSet<String>,
     execution: Option<LocalQueue>,
@@ -426,6 +429,7 @@ impl BusBuilder {
             response_routes: BTreeMap::new(),
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
+            invocation_policies: BTreeMap::new(),
             allow_remote: true,
             propagated: BTreeSet::new(),
             execution: None,
@@ -1192,12 +1196,7 @@ impl MessageBus {
         validate_timeout(options.remote_timeout)?;
         let execution = async {
             if self.0.runtime.has_request::<M>() {
-                return self
-                    .0
-                    .runtime
-                    .invoke(message)
-                    .await
-                    .map_err(InvokeError::Local);
+                return self.invoke_local(message, context.envelope()).await;
             }
             if !options.allow_remote || !self.0.allow_remote {
                 return Err(BusError::RemoteDisabled.into());

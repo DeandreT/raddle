@@ -20,6 +20,7 @@ struct Driver<'a> {
     claim: &'a Claim,
     policies: &'a EndpointPolicies,
     clock: tokio::time::Instant,
+    deadline: tokio::time::Instant,
     error: Option<Error>,
 }
 impl Driver<'_> {
@@ -57,6 +58,10 @@ impl Driver<'_> {
     }
 }
 impl PolicyExecutorDriver for Driver<'_> {
+    fn recovery_deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
     async fn transition(&mut self, transition: Transition) -> Result<(), DriverError> {
         let settlement = match transition {
             Transition::QueueAt(due) => PolicySettlement::QueueAt(self.wall(due)?),
@@ -107,6 +112,7 @@ impl DurableEndpoint {
             claim: &claim,
             policies,
             clock: self.started,
+            deadline: self.started,
             error: None,
         };
         let envelope = match claim.envelope() {
@@ -175,6 +181,7 @@ impl DurableEndpoint {
                 }
             };
             let deadline = tokio::time::Instant::now() + self.lease_timeout;
+            driver.deadline = deadline;
             let attempts = match self
                 .store
                 .begin_policy_attempt(
