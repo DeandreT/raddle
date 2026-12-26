@@ -26,6 +26,42 @@ STEPS = {
     "unsupported": [404, 400],
     "unavailable": [404, 501],
 }
+for kind in ("queue", "topic"):
+    for case, steps in {
+        "plain": [404, 201, 200], "plain-conflict": [404, 409, 200, 200],
+        "plain-invalid": [404, 201], "plain-denied": [403],
+        "enabled": [404, 201, 200, 200], "conflict": [404, 409, 200, 200],
+        "drift": [404, 201, 200], "raced": [404, 409, 200],
+        "reused": [200], "missing": [404, 201, 200], "malformed": [200],
+        "unsupported": [404, 400], "denied": [404, 201, 403],
+    }.items():
+        STEPS[f"{kind}-{case}"] = steps
+
+
+def partition_fields(name, status=None):
+    kind, case = name.split("-", 1)
+    plain = case.startswith("plain")
+    fields = {}
+    if kind == "queue":
+        fields["LockDuration"] = "PT1M"
+        if plain:
+            fields.update(RequiresSession="false", MaxDeliveryCount="10",
+                          DeadLetteringOnMessageExpiration="false")
+    fields["RequiresDuplicateDetection"] = "true"
+    if kind == "queue" and not plain:
+        fields.update(RequiresSession="false", DeadLetteringOnMessageExpiration="false")
+    fields["DuplicateDetectionHistoryTimeWindow"] = (
+        "PT61S" if status == 201 and case == "plain-invalid" else "PT60S"
+    )
+    if kind == "queue" and not plain:
+        fields["MaxDeliveryCount"] = "10"
+    if status == 200:
+        stored = {"drift": "false", "raced": "false", "reused": "false", "malformed": "invalid"}
+        if case != "missing":
+            fields["EnablePartitioning"] = stored.get(case, "true")
+    elif not plain:
+        fields["EnablePartitioning"] = "true"
+    return kind.title() + "Description", fields
 
 
 def check_create(name, body):
@@ -34,22 +70,29 @@ def check_create(name, body):
     content, = entry
     assert content.tag == f"{{{ATOM}}}content" and content.attrib == {"type": "application/xml"}
     queue, = content
+    if name.startswith(("queue-", "topic-")):
+        kind, fields = partition_fields(name)
+        assert queue.tag == f"{{{CONNECT}}}{kind}"
+        assert [(f.tag, f.text) for f in queue] == [(f"{{{CONNECT}}}{k}", v) for k, v in fields.items()]
+        return
     assert queue.tag == f"{{{CONNECT}}}QueueDescription"
     expected = {"LockDuration": "PT1M", "RequiresSession": "false",
-                "RequiresDuplicateDetection": "false", "MaxDeliveryCount": "10",
-                "DeadLetteringOnMessageExpiration": "false"}
+                "MaxDeliveryCount": "10", "DeadLetteringOnMessageExpiration": "false",
+                "RequiresDuplicateDetection": "false"}
+    order = tuple(expected)
     if name not in ORDINARY:
         expected["AutoDeleteOnIdle"] = "PT5M"
-        sdk_order = ("LockDuration", "RequiresDuplicateDetection", "RequiresSession",
-                     "DeadLetteringOnMessageExpiration", "MaxDeliveryCount", "AutoDeleteOnIdle")
-        assert [field.tag for field in queue] == [f"{{{CONNECT}}}{key}" for key in sdk_order]
-    assert len(queue) == len(expected)
-    assert {field.tag: field.text for field in queue} == {
-        f"{{{CONNECT}}}{key}": value for key, value in expected.items()
-    }
+        order = ("LockDuration", "RequiresDuplicateDetection", "RequiresSession",
+                 "DeadLetteringOnMessageExpiration", "MaxDeliveryCount", "AutoDeleteOnIdle")
+    assert [(f.tag, f.text) for f in queue] == [(f"{{{CONNECT}}}{k}", expected[k]) for k in order]
 
 
 def definition(name, status):
+    if name.startswith(("queue-", "topic-")):
+        kind, fields = partition_fields(name, status)
+        xml = "".join(f"<{k}>{v}</{k}>" for k, v in fields.items())
+        return (f'<entry xmlns="{ATOM}"><title>{name}</title><content type="application/xml">'
+                f'<{kind} xmlns="{CONNECT}">{xml}</{kind}></content></entry>').encode()
     # A successful create can echo the request even if a later read disagrees.
     lifetime = "PT300S"
     if status == 200 and name in {"existing", "changed-after-create", "race"}:
@@ -57,9 +100,10 @@ def definition(name, status):
     idle = "" if name in ORDINARY or name == "missing-field" else (
         f"<AutoDeleteOnIdle>{lifetime}</AutoDeleteOnIdle>"
     )
+    partition = "<EnablePartitioning>true</EnablePartitioning>" if status == 200 else ""
     return (f'<entry xmlns="{ATOM}"><title>{name}</title><content type="application/xml">'
             f'<QueueDescription xmlns="{CONNECT}"><RequiresSession>false</RequiresSession>'
-            f'<RequiresDuplicateDetection>false</RequiresDuplicateDetection>{idle}'
+            f'<RequiresDuplicateDetection>false</RequiresDuplicateDetection>{idle}{partition}'
             '</QueueDescription></content></entry>').encode()
 
 
