@@ -83,7 +83,7 @@ impl Running {
     fn begin_poll(&self) -> Option<u64> {
         let mut poll = None;
         self.0.send_if_modified(|s| {
-            if s.status != ListenerStatus::Accepting {
+            if s.status != ListenerStatus::Accepting || s.in_flight {
                 return false;
             }
             s.in_flight = true;
@@ -93,21 +93,27 @@ impl Running {
         poll
     }
 
-    fn finish_poll<T>(&self, generation: u64, result: &Result<Vec<T>, super::Error>) -> bool {
-        let mut current = false;
+    fn finish_poll<T>(
+        &self,
+        generation: u64,
+        result: Result<Vec<T>, super::Error>,
+    ) -> Result<Option<T>, ServiceFailure> {
+        // Only Running::drop may release a failed poll, together with Stopped.
+        let mut items = result.map_err(|_| ServiceFailure::Transient)?;
+        let mut admitted = None;
         // Admission and stop share the same watch write lock. A stop/start
         // during receive invalidates the result even if accepting again.
         self.0.send_modify(|s| {
-            current = s.generation == generation;
-            if let Ok(items) = result {
-                s.last_activity = Some(Utc::now());
-                if !items.is_empty() {
-                    s.last_delivery = s.last_activity;
-                }
+            s.last_activity = Some(Utc::now());
+            if !items.is_empty() {
+                s.last_delivery = s.last_activity;
             }
-            s.in_flight = current && result.as_ref().is_ok_and(|items| !items.is_empty());
+            if s.generation == generation {
+                admitted = items.pop();
+            }
+            s.in_flight = admitted.is_some();
         });
-        current
+        Ok(admitted)
     }
 }
 
@@ -175,13 +181,10 @@ impl Receiver {
                         _ = context.cancelled() => break,
                         result = receiver.receive() => result,
                     };
-                    if running.finish_poll(generation, &result) {
-                        let mut items = result.map_err(|_| ServiceFailure::Transient)?;
-                        if let Some(mut item) = items.pop() {
-                            receiver.process(&mut item, async |envelope| handler(envelope.clone()).await)
-                                .await.map_err(|_| ServiceFailure::Transient)?;
-                            state.send_modify(|s| s.in_flight = false);
-                        }
+                    if let Some(mut item) = running.finish_poll(generation, result)? {
+                        receiver.process(&mut item, async |envelope| handler(envelope.clone()).await)
+                            .await.map_err(|_| ServiceFailure::Transient)?;
+                        state.send_modify(|s| s.in_flight = false);
                     }
                 }
                 Ok(())
@@ -193,33 +196,65 @@ impl Receiver {
 
 #[cfg(test)]
 mod tests {
-    use super::{ListenerControl, ListenerSnapshot, ListenerStatus, Running, watch};
+    use super::{
+        Duration, ListenerControl, ListenerSnapshot, ListenerStatus, Running, ServiceFailure, watch,
+    };
 
-    #[test]
-    fn immediate_restart_fences_only_the_old_poll() -> Result<(), &'static str> {
-        let (state, _changes) = watch::channel(ListenerSnapshot {
+    fn listener() -> (ListenerControl, Running) {
+        let (state, _) = watch::channel(ListenerSnapshot {
             status: ListenerStatus::Accepting,
             generation: 0,
             in_flight: false,
             last_activity: None,
             last_delivery: None,
         });
-        let control = ListenerControl(state.clone());
-        let running = Running(state);
+        (ListenerControl(state.clone()), Running(state))
+    }
+
+    #[test]
+    fn immediate_restart_fences_only_the_old_poll() -> Result<(), &'static str> {
+        let (control, running) = listener();
         let old = running.begin_poll().ok_or("initial poll refused")?;
         control.stop();
         control.start();
         assert_eq!(control.snapshot().status, ListenerStatus::Accepting);
 
-        let received = Ok(vec![1_u8]);
-        assert!(!running.finish_poll(old, &received));
+        assert!(matches!(running.finish_poll(old, Ok(vec![1_u8])), Ok(None)));
         let fenced = control.snapshot();
         assert!(!fenced.in_flight);
         assert!(fenced.last_delivery.is_some());
 
         let fresh = running.begin_poll().ok_or("resumed poll refused")?;
-        assert!(running.finish_poll(fresh, &received));
+        assert!(matches!(
+            running.finish_poll(fresh, Ok(vec![1_u8])),
+            Ok(Some(1))
+        ));
         assert!(control.snapshot().in_flight);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_poll_never_hands_back_or_resumes() -> Result<(), &'static str> {
+        for restart in [false, true] {
+            let (control, running) = listener();
+            let poll = running.begin_poll().ok_or("initial poll refused")?;
+            control.stop();
+            if restart {
+                control.start();
+            }
+            assert!(matches!(
+                running.finish_poll::<u8>(poll, Err(crate::Error::Uncertain)),
+                Err(ServiceFailure::Transient)
+            ));
+            assert!(control.snapshot().in_flight);
+            assert!(running.begin_poll().is_none());
+            assert!(!control.handback(Duration::from_secs(1)).await);
+            drop(running);
+            control.start();
+            assert_eq!(control.snapshot().status, ListenerStatus::Stopped);
+            assert!(!control.snapshot().in_flight);
+            assert!(!control.handback(Duration::from_secs(1)).await);
+        }
         Ok(())
     }
 }
