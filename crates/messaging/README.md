@@ -38,9 +38,17 @@ runtime.handle(|record: Record| async move {
 `Ok(())`. A registered local request handler wins; its errors stay typed
 in `InvokeError::Local`. For remote use, register `RemoteResponder::handle::<Record>()`
 on the peer and configure the caller's invocation route and `ReplyHubInvoker`.
-The native reply carries a correlated `raddle.command-completed` v1 envelope
-with a JSON null payload. An absent reply body gives
-`InvokeError::Bus(BusError::RemoteFailure)`, not success.
+For native v1, a successful reply body contains a `raddle.command-completed`
+v1 envelope with a JSON `null` payload. A valid negative reply has no body
+and yields `InvokeError::Bus(BusError::RemoteFailure)`. If no reply arrives,
+the wait can time out. `MissingResponse` belongs to the separate
+`send_requiring_response` API, which creates no waiter.
+
+Custom native v1 peers must set both IDs on the **outer** `raddle.native-reply`
+envelope for success and failure. Copy the request's `raddle-request-token`
+into `correlation_id` and its envelope ID into `causation_id`. `RemoteResponder`
+already does this. `accept_reply` now ignores replies with missing or mismatched
+causation and leaves the waiter pending.
 
 `invoke_with` and `invoke_context` provide custom deadlines and cancellation.
 Timeout returns `TimedOut`; explicit cancellation returns `Cancelled`.
