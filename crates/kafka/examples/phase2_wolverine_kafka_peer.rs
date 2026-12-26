@@ -89,6 +89,7 @@ impl WireMessage for ReadingV0Control {
 
 struct Args {
     mode: String,
+    fail_first: bool,
     broker_uri: String,
     tenant: String,
     inbound: String,
@@ -103,6 +104,7 @@ struct Args {
 fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
     let mut args = Args {
         mode: "verify".to_owned(),
+        fail_first: false,
         broker_uri: String::new(),
         tenant: "tenant-a".to_owned(),
         inbound: "interop-kafka-out".to_owned(),
@@ -124,6 +126,7 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
                 }
             }
             "--mode" => args.mode = iter.next().ok_or("--mode requires a value")?,
+            "--fail-first" => args.fail_first = true,
             "--broker-uri" => {
                 args.broker_uri = iter.next().ok_or("--broker-uri requires a value")?;
             }
@@ -146,6 +149,9 @@ fn parse_args() -> Result<Args, Box<dyn std::error::Error>> {
     }
     if args.broker_uri.is_empty() {
         return Err("--broker-uri is required".into());
+    }
+    if args.fail_first && args.mode != "application" {
+        return Err("--fail-first requires --mode application".into());
     }
     Ok(args)
 }
