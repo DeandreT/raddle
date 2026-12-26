@@ -9,11 +9,14 @@ use axum::http::HeaderMap;
 use raddle::RuntimeBuilder;
 use raddle_axum::{ApiBuilder, ApiError, ListenerHealth, ListenerState, Permission, Principal};
 use raddle_host::{Host, RestartPolicy, ServiceState};
-use raddle_rabbitmq::{Connection, Queue, Receiver, ReceiverState, StoppedReceiver, Topology};
+use raddle_rabbitmq::{
+    Connection, ManagedResource, Queue, Receiver, ReceiverState, StoppedReceiver, Topology,
+    TransportHealth,
+};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -48,33 +51,66 @@ async fn mounted_readiness_uses_live_host_and_broker_samples_with_optional_prefe
 }
 
 async fn exercise() {
+    let deadline = Instant::now() + Duration::from_secs(35);
     let uri = std::env::var("RADDLE_RABBITMQ_TEST_URI").unwrap();
     let endpoint = url::Url::parse(&uri).unwrap();
     assert_eq!(endpoint.scheme(), "amqp");
     assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
     let connection = Connection::connect(&uri).await.unwrap();
+    let owner = Connection::connect(&uri).await.unwrap();
     let name = format!("mounted-{}", Uuid::new_v4());
-    connection
-        .declare_topology(
-            &Topology::new(
-                [],
-                [Queue {
-                    name: name.clone(),
-                    durable: true,
-                }],
-                [],
-            )
-            .unwrap(),
-        )
+    let topology = Topology::new(
+        [],
+        [Queue {
+            name: name.clone(),
+            durable: true,
+        }],
+        [],
+    )
+    .unwrap();
+    timeout_at(deadline, owner.declare_topology(&topology))
         .await
+        .unwrap()
         .unwrap();
-    let receiver = connection.receiver(&name, 17).await.unwrap();
-    let baseline = receiver.health().last_queue_activity_at;
-    let slot = Arc::new(Mutex::new(Some(Registration::Running(Box::new(receiver)))));
-    let broker_uri = format!(
-        "amqp://127.0.0.1:{}/{name}",
-        endpoint.port().unwrap_or(5672)
-    );
+
+    // Join even on assertion failure. Keep the owner independent of the
+    // shared consumer socket that the mounted case deliberately closes.
+    let result = tokio::spawn(timeout_at(
+        deadline,
+        mounted(
+            connection.clone(),
+            name.clone(),
+            endpoint.port().unwrap_or(5672),
+        ),
+    ))
+    .await;
+    let cleanup = timeout(WAIT, async {
+        let intake = if connection.health() == TransportHealth::Disconnected {
+            Ok(())
+        } else {
+            connection.close().await
+        };
+        let removed = owner
+            .remove_idle(&topology, ManagedResource::Queue(&name))
+            .await;
+        let closed = owner.close().await;
+        intake.and(removed).and(closed)
+    })
+    .await;
+    if !matches!(cleanup, Ok(Ok(()))) {
+        eprintln!("mounted queue cleanup unconfirmed: {name}");
+    }
+    match result {
+        Ok(finished) => finished.unwrap(),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("mounted task cancelled: {error}"),
+    }
+    cleanup.unwrap().unwrap();
+}
+
+async fn mounted(connection: Connection, name: String, port: u16) {
+    let slot = Arc::new(Mutex::new(None::<Registration>));
+    let broker_uri = format!("amqp://127.0.0.1:{port}/{name}");
     let sample = {
         let slot = slot.clone();
         move || match slot.lock().unwrap().as_ref() {
@@ -176,12 +212,25 @@ async fn exercise() {
             )
         }
     };
+    let (status, absent) = get("mixed").await;
+    assert_eq!(status, 200);
+    assert_eq!(absent["status"], "degraded");
+    assert_eq!(absent["listeners"][0]["state"], "unknown");
+    assert_eq!(
+        absent["listeners"][0].get("in_flight_limit"),
+        Some(&Value::Null)
+    );
+    assert_eq!(absent["listeners"][1]["state"], "accepting");
+    let receiver = connection.receiver(&name, 17).await.unwrap();
+    let baseline = receiver.health().last_queue_activity_at;
+    *slot.lock().unwrap() = Some(Registration::Running(Box::new(receiver)));
     let (status, initial) = get("mixed").await;
     assert_eq!(status, 200);
     assert_eq!(initial["status"], "healthy");
     assert_eq!(initial["listeners"][0]["state"], "accepting");
     assert_eq!(initial["listeners"][0]["in_flight_limit"], 17);
     let neighbor = &initial["listeners"][1];
+    assert_eq!(neighbor, &absent["listeners"][1]);
     assert_eq!(neighbor["state"], "accepting");
     assert_eq!(neighbor.get("in_flight_limit"), Some(&Value::Null));
     assert_eq!(get("mixed").await.1, initial);
@@ -223,16 +272,27 @@ async fn exercise() {
         *slot.lock().unwrap() = Some(Registration::Running(Box::new(resumed)));
         assert_eq!(get("mixed").await.1, initial);
     }
+    // Explicit shared connection closure; no abrupt transport fault injection.
     connection.close().await.unwrap();
-    let (status, lost) = get("mixed").await;
+    assert_eq!(connection.health(), TransportHealth::Disconnected);
+    {
+        let registration = slot.lock().unwrap();
+        let Some(Registration::Running(active)) = registration.as_ref() else {
+            panic!("expected the restarted receiver");
+        };
+        let sample = active.health();
+        assert_eq!(sample.state, ReceiverState::Unavailable);
+        assert_eq!(sample.in_flight_limit, None);
+    }
+    let (status, closed) = get("mixed").await;
     assert_eq!(status, 200);
-    assert_eq!(lost["status"], "degraded");
-    assert_eq!(lost["listeners"][0]["state"], "unknown");
+    assert_eq!(closed["status"], "degraded");
+    assert_eq!(closed["listeners"][0]["state"], "unknown");
     assert_eq!(
-        lost["listeners"][0].get("in_flight_limit"),
+        closed["listeners"][0].get("in_flight_limit"),
         Some(&Value::Null)
     );
-    assert_eq!(&lost["listeners"][1], neighbor);
+    assert_eq!(&closed["listeners"][1], neighbor);
     connect().await;
     handle.shutdown();
     timeout(WAIT, hosted).await.unwrap().unwrap().unwrap();
