@@ -66,8 +66,10 @@ async fn enqueue(store: &Store) -> uuid::Uuid {
 }
 
 async fn assert_pool_usable(pool: &SqlitePool) {
+    let mut stage = "pool acquisition";
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut connection = pool.acquire().await.unwrap();
+        stage = "business row count";
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM business")
                 .fetch_one(&mut *connection)
@@ -76,6 +78,7 @@ async fn assert_pool_usable(pool: &SqlitePool) {
             0
         );
         // More VM instructions than a progress-handler interval, after its old deadline.
+        stage = "reuse query";
         assert_eq!(
             sqlx::query_scalar::<_, i64>(REUSE_QUERY)
                 .fetch_one(&mut *connection)
@@ -85,15 +88,18 @@ async fn assert_pool_usable(pool: &SqlitePool) {
         );
         // A custom BEGIN also verifies SQLx's transaction-depth counter is clean,
         // rather than silently creating a savepoint on a stale checkout.
+        stage = "begin immediate";
         let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        stage = "reuse insert";
         sqlx::query("INSERT INTO business VALUES(2)")
             .execute(&mut *transaction)
             .await
             .unwrap();
+        stage = "reuse commit";
         transaction.commit().await.unwrap();
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| panic!("pool usability timed out at {stage}: {error}"));
 }
 
 #[tokio::test]
@@ -121,7 +127,9 @@ async fn deadline_interrupts_sqlite_and_reuses_the_clean_connection() {
     assert!(
         tokio::time::timeout(Duration::from_secs(2), worker.run_once())
             .await
-            .unwrap()
+            .unwrap_or_else(|e| panic!(
+                "interrupted recursive SELECT: worker.run_once timed out: {e}"
+            ))
             .unwrap()
     );
     let job = store.inspect("tenant", id).await.unwrap().unwrap();
@@ -286,7 +294,7 @@ async fn interrupted_write_and_swallowed_query_error_cannot_commit() {
     assert!(
         tokio::time::timeout(Duration::from_secs(2), worker.run_once())
             .await
-            .unwrap()
+            .unwrap_or_else(|e| panic!("interrupted write: worker.run_once timed out: {e}"))
             .unwrap()
     );
     assert_eq!(
