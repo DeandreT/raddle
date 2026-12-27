@@ -167,15 +167,26 @@ async fn strict_confirmed_rollback_without_outgoing_writes_is_order_local(pool: 
     assert_eq!(handler.uncertain.load(Ordering::SeqCst), 0);
     handler.assert_cleanup(3, 2, 1);
     assert_eq!(flush.0.load(Ordering::SeqCst), 1);
-    for (id, handling) in [(failed, 2), (neighbor, 1)] {
-        let marker: (i64, bool) =
-            sqlx::query_as("SELECT handling,uncertain FROM raddle_policy_attempts WHERE job_id=$1")
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(marker, (handling, false));
-    }
+    let failed_marker: (i64, bool) =
+        sqlx::query_as("SELECT handling,uncertain FROM raddle_policy_attempts WHERE job_id=$1")
+            .bind(failed)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(failed_marker, (2, false));
+
+    // Recovery checks the entry marker only for active jobs. Verify the
+    // neighbor's durable completion independently of that marker.
+    let handling: i64 = sqlx::query_scalar(
+        "SELECT p.handling FROM raddle_jobs j JOIN raddle_policy_attempts p ON p.job_id=j.id
+         WHERE j.id=$1 AND j.status='completed' AND j.completed_at IS NOT NULL
+           AND j.owner IS NULL AND j.lease_until IS NULL AND j.last_error IS NULL",
+    )
+    .bind(neighbor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(handling, 1);
     let business: Vec<i32> = sqlx::query_scalar("SELECT id FROM business ORDER BY id")
         .fetch_all(&pool)
         .await
