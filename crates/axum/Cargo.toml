@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 default = []
+sqlite-replay = ["dep:raddle-sqlite"]
 durability-control = ["dep:raddle-host"]
 pubsub-push = ["dep:base64"]
 signalr = ["axum/ws", "dep:thiserror", "futures-util/sink"]
@@ -38,6 +39,7 @@ raddle.workspace = true
 raddle-host = { workspace = true, optional = true }
 raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
 raddle-postgres.workspace = true
+raddle-sqlite = { path = "../sqlite", version = "0.1.0", optional = true }
 raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"], optional = true }
 axum = { workspace = true, features = ["http2"] }
