@@ -85,7 +85,8 @@ impl sw_protocol::Broker for InstrumentedBroker {
                         .unexpected_commands
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                CommandKind::Abandon { sequence, .. } | CommandKind::DeadLetter { sequence, .. }
+                CommandKind::Abandon { sequence, .. }
+                | CommandKind::DeadLetter { sequence, .. }
                     if sequence.as_u64() == 2 =>
                 {
                     self.events
@@ -535,7 +536,11 @@ async fn refused_queued_renewal_drops_only_the_follower_without_republish() -> T
         let recovered = &mut received[0];
         assert_eq!(recovered.decode()?.id(), originals[1].id());
         assert_eq!(recovered.data_body()?, originals[1].to_vec()?.as_slice());
-        let locks = events.follower_locks.lock().expect("follower locks").clone();
+        let locks = events
+            .follower_locks
+            .lock()
+            .expect("follower locks")
+            .clone();
         assert_eq!(locks.len(), 2);
         assert_ne!(locks[0], locks[1]);
         assert!(completions().is_empty());
