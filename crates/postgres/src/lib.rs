@@ -15,6 +15,7 @@ pub mod grouping;
 pub mod http_responses;
 mod inbox_heartbeat;
 pub mod inbox_recovery;
+mod inbox_settlement;
 mod job;
 pub mod listener_registry;
 mod logical_deduplication;

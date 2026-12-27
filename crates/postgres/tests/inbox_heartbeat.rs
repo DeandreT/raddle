@@ -1,4 +1,4 @@
-//! Explicit owner-scoped inbox renewal through ordinary PostgreSQL claims.
+//! Explicit renewal and settlement through ordinary PostgreSQL claims.
 #![allow(clippy::unwrap_used)]
 
 use std::time::Duration;
@@ -54,6 +54,131 @@ async fn snapshot(pool: &PgPool, id: Uuid) -> (DateTime<Utc>, serde_json::Value)
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+async fn jobs(pool: &PgPool) -> Vec<serde_json::Value> {
+    sqlx::query_scalar("SELECT to_jsonb(j) FROM raddle_jobs j ORDER BY sequence")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn settling_four_held_deliveries_leaves_the_same_message_at_another_address(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let at = database_now(&pool).await;
+    let wire = Envelope::encode(&Work).unwrap();
+    let mut scope = store.begin().await.unwrap();
+    scope
+        .stage(
+            "fixture",
+            "north",
+            &wire,
+            &[
+                Delivery::new(DeliveryKind::Local, "audit", at),
+                Delivery::new(DeliveryKind::Local, "orders", at),
+            ],
+        )
+        .await
+        .unwrap();
+    scope.commit(at).await.unwrap();
+    for _ in 0..3 {
+        stage(&store, "north", DeliveryKind::Local, "orders", at).await;
+    }
+    let claims = store
+        .claim_for(
+            DeliveryKind::Local,
+            "orders",
+            4,
+            Duration::from_secs(60),
+            at,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 4);
+    let page: Vec<_> = claims.iter().collect();
+    let before = jobs(&pool).await;
+    assert_eq!(before.len(), 5);
+    assert_eq!(before[0]["message_id"], before[1]["message_id"]);
+    assert_eq!(before[0]["status"], "ready");
+    let running = store.execution(page[1], at).await.unwrap();
+    assert!(matches!(
+        store.settle_handled_inbox(&page).await,
+        Err(Error::StaleClaim)
+    ));
+    running.rollback().await.unwrap();
+    assert_eq!(jobs(&pool).await, before);
+    store.settle_handled_inbox(&page).await.unwrap();
+    let after = jobs(&pool).await;
+    assert_eq!(after.len(), 5);
+    assert_eq!(after[0], before[0]);
+    for (old, new) in before[1..].iter().zip(&after[1..]) {
+        assert_eq!(old["status"], "active");
+        assert!(old["owner"].is_string() && old["lease_until"].is_string());
+        assert_eq!(new["status"], "completed");
+        assert!(new["completed_at"].is_string());
+        assert!(new["owner"].is_null() && new["lease_until"].is_null());
+        for field in ["id", "message_id", "envelope", "attempts", "generation"] {
+            assert_eq!(new[field], old[field]);
+        }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn an_expired_or_reassigned_member_refuses_the_whole_settlement(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let at = database_now(&pool).await - TimeDelta::minutes(1);
+    let local = DeliveryKind::Local;
+    let remote = DeliveryKind::Remote;
+    let long = Duration::from_secs(180);
+    for (tenant, kind, address) in [
+        ("north", local, "orders"),
+        ("north", local, "late"),
+        ("south", local, "other"),
+        ("north", remote, "send"),
+    ] {
+        stage(&store, tenant, kind, address, at).await;
+    }
+    let claim = |kind, address, lease| store.claim_for(kind, address, 1, lease, at);
+    let live = claim(local, "orders", long).await.unwrap().remove(0);
+    let late = claim(local, "late", Duration::from_secs(1))
+        .await
+        .unwrap()
+        .remove(0);
+    let other = claim(local, "other", long).await.unwrap().remove(0);
+    let send = claim(remote, "send", long).await.unwrap().remove(0);
+    let before = jobs(&pool).await;
+    for invalid in [&other, &send] {
+        assert!(matches!(
+            store.settle_handled_inbox(&[&live, invalid]).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    for stale in [&late, &live] {
+        assert!(matches!(
+            store.settle_handled_inbox(&[&live, stale]).await,
+            Err(Error::StaleClaim)
+        ));
+    }
+    assert_eq!(jobs(&pool).await, before);
+    let replacement = store
+        .claim_for(local, "late", 1, long, database_now(&pool).await)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(replacement.id(), late.id());
+    let reassigned = jobs(&pool).await;
+    assert!(matches!(
+        store.settle_handled_inbox(&[&live, &late]).await,
+        Err(Error::StaleClaim)
+    ));
+    assert_eq!(jobs(&pool).await, reassigned);
+    store
+        .settle_handled_inbox(&[&live, &replacement])
+        .await
+        .unwrap();
 }
 
 async fn expire(pool: &PgPool, ids: &[Uuid]) {
