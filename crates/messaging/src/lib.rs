@@ -69,7 +69,7 @@ pub use queue::{
 #[cfg(feature = "rabbitmq-postgres-recovery")]
 pub use rabbit_recovery::attach_rabbit_dead_letter_recovery;
 pub use raddle::transport::ReceiveIdempotency;
-pub use request_reply::{RemoteResponder, ReplyHubInvoker};
+pub use request_reply::{CommandCompleted, RemoteResponder, ReplyHubInvoker};
 pub use shared_rate_limits::SharedRateLimits;
 pub use start_audit::MessageStartAudit;
 pub use wiretap::{EndpointObservation, ObservedOperation};
