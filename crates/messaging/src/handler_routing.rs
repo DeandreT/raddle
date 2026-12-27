@@ -399,6 +399,9 @@ fn install<M: WireMessage, H: ScopedHandler<M>>(
             builder.local(name, queue.clone())?;
             owners.local.push((name.to_owned(), queue, runner));
         }
+        if let Some(config) = builder.endpoint_configuration.get_mut(name) {
+            config.convention_created = true;
+        }
     }
     match builder.endpoints.get(name) {
         Some(Endpoint::Local(_)) => {

@@ -66,7 +66,38 @@ pub struct Scope<'a, S: AsyncRead + AsyncWrite + Unpin + Send> {
     client: &'a mut Client<S>,
     schema: &'a str,
     tenant: &'a str,
-    unfinished_writes: &'a mut usize,
+    unfinished_writes: &'a mut UnfinishedWrites,
+}
+
+struct UnfinishedWrites(usize);
+
+impl UnfinishedWrites {
+    fn begin_delivery(&mut self) -> Result<(), Error> {
+        if self.0 != 0 {
+            return Err(Error::Invalid("nested or unfinished delivery"));
+        }
+        self.start();
+        Ok(())
+    }
+
+    fn require_idle(&self) -> Result<(), Error> {
+        if self.0 == 0 {
+            Ok(())
+        } else {
+            Err(Error::RollbackOnly)
+        }
+    }
+
+    fn start(&mut self) {
+        self.0 += 1;
+    }
+
+    fn finish<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        if result.is_ok() {
+            self.0 -= 1;
+        }
+        result
+    }
 }
 
 /// An asynchronous operation borrowing the active Tiberius transaction.
@@ -117,14 +148,12 @@ where
             }
             client.simple_query("SET XACT_ABORT ON; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN TRANSACTION;")
                 .await?.into_results().await?;
-            let mut unfinished_writes = 0;
+            let mut unfinished_writes = UnfinishedWrites(0);
             let result = work(Scope {
                 client: &mut client, schema: &self.schema, tenant,
                 unfinished_writes: &mut unfinished_writes,
             }).await;
-            let result = result.and_then(|value| {
-                if unfinished_writes == 0 { Ok(value) } else { Err(Error::RollbackOnly) }
-            });
+            let result = result.and_then(|value| unfinished_writes.require_idle().map(|()| value));
             match result {
                 Ok(value) => {
                     client.simple_query("IF XACT_STATE()<>1 OR @@TRANCOUNT<>1 THROW 51000, 'Storage transaction lost', 1; COMMIT TRANSACTION;")
@@ -166,14 +195,11 @@ where
     }
 
     fn start_write(&mut self) {
-        *self.unfinished_writes += 1;
+        self.unfinished_writes.start();
     }
 
     fn finish_write<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
-        if result.is_ok() {
-            *self.unfinished_writes -= 1;
-        }
-        result
+        self.unfinished_writes.finish(result)
     }
 }
 

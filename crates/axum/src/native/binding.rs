@@ -76,6 +76,42 @@ impl Parameter {
     pub(crate) fn metadata(&self) -> Value {
         json!({"name":self.name,"in":match self.source {ParameterSource::Path=>"path",ParameterSource::Query=>"query",ParameterSource::Header=>"header",ParameterSource::Form=>"form"},"required":self.required || self.source==ParameterSource::Path,"schema":self.schema})
     }
+
+    pub(crate) fn uses_query_parser(&self) -> bool {
+        self.source == ParameterSource::Query && needs_parser(&self.schema)
+    }
+}
+
+// The diagnostic describes the declared contract. A bare string (including
+// nullable strings and repeated strings) has nothing to reject or default.
+fn needs_parser(schema: &Value) -> bool {
+    let is_type = |name: &str| {
+        let kind = &schema["type"];
+        kind == name
+            || kind.as_array().is_some_and(|types| {
+                types.len() == 2
+                    && types.iter().any(|t| t == name)
+                    && types.iter().any(|t| t == "null")
+            })
+    };
+    if is_type("array") {
+        return schema.get("items").is_none_or(needs_parser);
+    }
+    !is_type("string")
+        || [
+            "enum",
+            "const",
+            "format",
+            "pattern",
+            "minLength",
+            "maxLength",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "$ref",
+        ]
+        .into_iter()
+        .any(|key| schema.get(key).is_some())
 }
 
 /// Explicit scalar/collection binding using Rust `FromStr`, including strong IDs.
@@ -112,12 +148,7 @@ impl Parameters {
 
     /// Binds a scalar query alias, preserving the explicit default on absence.
     pub fn query<T: FromStr>(&self, alias: &str, default: T) -> Result<T, Problem> {
-        scalar(
-            self.query.get(alias).map(|values| values.join(",")),
-            alias,
-            default,
-            self.query_policy,
-        )
+        Ok(self.query_parsed(alias)?.unwrap_or(default))
     }
 
     /// Binds repeated query keys. Strict parsing is atomic; lenient drops bad items.
@@ -126,11 +157,7 @@ impl Parameters {
             .get(alias)
             .into_iter()
             .flatten()
-            .filter_map(|value| match value.parse() {
-                Ok(value) => Some(Ok(value)),
-                Err(_) if self.query_policy == BindingPolicy::Lenient => None,
-                Err(_) => Some(Err(Problem::invalid(alias))),
-            })
+            .filter_map(|value| parsed(Some(value), alias, self.query_policy).transpose())
             .collect()
     }
 
@@ -148,36 +175,39 @@ impl Parameters {
         }
     }
 
+    /// Binds a nullable collection, keeping its initializer when nothing parses.
+    /// Strict mode still rejects any nonempty malformed element.
+    pub fn query_optional_many<T: FromStr>(
+        &self,
+        alias: &str,
+        default: Option<Vec<T>>,
+    ) -> Result<Option<Vec<T>>, Problem> {
+        let values = self.query_many(alias)?;
+        Ok(if values.is_empty() {
+            default
+        } else {
+            Some(values)
+        })
+    }
+
     /// Nullable query value with an explicit optional default.
     pub fn query_optional<T: FromStr>(
         &self,
         alias: &str,
         default: Option<T>,
     ) -> Result<Option<T>, Problem> {
-        optional(
-            self.query.get(alias).map(|values| values.join(",")),
-            alias,
-            default,
-            self.query_policy,
-        )
+        Ok(self.query_parsed(alias)?.or(default))
+    }
+
+    fn query_parsed<T: FromStr>(&self, alias: &str) -> Result<Option<T>, Problem> {
+        let value = self.query.get(alias).map(|values| values.join(","));
+        parsed(value.as_deref(), alias, self.query_policy)
     }
 
     /// Binds typed headers; repeated scalar headers are joined by commas.
     /// Credential headers remain the authenticator's responsibility.
     pub fn header<T: FromStr>(&self, alias: &str, default: T) -> Result<T, Problem> {
-        let values: Result<Vec<_>, _> = self
-            .headers
-            .get_all(alias)
-            .iter()
-            .map(|value| value.to_str())
-            .collect();
-        let values = values.map_err(|_| Problem::invalid(alias))?;
-        scalar(
-            (!values.is_empty()).then(|| values.join(",")),
-            alias,
-            default,
-            self.header_policy,
-        )
+        Ok(self.header_parsed(alias)?.unwrap_or(default))
     }
 
     /// Borrows raw headers without treating caller-selected values as identity.
@@ -191,6 +221,10 @@ impl Parameters {
         alias: &str,
         default: Option<T>,
     ) -> Result<Option<T>, Problem> {
+        Ok(self.header_parsed(alias)?.or(default))
+    }
+
+    fn header_parsed<T: FromStr>(&self, alias: &str) -> Result<Option<T>, Problem> {
         let values: Result<Vec<_>, _> = self
             .headers
             .get_all(alias)
@@ -198,43 +232,22 @@ impl Parameters {
             .map(|value| value.to_str())
             .collect();
         let values = values.map_err(|_| Problem::invalid(alias))?;
-        optional(
-            (!values.is_empty()).then(|| values.join(",")),
-            alias,
-            default,
-            self.header_policy,
-        )
+        let value = (!values.is_empty()).then(|| values.join(","));
+        parsed(value.as_deref(), alias, self.header_policy)
     }
 }
 
-fn optional<T: FromStr>(
-    value: Option<String>,
+fn parsed<T: FromStr>(
+    value: Option<&str>,
     alias: &str,
-    default: Option<T>,
     policy: BindingPolicy,
 ) -> Result<Option<T>, Problem> {
-    match value {
-        None => Ok(default),
-        Some(value) => match value.parse() {
-            Ok(value) => Ok(Some(value)),
-            Err(_) if policy == BindingPolicy::Lenient => Ok(default),
-            Err(_) => Err(Problem::invalid(alias)),
-        },
-    }
-}
-
-fn scalar<T: FromStr>(
-    value: Option<String>,
-    alias: &str,
-    default: T,
-    policy: BindingPolicy,
-) -> Result<T, Problem> {
-    match value {
-        None => Ok(default),
-        Some(value) => match value.parse() {
-            Ok(value) => Ok(value),
-            Err(_) if policy == BindingPolicy::Lenient => Ok(default),
-            Err(_) => Err(Problem::invalid(alias)),
-        },
+    let Some(value) = value else { return Ok(None) };
+    match value.parse() {
+        Ok(value) => Ok(Some(value)),
+        // Empty raw values do not trigger strict rejection in the tagged binder.
+        // Parse first so an empty string survives when it is a valid value.
+        Err(_) if value.is_empty() || policy == BindingPolicy::Lenient => Ok(None),
+        Err(_) => Err(Problem::invalid(alias)),
     }
 }

@@ -1,13 +1,16 @@
 //! Real PostgreSQL returned cascades and native TCP failed-destination recovery.
 #![allow(clippy::unwrap_used)]
 
+#[path = "routing_durable/attempt_telemetry.rs"]
+mod attempt_telemetry;
+
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use raddle::RuntimeBuilder;
 use raddle::routing::EndpointAlias;
 use raddle::transport::{Transport, TransportError};
@@ -19,14 +22,17 @@ use raddle_messaging::routing::{
 };
 use raddle_messaging::scoped::{HandleFuture, LocalOnlyFlush, ScopedHandler};
 use raddle_messaging::{
-    BoxFuture, BusBuilder, DurableEndpoint, JsonIngress, LocalQueue, MessageBus, MessageContext,
-    QueueMode, QueueSettings, TrustedOrigin,
+    BoxFuture, BusBuilder, DeliveryExpiration, DurableEndpoint, JsonIngress, LocalQueue,
+    MessageBus, MessageContext, QueueMode, QueueSettings, TrustedOrigin,
 };
-use raddle_postgres::{OutboxWorker, RetryPolicy, Scope, Store};
+use raddle_postgres::{DeliveryKind, JobStatus, OutboxWorker, RetryPolicy, Scope, Store};
 use raddle_tcp::{Consumer, Delivery, Endpoint, Limits, Peer, Publisher, Receiver};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
+
+#[path = "routing_durable/outgoing_headers.rs"]
+mod outgoing_headers;
 
 #[derive(Serialize, Deserialize)]
 struct Root(i32);
@@ -49,7 +55,7 @@ impl WireMessage for Projected {
 #[derive(Debug, thiserror::Error)]
 #[error("fixture operation failed")]
 struct Fault;
-struct RootHandler;
+struct RootHandler(Option<DateTime<Utc>>);
 impl ScopedHandler<Root> for RootHandler {
     type Resources = ();
     type Reply = ();
@@ -79,6 +85,10 @@ impl ScopedHandler<Root> for RootHandler {
                 .returned_many(&Event(message.0), true)
                 .map_err(|_| Fault)?
             {
+                let intent = match self.0 {
+                    Some(due) => intent.with_available_at(due),
+                    None => intent,
+                };
                 effects.push(Effect::Outgoing(intent)).map_err(|_| Fault)?;
             }
             Ok(HandlerOutput { reply: (), effects })
@@ -199,6 +209,382 @@ async fn drain(endpoint: &DurableEndpoint) {
 
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn delivery_deadlines_follow_call_type_then_subscriber_and_expire_before_entry(pool: PgPool) {
+    sqlx::query("CREATE TABLE routing_facts(endpoint text NOT NULL, number integer NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = Store::new(pool.clone());
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    for alias in ["fast", "slow", "fallback"] {
+        builder.durable(alias, store.clone()).unwrap();
+    }
+    builder.route::<Projected>("fast").unwrap();
+    builder.route::<Projected>("slow").unwrap();
+    builder.route::<Event>("fallback").unwrap();
+    for (alias, seconds) in [("fast", 30), ("slow", 60), ("fallback", 90)] {
+        builder
+            .subscriber_deliver_within(alias, Duration::from_secs(seconds))
+            .unwrap();
+    }
+    builder
+        .message_deliver_within::<Projected>(Duration::from_secs(120))
+        .unwrap();
+    let bus = builder.build();
+    bus.send(&Event(11), origin()).await.unwrap();
+    bus.publish(&Projected(1), origin()).await.unwrap();
+    let due = Utc::now() + TimeDelta::seconds(3);
+    bus.publish_expiring(&Projected(2), origin(), DeliveryExpiration::At(due))
+        .await
+        .unwrap();
+    bus.send_expiring(
+        &Projected(3),
+        origin(),
+        DeliveryExpiration::Within(Duration::ZERO),
+    )
+    .await
+    .unwrap();
+    let jobs: Vec<(String, Vec<u8>, DateTime<Utc>)> =
+        sqlx::query_as("SELECT destination,envelope,expires_at FROM raddle_jobs ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs.len(), 5);
+    for (destination, bytes, expiry) in jobs {
+        let envelope = Envelope::from_slice(&bytes, Default::default()).unwrap();
+        let expected = if destination == "fallback" {
+            envelope.created_at() + TimeDelta::seconds(90)
+        } else if envelope.decode::<Projected>().unwrap().0 == 1 {
+            envelope.created_at() + TimeDelta::seconds(120)
+        } else {
+            due
+        };
+        assert_eq!(expiry.timestamp_micros(), expected.timestamp_micros());
+    }
+
+    let grace = Duration::from_secs(8);
+    let mut host = Host::new(grace).unwrap();
+    for alias in ["fast", "slow"] {
+        let mut endpoint = DurableEndpoint::new(store.clone(), alias, 1, retry()).unwrap();
+        endpoint
+            .handle::<Projected, _>(Arc::new(Business(alias)), Arc::new(LocalOnlyFlush))
+            .unwrap();
+        endpoint
+            .attach(&mut host, Duration::from_millis(25))
+            .unwrap();
+    }
+    tokio::time::sleep((due - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(10))
+        .await;
+    let stop = host.handle();
+    let run = tokio::spawn(host.run());
+    tokio::time::timeout(grace, async {
+        loop {
+            let expired: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM raddle_jobs WHERE last_error='expired' AND attempts=0",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            let completed: i64 = sqlx::query_scalar("SELECT count(*) FROM routing_facts")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if expired == 2 && completed == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.shutdown();
+    tokio::time::timeout(grace, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let delivered: Vec<(String, i32)> =
+        sqlx::query_as("SELECT endpoint,number FROM routing_facts ORDER BY endpoint")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(delivered, [("fast".into(), 1), ("slow".into(), 1)]);
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn scoped_delivery_expiry_after_pool_wait_skips_construction_and_effects(pool: PgPool) {
+    struct Counted(Business, Arc<AtomicUsize>);
+    impl ScopedHandler<Projected> for Counted {
+        type Resources = ();
+        type Reply = ();
+        type Error = Fault;
+
+        fn create<'a>(
+            &'a self,
+            scope: &'a mut Scope<'static>,
+            context: &'a MessageContext,
+        ) -> BoxFuture<'a, Result<(), Fault>> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.create(scope, context)
+        }
+
+        fn handle<'a>(
+            &'a self,
+            message: &'a Projected,
+            resources: &'a mut (),
+            scope: &'a mut Scope<'static>,
+            context: &'a MessageContext,
+        ) -> HandleFuture<'a, (), (), Fault> {
+            self.0.handle(message, resources, scope, context)
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE routing_facts(endpoint text NOT NULL, number integer NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let held = pool.acquire().await.unwrap();
+        let mut host = Host::new(Duration::from_secs(5)).unwrap();
+        let (queue, runner) = LocalQueue::new(QueueSettings {
+            mode: QueueMode::Buffered,
+            capacity: 2,
+            parallelism: 1,
+        })
+        .unwrap();
+        runner.attach(&mut host, "scoped").unwrap();
+        let created = Arc::new(AtomicUsize::new(0));
+        let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+        builder.local("scoped", queue.clone()).unwrap();
+        builder
+            .scoped::<Projected, _>(
+                "scoped",
+                Arc::new(Counted(Business("scoped"), created.clone())),
+                Store::new(pool.clone()),
+                Arc::new(LocalOnlyFlush),
+            )
+            .unwrap();
+        builder.route::<Projected>("scoped").unwrap();
+        let bus = builder.build();
+        let stop = host.handle();
+        let run = tokio::spawn(host.run());
+
+        let due = Utc::now() + TimeDelta::seconds(2);
+        bus.send_expiring(&Projected(1), origin(), DeliveryExpiration::At(due))
+            .await
+            .unwrap();
+        // The worker must already be active before the TTL elapses. Its
+        // first await is the transaction acquisition on our exhausted pool.
+        while queue.snapshot().active != 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(Utc::now() < due);
+        bus.send(&Projected(2), origin()).await.unwrap();
+        assert_eq!(queue.snapshot().buffered, 1);
+        while Utc::now() < due {
+            tokio::time::sleep((due - Utc::now()).to_std().unwrap_or_default()).await;
+        }
+        assert_eq!(queue.snapshot().active, 1);
+        assert_eq!(created.load(Ordering::SeqCst), 0);
+        drop(held);
+        while queue.snapshot().completed != 2 {
+            tokio::task::yield_now().await;
+        }
+        stop.shutdown();
+        run.await.unwrap().unwrap();
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+        let rows: Vec<i32> = sqlx::query_scalar("SELECT number FROM routing_facts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [2]);
+        pool.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn inline_expiry_is_rechecked_after_waiting_for_the_permit() {
+    let (queue, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("inline", queue.clone()).unwrap();
+    builder.route::<Event>("inline").unwrap();
+    let (entered, mut entries) = tokio::sync::mpsc::unbounded_channel();
+    builder
+        .handle("inline", move |Event(value): Event, _| {
+            entered.send(value).unwrap();
+            async { Ok(()) }
+        })
+        .unwrap();
+    let bus = builder.build();
+    let due = Utc::now() + TimeDelta::seconds(1);
+    let waiting = bus.send_expiring(&Event(1), origin(), DeliveryExpiration::At(due));
+    tokio::pin!(waiting);
+    {
+        let blocker = queue.submit(std::future::pending());
+        tokio::pin!(blocker);
+        assert!(futures_util::poll!(blocker.as_mut()).is_pending());
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        tokio::time::sleep(
+            (due - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(10),
+        )
+        .await;
+    }
+    waiting.await.unwrap();
+    bus.send(&Event(2), origin()).await.unwrap();
+    assert_eq!(entries.try_recv().unwrap(), 2);
+    assert!(entries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn buffered_delivery_expiry_skips_waiting_work_but_keeps_its_neighbor() {
+    let grace = Duration::from_secs(8);
+    let mut host = Host::new(grace).unwrap();
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 4,
+        parallelism: 1,
+    })
+    .unwrap();
+    runner.attach(&mut host, "buffered").unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("buffered", queue.clone()).unwrap();
+    builder.route::<Event>("buffered").unwrap();
+    let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let handler_release = release.clone();
+    builder
+        .handle("buffered", move |Event(value): Event, _| {
+            let entered = entered.clone();
+            let release = handler_release.clone();
+            async move {
+                entered.send(value).unwrap();
+                if value == 1 {
+                    release.notified().await;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+    let bus = builder.build();
+    let stop = host.handle();
+    let run = tokio::spawn(host.run());
+    bus.send(&Event(1), origin()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(grace, entry.recv()).await.unwrap(),
+        Some(1)
+    );
+    let expires = Utc::now() + TimeDelta::seconds(1);
+    bus.send_expiring(&Event(2), origin(), DeliveryExpiration::At(expires))
+        .await
+        .unwrap();
+    bus.send(&Event(3), origin()).await.unwrap();
+    assert_eq!(queue.snapshot().buffered, 2);
+    tokio::time::sleep(
+        (expires - Utc::now()).to_std().unwrap_or_default() + Duration::from_millis(10),
+    )
+    .await;
+    release.notify_one();
+    assert_eq!(
+        tokio::time::timeout(grace, entry.recv()).await.unwrap(),
+        Some(3)
+    );
+    stop.shutdown();
+    tokio::time::timeout(grace, run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(entry.try_recv().is_err());
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn returned_delayed_intent_commits_with_root_and_waits_for_provider_admission(pool: PgPool) {
+    sqlx::query(
+        "CREATE TABLE routing_facts(endpoint text,number integer,PRIMARY KEY(endpoint,number))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = Store::new(pool.clone());
+    let due = Utc::now() + chrono::Duration::minutes(5);
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.durable("roots", store.clone()).unwrap();
+    builder.durable("later", store.clone()).unwrap();
+    builder.route::<Root>("roots").unwrap();
+    builder.route::<Event>("later").unwrap();
+    let bus = builder.build();
+    let mut endpoint = DurableEndpoint::new(store.clone(), "roots", 1, retry()).unwrap();
+    endpoint
+        .handle::<Root, _>(Arc::new(RootHandler(Some(due))), Arc::new(LocalOnlyFlush))
+        .unwrap();
+    endpoint.message_bus(bus.clone());
+
+    let root = Envelope::encode(&Root(15)).unwrap();
+    let root_id = root.id();
+    bus.dispatch(MessageContext::new(origin(), root, Utc::now()), true)
+        .await
+        .unwrap();
+    assert_eq!(endpoint.run_once().await.unwrap(), 1);
+    let saved: Vec<i32> =
+        sqlx::query_scalar("SELECT number FROM routing_facts WHERE endpoint='root'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(saved, [15]);
+
+    let lease = Duration::from_secs(30);
+    assert!(
+        store
+            .claim_for(
+                DeliveryKind::Local,
+                "later",
+                1,
+                lease,
+                due - chrono::Duration::seconds(1)
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut claims = store
+        .claim_for(DeliveryKind::Local, "later", 1, lease, due)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    let claim = claims.pop().unwrap();
+    let work = claim.envelope().unwrap();
+    assert_eq!(claim.tenant(), "routing-tenant");
+    assert_eq!(work.decode::<Event>().unwrap().0, 15);
+    assert_eq!(work.correlation_id(), Some(root_id));
+    assert_eq!(work.causation_id(), Some(root_id));
+    store.complete(&claim, due).await.unwrap();
+    assert_eq!(
+        store
+            .inspect("routing-tenant", claim.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        JobStatus::Completed
+    );
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn returned_projections_commit_once_retry_only_failed_destinations_and_dedup_lost_ack(
     pool: PgPool,
 ) {
@@ -276,7 +662,7 @@ async fn returned_projections_commit_once_retry_only_failed_destinations_and_ded
         let root = builder
             .scoped::<Root, _>(
                 "roots",
-                Arc::new(RootHandler),
+                Arc::new(RootHandler(None)),
                 store.clone(),
                 Arc::new(LocalOnlyFlush),
             )

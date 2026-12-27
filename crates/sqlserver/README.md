@@ -27,7 +27,9 @@ native queue. It can settle a due delivery, retry it at an explicit UTC
 instant, or retain a dead letter for episode-fenced replay. The callback uses
 the same connection for business writes, string saga changes, documents,
 events and outgoing work. `queue_publisher` implements Raddle's confirmed
-transport contract for an authorized destination. There is no implicit worker
+transport contract for an authorized destination. Call `publish_scoped` with
+the configured tenant; unscoped and mismatched sends are rejected before
+opening a connection. There is no implicit worker
 or cluster topology.
 
 Sequential layout is an explicit, checksummed additive migration over the

@@ -3,41 +3,51 @@ use std::sync::Arc;
 
 use axum::body::{Body, HttpBody};
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use futures_util::future::BoxFuture;
 use raddle::{ExecutionError, Runtime};
+use schemars::JsonSchema;
 use schemars::generate::Contract as SchemaContract;
 use serde_json::{Map, Value, json};
 
+use super::authentication::Verify;
 use super::endpoint::NativeCall;
 use super::{
-    BodyMode, Endpoint, EndpointContract, EndpointRegistration, HttpMethod, MissingResponse,
-    Problem, ResponseKind, VersionReader,
+    AuthenticationFailure, BodyMode, Endpoint, EndpointContract, EndpointRegistration,
+    HttpEndpointDescriptor, HttpMethod, MissingEntity, MissingResponse, Problem, ResponseCache,
+    ResponseKind, VersionReader,
 };
-use crate::{Api, Authenticator};
+use crate::{Api, Authenticator, Principal};
 
 type Action = Arc<
     dyn Fn(Request, Option<String>) -> BoxFuture<'static, Result<Response, Problem>> + Send + Sync,
 >;
 struct Entry {
     contract: Arc<EndpointContract>,
+    operation_id: String,
     version: Option<String>,
     action: Action,
+    resource: Option<Arc<str>>,
+    forwarding: Arc<[super::HttpForwarding]>,
 }
 
 /// Native registration router and OpenAPI producer; never creates another runtime.
 /// All per-request application callbacks run inside the prepared core admission permit.
 pub struct NativeApiBuilder {
     runtime: Runtime,
-    auth: Arc<dyn Authenticator>,
+    auth: Arc<Verify>,
     routes: BTreeMap<String, Vec<Entry>>,
-    names: HashSet<String>,
+    names: BTreeMap<String, Arc<EndpointContract>>,
+    operation_ids: BTreeMap<String, (String, HttpMethod)>,
     paths: Map<String, Value>,
+    version_paths: BTreeMap<Option<String>, Map<String, Value>>,
     schemas: Map<String, Value>,
     cookie_auth: bool,
+    missing_response_default: MissingResponse,
+    response_cache: Option<ResponseCache>,
 }
 
 impl NativeApiBuilder {
@@ -45,16 +55,40 @@ impl NativeApiBuilder {
     /// Publishes bearer authentication metadata; use `cookie_sessions` for the
     /// native cookie-only verifier and matching cookie metadata/challenges.
     pub fn new(runtime: Runtime, auth: impl Authenticator) -> Self {
+        Self::new_async(runtime, move |headers| {
+            let result = auth
+                .authenticate(headers)
+                .map_err(|_| AuthenticationFailure::InvalidCredentials);
+            Box::pin(std::future::ready(result))
+        })
+    }
+
+    /// Uses an asynchronous application bearer verifier. Verification runs
+    /// inside core admission and finishes before policy checks or binding.
+    /// Unavailable verifiers return a redacted 503, without a bearer challenge.
+    pub fn new_async(
+        runtime: Runtime,
+        verify: impl for<'a> Fn(
+            &'a HeaderMap,
+        ) -> BoxFuture<'a, Result<Principal, AuthenticationFailure>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
         let mut schemas = Map::new();
         crate::specification::schema::<Problem>("Problem", SchemaContract::Serialize, &mut schemas);
         Self {
             runtime,
-            auth: Arc::new(auth),
+            auth: Arc::new(verify),
             routes: BTreeMap::new(),
-            names: HashSet::new(),
+            names: BTreeMap::new(),
+            operation_ids: BTreeMap::new(),
             paths: Map::new(),
+            version_paths: BTreeMap::new(),
             schemas,
             cookie_auth: false,
+            missing_response_default: MissingResponse::NotFound,
+            response_cache: None,
         }
     }
 
@@ -66,6 +100,49 @@ impl NativeApiBuilder {
         builder
     }
 
+    /// Sets the application default for a missing GET/QUERY response before
+    /// mounting endpoints. Explicit route and endpoint-type policies take
+    /// precedence; other methods still default to 404.
+    pub fn missing_response_default(
+        &mut self,
+        policy: MissingResponse,
+    ) -> Result<&mut Self, Problem> {
+        if !self.routes.is_empty() {
+            return Err(Problem::invalid(
+                "set missing response default before mounting endpoints",
+            ));
+        }
+        self.missing_response_default = policy;
+        Ok(self)
+    }
+
+    /// Mounts an explicitly prepared candidate only when the application
+    /// includes its declaration. Selection runs once, before router and
+    /// OpenAPI registration; excluded candidates never own an HTTP route.
+    pub fn endpoint_if<E: Endpoint>(
+        &mut self,
+        registration: EndpointRegistration<E>,
+        include: impl FnOnce(&EndpointContract) -> bool,
+    ) -> Result<&mut Self, Problem> {
+        if include(&registration.contract) {
+            self.endpoint(registration)
+        } else {
+            Ok(self)
+        }
+    }
+
+    /// Supplies a private or no-store fallback for routes with no cache policy.
+    /// Configure before mounting the first endpoint. Public caching needs an
+    /// explicit registration or endpoint-type policy.
+    pub fn default_response_cache(&mut self, policy: ResponseCache) -> Result<&mut Self, Problem> {
+        if !self.routes.is_empty() || (policy.public && policy.max_age.is_some()) {
+            return Err(Problem::invalid("default response cache policy"));
+        }
+        policy.validate()?;
+        self.response_cache = Some(policy);
+        Ok(self)
+    }
+
     /// Mounts prepared routes with deterministic duplicate/conflict rejection.
     /// The router and schema are updated together, never partially on failure.
     pub fn endpoint<E: Endpoint>(
@@ -74,9 +151,27 @@ impl NativeApiBuilder {
     ) -> Result<&mut Self, Problem> {
         let EndpointRegistration {
             endpoint,
-            contract,
+            mut contract,
             writers,
+            forwarding,
+            required_entity,
         } = registration;
+        if contract.missing == MissingResponse::Inherit {
+            let missing = if contract.method.supports_empty_missing()
+                && self.missing_response_default == MissingResponse::NoContent
+            {
+                MissingResponse::NoContent
+            } else {
+                MissingResponse::NotFound
+            };
+            Arc::make_mut(&mut contract).missing = missing;
+        }
+        if let Some(cache) = &self.response_cache
+            && contract.response_cache.is_none()
+            && !contract.conditional_json
+        {
+            Arc::make_mut(&mut contract).response_cache = Some(cache.clone());
+        }
         let paths = contract.paths()?;
         let url_reader = contract.versioning.as_ref().is_some_and(|config| {
             !config.neutral
@@ -100,7 +195,7 @@ impl NativeApiBuilder {
                 pending.push((path, version.clone()));
             }
         }
-        if self.names.contains(&contract.name) {
+        if self.names.contains_key(&contract.name) {
             return Err(Problem::invalid("duplicate route name"));
         }
         // Validate with Axum's pinned matcher before invoking its panic-on-invalid
@@ -152,6 +247,29 @@ impl NativeApiBuilder {
                 }
             }
         }
+        let expanded = pending
+            .iter()
+            .map(|(path, _)| path)
+            .collect::<HashSet<_>>()
+            .len()
+            > 1;
+        let pending: Vec<_> = pending
+            .into_iter()
+            .map(|(path, version)| {
+                let id = operation_id(&contract, &path, expanded);
+                (path, version, id)
+            })
+            .collect();
+        for (path, _, id) in &pending {
+            if matches!(id.as_str(), "openapi" | "openapi-head")
+                || self
+                    .operation_ids
+                    .get(id)
+                    .is_some_and(|(owner, method)| owner != path || *method != contract.method)
+            {
+                return Err(Problem::invalid("duplicate operation ID"));
+            }
+        }
         let mut schemas = self.schemas.clone();
         let operation = operation(
             endpoint.as_ref(),
@@ -159,18 +277,20 @@ impl NativeApiBuilder {
             self.cookie_auth,
             &mut schemas,
             writers.as_slice(),
+            required_entity.as_ref().map(|required| required.on_missing),
         );
         let runtime = self.runtime.clone();
         let auth = Arc::clone(&self.auth);
         let action_contract = Arc::clone(&contract);
         let cookie_auth = self.cookie_auth;
         let action: Action = Arc::new(move |request, url_version| {
-            let (runtime, auth, contract, endpoint, writers) = (
+            let (runtime, auth, contract, endpoint, writers, required_entity) = (
                 runtime.clone(),
                 Arc::clone(&auth),
                 Arc::clone(&action_contract),
                 Arc::clone(&endpoint),
                 Arc::clone(&writers),
+                required_entity.clone(),
             );
             Box::pin(async move {
                 let mut response = runtime
@@ -181,6 +301,7 @@ impl NativeApiBuilder {
                         auth,
                         url_version,
                         writers,
+                        required_entity,
                     })
                     .await
                     .map_err(|error| match error {
@@ -196,17 +317,14 @@ impl NativeApiBuilder {
                 Ok(response)
             })
         });
-        for (path, version) in pending {
+        let resource = contract
+            .responses
+            .contains(&ResponseKind::Json)
+            .then(|| Arc::from(E::Resource::schema_name().as_ref()));
+        for (path, version, operation_id) in pending {
             let mut operation = operation.clone();
             operation["x-native-route-template"] = json!(path);
-            // The hex suffix is an injective path encoding, not an expansion
-            // index: IDs stay unique and stable across optional/version paths.
-            let path_id: String = path
-                .as_bytes()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            operation["operationId"] = json!(format!("{}.{path_id}", contract.name));
+            operation["operationId"] = json!(operation_id);
             // Optional route expansion removes absent path members from metadata.
             if let Some(parameters) = operation["parameters"].as_array_mut() {
                 parameters.retain(|parameter| {
@@ -231,34 +349,129 @@ impl NativeApiBuilder {
             {
                 operation["x-api-version"] = json!(version);
             }
-            let key = if contract.method == HttpMethod::Query {
-                "x-http-query-operation".into()
-            } else {
-                contract.method.as_str().to_ascii_lowercase()
-            };
-            let path_item = self
-                .paths
-                .entry(path.replace("{*", "{"))
-                .or_insert_with(|| json!({}));
-            if path_item.get(&key).is_some() {
-                merge_operation(&mut path_item[&key], operation);
-            } else {
-                path_item[&key] = operation;
+            insert_operation(&mut self.paths, &path, contract.method, operation.clone());
+            if let Some(version) = &version {
+                operation["x-api-versions"] = json!([version]);
+                if let Some(parameters) = operation["parameters"].as_array_mut() {
+                    for parameter in parameters {
+                        if parameter.get("x-api-version-selector") == Some(&Value::Bool(true)) {
+                            parameter["schema"]["enum"] = json!([version]);
+                        }
+                    }
+                }
             }
+            insert_operation(
+                self.version_paths.entry(version.clone()).or_default(),
+                &path,
+                contract.method,
+                operation,
+            );
+            self.operation_ids
+                .insert(operation_id.clone(), (path.clone(), contract.method));
             self.routes.entry(path).or_default().push(Entry {
                 contract: Arc::clone(&contract),
+                operation_id,
                 version,
                 action: Arc::clone(&action),
+                resource: resource.clone(),
+                forwarding: Arc::clone(&forwarding),
             });
         }
-        self.names.insert(contract.name.clone());
+        self.names.insert(contract.name.clone(), contract);
         self.schemas = schemas;
         Ok(self)
+    }
+
+    /// Describes the successfully mounted native endpoint variants from the
+    /// same entries used for dispatch. Does not invoke an endpoint, verifier,
+    /// database or transport. Infrastructure routes such as OpenAPI are excluded.
+    pub fn endpoint_descriptors(&self) -> impl Iterator<Item = HttpEndpointDescriptor> + '_ {
+        self.routes.iter().flat_map(|(path, entries)| {
+            entries.iter().map(|entry| {
+                HttpEndpointDescriptor::describe(
+                    &entry.contract,
+                    &entry.operation_id,
+                    path,
+                    entry.version.as_deref(),
+                    entry.resource.as_deref(),
+                    &entry.forwarding,
+                )
+            })
+        })
+    }
+
+    /// Builds an offline document for one declared application API version.
+    /// Pass `None` for the separate neutral and unversioned group. Unknown or
+    /// empty groups return `None`. Only selected operations and their reachable
+    /// schemas are included; this does not change the aggregate HTTP document.
+    #[must_use]
+    pub fn specification_for_version(&self, version: Option<&str>) -> Option<Value> {
+        let paths = self.version_paths.get(&version.map(str::to_owned))?;
+        Some(self.application_specification(paths.clone(), version.unwrap_or("unversioned")))
+    }
+
+    pub(super) fn offline_document_names(&self) -> impl Iterator<Item = String> + '_ {
+        std::iter::once("all".into()).chain(self.version_paths.keys().map(
+            |version| match version {
+                Some(version) => format!("version:{version}"),
+                None => "unversioned".into(),
+            },
+        ))
+    }
+
+    pub(super) fn offline_specification(
+        &self,
+        document: &str,
+        route: Option<&str>,
+    ) -> std::io::Result<Value> {
+        let (paths, version) = match document {
+            "all" => (Some(&self.paths), "1.0.0"),
+            "unversioned" => (self.version_paths.get(&None), "unversioned"),
+            name => match name.strip_prefix("version:") {
+                Some(version) => (self.version_paths.get(&Some(version.into())), version),
+                None => (None, name),
+            },
+        };
+        let mut paths = paths
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "unknown OpenAPI document")
+            })?
+            .clone();
+        if let Some(route) = route {
+            let route = route.to_lowercase();
+            paths.retain(|path, _| path.to_lowercase().contains(&route));
+            if paths.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no OpenAPI paths match the route filter",
+                ));
+            }
+        }
+        Ok(self.application_specification(paths, version))
+    }
+
+    fn application_specification(&self, paths: Map<String, Value>, version: &str) -> Value {
+        let paths = Value::Object(paths);
+        let schemas = crate::specification::referenced_components(&paths, &self.schemas);
+        native_specification(paths, Value::Object(schemas), self.cookie_auth, version)
     }
 
     /// Produces routes and an offline OpenAPI 3.1 document without binding sockets
     /// or connecting to databases. QUERY is carried as an explicit extension.
     pub fn build(mut self) -> Api {
+        if self.routes.values().flatten().any(|entry| {
+            entry.contract.query_policy == super::BindingPolicy::Lenient
+                && entry
+                    .contract
+                    .parameters
+                    .iter()
+                    .any(super::Parameter::uses_query_parser)
+        }) {
+            tracing::warn!(
+                target: "raddle_axum::native::query_binding",
+                "lenient query binding uses scalar defaults and skips malformed collection elements; configure Strict to reject malformed values"
+            );
+        }
         let mut router = Router::new();
         for (path, entries) in self.routes {
             let entries = Arc::new(entries);
@@ -271,12 +484,12 @@ impl NativeApiBuilder {
             );
         }
         self.paths.insert("/openapi.json".into(),json!({"get":{"operationId":"openapi","responses":{"200":{"description":"Offline generated contract","content":{"application/json":{"schema":{"type":"object"}}}}}},"head":{"operationId":"openapi-head","responses":{"200":{"description":"Contract headers without a body"}}}}));
-        let security_schemes = if self.cookie_auth {
-            json!({"sessionCookie":{"type":"apiKey","in":"cookie","name":"raddle-session"}})
-        } else {
-            json!({"applicationAuth":{"type":"http","scheme":"bearer"}})
-        };
-        let specification = json!({"openapi":"3.1.0","info":{"title":"raddle native HTTP contracts","version":"1.0.0"},"paths":self.paths,"components":{"schemas":self.schemas,"securitySchemes":security_schemes}});
+        let specification = native_specification(
+            Value::Object(self.paths),
+            Value::Object(self.schemas),
+            self.cookie_auth,
+            "1.0.0",
+        );
         let spec = specification.clone();
         router = router
             .route(
@@ -290,7 +503,59 @@ impl NativeApiBuilder {
         Api {
             router,
             specification,
+            native_routes: self.names,
         }
+    }
+}
+
+fn operation_id(contract: &EndpointContract, path: &str, expanded: bool) -> String {
+    if let Some(id) = &contract.operation_id
+        && !expanded
+    {
+        return id.clone();
+    }
+    // The path encoding is injective and independent of expansion order.
+    let suffix: String = path
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let base = contract.operation_id.as_deref().unwrap_or(&contract.name);
+    format!("{base}.{suffix}")
+}
+
+fn native_specification(paths: Value, schemas: Value, cookie_auth: bool, version: &str) -> Value {
+    let security_schemes = if cookie_auth {
+        json!({"sessionCookie":{"type":"apiKey","in":"cookie","name":"raddle-session"}})
+    } else {
+        json!({"applicationAuth":{"type":"http","scheme":"bearer"}})
+    };
+    json!({
+        "openapi":"3.1.0",
+        "info":{"title":"raddle native HTTP contracts","version":version},
+        "paths":paths,
+        "components":{"schemas":schemas,"securitySchemes":security_schemes}
+    })
+}
+
+fn insert_operation(
+    paths: &mut Map<String, Value>,
+    path: &str,
+    method: HttpMethod,
+    operation: Value,
+) {
+    let key = if method == HttpMethod::Query {
+        "x-http-query-operation".into()
+    } else {
+        method.as_str().to_ascii_lowercase()
+    };
+    let path_item = paths
+        .entry(path.replace("{*", "{"))
+        .or_insert_with(|| json!({}));
+    if path_item.get(&key).is_some() {
+        merge_operation(&mut path_item[&key], operation);
+    } else {
+        path_item[&key] = operation;
     }
 }
 
@@ -380,23 +645,56 @@ async fn dispatch(entries: Arc<Vec<Entry>>, request: Request) -> Response {
     response
 }
 
+fn declared_form_schema(
+    contract: &EndpointContract,
+    schemas: &mut Map<String, Value>,
+) -> Option<Value> {
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    for (index, field) in contract
+        .parameters
+        .iter()
+        .filter(|field| field.source == super::ParameterSource::Form)
+        .enumerate()
+    {
+        properties.insert(
+            field.name.clone(),
+            crate::specification::value_schema(
+                field.schema.clone(),
+                &format!("Form_{}_{index}", contract.name),
+                schemas,
+            ),
+        );
+        if field.required {
+            required.push(&field.name);
+        }
+    }
+    (!properties.is_empty()).then(|| {
+        let mut schema = json!({"type":"object","properties":properties});
+        if !required.is_empty() {
+            schema["required"] = json!(required);
+        }
+        schema
+    })
+}
+
 fn operation<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
     cookie_auth: bool,
     schemas: &mut Map<String, Value>,
     writers: &[super::ResourceWriter<E::Resource>],
+    missing_entity: Option<MissingEntity>,
 ) -> Value {
     let schema = crate::specification::schema::<E::Resource>(
         &format!("Resource_{}", contract.name),
         SchemaContract::Serialize,
         schemas,
     );
-    let body_schema = crate::specification::value_schema(
-        endpoint.body_schema(),
-        &format!("Body_{}", contract.name),
-        schemas,
-    );
+    let body = endpoint.body_schema();
+    let unannotated_body = body.as_object().is_some_and(Map::is_empty);
+    let body_schema =
+        crate::specification::value_schema(body, &format!("Body_{}", contract.name), schemas);
     let mut responses = Map::new();
     for code in [400, 401, 403, 404, 405, 409, 413, 415, 422, 429, 500, 503] {
         responses.insert(code.to_string(),json!({"description":StatusCode::from_u16(code).ok().and_then(|status|status.canonical_reason()).unwrap_or("Problem"),"content":{"application/problem+json":{"schema":{"$ref":"#/components/schemas/Problem"}}}}));
@@ -440,8 +738,26 @@ fn operation<E: Endpoint>(
             value["headers"] = json!({"Location":{"schema":{"type":"string"}}});
         }
     }
-    for writer in writers {
-        responses["200"]["content"][writer.media_type] = json!({"schema":{"type":"string"}});
+    let mut documented_writers = HashSet::new();
+    for (index, writer) in writers.iter().enumerate() {
+        if documented_writers.insert(writer.media_type) {
+            let schema = endpoint.writer_schema(writer.media_type).map_or_else(
+                || json!({"type":"string"}),
+                |value| {
+                    crate::specification::value_schema(
+                        value,
+                        &format!("Writer_{}_{index}", contract.name),
+                        schemas,
+                    )
+                },
+            );
+            responses["200"]["content"][writer.media_type] = json!({"schema":schema});
+        }
+    }
+    if missing_entity == Some(MissingEntity::NoContent) {
+        responses
+            .entry("204")
+            .or_insert_with(|| json!({"description":"Required entity not found"}));
     }
     if matches!(contract.negotiation, super::Negotiation::Strict) {
         responses.insert(
@@ -451,6 +767,17 @@ fn operation<E: Endpoint>(
     }
     for (code, metadata) in &contract.response_metadata {
         responses.insert(code.clone(), metadata.clone());
+    }
+    if contract.conditional_json {
+        responses
+            .entry("304")
+            .or_insert_with(|| json!({"description":"Current JSON representation is unchanged"}));
+        for code in ["200", "304"] {
+            let response = &mut responses[code];
+            response["headers"]["ETag"] = json!({"schema":{"type":"string"}});
+            response["headers"]["Cache-Control"] = json!({"schema":{"type":"string"}});
+            response["headers"]["Vary"] = json!({"schema":{"type":"string"}});
+        }
     }
     if let Some(cache) = &contract.response_cache {
         for response in responses.values_mut() {
@@ -478,22 +805,32 @@ fn operation<E: Endpoint>(
             metadata
         })
         .collect();
-    if contract.replay.is_some() {
-        parameters.push(json!({"name":"Idempotency-Key","in":"header","required":contract.replay.as_ref().is_some_and(|policy|policy.required),"schema":{"type":"string","minLength":1,"maxLength":128}}));
+    if contract.conditional_json
+        && !contract.parameters.iter().any(|parameter| {
+            parameter.source == super::ParameterSource::Header
+                && parameter.name.eq_ignore_ascii_case("if-none-match")
+        })
+    {
+        parameters.push(json!({"name":"If-None-Match","in":"header","required":false,"schema":{"type":"string"}}));
+    }
+    if let Some(required) = contract.replay_required() {
+        parameters.push(json!({"name":"Idempotency-Key","in":"header","required":required,"schema":{"type":"string","minLength":1,"maxLength":128}}));
     }
     if matches!(contract.csrf, super::CsrfPolicy::Session(_)) {
         parameters.push(
             json!({"name":"X-CSRF-Token","in":"header","required":true,"schema":{"type":"string"}}),
         );
     }
-    if let Some(config) = &contract.versioning {
+    if let Some(config) = &contract.versioning
+        && !config.neutral
+    {
         for reader in &config.readers {
             let (name, location) = match reader {
                 VersionReader::Query(name) => (name, "query"),
                 VersionReader::Header(name) => (name, "header"),
                 _ => continue,
             };
-            parameters.push(json!({"name":name,"in":location,"required":false,"schema":{"type":"string","enum":config.values()}}));
+            parameters.push(json!({"name":name,"in":location,"required":false,"x-api-version-selector":true,"schema":{"type":"string","enum":config.values()}}));
         }
         for (_, response) in responses.iter_mut() {
             if !response["headers"].is_object() {
@@ -514,9 +851,25 @@ fn operation<E: Endpoint>(
         BodyMode::Json { optional, .. } => Some(
             json!({"required":!optional,"content":{contract.accepts.as_deref().unwrap_or("application/json"):{"schema":if *optional {json!({"anyOf":[body_schema,{"type":"null"}]})}else{body_schema.clone()}}}}),
         ),
-        BodyMode::Form(_) => Some(
-            json!({"required":true,"content":{"application/x-www-form-urlencoded":{"schema":body_schema},"multipart/form-data":{"schema":body_schema}}}),
-        ),
+        BodyMode::Form(_) => {
+            let declared = declared_form_schema(contract, schemas);
+            let schema = match declared {
+                Some(form) if unannotated_body => form,
+                Some(form) => json!({"allOf":[body_schema, form]}),
+                None => body_schema,
+            };
+            let mut content = Map::new();
+            for media in ["application/x-www-form-urlencoded", "multipart/form-data"] {
+                if contract
+                    .accepts
+                    .as_deref()
+                    .is_none_or(|selected| selected == media)
+                {
+                    content.insert(media.into(), json!({"schema":schema}));
+                }
+            }
+            Some(json!({"required":true,"content":content}))
+        }
         BodyMode::Multipart(_) => {
             Some(json!({"required":true,"content":{"multipart/form-data":{"schema":body_schema}}}))
         }

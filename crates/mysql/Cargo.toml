@@ -1,0 +1,40 @@
+[package]
+name = "raddle-mysql"
+description = "SQLx MySQL-protocol external-table custody and native queue handoff for Raddle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[features]
+default = []
+wolverine-interop = ["dep:raddle-serialization"]
+
+[dependencies]
+raddle.workspace = true
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true, features = ["wolverine-interop"] }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "mysql", "chrono", "uuid", "migrate", "macros"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[example]]
+name = "phase2_wolverine_mysql_peer"
+required-features = ["wolverine-interop"]
+
+[[test]]
+name = "wolverine_interop"
+required-features = ["wolverine-interop"]
+
+[lints]
+workspace = true

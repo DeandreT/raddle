@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use rdkafka::config::ClientConfig;
+use uuid::Uuid;
 
 use crate::{ClientSettings, Error, Topic};
 
@@ -66,6 +67,52 @@ pub struct ConsumerSettings {
     pub(crate) instance: Option<String>,
     pub(crate) strategy: CommitStrategy,
     pub(crate) from_beginning: bool,
+    pub(crate) tail_service: Option<String>,
+}
+
+impl ClientSettings {
+    /// Builds an endpoint-local settings pair for `Receiver::connect`. An omitted
+    /// group or membership inherits the transport's native options. The endpoint
+    /// can override either without modifying the transport or sibling listeners.
+    /// Static identity and assignor conflicts are still checked by `ConsumerSettings::resolve`.
+    /// No client is created and no instance identifier is discovered.
+    pub fn consumer_endpoint(
+        &self,
+        group: Option<&str>,
+        topics: Vec<Topic>,
+        membership: Option<Membership>,
+        instance: Option<String>,
+        strategy: CommitStrategy,
+    ) -> Result<(Self, ConsumerSettings), Error> {
+        let group = group
+            .or_else(|| self.native.get("group.id"))
+            .ok_or(Error::Configuration)?;
+        let membership = match membership {
+            Some(explicit) => explicit,
+            None => match self.native.get("group.protocol") {
+                Some("consumer") => Membership::Consumer,
+                None | Some("classic") => match self.native.get("partition.assignment.strategy") {
+                    Some("cooperative-sticky") => Membership::Cooperative,
+                    _ => Membership::Classic,
+                },
+                _ => return Err(Error::Configuration),
+            },
+        };
+        let subscription =
+            ConsumerSettings::try_new(group, topics, membership, instance, strategy)?;
+        // Only these two transport defaults are superseded. The ordinary resolver
+        // installs their final values and validates the remaining native settings.
+        let mut native = self.native.clone();
+        native.remove("group.id");
+        native.remove("group.protocol");
+        Ok((
+            Self {
+                native,
+                limits: self.limits,
+            },
+            subscription,
+        ))
+    }
 }
 
 impl ConsumerSettings {
@@ -106,11 +153,41 @@ impl ConsumerSettings {
             instance,
             strategy,
             from_beginning: false,
+            tail_service: None,
         })
+    }
+
+    /// Starts a live broadcast subscription with a fresh group for this listener.
+    /// Construct settings inside each service attempt so a restart starts at the
+    /// latest offset rather than resuming a previous group's progress.
+    ///
+    /// The service name supplies the group prefix. The consumer stores completed
+    /// custody locally and Kafka auto-commits the safe position to this ephemeral
+    /// group. This mode is for live delivery, without backlog catch-up.
+    pub fn tail_from_latest(
+        service_name: &str,
+        topic: Topic,
+        membership: Membership,
+    ) -> Result<Self, Error> {
+        if !identifier(service_name) {
+            return Err(Error::Configuration);
+        }
+        let suffix = format!("-hot-tail-{}", Uuid::new_v4().simple());
+        let prefix = &service_name[..service_name.floor_char_boundary(249 - suffix.len())];
+        let mut subscription = Self::try_new(
+            format!("{prefix}{suffix}"),
+            vec![topic],
+            membership,
+            None,
+            CommitStrategy::StoreThenAutoFlush(Duration::from_secs(5)),
+        )?;
+        subscription.tail_service = Some(service_name.to_owned());
+        Ok(subscription)
     }
 
     /// Selects the missing-offset fallback only. Existing group offsets are never
     /// reset by this setting; independent replay uses a separately owned group.
+    /// This is incompatible with a live-tail subscription.
     pub fn from_beginning(mut self) -> Self {
         self.from_beginning = true;
         self
@@ -128,6 +205,13 @@ impl ConsumerSettings {
     pub fn resolve(&self, settings: &ClientSettings) -> Result<ResolvedConsumerConfig, Error> {
         let mut native = settings.native.clone();
         let mut warnings = Vec::new();
+        if self.tail_service.is_some() {
+            if self.from_beginning {
+                return Err(Error::Configuration);
+            }
+            native.remove("group.id");
+            native.remove("group.instance.id");
+        }
         let expected = if self.membership == Membership::Consumer {
             "consumer"
         } else {
@@ -203,28 +287,7 @@ impl ConsumerSettings {
                 native.set("enable.auto.commit", "false");
             }
         }
-        // Wolverine defaults to read_uncommitted, whereas bundled librdkafka
-        // 2.12.1 defaults to read_committed. Preserve the explicit opt-in.
-        if native.get("isolation.level").is_none() {
-            native.set("isolation.level", "read_uncommitted");
-        }
-        native
-            .set(
-                "fetch.max.bytes",
-                (settings.limits.max_record_bytes + 4096)
-                    .max(1024)
-                    .to_string(),
-            )
-            .set(
-                "fetch.message.max.bytes",
-                settings.limits.max_record_bytes.max(1024).to_string(),
-            )
-            .set(
-                "queued.max.messages.kbytes",
-                ((settings.limits.max_record_bytes * settings.limits.max_pending) / 1024)
-                    .max(1)
-                    .to_string(),
-            );
+        configure_fetch(&mut native, settings);
         Ok(ResolvedConsumerConfig { native, warnings })
     }
 
@@ -234,8 +297,30 @@ impl ConsumerSettings {
     }
 }
 
-fn identifier(value: &str) -> bool {
+pub(crate) fn identifier(value: &str) -> bool {
     !value.is_empty() && value.len() <= 249 && !value.chars().any(char::is_control)
+}
+
+pub(crate) fn configure_fetch(native: &mut ClientConfig, settings: &ClientSettings) {
+    // Match the live listener's default and preserve explicit isolation settings.
+    if native.get("isolation.level").is_none() {
+        native.set("isolation.level", "read_uncommitted");
+    }
+    native
+        .set(
+            "fetch.max.bytes",
+            (settings.limits.max_record_bytes + 4096).to_string(),
+        )
+        .set(
+            "fetch.message.max.bytes",
+            settings.limits.max_record_bytes.max(1024).to_string(),
+        )
+        .set(
+            "queued.max.messages.kbytes",
+            ((settings.limits.max_record_bytes * settings.limits.max_pending) / 1024)
+                .max(1)
+                .to_string(),
+        );
 }
 
 #[cfg(test)]
@@ -293,6 +378,41 @@ mod tests {
         )
         .unwrap()
     }
+
+    #[test]
+    fn live_tail_replaces_shared_identity_and_keeps_safe_auto_commit() {
+        let settings = client(|native| {
+            native
+                .set("group.id", "durable")
+                .set("group.instance.id", "static-member")
+                .set("auto.offset.reset", "earliest")
+                .set("enable.auto.commit", "false")
+                .set("enable.auto.offset.store", "true");
+        });
+        let tail = || {
+            ConsumerSettings::tail_from_latest(
+                "service",
+                Topic::try_new("test-topic").unwrap(),
+                Membership::Classic,
+            )
+            .unwrap()
+        };
+        let first = tail().native_config(&settings).unwrap();
+        let second = tail().native_config(&settings).unwrap();
+        assert!(
+            first
+                .get("group.id")
+                .unwrap()
+                .starts_with("service-hot-tail-")
+        );
+        assert_ne!(first.get("group.id"), second.get("group.id"));
+        assert_eq!(first.get("group.instance.id"), None);
+        assert_eq!(first.get("auto.offset.reset"), Some("latest"));
+        assert_eq!(first.get("enable.auto.commit"), Some("true"));
+        assert_eq!(first.get("enable.auto.offset.store"), Some("false"));
+        assert!(tail().from_beginning().resolve(&settings).is_err());
+    }
+
     #[test]
     fn membership_does_not_confuse_next_generation_and_cooperative_protocols() {
         let cooperative = subscription(Membership::Cooperative)
