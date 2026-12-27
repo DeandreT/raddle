@@ -17,7 +17,7 @@
 //! # }
 //! ```
 
-use std::future::Future;
+use std::{future::Future, ops::ControlFlow};
 
 use futures_util::future::BoxFuture;
 
@@ -118,6 +118,21 @@ pub struct Pipeline<M, R, E> {
     terminal: Box<dyn Terminal<M, R, E>>,
 }
 
+/// A non-exceptional decision made before a handler runs.
+#[derive(Debug)]
+pub enum RequirementResult<M, R> {
+    /// Passes the original or normalized message downstream.
+    Continue(M),
+    /// Returns a successful typed reply without invoking the handler.
+    Stop {
+        /// The reply to return through the existing pipeline.
+        reply: R,
+        /// Optional application warnings safe to write to the trace. An empty
+        /// list stops execution without logging a warning.
+        warnings: Vec<String>,
+    },
+}
+
 impl<M: Send + 'static, R: Send + 'static, E: Send + 'static> Pipeline<M, R, E> {
     /// Starts a pipeline with an ordinary typed async terminal handler.
     pub fn new<F, Fut>(handler: F) -> Self
@@ -129,6 +144,17 @@ impl<M: Send + 'static, R: Send + 'static, E: Send + 'static> Pipeline<M, R, E> 
             layers: Vec::new(),
             terminal: Box::new(handler),
         }
+    }
+
+    /// Substitutes the terminal handler before registration, leaving every
+    /// configured middleware layer in place.
+    pub fn replace_handler<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(M, ExecutionContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<R, E>> + Send + 'static,
+    {
+        self.terminal = Box::new(handler);
+        self
     }
 
     /// Appends a layer inside earlier layers and outside later layers.
@@ -164,7 +190,37 @@ impl<M: Send + 'static, R: Send + 'static, E: Send + 'static> Pipeline<M, R, E> 
         F: Fn(M, ExecutionContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<M, E>> + Send + 'static,
     {
-        self.layer(Validation { validator })
+        self.layer(Validation {
+            validator: move |message, context| {
+                let result = validator(message, context);
+                async move { result.await.map(ControlFlow::Continue) }
+            },
+        })
+    }
+
+    /// Appends an asynchronous requirement that can return a typed success
+    /// early. Nonempty stop warnings are emitted as one `WARN` tracing event.
+    pub fn require<F, Fut>(self, requirement: F) -> Self
+    where
+        F: Fn(M, ExecutionContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = RequirementResult<M, R>> + Send + 'static,
+    {
+        self.layer(Validation {
+            validator: move |message, context| {
+                let result = requirement(message, context);
+                async move {
+                    Ok(match result.await {
+                        RequirementResult::Continue(message) => ControlFlow::Continue(message),
+                        RequirementResult::Stop { reply, warnings } => {
+                            if !warnings.is_empty() {
+                                tracing::warn!(?warnings, "message requirements stopped execution");
+                            }
+                            ControlFlow::Break(reply)
+                        }
+                    })
+                }
+            },
+        })
     }
 
     /// Executes without spawning work. Dropping this future drops every layer.
@@ -187,7 +243,7 @@ where
     R: Send + 'static,
     E: Send + 'static,
     F: Fn(M, ExecutionContext) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<M, E>> + Send + 'static,
+    Fut: Future<Output = Result<ControlFlow<R, M>, E>> + Send + 'static,
 {
     fn call<'execution>(
         &'execution self,
@@ -196,8 +252,10 @@ where
         next: Next<'execution, M, R, E>,
     ) -> BoxFuture<'execution, Result<R, E>> {
         Box::pin(async move {
-            let message = (self.validator)(message, context).await?;
-            next.run(message, context).await
+            match (self.validator)(message, context).await? {
+                ControlFlow::Continue(message) => next.run(message, context).await,
+                ControlFlow::Break(reply) => Ok(reply),
+            }
         })
     }
 }

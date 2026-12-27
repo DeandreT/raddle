@@ -6,6 +6,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireMessage};
+#[cfg(feature = "fault-checkpoints")]
+use raddle_testkit::withhold_replies;
 use raddle_testkit::{ManualClock, ScriptedTransport, SendOutcome};
 use serde::{Deserialize, Serialize};
 
@@ -54,4 +56,22 @@ async fn confirmation_loss_preserves_accepted_duplicate_identities() {
         Err(TransportError::Rejected)
     );
     assert_eq!(script.receipts().unwrap().len(), 2);
+}
+
+#[cfg(feature = "fault-checkpoints")]
+#[tokio::test]
+async fn canceled_reply_observation_does_not_publish() {
+    let script = ScriptedTransport::new([SendOutcome::Accept]).unwrap();
+    let (replies, mut held) = withhold_replies(script.clone(), |alias, _| alias == "held");
+    let envelope = Envelope::encode(&Probe).unwrap();
+    let (result, ()) = tokio::join!(replies.publish("held", &envelope), async {
+        let observation = held.recv().await.unwrap();
+        assert_eq!(observation.value().message_id, envelope.id());
+        assert!(script.receipts().unwrap().is_empty());
+        drop(observation);
+    });
+    assert_eq!(result, Err(TransportError::Transient));
+    assert!(script.receipts().unwrap().is_empty());
+    assert_eq!(replies.publish("ordinary", &envelope).await, Ok(()));
+    assert_eq!(script.receipts().unwrap()[0].destination, "ordinary");
 }

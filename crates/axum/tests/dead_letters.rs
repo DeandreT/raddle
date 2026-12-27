@@ -736,6 +736,30 @@ async fn deadline_cancellation_rolls_back_unfinished_mutation_and_same_listener_
     let mut tasks = JoinSet::new();
     let base = serve(&api, &mut tasks).await;
     let client = client();
+    // Real I/O and this runtime's virtual deadline must not race each other.
+    // The blocking watchdog suppresses auto-advance and bounds wall-clock
+    // recovery even if the router or PostgreSQL stops responding.
+    let (finished, wait) = std::sync::mpsc::channel();
+    let watchdog = tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(45)));
+    tokio::pin!(watchdog);
+    tokio::time::pause();
+    tokio::select! {
+        () = exercise_deadline_and_recovery(&pool, &store, &api, &base, &client) => {}
+        expiry = &mut watchdog => panic!("socket deadline fixture did not recover in wall time: {expiry:?}"),
+    }
+    tokio::time::resume();
+    finished.send(()).unwrap();
+    watchdog.await.unwrap().unwrap();
+    tasks.shutdown().await;
+}
+
+async fn exercise_deadline_and_recovery(
+    pool: &PgPool,
+    store: &Store,
+    api: &Api,
+    base: &str,
+    client: &Client,
+) {
     for action in [DeadLetterAction::Replay, DeadLetterAction::Discard] {
         let (method, path, table) = if action == DeadLetterAction::Replay {
             (Method::POST, "/dead-letters/replay", "raddle_replay_audit")
@@ -743,27 +767,34 @@ async fn deadline_cancellation_rolls_back_unfinished_mutation_and_same_listener_
             (Method::DELETE, "/dead-letters/", "raddle_discard_audit")
         };
         let (id, _, _) = stage(
-            &store,
+            store,
             "tenant",
             &format!("cancel-{action:?}").to_ascii_lowercase(),
             "PRIVATE CANCELED DATA",
         )
         .await;
+        let (neighbor, _, _) = stage(store, "tenant", "cancel-neighbor", "INDEPENDENT DATA").await;
         let mut lock = pool.begin().await.unwrap();
         sqlx::query(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
             .execute(&mut *lock)
             .await
             .unwrap();
         let body = mutation(&[id.to_string()], action);
-        let response = client
+        let request = client
             .request(method.clone(), format!("{base}{path}"))
             .bearer_auth("admin")
             .json(&body)
-            .send()
-            .await
-            .unwrap();
+            .send();
+        tokio::pin!(request);
+        tokio::select! {
+            response = &mut request => panic!("{action:?} returned before it reached the locked audit: {response:?}"),
+            () = wait_for_blocked_audit_insert(pool, table) => {}
+        }
+        // Tokio rounds timers up to a millisecond tick.
+        tokio::time::advance(Duration::from_millis(2_001)).await;
+        let response = request.await.unwrap();
         let result = checked(
-            &api,
+            api,
             path,
             &method.as_str().to_ascii_lowercase(),
             200,
@@ -771,19 +802,34 @@ async fn deadline_cancellation_rolls_back_unfinished_mutation_and_same_listener_
         )
         .await;
         assert_eq!(result["results"][0]["outcome"], "unknown");
+        eprintln!("{action:?}: observed audit lock and advanced the HTTP deadline");
         lock.rollback().await.unwrap();
+
+        // A read by itself could see the old committed version while the
+        // cancelled transaction still holds the row. Take the row lock to
+        // observe cleanup before issuing the independent recovery request.
+        let mut cleanup = pool.begin().await.unwrap();
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM raddle_jobs WHERE tenant='tenant' AND id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_one(&mut *cleanup)
+        .await
+        .unwrap();
+        assert_eq!(status, "dead");
         assert_eq!(
-            store.inspect("tenant", id).await.unwrap().unwrap().status,
-            JobStatus::Dead
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table} WHERE job_id=$1"))
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
+            sqlx::query_scalar::<_, i64>(&format!(
+                "SELECT count(*) FROM {table} WHERE job_id IN ($1,$2)"
+            ))
+            .bind(id)
+            .bind(neighbor)
+            .fetch_one(&mut *cleanup)
+            .await
+            .unwrap(),
             0
         );
+        cleanup.commit().await.unwrap();
+        let recovery_started = std::time::Instant::now();
         let response = client
             .request(method.clone(), format!("{base}{path}"))
             .bearer_auth("admin")
@@ -792,23 +838,68 @@ async fn deadline_cancellation_rolls_back_unfinished_mutation_and_same_listener_
             .await
             .unwrap();
         let result = checked(
-            &api,
+            api,
             path,
             &method.as_str().to_ascii_lowercase(),
             200,
             response,
         )
         .await;
+        let (expected, status) = if action == DeadLetterAction::Replay {
+            ("replayed", JobStatus::Ready)
+        } else {
+            ("discarded", JobStatus::Discarded)
+        };
+        assert_eq!(result["results"][0]["outcome"], expected);
         assert_eq!(
-            result["results"][0]["outcome"],
-            if action == DeadLetterAction::Replay {
-                "replayed"
-            } else {
-                "discarded"
-            }
+            store.inspect("tenant", id).await.unwrap().unwrap().status,
+            status
+        );
+        assert_eq!(
+            store
+                .inspect("tenant", neighbor)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            JobStatus::Dead
+        );
+        let audited: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT job_id FROM {table} WHERE job_id IN ($1,$2)"
+        ))
+        .bind(id)
+        .bind(neighbor)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(audited, [id]);
+        eprintln!(
+            "{action:?}: confirmed same-listener recovery in {:?}",
+            recovery_started.elapsed()
         );
     }
-    tasks.shutdown().await;
+}
+
+async fn wait_for_blocked_audit_insert(pool: &PgPool, table: &str) {
+    loop {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM pg_locks
+                WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                  AND relation=to_regclass($1) AND mode='RowExclusiveLock' AND NOT granted
+            )",
+        )
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked {
+            return;
+        }
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(5)))
+            .await
+            .unwrap();
+    }
 }
 
 #[sqlx::test]
