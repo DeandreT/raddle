@@ -141,9 +141,10 @@ async fn ingress(bus: &MessageBus, envelope: &Envelope) {
     .unwrap();
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query("CREATE TABLE business(id integer PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -442,9 +443,10 @@ async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: P
     host.await.unwrap().unwrap();
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn atomic_grouped_children_propagate_the_parent_key_once(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query("CREATE TABLE business(id integer PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -546,9 +548,10 @@ async fn atomic_grouped_children_propagate_the_parent_key_once(pool: PgPool) {
     assert!(db_key.is_none());
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn changed_grouped_root_plan_does_not_commit_a_sibling_in_another_store(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     // Distinct schemas at the same server are distinct custody authorities.
     sqlx::query("CREATE SCHEMA alternate_custody")
         .execute(&pool)
@@ -667,9 +670,10 @@ async fn changed_grouped_root_plan_does_not_commit_a_sibling_in_another_store(po
     restored.close().await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn grouped_batch_claim_takeover_and_execution_ignore_skewed_caller_clock(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     let store = Store::new(pool.clone());
     let batch = BatchStore::new(pool.clone());
     let grouping = Grouping::new("orders", 1, Mode::Batch).unwrap();
@@ -797,9 +801,10 @@ async fn grouped_batch_claim_takeover_and_execution_ignore_skewed_caller_clock(p
     assert_eq!(expired, ("dead".into(), 0, "expired".into()));
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn grouped_policy_attempt_begins_only_after_its_slot_is_free(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query("CREATE TABLE business(id integer PRIMARY KEY)")
         .execute(&pool)
         .await
@@ -862,9 +867,10 @@ async fn grouped_policy_attempt_begins_only_after_its_slot_is_free(pool: PgPool)
     ).fetch_one(&pool).await.unwrap(), ("completed".into(), 1, 1));
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn grouped_batch_cancellation_and_uncertain_commit_keep_original_custody(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::raw_sql(
         "CREATE TABLE business(id integer PRIMARY KEY);
          CREATE FUNCTION deferred_fault() RETURNS trigger LANGUAGE plpgsql AS $$
