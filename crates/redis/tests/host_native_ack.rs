@@ -414,11 +414,7 @@ async fn hosted_queued_entry_loses_fence_without_invocation_or_republish() {
     assert_eq!(before[0].id, first.id);
     assert_eq!(before[1].id, second.id);
     assert_eq!(before[0].owner, before[1].owner);
-    assert!(
-        before
-            .iter()
-            .all(|p| p.deliveries == 1 && p.idle_ms < 1800)
-    );
+    assert!(before.iter().all(|p| p.deliveries == 1 && p.idle_ms < 1800));
     assert_ne!(before[1].owner, observer.consumer_id());
 
     let url = std::env::var("RADDLE_REDIS_TEST_URL").unwrap();
