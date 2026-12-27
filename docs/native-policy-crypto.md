@@ -378,10 +378,16 @@ retains that delivery. This cannot contain a process abort.
 
 These queue registrations do not apply policies to remote sends,
 the legacy `LocalQueue` or the legacy SQL worker. They do not add broker-native
-custody, distributed quotas/circuit observations, automatic terminal fault
-publication or resumable AfterCommit callbacks.
-Terminal `Fault<M>` remains an explicit separate post-settlement publication
-boundary. No full error-policy/runtime family parity is claimed.
+custody, distributed quotas/circuit observations, or resumable AfterCommit callbacks.
+
+`DurableEndpoint::handle_policy_with_faults` opts a typed handler into one
+best-effort `Fault<M>` send after its application error reaches a committed
+dead letter (or an explicitly enabled discard). The configured transport gets
+the persisted tenant, not a header. Authorize the destination for the original
+message and headers; the exception summary is fixed. Publication is bounded by
+the endpoint attempt timeout and is not atomic with settlement. Failure,
+interruption or lost confirmation can leave no confirmed notification; none
+reopens the original. Ordinary `handle_policy` does not publish faults.
 
 A bus adapter must retain one active delivery across `RetryInline`, advance the
 appropriate counter only when actual execution starts, preserve counters across
