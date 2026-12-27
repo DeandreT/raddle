@@ -168,6 +168,20 @@ pub enum DeliveryExpiration {
     Within(Duration),
 }
 
+/// Changes to unauthenticated application headers. `None` removes a header.
+pub type HeaderChanges = BTreeMap<String, Option<String>>;
+
+/// Explicit metadata for an outgoing publication or returned intent.
+#[derive(Clone, Debug, Default)]
+pub struct DeliveryOptions {
+    /// A deadline that overrides message and subscriber defaults.
+    pub expiration: Option<DeliveryExpiration>,
+    /// Overrides applied after configured header rules.
+    pub headers: HeaderChanges,
+}
+
+type HeaderRule = Arc<dyn Fn(&Envelope) -> Result<HeaderChanges, WireError> + Send + Sync>;
+
 /// Public request/reply transport adapter. Implementations correlate and clean up
 /// late replies, authenticate responders, and return `RemoteFailure` for a negative
 /// acknowledgement. Dropping this future must release its response registration.
@@ -406,6 +420,8 @@ pub struct BusBuilder {
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
     message_expirations: BTreeMap<Key, TimeDelta>,
     subscriber_expirations: BTreeMap<String, TimeDelta>,
+    subscriber_header_rules: BTreeMap<String, Vec<HeaderRule>>,
+    message_header_rules: BTreeMap<Key, Vec<HeaderRule>>,
     endpoint_taps: BTreeMap<String, WireTap>,
     tracking_ignores: Vec<crate::tracking::ActivityFilter>,
 }
@@ -452,6 +468,8 @@ impl BusBuilder {
             endpoint_timeouts: BTreeMap::new(),
             message_expirations: BTreeMap::new(),
             subscriber_expirations: BTreeMap::new(),
+            subscriber_header_rules: BTreeMap::new(),
+            message_header_rules: BTreeMap::new(),
             endpoint_taps: BTreeMap::new(),
             tracking_ignores: Vec::new(),
         }
@@ -765,6 +783,36 @@ impl BusBuilder {
         }
         self.subscriber_expirations
             .insert(name.to_owned(), delivery_delta(ttl)?);
+        Ok(())
+    }
+
+    /// Appends a pure outgoing application-header rule for a configured
+    /// subscriber. It runs before message rules and explicit call overrides.
+    pub fn subscriber_header_rule(
+        &mut self,
+        name: &str,
+        rule: impl Fn(&Envelope) -> Result<HeaderChanges, WireError> + Send + Sync + 'static,
+    ) -> Result<(), BusError> {
+        if !self.endpoints.contains_key(name) {
+            return Err(BusError::Invalid("unknown header-rule subscriber"));
+        }
+        self.subscriber_header_rules
+            .entry(name.into())
+            .or_default()
+            .push(Arc::new(rule));
+        Ok(())
+    }
+
+    /// Appends a pure outgoing application-header rule for this exact message
+    /// contract and version. A projected route uses the projected contract.
+    pub fn message_header_rule<M: WireMessage>(
+        &mut self,
+        rule: impl Fn(&Envelope) -> Result<HeaderChanges, WireError> + Send + Sync + 'static,
+    ) -> Result<(), BusError> {
+        self.message_header_rules
+            .entry(key::<M>()?)
+            .or_default()
+            .push(Arc::new(rule));
         Ok(())
     }
     /// Allowlists one application header for outgoing correlation propagation.
@@ -1322,9 +1370,27 @@ impl MessageBus {
         origin: TrustedOrigin,
         expiration: DeliveryExpiration,
     ) -> Result<(), BusError> {
+        self.send_with_delivery_options(
+            message,
+            origin,
+            &DeliveryOptions {
+                expiration: Some(expiration),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Enqueues a routed message with explicit outgoing metadata.
+    pub async fn send_with_delivery_options<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        options: &DeliveryOptions,
+    ) -> Result<(), BusError> {
         self.0.require_messaging()?;
         let mut context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        context.delivery_expiration = Some(expiration);
+        context.delivery_options = Some(Arc::new(options.clone()));
         self.dispatch(context, true).await
     }
     /// Same application routing as Send; no subscriber is a successful no-op.
@@ -1344,9 +1410,27 @@ impl MessageBus {
         origin: TrustedOrigin,
         expiration: DeliveryExpiration,
     ) -> Result<(), BusError> {
+        self.publish_with_delivery_options(
+            message,
+            origin,
+            &DeliveryOptions {
+                expiration: Some(expiration),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Publishes with explicit outgoing metadata; no subscriber is a no-op.
+    pub async fn publish_with_delivery_options<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        options: &DeliveryOptions,
+    ) -> Result<(), BusError> {
         self.0.require_messaging()?;
         let mut context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        context.delivery_expiration = Some(expiration);
+        context.delivery_options = Some(Arc::new(options.clone()));
         self.dispatch(context, false).await
     }
 

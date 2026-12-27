@@ -42,9 +42,10 @@ pub use bus::RabbitNativeAck;
 pub use bus::RabbitShardListener;
 pub use bus::ScopedRegistration;
 pub use bus::{
-    BusBuilder, BusError, DeliveryExpiration, EndpointUriError, InlineIngress, InvokeError,
-    InvokeOptions, LocalBroadcast, MessageBus, MissingResponse, OutboxTransport, ReceiveAdmission,
-    ReceivingEndpoint, RemoteInvoker, ReturnedMessages, TopicDeliveryOptions,
+    BusBuilder, BusError, DeliveryExpiration, DeliveryOptions, EndpointUriError, HeaderChanges,
+    InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus, MissingResponse,
+    OutboxTransport, ReceiveAdmission, ReceivingEndpoint, RemoteInvoker, ReturnedMessages,
+    TopicDeliveryOptions,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
 #[cfg(feature = "rabbitmq-hosted-system")]
