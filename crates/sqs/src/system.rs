@@ -266,10 +266,7 @@ impl<O: Owner> SystemQueues<O> {
             Ok(_) => return Err(Error::Rejected),
             Err(e)
                 if e.as_service_error()
-                    .is_some_and(|e| e.is_queue_does_not_exist()) =>
-            {
-                ()
-            }
+                    .is_some_and(|e| e.is_queue_does_not_exist()) => {}
             Err(e) => return Err(classify(e, false)),
         }
         let created = timestamp();
