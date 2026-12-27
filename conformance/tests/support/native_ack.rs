@@ -26,6 +26,8 @@ use super::{CONNECTION, Node, Order, TestResult};
 const LEASE: Duration = Duration::from_secs(3);
 const WATCHDOG: Duration = Duration::from_secs(30);
 
+type FollowerCompletion = (LockToken, Option<Result<CommandOutcome, BrokerRejection>>);
+
 #[derive(Default)]
 struct Events {
     renewed: Mutex<BTreeSet<u64>>,
@@ -36,7 +38,7 @@ struct Events {
     completions_for_first: AtomicUsize,
     follower_refused: Notify,
     follower_locks: Mutex<Vec<LockToken>>,
-    follower_completions: Mutex<Vec<LockToken>>,
+    follower_completions: Mutex<Vec<FollowerCompletion>>,
     unexpected_commands: AtomicUsize,
     published: AtomicUsize,
 }
@@ -63,6 +65,7 @@ impl sw_protocol::Broker for InstrumentedBroker {
         entity: EntityPath,
         command: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
+        let mut follower_attempt = None;
         if matches!(self.fault, Fault::RefuseQueuedRenewal) {
             match &command {
                 CommandKind::RenewLock { sequence, .. } if sequence.as_u64() == 2 => {
@@ -97,11 +100,14 @@ impl sw_protocol::Broker for InstrumentedBroker {
                     sequence,
                     lock_token,
                 } if sequence.as_u64() == 2 => {
-                    self.events
+                    let mut attempts = self
+                        .events
                         .follower_completions
                         .lock()
-                        .expect("follower completions")
-                        .push(*lock_token);
+                        .expect("follower completions");
+                    // Keep even a cancelled submission visible to the final assertion.
+                    follower_attempt = Some(attempts.len());
+                    attempts.push((*lock_token, None));
                 }
                 _ => {}
             }
@@ -126,6 +132,13 @@ impl sw_protocol::Broker for InstrumentedBroker {
                 .fetch_add(1, Ordering::Relaxed);
         }
         let outcome = sw_protocol::Broker::submit(&self.broker, namespace, entity, command).await;
+        if let Some(index) = follower_attempt {
+            self.events
+                .follower_completions
+                .lock()
+                .expect("follower completions")[index]
+                .1 = Some(outcome.clone());
+        }
         if matches!(
             outcome,
             Err(BrokerRejection::Refused(BrokerError::SessionRequired))
@@ -548,7 +561,24 @@ async fn refused_queued_renewal_drops_only_the_follower_without_republish() -> T
         reader.close().await?;
         assert_ready(&connection, &[]).await?;
         connection.close().await?;
-        assert_eq!(*completions(), [locks[1]]);
+        let attempts = completions();
+        let (confirmed, cleanup) = attempts.split_first().expect("fresh follower completion");
+        assert_eq!(*confirmed, (locks[1], Some(Ok(CommandOutcome::Completed))));
+        // After management confirms deletion, the vendor may also accept the
+        // link delivery for credit. Only the deleted sequence can be missing.
+        if !cleanup.is_empty() {
+            assert_eq!(
+                cleanup,
+                [(
+                    locks[1],
+                    Some(Err(BrokerRejection::Refused(
+                        BrokerError::MessageNotFound {
+                            sequence: SequenceNumber::new(2)
+                        },
+                    )))
+                )]
+            );
+        }
         assert_eq!(events.unexpected_commands.load(Ordering::Relaxed), 0);
         assert_eq!(events.published.load(Ordering::Relaxed), 2);
         Ok(())
