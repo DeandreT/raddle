@@ -1011,18 +1011,43 @@ async fn warmup_member_heartbeats_but_serving_member_gets_ordinary_vacancy(pool:
         .unwrap();
 }
 
+const PROJECTION_WARMUP: i64 = 20261207100000;
+
+fn migrations_before(version: i64) -> sqlx::migrate::Migrator {
+    let catalog = Store::migration_catalog();
+    let end = catalog.partition_point(|m| m.version < version);
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Borrowed(&catalog[..end]),
+        ..sqlx::migrate::Migrator::DEFAULT
+    }
+}
+
+async fn migrate_to_current(pool: &PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
+    let installed: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let expected: Vec<_> = Store::migration_catalog()
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| (m.version, m.checksum.to_vec()))
+        .collect();
+    assert_eq!(installed, expected);
+}
+
 async fn qualify_warmup(pool: PgPool) {
     const WARMUP_MIGRATION: i64 = 20261204010000;
     const NAMESPACE: &str = "warmup";
-    let migrations = sqlx::migrate!("../postgres/migrations");
-    let mut prior = sqlx::migrate!("../postgres/migrations");
-    prior.migrations = std::borrow::Cow::Owned(
-        migrations
-            .iter()
-            .filter(|migration| migration.version != WARMUP_MIGRATION)
-            .cloned()
-            .collect(),
-    );
+    // Keep the pin columns used by assignments, but defer the projection
+    // migration that replaces the function this upgrade must create.
+    let mut prior = migrations_before(PROJECTION_WARMUP);
+    prior
+        .migrations
+        .to_mut()
+        .retain(|m| m.version != WARMUP_MIGRATION);
     prior.run(&pool).await.unwrap();
     let predecessors: Vec<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
@@ -1055,7 +1080,10 @@ async fn qualify_warmup(pool: PgPool) {
         .unwrap()
         .unwrap();
     let healthy = assignment(&serving.cluster, "steady").await;
-    migrations.run(&pool).await.unwrap();
+    migrations_before(PROJECTION_WARMUP)
+        .run(&pool)
+        .await
+        .unwrap();
     let installed: Vec<(i64, Vec<u8>)> =
         sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
@@ -1067,9 +1095,11 @@ async fn qualify_warmup(pool: PgPool) {
     assert_eq!(preserved, predecessors);
     assert_eq!(incoming.len(), 1);
     println!(
-        "applied only warm-up migration {WARMUP_MIGRATION} after {} current predecessors",
+        "applied only warm-up migration {WARMUP_MIGRATION} after {} predecessors",
         predecessors.len()
     );
+    assert_same_placement(&healthy, &assignment(&serving.cluster, "steady").await);
+    migrate_to_current(&pool).await;
     assert_same_placement(&healthy, &assignment(&serving.cluster, "steady").await);
     assert_eq!(
         live_member(&serving.cluster, &serving.node).await.mode,
