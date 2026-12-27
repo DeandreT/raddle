@@ -161,7 +161,10 @@ async fn run(pool: &PgPool, pass: Pass) {
 #[ignore = "child only; launched by registered_batch_recovers_only_unsettled_originals_after_process_loss"]
 async fn batch_owner_process() {
     let phase = std::env::var("RADDLE_GROUPED_CRASH_PHASE").unwrap();
-    assert!(matches!(phase.as_str(), "accumulate" | "execute" | "replay"));
+    assert!(matches!(
+        phase.as_str(),
+        "accumulate" | "execute" | "replay"
+    ));
     let pool = fixture_pool().await;
     if phase == "replay" {
         run(&pool, Pass::Partial).await;
