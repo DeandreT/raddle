@@ -1,7 +1,9 @@
 use std::error::Error;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use tokio::sync::watch;
 
 use crate::{Action, AttemptCounters, Direction, PolicySet, ReplaySafety, Step};
@@ -10,6 +12,10 @@ use crate::{Action, AttemptCounters, Direction, PolicySet, ReplaySafety, Step};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DriverError {
+    /// An application recovery action failed for this delivery. Its effects may
+    /// be uncertain. Use Custody or Invalid for infrastructure failures instead.
+    #[error("application recovery failed")]
+    RecoveryFailed,
     /// Driver has no active claim, is full, or cannot preserve custody.
     #[error("endpoint custody transition failed")]
     Custody,
@@ -72,6 +78,12 @@ pub enum Transition {
 /// failed transitions keep that delivery recoverable, never acknowledge it.
 /// Pauses are endpoint-local and must not discard unsent/unhandled work.
 pub trait PolicyExecutorDriver: Send {
+    /// Limit for a queued recovery callback, never for a custody transition.
+    /// Drivers with an expiring attempt should supply its absolute deadline.
+    fn recovery_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(60)
+    }
+
     /// Atomically changes the active delivery's custody state.
     fn transition(
         &mut self,
@@ -93,6 +105,11 @@ impl PolicyExecutor {
     /// Takes ownership so startup configuration cannot change underneath work.
     pub fn new(policies: PolicySet) -> Self {
         Self { policies }
+    }
+
+    /// The same configured selector used during execution, without running rules.
+    pub fn policies(&self) -> &PolicySet {
+        &self.policies
     }
 
     /// Executes the selected policy. A closed stop channel is also shutdown.
@@ -161,17 +178,45 @@ impl PolicyExecutor {
             return Ok(transition);
         }
         if let Some(recovery) = plan.and_then(|plan| plan.recovery(attempt)) {
+            let deadline = driver.recovery_deadline();
+            let repair = async {
+                if context.direction == Direction::Sending {
+                    return recovery.run(error).await;
+                }
+                // Polling run constructs the application future too. Catch only
+                // the repair, never the driver's custody transitions.
+                AssertUnwindSafe(async { recovery.run(error).await })
+                    .catch_unwind()
+                    .await
+                    .unwrap_or(Err(DriverError::RecoveryFailed))
+            };
             let result = tokio::select! {
                 biased;
                 _ = wait_for_stop(stop) => {
                     driver.transition(Transition::Retain).await?;
                     return Ok(Transition::Retain);
                 }
-                result = recovery.run(error) => result,
+                _ = tokio::time::sleep_until(deadline) => None,
+                result = repair, if tokio::time::Instant::now() < deadline => Some(result),
             };
-            if let Err(error) = result {
-                driver.transition(Transition::Retain).await?;
-                return Err(error);
+            match result {
+                Some(Ok(())) => {}
+                None | Some(Err(DriverError::RecoveryFailed)) => {
+                    // The handler's rollback cannot roll back a repair. Leave
+                    // durable uncertainty intact and interrupt volatile custody.
+                    driver.transition(Transition::Retain).await?;
+                    tracing::error!(
+                        endpoint = context.endpoint,
+                        attempt,
+                        timed_out = result.is_none(),
+                        "application recovery interrupted; original retained for reconciliation"
+                    );
+                    return Ok(Transition::Retain);
+                }
+                Some(Err(error)) => {
+                    driver.transition(Transition::Retain).await?;
+                    return Err(error);
+                }
             }
         }
         if let Some(pause) = step.pause {

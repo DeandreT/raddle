@@ -7,14 +7,16 @@ use rdkafka::client::ClientContext;
 use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance};
 use rdkafka::error::KafkaError;
-use rdkafka::message::{Headers, Message, OwnedMessage};
+use rdkafka::message::{Message, OwnedMessage};
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::failure;
 use crate::offsets::{Commit, Ledger, Token};
 use crate::{
-    ClientSettings, CommitStrategy, ConfigurationWarning, ConsumerSettings, Error, Limits,
+    ClientSettings, CommitStrategy, ConfigurationWarning, ConsumerSettings, Error, Failure,
+    FailureHandoff, Header, Limits, Publication, Publisher, Topic,
 };
 
 type Partition = (String, i32);
@@ -128,14 +130,42 @@ struct PendingCommit {
 /// Headers remain untrusted input. Dropping it does not acknowledge custody;
 /// its unfinished partition prefix remains a barrier until assignment recovery.
 pub struct Received {
+    #[cfg(feature = "listener")]
+    receiver_lifetime: std::sync::Weak<()>,
+    #[cfg(feature = "listener")]
+    assignment: std::sync::Weak<BaseConsumer<Context>>,
     owner: Uuid,
     generation: Uuid,
     token: Token,
     partition: Partition,
     message: OwnedMessage,
     validity: Result<(), Error>,
+    failure_copy: Option<(String, Publication)>,
 }
 impl Received {
+    #[cfg(feature = "listener")]
+    pub(crate) fn check_assignment(&self) -> Result<(), Error> {
+        // A cancelled poll or timed-out commit may still own the native client.
+        // Only Receiver owns the marker; dispatch checks never extend its life.
+        if self.receiver_lifetime.strong_count() == 0 {
+            return Err(Error::Stale);
+        }
+        let consumer = self.assignment.upgrade().ok_or(Error::Stale)?;
+        let ownership = &consumer.context().0;
+        ownership.ensure_live()?;
+        if consumer.assignment_lost()
+            || ownership
+                .generations
+                .lock()
+                .map_err(|_| Error::Native)?
+                .get(&self.partition)
+                != Some(&self.generation)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
     /// Exact backend message, including binary keys, headers and null tombstones.
     pub fn message(&self) -> &OwnedMessage {
         &self.message
@@ -165,6 +195,8 @@ pub enum Settlement {
 /// while processing to service membership callbacks; native heartbeats do not
 /// remove Kafka's max-poll requirement. This is not a host-owned handler runner.
 pub struct Receiver {
+    #[cfg(feature = "listener")]
+    lifetime: Arc<()>,
     consumer: Arc<BaseConsumer<Context>>,
     ownership: Arc<Ownership>,
     owner: Uuid,
@@ -174,8 +206,10 @@ pub struct Receiver {
     commit: Option<PendingCommit>,
     incidental: Option<Received>,
     strategy: CommitStrategy,
+    live_tail: bool,
     last_flush: Instant,
     warnings: Vec<ConfigurationWarning>,
+    failure_publisher: Option<Publisher>,
 }
 
 impl Receiver {
@@ -203,6 +237,8 @@ impl Receiver {
                 .map_err(|_| Error::Configuration)?;
             Ok(Self {
                 consumer: Arc::new(consumer),
+                #[cfg(feature = "listener")]
+                lifetime: Arc::new(()),
                 ownership,
                 owner: Uuid::new_v4(),
                 limits: settings.limits,
@@ -211,12 +247,45 @@ impl Receiver {
                 commit: None,
                 incidental: None,
                 strategy: subscription.strategy,
+                live_tail: subscription.tail_service.is_some(),
                 last_flush: Instant::now(),
                 warnings: resolved.warnings,
+                failure_publisher: None,
             })
         })
         .await
         .map_err(|_| Error::Native)?
+    }
+
+    /// Opts this listener into confirmed failure copies on the same configured
+    /// Kafka cluster, using pre-existing topic aliases. A failure route must not
+    /// point back at any source topic of this subscription.
+    pub async fn connect_with_failure_routes(
+        settings: ClientSettings,
+        subscription: ConsumerSettings,
+        routes: BTreeMap<String, Topic>,
+    ) -> Result<Self, Error> {
+        if routes
+            .values()
+            .any(|topic| subscription.topics.contains(topic))
+        {
+            return Err(Error::Configuration);
+        }
+        let publication_settings = ClientSettings {
+            native: settings.native.clone(),
+            limits: settings.limits,
+        };
+        let mut receiver = Self::connect(settings, subscription).await?;
+        match Publisher::connect(publication_settings, routes).await {
+            Ok(publisher) => {
+                receiver.failure_publisher = Some(publisher);
+                Ok(receiver)
+            }
+            Err(error) => {
+                let _ = receiver.shutdown().await;
+                Err(error)
+            }
+        }
     }
 
     /// Number of observed records retained behind the safe commit watermark.
@@ -260,25 +329,7 @@ impl Receiver {
 
     fn observe(&mut self, message: OwnedMessage) -> Result<Received, Error> {
         self.synchronize()?;
-        let mut bytes = message
-            .payload()
-            .map_or(0, <[u8]>::len)
-            .checked_add(message.key().map_or(0, <[u8]>::len));
-        let mut validity = Ok(());
-        if let Some(headers) = message.headers() {
-            if headers.count() > self.limits.max_headers {
-                validity = Err(Error::Rejected);
-            } else {
-                for header in headers.iter() {
-                    bytes = bytes
-                        .and_then(|bytes| bytes.checked_add(header.key.len()))
-                        .and_then(|bytes| bytes.checked_add(header.value.map_or(0, <[u8]>::len)));
-                }
-            }
-        }
-        if bytes.is_none_or(|bytes| bytes > self.limits.max_record_bytes) {
-            validity = Err(Error::Rejected);
-        }
+        let validity = crate::record::validate_received(&message, self.limits);
         let partition = (message.topic().to_owned(), message.partition());
         let generation = *self
             .ownership
@@ -301,12 +352,17 @@ impl Receiver {
             .observe(message.offset(), ())
             .map_err(|_| Error::Native)?;
         Ok(Received {
+            #[cfg(feature = "listener")]
+            assignment: Arc::downgrade(&self.consumer),
+            #[cfg(feature = "listener")]
+            receiver_lifetime: Arc::downgrade(&self.lifetime),
             owner: self.owner,
             generation,
             token,
             partition,
             message,
             validity,
+            failure_copy: None,
         })
     }
 
@@ -402,23 +458,97 @@ impl Receiver {
         Ok(self.incidental.take())
     }
 
+    /// Copies a held original with local failure diagnostics and marks it
+    /// complete only after a positive broker delivery report. Key, body, and
+    /// all original native headers are preserved. Added headers are diagnostics,
+    /// never identity, topic-selection or tenant authority.
+    ///
+    /// On an error before confirmation the original stays pending. After an
+    /// uncertain send a retry can duplicate the copy. Once a copy is confirmed,
+    /// reusing this delivery with the same alias retries only settlement.
+    pub async fn handoff_failure(
+        &mut self,
+        record: &mut Received,
+        destination: &str,
+        cause: Failure<'_>,
+    ) -> Result<FailureHandoff, Error> {
+        self.handoff_with(record, destination, |record| {
+            cause.headers(record.message())
+        })
+        .await
+    }
+
+    pub(crate) async fn handoff_with(
+        &mut self,
+        record: &mut Received,
+        destination: &str,
+        headers: impl FnOnce(&Received) -> Result<Vec<Header>, Error>,
+    ) -> Result<FailureHandoff, Error> {
+        if record.owner != self.owner {
+            return Err(Error::Stale);
+        }
+        let publication = if let Some((target, publication)) = &record.failure_copy {
+            if target != destination {
+                return Err(Error::Configuration);
+            }
+            *publication
+        } else {
+            self.harvest_poll().await?;
+            self.finish_commit().await?;
+            self.synchronize()?;
+            if !self
+                .owned_partition(record)?
+                .ledger
+                .is_pending(record.token)
+            {
+                return Err(Error::Stale);
+            }
+            record.validate()?;
+            let publisher = self
+                .failure_publisher
+                .as_ref()
+                .ok_or(Error::Configuration)?;
+            let headers = headers(record)?;
+            let copy = publisher
+                .publish_record(destination, failure::record(record.message(), &headers))
+                .await?;
+            record.failure_copy = Some((destination.to_owned(), copy));
+            copy
+        };
+        Ok(FailureHandoff {
+            publication,
+            settlement: self.complete(record).await,
+        })
+    }
+
+    pub(crate) fn is_current(&self, record: &Received) -> bool {
+        self.owned_partition(record).is_ok()
+    }
+
+    fn owned_partition(&self, record: &Received) -> Result<&PartitionState, Error> {
+        if record.owner != self.owner || self.consumer.assignment_lost() {
+            return Err(Error::Stale);
+        }
+        self.partitions
+            .get(&record.partition)
+            .filter(|state| state.generation == record.generation)
+            .ok_or(Error::Stale)
+    }
+
     /// Call only after application processing or durable inbox commit. Marks one
     /// observed record, then applies the configured store/commit policy, never a
     /// later offset past unfinished work. Repeating it does not rerun business work.
+    /// An elapsed request deadline reports uncertainty and retains the in-flight
+    /// commit; it does not establish that the broker refused or did not see it.
     pub async fn complete(&mut self, record: &Received) -> Result<Settlement, Error> {
         self.harvest_poll().await?;
         self.finish_commit().await?;
         self.synchronize()?;
-        if record.owner != self.owner || self.consumer.assignment_lost() {
-            return Err(Error::Stale);
-        }
+        self.owned_partition(record)?;
         let state = self
             .partitions
             .get_mut(&record.partition)
             .ok_or(Error::Stale)?;
-        if state.generation != record.generation {
-            return Err(Error::Stale);
-        }
         let new = state
             .ledger
             .complete(record.token)
@@ -568,7 +698,11 @@ impl Receiver {
         let Some(pending) = &mut self.commit else {
             return Ok(());
         };
-        let outcome = (&mut pending.task).await;
+        // librdkafka can wait for a disconnected group coordinator beyond its
+        // socket timeout. Keep the same operation and await it again later.
+        let outcome = tokio::time::timeout(self.limits.deadline, &mut pending.task)
+            .await
+            .map_err(|_| Error::Uncertain)?;
         let Some(pending) = self.commit.take() else {
             return Err(Error::Native);
         };
@@ -616,12 +750,22 @@ impl Receiver {
     }
 
     /// Joins outstanding native work and leaves unfinished records uncommitted.
+    /// A live-tail receiver only stores safe custody locally on shutdown.
+    /// Any commit from native close belongs to Kafka auto-commit.
     /// Native close/Drop is performed off the async worker. Destruction itself
     /// is not hard-deadline-cancellable. Await this method fully: cancellation
     /// during its preliminary flush can drop self on the caller's thread;
     /// cancellation after the close worker starts does not stop that worker.
     pub async fn shutdown(mut self) -> Result<(), Error> {
-        let settlement = self.flush().await;
+        let settlement = if self.live_tail {
+            self.settle(Operation::Store).await
+        } else {
+            self.flush().await
+        };
+        let publication = match self.failure_publisher.take() {
+            Some(publisher) => publisher.shutdown().await,
+            None => Ok(()),
+        };
         tokio::task::spawn_blocking(move || {
             let close = self.consumer.close_queue().map_err(|_| Error::Native);
             let deadline = Instant::now() + self.limits.deadline;
@@ -634,7 +778,7 @@ impl Receiver {
             if !closed {
                 return Err(Error::Uncertain);
             }
-            settlement
+            settlement.and(publication)
         })
         .await
         .map_err(|_| Error::Native)?

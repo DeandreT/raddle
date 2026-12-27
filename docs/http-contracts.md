@@ -29,7 +29,7 @@ registration example with separate typed request/resource schemas and a 201 resp
    `specification()` is available offline, without starting a listener or opening
    database/broker connections.
 
-Authentication, rate admission, CSRF, `before_bind`, binding, resource authorization,
+Authentication, rate admission, CSRF, `before_bind`, binding, input transformation, resource authorization,
 validation, cache lookup/fill, handling, `after`, effects, replay transaction work
 and `finally` run within the **same core admission permit** as ordinary requests.
 There is no second executor. Do not recursively invoke a runtime while holding its
@@ -45,9 +45,32 @@ unless `anonymous` is explicitly selected. Raw tenant hints never grant identity
 replay**, so a cached response cannot bypass revoked resource access. Anonymous
 handlers still receive no fabricated principal.
 
+`Endpoint::transform_input` can replace an immutable bound value before
+resource authorization and validation. It receives the verified request
+context and read-only binding metadata. A problem ends the call before the
+handler; the original bytes still determine the replay fingerprint.
+
+Native routes keep the verified principal's tenant unless they explicitly
+select `Tenancy::Required`, `Optional`, or `Disabled`. Required and optional
+routes evaluate their configured sources in order and ask the application to
+authorize the first present tenant for the verified caller. A missing required
+tenant is 400; the application can distinguish unknown (404) from denied
+membership (403). `EndpointContext::tenant()` is the authorized tenant for
+outgoing messages and store operations; `principal()` remains the original
+authenticated identity. Authenticated output caches and tenant-scoped replay
+partition by the effective tenant.
+
 The legacy `ApiBuilder` is separate and unchanged: its bearer-only authentication,
 scalar binding, malformed-route 400, JSON strings, conditional GET and durable 202
 acceptance are not silently switched to native defaults.
+
+`NativeApiBuilder::endpoint_descriptors()` reads successfully mounted variants
+offline. It reports their OpenAPI operation ID, declared and mounted paths,
+resource and admission policies, and replay transaction mode.
+`Endpoint::forwarding()` can declare typed invoke, send, and publish operations
+and their phase. These declarations are validated and frozen at preparation.
+They describe application intent; an empty list means the endpoint declared
+no forwarding. Diagnostics do not inspect dynamic effects or assert delivery.
 
 ## Binding and routing
 
@@ -64,6 +87,11 @@ acceptance are not silently switched to native defaults.
   `RoutePrefixes` selects endpoint > most-specific namespace > global without
   stacking. The stable route name is the default operation identity;
   `EndpointContract::link` percent-encodes values and omits missing optional segments.
+  Use `Api::native_link` to link by an exact name from the mounted registry.
+  `EndpointContract::operation_id` can override the OpenAPI ID independently
+  of the route name. It remains literal for a single mounted path; expanding
+  registrations append a stable path suffix. Collisions across operations are
+  rejected before either routes or metadata change.
   OpenAPI uses a standard `{rest}` placeholder for a catch-all, retaining the actual
   `{*rest}` template and catch-all semantics in native extensions.
   Concrete optional/version path expansions have distinct stable operation IDs.
@@ -73,15 +101,25 @@ acceptance are not silently switched to native defaults.
   references, so another route's root cannot replace a nested definition.
   Definition references retain their full subschema-pointer suffix; only the
   definition-name token is decoded and its component name re-escaped.
+- `NativeApiBuilder::endpoint_if` lets an application select among its explicitly
+  prepared candidates before mounting. Excluded candidates do not appear in
+  the router, named links or OpenAPI, and do not affect its runtime's independent
+  message-handling registrations.
 - `Parameters::path<T>` / `required_path<T>` use `FromStr`, including handwritten
   strong IDs. Exact argument-name casing matters. Malformed native route values
   default to 404; `RouteParseFailure::BadRequest` explicitly selects 400.
-- `query`, `query_optional`, `query_many`, `header` and `header_optional` take external
-  aliases and explicit defaults. Missing values preserve defaults. Lenient mode
-  preserves scalar defaults and drops malformed repeated collection elements;
-  strict mode returns named 400 ProblemDetails for the entire collection. Repeated
-  scalar query/header values are comma-joined. String headers remain strings.
-  `Parameter::typed<T>` publishes actual scalar/array/newtype schemas and defaults.
+- Query and header bindings take external aliases and explicit defaults.
+  Omitted values preserve their defaults. An empty value that the type cannot
+  parse keeps the scalar default or is skipped in a collection in either mode;
+  empty strings remain available to string bindings. Lenient mode also skips
+  nonempty malformed collection elements and preserves scalar defaults. Strict
+  mode rejects a nonempty malformed value with a named 400 before the handler,
+  even when other collection elements parse. `query_optional_many` keeps its
+  nullable collection initializer if nothing parses. Repeated values form a
+  query collection; commas are not a substitute for repeated keys. Scalar query
+  and header values are comma-joined. A built API logs one startup warning for
+  configured lenient parsed query parameters, with no per-request warning.
+  `Parameter::typed<T>` publishes scalar, collection and newtype schemas.
 - JSON uses Serde DTO policies. A transport-declared missing body is distinct from
   a can-have-body stream containing no JSON bytes. Content-Length: 0 is missing;
   unknown-length HTTP/1 chunked and HTTP/2 bodies are read incrementally up to the
@@ -97,22 +135,38 @@ acceptance are not silently switched to native defaults.
   `bind`; services are explicit endpoint-owned dependencies, not inferred bodies.
 - `Form` buffers bounded URL-encoded/multipart input once, preserving repeated
   aliases, metadata and named files. `before_bind` and `bind` share that buffer.
-  Filenames and media types are untrusted metadata, never filesystem paths.
+  `ParameterSource::Form` declares fields and required aliases on that body;
+  form fields do not appear as query or path parameters. Declared aliases match
+  ASCII case-insensitively. Typed form accessors reject malformed present values.
+  Named file matches retain wire order. The handler can take the first match,
+  collect duplicates or reject a missing file. Filenames and media types are
+  untrusted metadata, never filesystem paths.
 - `Multipart` exposes one shared `MultipartReader` cursor. Middleware can consume
   the first field and the binder consumes subsequent fields without rewinding or
   whole-body buffering. Limits apply to total wire bytes, section bytes and section
   count; malformed boundaries return 400, non-multipart 415, exceeded bounds 413.
-  Fields must be dropped/consumed before requesting another field. Cancellation
-  drops the body/reader; no framework temp files or producer tasks are created.
+  Fields must be dropped/consumed before requesting another field. A streaming
+  cursor cannot switch to buffered form or JSON binding. Cancellation drops the
+  body/reader; no framework temp files or producer tasks are created.
 
 ## Responses, errors and versions
 
-`EndpointResponse` makes JSON, text, explicit status, empty 204, missing 404, created
+`EndpointResponse` makes JSON, text, explicit status, empty 204, missing resource, created
 201, accepted 202 and started/custom responses distinct. Created/accepted results
 carry validated Location headers and optional JSON resources. A started response
-preserves the application's status/body. `MissingResponse::NoContent` is legal only
-for GET/QUERY. Required entity loading remains separate application authorization/
-binding behavior, not an automatic persistence integration.
+preserves the application's status/body. For a missing resource, an explicit
+`EndpointContract::missing` policy takes precedence over the endpoint type's
+`Endpoint::missing_response_default`, then the application default set on
+`NativeApiBuilder`. The default is 404. `MissingResponse::NoContent` is legal
+only for GET/QUERY; setting it at the application level leaves command defaults
+at 404. The mounted endpoint and its OpenAPI operation share the resolved policy.
+
+An endpoint can opt in to `EndpointRegistration::require_entity` with an explicit
+store lookup. It runs after authorization and before validation, caching, replay,
+or the handler. An absent entity short-circuits with its own empty 404, read-only
+204, or Problem Details 400/404; a lookup error remains a failure. The lookup uses
+verified identity from `EndpointContext` and can put its result in the bound input
+without a second load. It owns its storage access before any replay/business scope.
 
 `EndpointOutput` separates the primary response from secondary `EndpointEffect`s;
 `(response, effects).into()` never serializes a tuple as the resource. Effects run
@@ -121,8 +175,8 @@ be rolled back and have no exactly-once promise.
 
 Configured `ResourceWriter`s run in registration order. Matching deliberately uses
 the one list frozen during preparation for both metadata and request execution.
-Selection uses
-case-sensitive `Accept.contains(media_type)`, including a match with `q=0`; it is
+Selection uses a case-sensitive substring match across all `Accept` fields,
+including a match with `q=0`; it is
 not RFC quality/wildcard negotiation. Loose mode falls back to JSON; strict mode
 with configured writers returns empty 406 when none matches. Same-route request
 dispatch matches exact configured Content-Type ignoring parameters. Vendor types
@@ -141,8 +195,25 @@ selectors must agree. URL `{version}` expands into literal routes. Sunset,
 Deprecation, Link and supported-version headers are applied to native pipeline
 responses, including binding/validation failures after successful version selection.
 Failures in structural matching and application host exception middleware are not
-promised those headers. Metadata uses native names and `x-api-versions`; it does not
-claim an Asp.Versioning package integration or a complete per-version document CLI.
+promised those headers. Neutral endpoints do not emit version headers.
+`NativeApiBuilder::specification_for_version` can generate an offline document for
+one selected version, or a separate neutral/unversioned document with `None`.
+Each document contains only the selected operations and their reachable schemas;
+the served `/openapi.json` remains the aggregate. This is a native API, independent
+of Asp.Versioning and Swagger integrations.
+
+An application can handle an `openapi` subcommand by passing its remaining
+arguments to `NativeApiBuilder::run_openapi_command` after mounting endpoints
+and before starting the HTTP host. The native example supports listing
+documents and writing a filtered document:
+
+```sh
+cargo run -p raddle-axum --example native_contract -- openapi --list
+cargo run -p raddle-axum --example native_contract -- openapi --document unversioned --route /items --output items.json
+```
+
+The command reads the builder's registered native routes. Routes mounted in a
+separate Axum router are not part of that registry.
 
 ## Caching, limits and sessions
 
@@ -183,8 +254,8 @@ Session storage is in-process, not distributed login/identity infrastructure.
 ## Persisted response replay and crash boundaries
 
 `ReplayPolicy` is separate from durable 202 message acceptance. At least one
-tenant/user/endpoint dimension must be selected. Tenant/user values come only from
-the verified principal; endpoint identity is the stable registration name plus its
+tenant/user/endpoint dimension must be selected. Tenant/user values come from
+authorized tenancy and the verified principal; endpoint identity is the stable registration name plus its
 resolved version, never a raw caller-supplied version/tenant hint. Keys
 are bounded. Fingerprints SHA-256 exact length-framed method/path/raw-query/body
 bytes, not a normalized DTO. Missing required key is 400; in-flight is 409; changed
@@ -242,14 +313,14 @@ this durable contract reference.
 | HTTP-06–08 | Aliases/defaults/nullable/scalar/collection query/header bindings and schemas; `route_ids_aliases_collections_defaults_typed_headers_and_named_problems` | Closed explicit native binding subset; automatic record/property/middleware inference remains partial |
 | HTTP-09–12 | One-reader typed mixed-source binding, buffered form/files and shared incremental cursor; `native_uploads` | Partial: automatic model/service construction, temp-file buffering policies and every disconnect edge remain |
 | HTTP-13–15 | Optional/required Serde JSON over real HTTP/1 and HTTP/2; `optional_json_transport_presence_over_chunked_http1_and_real_http2` | Partial: exhaustive HTTP/2 empty-stream distinctions; .NET serializer identities/overrides remain open |
-| HTTP-16–17 | Typed primary response/effects, Location/status/text/empty/missing/started behavior; `return_categories_validation_and_configured_writer_negotiation_match_wire` | Partial: scope-wide missing-policy precedence and required-store-loader integration remain |
+| HTTP-16–17 | Typed primary response/effects, Location/status/text/empty/missing/started behavior, missing-policy precedence and explicit required-store lookup | Native contract qualified independently of managed loader identities |
 | HTTP-18–19 | Actual writer branches and exact request-media dispatch; native socket negotiation/media tests | Closed configured native subset; arbitrary user writer metadata remains explicit |
 | HTTP-20 | No invented ReadsAttribute consumer | Declaration-only in pinned standard HTTP, not an automatic native reader requirement; later runtime negative counterpart remains distinct from explicit reading/media dispatch |
 | HTTP-21–22 | Verified identities/Invoke/resource authorization, explicit anonymous flag, real sessions/header CSRF; `native_policies` | Partial: global/named claims policies, async auth and .NET middleware identity remain |
 | HTTP-23 | Verified principal available to handler/effects | Partial: automatic user/correlation/event/outbox/trace relay remains |
 | HTTP-24–28 | Safe ProblemDetails, async validation sentinel, typed map_error and ordered native lifecycle hooks | Partial: merged filtered catch hierarchy, all backend concurrency races, reusable validator adapters, request replacement policies remain |
 | HTTP-29–30 | Explicit Rust dependencies/context/same transaction and ordered resource writers | Partial: keyed/request/isolated scope composition, clock/binding policy extension systems and .NET APIs remain |
-| HTTP-31–34 | Offline schema generation, QUERY extension, typed metadata, native version selectors/expansion/headers; `native_contracts` | Partial: custom inference/provider conventions, filtered command/per-version documents and actual Asp.Versioning bridge remain |
+| HTTP-31–34 | Offline schema generation, QUERY extension, typed metadata, native version selectors/expansion/headers and per-version documents; `native_contracts` | Partial: custom inference/provider conventions, filtered CLI and actual Asp.Versioning bridge remain |
 | HTTP-35 | Explicit started Axum response/stream pass-through | Partial: full SSE/event/flush/slow-client/cancellation qualification remains |
 | HTTP-36–38 | Separate response headers, bounded output cache/tag eviction/auth-before-hit, four finite rate algorithms; `native_policies` | Closed named native policy subset; host middleware identity, queues/fairness/distributed storage remain partial |
 | HTTP-39–40 | Secure principal scoping, no path-derived membership grant | Partial/missing: tenant resolution strategies and refusal-only global logical dedup are separate future contracts |
@@ -259,3 +330,4 @@ this durable contract reference.
 | HTTP-51–56 | Legacy acceptance/operations left unchanged | Missing: peer HTTP messaging, push/PubSub/serverless and expanded stable Http DLQ contracts. AdminApi is source-only in the standard release pack list, not a proven stable package; alternative distribution is unestablished |
 | HTTP-57–59 | Native offline route/OpenAPI contracts only | Partial/missing: correlated tracking, endpoint/event-model manifests and CLR codegen/static registries/assembly reuse remain |
 | RPC-01–20 | Not owned by this HTTP implementation | Separate gRPC wave and subsequent .NET counterpart qualification; no closure inferred |
+                           

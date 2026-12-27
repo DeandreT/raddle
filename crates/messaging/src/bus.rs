@@ -3,19 +3,51 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use raddle::transport::{Transport, TransportError};
+use raddle::transport::{
+    ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError, Topic,
+    TopicError, Transport, TransportError,
+};
 use raddle::wire::{Envelope, WireError, WireMessage};
 use raddle::{ExecutionError, Request, Runtime};
+use raddle_host::RuntimeMode;
 use raddle_postgres::Store;
 use tokio::sync::oneshot;
 
 use crate::effects::Outgoing;
 use crate::scoped::{self, Committed, Failure, Flush, ScopedHandler};
-use crate::{BoxFuture, LocalQueue, MessageContext, QueueError, QueueMode, TrustedOrigin};
+use crate::tracking::{ActivityTracker, PendingDelivery};
+use crate::wiretap::WireTap;
+use crate::{
+    BoxFuture, EndpointObservation, LocalQueue, MessageContext, MessageStartAudit,
+    ObservedOperation, QueueError, QueueMode, TrustedOrigin,
+};
 
+mod destinations;
+pub mod diagnostics;
+pub use destinations::{EndpointUriError, TopicDeliveryOptions};
+mod hosted_publish;
 mod inline;
+#[cfg(feature = "rabbitmq-receive")]
+mod rabbit_receive;
+#[cfg(feature = "rabbitmq-native-ack")]
+mod rabbit_shard;
+#[cfg(feature = "rabbitmq-hosted-system")]
+mod rabbit_system;
+mod response;
 mod routed;
+pub use routed::{InlineIngress, LocalBroadcast, ReceiveAdmission, ReceivingEndpoint};
+mod serverless;
 mod streaming;
+#[cfg(feature = "rabbitmq-receive")]
+pub use rabbit_receive::RabbitNativeAck;
+#[cfg(feature = "rabbitmq-native-ack")]
+pub use rabbit_shard::RabbitShardListener;
+#[cfg(feature = "rabbitmq-hosted-system")]
+pub use rabbit_system::{
+    RabbitHostError, RabbitReplyAddress, RabbitReplyRoute, RabbitReplySettings,
+};
+pub use response::{MissingResponse, ReturnedMessages};
+pub use serverless::OutboxTransport;
 pub use streaming::{InputStream, LocalStream, StreamError, StreamOptions};
 
 /// Application routing/admission failure, deliberately separate from typed handler errors.
@@ -31,15 +63,37 @@ pub enum BusError {
     /// A configured route cannot do request/reply or remote invocation is disabled.
     #[error("remote invocation is disabled or unavailable")]
     RemoteDisabled,
+    /// The application bus was configured for local typed invocation only.
+    #[error("messaging is disabled in mediator-only mode")]
+    MessagingDisabled,
+    /// Plain serverless messaging has neither background queues nor an outbox.
+    #[error("managed durability is disabled in plain serverless mode")]
+    ServerlessDurabilityDisabled,
     /// A remote peer reported handler failure (not a successful reply).
     #[error("remote handler failed")]
     RemoteFailure,
+    /// The dispatch committed; any unconfirmed sends belong to outbox recovery.
+    #[error("committed outbox dispatch is pending")]
+    OutboxPending,
     /// Underlying confirmed transport error; acceptance may be uncertain.
     #[error("message transport failed")]
     Transport(#[from] TransportError),
+    /// Host stop interrupted a non-durable send. External acceptance is unknown
+    /// if publishing already began; the bus has no outbox entry to replay.
+    #[error("volatile send interrupted by host shutdown")]
+    SendInterrupted,
+    /// An opt-in outgoing circuit is paused; no publish was attempted.
+    #[error("volatile send circuit is paused")]
+    SendingPaused,
+    /// An opted-in endpoint deadline expired; remote acceptance may be uncertain.
+    #[error("message endpoint deadline expired")]
+    EndpointTimedOut,
     /// Invalid/duplicate/unsupported configuration; no partial registration is applied.
     #[error("invalid message bus configuration: {0}")]
     Invalid(&'static str),
+    /// The receive idempotency option is invalid for the endpoint.
+    #[error(transparent)]
+    ReceiveIdempotency(#[from] ReceiveIdempotencyError),
     /// A return intent cannot atomically use an in-memory queue.
     #[error("atomic returned messages require durable routes")]
     NonAtomicRoute,
@@ -58,6 +112,12 @@ pub enum BusError {
     /// Invalid routing startup or a failed plaintext projection for this input.
     #[error(transparent)]
     Routing(#[from] crate::routing::RoutingError),
+    /// An explicit endpoint URI could not be resolved.
+    #[error(transparent)]
+    EndpointUri(#[from] EndpointUriError),
+    /// An explicit topic or its options could not be admitted.
+    #[error(transparent)]
+    Topic(#[from] TopicError),
 }
 
 /// Local domain failures stay typed; remote failures are acknowledgements, not deserialized exceptions.
@@ -103,6 +163,12 @@ impl Default for InvokeOptions {
 /// late replies, authenticate responders, and return `RemoteFailure` for a negative
 /// acknowledgement. Dropping this future must release its response registration.
 pub trait RemoteInvoker: Send + Sync + 'static {
+    /// True only if the request receives its reply directly without a separate
+    /// listener, for example as part of one HTTP exchange.
+    fn replies_inline(&self) -> bool {
+        false
+    }
+
     /// Uses configured aliases only, never an inbound response URI as authority.
     fn request<'a>(
         &'a self,
@@ -113,20 +179,150 @@ pub trait RemoteInvoker: Send + Sync + 'static {
 }
 
 pub(crate) trait Publisher: Send + Sync {
+    fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError>;
+
+    fn discards(&self) -> bool {
+        false
+    }
+
+    fn preflight_topic(
+        &self,
+        _destination: &str,
+        _topic: &Topic,
+        _envelope: &Envelope,
+        _expires_at: Option<std::time::SystemTime>,
+    ) -> Result<(), TopicError> {
+        Err(TopicError::Unsupported)
+    }
+
+    fn publish_topic<'a>(
+        &'a self,
+        _destination: &'a str,
+        _topic: &'a Topic,
+        _tenant: &'a str,
+        _envelope: &'a Envelope,
+        _expires_at: Option<std::time::SystemTime>,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(std::future::ready(Err(TopicError::Unsupported.into())))
+    }
+
+    fn publish_expiring<'a>(
+        &'a self,
+        _destination: &'a str,
+        _envelope: &'a Envelope,
+        _expires_at: std::time::SystemTime,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(std::future::ready(Err(BusError::Invalid(
+            "destination does not support direct delivery expiration",
+        ))))
+    }
+
+    fn preflight_dispatch(
+        &self,
+        _destination: &str,
+        _envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        Err(TransportError::Rejected)
+    }
+
     fn publish<'a>(
         &'a self,
         destination: &'a str,
+        tenant: Option<&'a str>,
         envelope: &'a Envelope,
-    ) -> BoxFuture<'a, Result<(), TransportError>>;
+    ) -> BoxFuture<'a, Result<(), BusError>>;
 }
+
+#[cfg(feature = "testkit")]
+struct DiscardedPublication;
+
+#[cfg(feature = "testkit")]
+impl Publisher for DiscardedPublication {
+    fn preflight_publish(&self, _: &str, _: &str) -> Result<(), TransportError> {
+        Ok(())
+    }
+
+    fn discards(&self) -> bool {
+        true
+    }
+
+    fn publish<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: &'a Envelope,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(std::future::ready(Err(TransportError::Rejected.into())))
+    }
+}
+
 struct TypedPublisher<T>(T);
 impl<T: Transport> Publisher for TypedPublisher<T> {
-    fn publish<'a>(
+    fn preflight_publish(&self, destination: &str, tenant: &str) -> Result<(), TransportError> {
+        self.0.preflight_publish(destination, Some(tenant))
+    }
+
+    fn preflight_topic(
+        &self,
+        destination: &str,
+        topic: &Topic,
+        envelope: &Envelope,
+        expires_at: Option<std::time::SystemTime>,
+    ) -> Result<(), TopicError> {
+        self.0
+            .preflight_topic(destination, topic, envelope, expires_at)
+    }
+
+    fn publish_topic<'a>(
+        &'a self,
+        destination: &'a str,
+        topic: &'a Topic,
+        tenant: &'a str,
+        envelope: &'a Envelope,
+        expires_at: Option<std::time::SystemTime>,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .publish_topic(destination, topic, tenant, envelope, expires_at)
+                .await?)
+        })
+    }
+
+    fn publish_expiring<'a>(
         &'a self,
         destination: &'a str,
         envelope: &'a Envelope,
-    ) -> BoxFuture<'a, Result<(), TransportError>> {
-        Box::pin(self.0.publish(destination, envelope))
+        expires_at: std::time::SystemTime,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move {
+            if !self.0.supports_expiration() {
+                return Err(BusError::Invalid(
+                    "destination does not support direct delivery expiration",
+                ));
+            }
+            Ok(self
+                .0
+                .publish_expiring(destination, envelope, expires_at)
+                .await?)
+        })
+    }
+
+    fn preflight_dispatch(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.0.preflight_dispatch(destination, envelope)
+    }
+
+    fn publish<'a>(
+        &'a self,
+        destination: &'a str,
+        tenant: Option<&'a str>,
+        envelope: &'a Envelope,
+    ) -> BoxFuture<'a, Result<(), BusError>> {
+        Box::pin(async move { Ok(self.0.publish_scoped(destination, tenant, envelope).await?) })
     }
 }
 
@@ -138,11 +334,26 @@ pub(crate) enum Endpoint {
     Remote(Arc<dyn Publisher>),
 }
 type Key = (String, u32);
-type Handler = Arc<
-    dyn Fn(MessageContext, tokio::time::Instant) -> BoxFuture<'static, Result<(), QueueError>>
+type HandlerFn = Arc<
+    dyn Fn(
+            MessageContext,
+            tokio::time::Instant,
+            Option<PendingDelivery>,
+        ) -> BoxFuture<'static, Result<HandlerOutcome, QueueError>>
         + Send
         + Sync,
 >;
+
+#[derive(Clone)]
+struct Handler {
+    execute: HandlerFn,
+    trackable: bool,
+}
+
+struct HandlerOutcome {
+    returned: Vec<Envelope>,
+    pending: Option<PendingDelivery>,
+}
 
 /// Typed registration shared by routed Send/Publish and scoped invocation. Its
 /// handler/resources are never retrieved through an untyped service locator.
@@ -157,12 +368,20 @@ pub struct ScopedRegistration<M, H> {
 #[derive(Clone)]
 pub struct BusBuilder {
     runtime: Runtime,
+    mode: BusMode,
     pub(crate) endpoints: BTreeMap<String, Endpoint>,
+    uri_schemes: BTreeMap<String, destinations::UriResolver>,
+    pub(crate) endpoint_configuration:
+        BTreeMap<String, crate::endpoint_policy::EndpointConfiguration>,
+    pub(crate) endpoint_policies: Vec<crate::endpoint_policy::Policy>,
     pub(crate) routes: BTreeMap<Key, Vec<String>>,
     resolver: crate::routing::Resolver,
     pub(crate) routed_receivers: BTreeMap<Key, BTreeSet<String>>,
     handlers: BTreeMap<(String, Key), Handler>,
     remote: Option<Arc<dyn RemoteInvoker>>,
+    #[cfg(feature = "testkit")]
+    publication_stub: Option<Arc<dyn Publisher>>,
+    response_routes: BTreeMap<(String, String), String>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
     invocation_policies:
@@ -172,7 +391,22 @@ pub struct BusBuilder {
     execution: Option<LocalQueue>,
     pub(crate) combined: Vec<crate::handler_routing::CombinedHandlers>,
     pub(crate) selected_durable: BTreeMap<String, Key>,
+    grouped_durable: BTreeMap<String, (raddle_postgres::grouping::Grouping, BTreeSet<Key>)>,
+    propagate_group_key: bool,
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
+    endpoint_taps: BTreeMap<String, WireTap>,
+    tracking_ignores: Vec<crate::tracking::ActivityFilter>,
+}
+
+#[derive(Clone)]
+enum BusMode {
+    Managed,
+    Mediator,
+    Serverless,
+    ServerlessWithOutbox {
+        store: Store,
+        policy: raddle_postgres::RetryPolicy,
+    },
 }
 
 impl BusBuilder {
@@ -180,12 +414,19 @@ impl BusBuilder {
     pub fn new(runtime: Runtime) -> Self {
         Self {
             runtime,
+            mode: BusMode::Managed,
             endpoints: BTreeMap::new(),
+            uri_schemes: BTreeMap::new(),
+            endpoint_configuration: BTreeMap::new(),
+            endpoint_policies: Vec::new(),
             routes: BTreeMap::new(),
             resolver: crate::routing::Resolver::default(),
             routed_receivers: BTreeMap::new(),
             handlers: BTreeMap::new(),
             remote: None,
+            #[cfg(feature = "testkit")]
+            publication_stub: None,
+            response_routes: BTreeMap::new(),
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
             invocation_policies: BTreeMap::new(),
@@ -194,21 +435,116 @@ impl BusBuilder {
             execution: None,
             combined: Vec::new(),
             selected_durable: BTreeMap::new(),
+            grouped_durable: BTreeMap::new(),
+            propagate_group_key: false,
             endpoint_timeouts: BTreeMap::new(),
+            endpoint_taps: BTreeMap::new(),
+            tracking_ignores: Vec::new(),
         }
     }
-    fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
+
+    /// Builds a local-only mediator. Typed invocation and local streams are
+    /// available; endpoints, managed queues and outgoing messages are not.
+    pub fn mediator_only(runtime: Runtime) -> Self {
+        Self {
+            mode: BusMode::Mediator,
+            allow_remote: false,
+            ..Self::new(runtime)
+        }
+    }
+
+    /// Builds a plain serverless bus. External sends complete inline, known
+    /// local publication targets are dropped, and broker reply listeners and
+    /// durable intents are unavailable. Typed local invocation still runs.
+    pub fn serverless(runtime: Runtime) -> Self {
+        Self {
+            mode: BusMode::Serverless,
+            allow_remote: false,
+            ..Self::new(runtime)
+        }
+    }
+
+    fn require_messaging(&self) -> Result<(), BusError> {
+        if matches!(self.mode, BusMode::Mediator) {
+            return Err(BusError::MessagingDisabled);
+        }
+        Ok(())
+    }
+
+    fn require_managed_durability(&self) -> Result<(), BusError> {
+        self.require_messaging()?;
+        if matches!(self.mode, BusMode::Serverless) {
+            return Err(BusError::ServerlessDurabilityDisabled);
+        }
+        Ok(())
+    }
+
+    fn validate_endpoint(&self, name: &str) -> Result<(), BusError> {
         raddle::SubscriptionName::try_new(name)
             .map_err(|_| BusError::Invalid("invalid endpoint name"))?;
         if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
             return Err(BusError::Invalid("duplicate endpoint or capacity exceeded"));
         }
+        Ok(())
+    }
+
+    fn endpoint(&mut self, name: &str, endpoint: Endpoint) -> Result<(), BusError> {
+        self.require_messaging()?;
+        if let BusMode::ServerlessWithOutbox { store, .. } = &self.mode {
+            match &endpoint {
+                Endpoint::Remote(_) => {}
+                Endpoint::Durable(target) if store.shares_pool(target) => {}
+                _ => {
+                    return Err(BusError::Invalid(
+                        "serverless outbox requires its bound store",
+                    ));
+                }
+            }
+        }
+        if let Endpoint::Local(queue) = &endpoint
+            && let Some(slots) = queue.slot_set()
+        {
+            for existing in self.endpoints.values() {
+                if let Endpoint::Local(other) = existing
+                    && let Some(other) = other.slot_set()
+                    && slots.domain() == other.domain()
+                    && !Arc::ptr_eq(slots, other)
+                {
+                    return Err(BusError::Invalid(
+                        "slot domain already has a different execution owner",
+                    ));
+                }
+            }
+        }
+        self.validate_endpoint(name)?;
+        #[cfg(feature = "testkit")]
+        let endpoint = match (&self.publication_stub, endpoint) {
+            (Some(stub), Endpoint::Remote(publisher)) if !publisher.discards() => {
+                Endpoint::Remote(Arc::clone(stub))
+            }
+            (_, endpoint) => endpoint,
+        };
         self.endpoints.insert(name.to_owned(), endpoint);
+        self.endpoint_configuration
+            .insert(name.to_owned(), Default::default());
         Ok(())
     }
     /// Adds an inline/buffered named local queue. Attach its runner to the host separately.
     pub fn local(&mut self, name: &str, queue: LocalQueue) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Local(queue))
+    }
+
+    /// Registers a local queue using settings shared with transport endpoints.
+    /// An in-memory idempotency option is invalid here; configure it when
+    /// binding the transport to the receiving endpoint instead.
+    pub fn local_with_idempotency(
+        &mut self,
+        name: &str,
+        queue: LocalQueue,
+        settings: Option<ReceiveIdempotency>,
+    ) -> Result<(), BusError> {
+        ReceiveGuard::new(name, ReceiveEndpointMode::Local, settings)?;
+        self.local(name, queue)
     }
     /// Installs an explicitly registered typed-error policy queue. Attach its
     /// sole runner to Host; Send/Publish acknowledge bounded volatile custody.
@@ -221,6 +557,68 @@ impl BusBuilder {
     pub fn durable(&mut self, name: &str, store: Store) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Durable(store))
     }
+
+    /// Enroll a concrete hosted receiver for grouped custody. Register its
+    /// handlers first, and attach the endpoint itself to the application host.
+    pub fn partitioned_durable(
+        &mut self,
+        endpoint: &crate::DurableEndpoint,
+    ) -> Result<(), BusError> {
+        let grouping = endpoint
+            .grouping
+            .clone()
+            .ok_or(BusError::Invalid("missing PostgreSQL grouping"))?;
+        let contracts: BTreeSet<_> = endpoint.contracts().cloned().collect();
+        if contracts.is_empty() {
+            return Err(BusError::Invalid(
+                "grouped durable endpoint has no handlers",
+            ));
+        }
+        self.grouped_endpoint(&endpoint.name, endpoint.store.clone(), grouping, contracts)
+    }
+
+    /// Enroll a named grouped batch subscription consumed through `BatchStore`.
+    /// Ordinary workers cannot claim its originals. Route this element type to
+    /// the alias, and drive assembly and execution on the matching batch owner.
+    pub fn partitioned_batch<M: WireMessage>(
+        &mut self,
+        name: &str,
+        store: Store,
+        grouping: raddle_postgres::grouping::Grouping,
+    ) -> Result<(), BusError> {
+        if grouping.mode() != raddle_postgres::grouping::Mode::Batch {
+            return Err(BusError::Invalid(
+                "grouped batch requires batch custody mode",
+            ));
+        }
+        let contract = key::<M>()?;
+        self.grouped_endpoint(name, store, grouping, BTreeSet::from([contract]))
+    }
+
+    fn grouped_endpoint(
+        &mut self,
+        name: &str,
+        store: Store,
+        grouping: raddle_postgres::grouping::Grouping,
+        contracts: BTreeSet<Key>,
+    ) -> Result<(), BusError> {
+        if matches!(self.mode, BusMode::ServerlessWithOutbox { .. }) {
+            return Err(BusError::Invalid(
+                "serverless outbox does not run grouped workers",
+            ));
+        }
+        if self.grouped_durable.values().any(|(existing, _)| {
+            existing.domain() == grouping.domain() && existing.slot_count() != grouping.slot_count()
+        }) {
+            return Err(BusError::Invalid(
+                "durable grouping domain has conflicting slot counts",
+            ));
+        }
+        self.durable(name, store)?;
+        self.grouped_durable
+            .insert(name.to_owned(), (grouping, contracts));
+        Ok(())
+    }
     /// Adds a confirmed transport adapter. Encryption can wrap this typed Transport boundary.
     pub fn remote<T: Transport + 'static>(
         &mut self,
@@ -229,10 +627,93 @@ impl BusBuilder {
     ) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
     }
+
+    /// Registers a test alias that deliberately discards direct publications.
+    /// No provider is constructed, no custody is acknowledged, and the alias
+    /// cannot be staged in an outbox. Request/reply configuration is separate.
+    #[cfg(feature = "testkit")]
+    pub fn discard_direct_publications(&mut self, name: &str) -> Result<(), BusError> {
+        if matches!(self.mode, BusMode::ServerlessWithOutbox { .. }) {
+            return Err(BusError::NonAtomicRoute);
+        }
+        self.endpoint(name, Endpoint::Remote(Arc::new(DiscardedPublication)))
+    }
+
+    /// Opens and registers a direct publication adapter during bus setup.
+    /// Disabled messaging and invalid aliases are rejected before opening the adapter. An active
+    /// testkit publication stub is installed without calling `connect`.
+    pub async fn remote_with<T, F, Fut>(&mut self, name: &str, connect: F) -> Result<(), BusError>
+    where
+        T: Transport + 'static,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, TransportError>>,
+    {
+        self.require_messaging()?;
+        self.validate_endpoint(name)?;
+        #[cfg(feature = "testkit")]
+        if let Some(stub) = &self.publication_stub {
+            return self.endpoint(name, Endpoint::Remote(Arc::clone(stub)));
+        }
+        self.remote(name, connect().await?)
+    }
+
+    /// Adds a volatile remote Send/Publish route observing the supplied Host.
+    /// Shutdown interrupts unconfirmed sends without sampling the circuit.
+    /// There is no automatic retry. An optional dedicated sending circuit
+    /// serializes sends for this route and refuses admission while paused.
+    /// The caller owns the send future; use a Host service for joined shutdown.
+    pub fn remote_for_host<T: Transport + 'static>(
+        &mut self,
+        name: &str,
+        transport: T,
+        host: &raddle_host::HostHandle,
+        circuit: Option<raddle_policies::CircuitBreaker>,
+    ) -> Result<(), BusError> {
+        if matches!(self.mode, BusMode::ServerlessWithOutbox { .. }) {
+            return Err(BusError::Invalid(
+                "serverless outbox requires a confirmed transport",
+            ));
+        }
+        self.endpoint(
+            name,
+            Endpoint::Remote(Arc::new(hosted_publish::HostedPublisher::new(
+                transport,
+                host.subscribe_shutdown(),
+                circuit,
+            ))),
+        )
+    }
+    /// Replaces direct bus publications for all current and future remote
+    /// aliases except explicit discard aliases. Routing plans and local handlers
+    /// still apply. Remote requests use their own invoker, and the fixture owns
+    /// its listeners and outbox senders.
+    /// Use [`Self::remote_with`] to skip the connection factory during setup.
+    #[cfg(feature = "testkit")]
+    pub fn stub_remote_publications(&mut self, replacement: impl Transport + 'static) {
+        let stub: Arc<dyn Publisher> = Arc::new(TypedPublisher(replacement));
+        for endpoint in self.endpoints.values_mut() {
+            if let Endpoint::Remote(publisher) = endpoint
+                && !publisher.discards()
+            {
+                *publisher = Arc::clone(&stub);
+            }
+        }
+        self.publication_stub = Some(stub);
+    }
+
     /// Sets the public remote invocation adapter and global remote fallback switch.
+    /// A mediator-only builder never installs the adapter. Plain serverless
+    /// permits adapters that can complete without a reply listener.
     pub fn remote_invoker(&mut self, remote: Arc<dyn RemoteInvoker>, enabled: bool) {
-        self.remote = Some(remote);
-        self.allow_remote = enabled;
+        let supported = match self.mode {
+            BusMode::Managed => true,
+            BusMode::Mediator => false,
+            BusMode::Serverless | BusMode::ServerlessWithOutbox { .. } => remote.replies_inline(),
+        };
+        if supported {
+            self.remote = Some(remote);
+        }
+        self.allow_remote = enabled && supported;
     }
     /// Sets a global deadline, validated before freezing configuration.
     pub fn timeout(&mut self, timeout: Duration) -> Result<(), BusError> {
@@ -248,6 +729,9 @@ impl BusBuilder {
     }
     /// Allowlists one application header for outgoing correlation propagation.
     pub fn propagate_header(&mut self, name: &str) -> Result<(), BusError> {
+        if matches!(name, response::RESPONSE_TO | response::REQUIRED_RESPONSE) {
+            return Err(BusError::Invalid("response headers cannot be propagated"));
+        }
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -317,12 +801,80 @@ impl BusBuilder {
             .insert((endpoint.to_owned(), key::<M>()?), timeout);
         Ok(())
     }
+    /// Observes outcomes at one registered local, remote, or durable endpoint.
+    ///
+    /// A local tap sees the ordinary typed handler's returned result, before
+    /// admitting any returned messages. A remote tap sees the direct transport
+    /// publisher's result. A durable tap sees each attempt on a worker bound
+    /// with `message_bus`. Local and remote admission, decoding errors and
+    /// interrupted waits do not report an outcome. A callback panic does not
+    /// change the result; use a short synchronous callback like `try_send`.
+    pub fn wire_tap(
+        &mut self,
+        endpoint: &str,
+        tap: impl Fn(EndpointObservation) + Send + Sync + 'static,
+    ) -> Result<(), BusError> {
+        if !matches!(
+            self.endpoints.get(endpoint),
+            Some(Endpoint::Local(_) | Endpoint::Remote(_) | Endpoint::Durable(_))
+        ) || self.endpoint_taps.contains_key(endpoint)
+        {
+            return Err(BusError::Invalid(
+                "wire tap requires a unique local, remote or durable registration",
+            ));
+        }
+        self.endpoint_taps
+            .insert(endpoint.to_owned(), Arc::new(tap));
+        Ok(())
+    }
+
     /// Explicit typed local handler. Returned failures affect only this queued job.
     pub fn handle<M, F, Fut>(&mut self, endpoint: &str, handler: F) -> Result<(), BusError>
     where
         M: WireMessage,
         F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<(), QueueError>> + Send + 'static,
+    {
+        self.register_handler(endpoint, move |message, context| {
+            let handled = handler(message, context);
+            async move { handled.await.map(|()| Vec::new()) }
+        })
+    }
+
+    /// Registers an ordinary local handler with opt-in business-member logging.
+    ///
+    /// The audit runs after decoding, when the admitted handler starts. It is
+    /// independent of the handler outcome and of endpoint observations.
+    pub fn handle_with_start_audit<M, F, Fut>(
+        &mut self,
+        endpoint: &str,
+        audit: MessageStartAudit<M>,
+        handler: F,
+    ) -> Result<(), BusError>
+    where
+        M: WireMessage,
+        F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), QueueError>> + Send + 'static,
+    {
+        let audit = Arc::new(audit);
+        let handler = Arc::new(handler);
+        self.handle(endpoint, move |message, context| {
+            let audit = Arc::clone(&audit);
+            let handler = Arc::clone(&handler);
+            // Keep the log inside the future: a cancelled or expired admission
+            // can discard it without starting the handler.
+            async move {
+                audit.record(&message, context.envelope());
+                handler(message, context).await
+            }
+        })
+    }
+
+    fn register_handler<M, F, Fut>(&mut self, endpoint: &str, handler: F) -> Result<(), BusError>
+    where
+        M: WireMessage,
+        F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Vec<Envelope>, QueueError>> + Send + 'static,
     {
         if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(_))) {
             return Err(BusError::Invalid("handler needs a local endpoint"));
@@ -332,26 +884,94 @@ impl BusBuilder {
             return Err(BusError::Invalid("duplicate handler"));
         }
         let handler = Arc::new(handler);
-        self.handlers.insert(
-            key,
-            Arc::new(move |context, deadline| {
-                let handler = Arc::clone(&handler);
-                Box::pin(async move {
-                    let message = context
-                        .envelope()
-                        .decode::<M>()
-                        .map_err(|_| QueueError::Handler)?;
-                    let cancellation = context.cancellation().clone();
+        let endpoint: Arc<str> = Arc::from(endpoint);
+        let execute: HandlerFn = Arc::new(move |context, deadline, pending| {
+            let handler = Arc::clone(&handler);
+            let endpoint = Arc::clone(&endpoint);
+            Box::pin(async move {
+                let message = context
+                    .envelope()
+                    .decode::<M>()
+                    .map_err(|_| QueueError::Handler)?;
+                let observation = context
+                    .bus()
+                    .and_then(|bus| bus.1.received(&endpoint, &context, None));
+                let tap = context
+                    .bus()
+                    .and_then(|bus| bus.0.endpoint_taps.get(endpoint.as_ref()))
+                    .map(|tap| {
+                        (
+                            Arc::clone(tap),
+                            EndpointObservation::new(
+                                &endpoint,
+                                context.envelope(),
+                                ObservedOperation::Handle,
+                            ),
+                        )
+                    });
+                let cancellation = context.cancellation().clone();
+                let execution = async {
                     tokio::select! {
                         biased;
                         () = cancellation.cancelled() => Err(QueueError::Cancelled),
-                        _ = tokio::time::sleep_until(deadline) => { cancellation.cancel(); Err(QueueError::Handler) },
-                        result = handler(message, context) => result,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            cancellation.cancel();
+                            Err(QueueError::Handler)
+                        }
+                        result = async {
+                            #[cfg(feature = "rabbitmq-receive")]
+                            if let Some(trace) =
+                                context.local_data::<crate::receive_telemetry::ReceiveTrace>()
+                            {
+                                trace.record_handler_start();
+                            }
+                            handler(message, context).await
+                        } => {
+                            if let Some((tap, event)) = tap {
+                                event.record(&tap, result.is_ok());
+                            }
+                            result
+                        },
                     }
-                })
-            }),
+                };
+                let result = if let Some(observation) = observation {
+                    let result = crate::queue::handler_result(execution).await;
+                    observation.finished(result.as_ref().map(|_| ()).map_err(|&error| error));
+                    result
+                } else {
+                    execution.await
+                };
+                match result {
+                    Ok(returned) => Ok(HandlerOutcome { returned, pending }),
+                    Err(error) => {
+                        if let Some(pending) = pending {
+                            pending.finished(false);
+                        }
+                        Err(error)
+                    }
+                }
+            })
+        });
+        self.handlers.insert(
+            key,
+            Handler {
+                execute,
+                trackable: true,
+            },
         );
         Ok(())
+    }
+
+    /// Excludes matching decoded handler observations from test sessions by default. The
+    /// predicate receives the local endpoint alias and original message context.
+    /// It is evaluated only during tracking and never changes routing or handler
+    /// execution. Sessions can opt in to this bus's ignored traffic.
+    pub fn ignore_tracking(
+        &mut self,
+        predicate: impl Fn(&str, &MessageContext) -> bool + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.tracking_ignores.push(Arc::new(predicate));
+        self
     }
     /// Registers a scoped transactional handler on a buffered endpoint. Routed
     /// messages automatically execute phases and returned work; the typed handle
@@ -367,7 +987,7 @@ impl BusBuilder {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
-        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Buffered)
+        if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(queue)) if queue.mode() == QueueMode::Buffered && !queue.is_partitioned())
         {
             return Err(BusError::Invalid(
                 "scoped routes require managed buffered execution",
@@ -385,31 +1005,41 @@ impl BusBuilder {
         };
         self.handlers.insert(
             key,
-            Arc::new(move |context, deadline| {
-                let handler = Arc::clone(&handler);
-                let store = store.clone();
-                let flush = Arc::clone(&flush);
-                Box::pin(async move {
-                    let scope = store.begin().await.map_err(|_| QueueError::Handler)?;
-                    scoped::run::<M, H>(handler, scope, context, deadline, flush)
-                        .await
-                        .map(|_| ())
-                        .map_err(|error| {
-                            if matches!(error, Failure::Cancelled) {
-                                QueueError::Cancelled
-                            } else {
-                                QueueError::Handler
-                            }
-                        })
-                })
-            }),
+            Handler {
+                trackable: false,
+                execute: Arc::new(move |context, deadline, pending| {
+                    let handler = Arc::clone(&handler);
+                    let store = store.clone();
+                    let flush = Arc::clone(&flush);
+                    Box::pin(async move {
+                        let scope = store.begin().await.map_err(|_| QueueError::Handler)?;
+                        scoped::run::<M, H>(handler, scope, context, deadline, flush, |_| ())
+                            .await
+                            .map(|_| HandlerOutcome {
+                                returned: Vec::new(),
+                                pending,
+                            })
+                            .map_err(|error| {
+                                if matches!(error, Failure::Cancelled) {
+                                    QueueError::Cancelled
+                                } else {
+                                    QueueError::Handler
+                                }
+                            })
+                    })
+                }),
+            },
         );
         Ok(registration)
     }
 
     /// Designates a separate bounded host-owned admission queue for scoped Invoke.
     pub fn execution_queue(&mut self, queue: LocalQueue) -> Result<(), BusError> {
-        if queue.mode() != QueueMode::Buffered {
+        self.require_managed_durability()?;
+        if !matches!(self.mode, BusMode::Managed)
+            || queue.mode() != QueueMode::Buffered
+            || queue.is_partitioned()
+        {
             return Err(BusError::Invalid(
                 "scoped execution requires managed buffering",
             ));
@@ -420,14 +1050,15 @@ impl BusBuilder {
     /// Freezes registrations. This opens no connections and starts no tasks.
     pub fn build(mut self) -> MessageBus {
         self.resolver = crate::routing::Resolver::legacy(&self.routes);
-        MessageBus(Arc::new(self))
+        self.freeze_endpoint_policies();
+        MessageBus::from_builder(self)
     }
 }
 
 /// Application bus. Configuration is immutable and all asynchronous local work is
 /// owned by explicit host-attached queues. No global singleton is introduced.
 #[derive(Clone)]
-pub struct MessageBus(Arc<BusBuilder>);
+pub struct MessageBus(Arc<BusBuilder>, Arc<ActivityTracker>);
 
 impl std::fmt::Debug for MessageBus {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -440,6 +1071,81 @@ impl std::fmt::Debug for MessageBus {
 }
 
 impl MessageBus {
+    fn from_builder(mut builder: BusBuilder) -> Self {
+        let tracker = ActivityTracker::new(std::mem::take(&mut builder.tracking_ignores));
+        Self(Arc::new(builder), Arc::new(tracker))
+    }
+
+    /// Verifies that this bus and host can be paired for node broadcast.
+    /// Balanced and Solo hosts use a managed bus. Serverless hosts use their
+    /// matching plain or outbox bus. Mediator-only and other modes refuse.
+    pub fn check_node_broadcast_mode(&self, mode: RuntimeMode) -> Result<(), BusError> {
+        self.0.require_messaging()?;
+        if mode == RuntimeMode::MediatorOnly {
+            return Err(BusError::MessagingDisabled);
+        }
+        match (mode, &self.0.mode) {
+            (RuntimeMode::Balanced | RuntimeMode::Solo, BusMode::Managed)
+            | (RuntimeMode::Serverless, BusMode::Serverless)
+            | (RuntimeMode::ServerlessWithOutbox, BusMode::ServerlessWithOutbox { .. }) => Ok(()),
+            _ => Err(BusError::Invalid("broadcast bus and host modes differ")),
+        }
+    }
+
+    /// Starts a test session for [`BusBuilder::handle`] and ordinary PostgreSQL
+    /// handlers bound with [`crate::DurableEndpoint::message_bus`].
+    /// Bus clones share one active session, and
+    /// dropping it stops recording without stopping the bus. Use
+    /// [`crate::tracking::TrackedSession::also_track`] to enroll another bus.
+    pub fn track_activity(&self) -> Result<crate::tracking::TrackedSession, BusError> {
+        self.track_activity_with(crate::tracking::TrackingOptions::default())
+    }
+
+    /// Starts tracking with explicit options that apply to all buses enrolled
+    /// in the session. Each bus supplies its own default ignore predicates.
+    pub fn track_activity_with(
+        &self,
+        options: crate::tracking::TrackingOptions,
+    ) -> Result<crate::tracking::TrackedSession, BusError> {
+        self.1.start(options)
+    }
+
+    pub(crate) fn activity_tracker(&self) -> &Arc<ActivityTracker> {
+        &self.1
+    }
+
+    pub(crate) fn durable_attempt_tap(
+        &self,
+        endpoint: &str,
+        context: &MessageContext,
+    ) -> Option<(crate::EndpointObservation, crate::wiretap::WireTap)> {
+        if !matches!(self.0.endpoints.get(endpoint), Some(Endpoint::Durable(_))) {
+            return None;
+        }
+        let tap = self.0.endpoint_taps.get(endpoint)?;
+        let observation = crate::EndpointObservation::new(
+            endpoint,
+            context.envelope(),
+            crate::ObservedOperation::DurableHandle,
+        );
+        Some((observation, Arc::clone(tap)))
+    }
+
+    /// Waits for [`crate::CommandCompleted`] from the local request handler or
+    /// one remote invocation route. Local errors stay typed; remote failures
+    /// are bus errors. Timeout or dropping the wait does not undo remote work.
+    /// Use `invoke_with` or `invoke_context` for deadlines or cancellation.
+    pub async fn send_and_wait<M>(
+        &self,
+        message: M,
+        origin: TrustedOrigin,
+    ) -> Result<(), InvokeError<M::Error>>
+    where
+        M: Request<Reply = crate::CommandCompleted> + WireMessage,
+    {
+        self.invoke(message, origin).await.map(|_| ())
+    }
+
     /// Local-first typed invocation. Remote serialization is opt-in through WireMessage.
     pub async fn invoke<M>(
         &self,
@@ -485,6 +1191,7 @@ impl MessageBus {
         M: Request + WireMessage,
         M::Reply: WireMessage,
     {
+        self.require_unpartitioned_execution(context.envelope())?;
         // Compare typed application content only: ingress owns metadata, not a
         // newly encoded envelope. This also validates the exact declared contract.
         let supplied = context.envelope().decode::<M>().map_err(BusError::from)?;
@@ -502,9 +1209,12 @@ impl MessageBus {
         let timeout = options.timeout.unwrap_or(self.deadline::<M>()?);
         validate_timeout(timeout)?;
         validate_timeout(options.remote_timeout)?;
+        let deadline = tokio::time::Instant::now() + timeout;
         let execution = async {
             if self.0.runtime.has_request::<M>() {
-                return self.invoke_local(message, context.envelope()).await;
+                return self
+                    .invoke_local(message, context.envelope(), deadline)
+                    .await;
             }
             if !options.allow_remote || !self.0.allow_remote {
                 return Err(BusError::RemoteDisabled.into());
@@ -526,6 +1236,7 @@ impl MessageBus {
             )
             .await
             .map_err(|_| InvokeError::TimedOut)??;
+            reply.require_legacy_dispatch().map_err(BusError::from)?;
             reply
                 .decode::<M::Reply>()
                 .map_err(|error| BusError::Wire(error).into())
@@ -533,7 +1244,7 @@ impl MessageBus {
         tokio::select! {
             biased;
             () = context.cancellation().cancelled() => Err(InvokeError::Cancelled),
-            result = tokio::time::timeout(timeout, execution) => result.unwrap_or(Err(InvokeError::TimedOut)),
+            result = tokio::time::timeout_at(deadline, execution) => result.unwrap_or(Err(InvokeError::TimedOut)),
         }
     }
 
@@ -543,6 +1254,7 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         self.dispatch(context, true).await
     }
@@ -552,6 +1264,7 @@ impl MessageBus {
         message: &M,
         origin: TrustedOrigin,
     ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         self.dispatch(context, false).await
     }
@@ -564,12 +1277,23 @@ impl MessageBus {
         context: MessageContext,
         require_route: bool,
     ) -> Result<(), BusError> {
-        let key = (
-            context.envelope().contract().to_owned(),
-            context.envelope().version(),
-        );
-        self.dispatch_routes(context, self.0.resolver.routes(&key), require_route)
-            .await
+        self.dispatch_from(context, require_route, None).await
+    }
+
+    async fn dispatch_from(
+        &self,
+        context: MessageContext,
+        require_route: bool,
+        buffered_parent: Option<&LocalQueue>,
+    ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
+        self.dispatch_context(
+            context,
+            require_route,
+            routed::RemoteDispatch::Refuse,
+            buffered_parent,
+        )
+        .await
     }
 
     /// Resolves returned messages using the same route table as Send/Publish.
@@ -580,6 +1304,7 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Outgoing, BusError> {
+        self.0.require_managed_durability()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
         let mut outgoing = self.envelope_intents(envelope.clone(), context, required)?;
         if outgoing.len() > 1 {
@@ -605,6 +1330,25 @@ impl MessageBus {
         self.deadline::<M>()
     }
 
+    /// Resolves the authenticated tenant's PostgreSQL store and runs a scoped
+    /// handler there. The application selects the module; envelope headers do
+    /// not select a store. A failed lookup never falls back to another tenant.
+    pub async fn execute_tenant<M, H>(
+        &self,
+        handler: Arc<H>,
+        context: MessageContext,
+        registry: &raddle_postgres::tenancy::Registry,
+        module: Option<&raddle::SubscriptionName>,
+        flush: Arc<dyn Flush>,
+    ) -> Result<Committed<H::Reply>, Failure<H::Error>>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
+        let store = registry.resolve(context.origin().tenant(), module).await?;
+        self.execute::<M, H>(handler, context, store, flush).await
+    }
+
     /// Executes a typed scoped handler under host ownership. Dropping the caller
     /// signals cancellation; the host still drives Finally and async disposal.
     /// The result distinguishes a committed root from a later flush/callback error.
@@ -619,6 +1363,12 @@ impl MessageBus {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
+        self.require_unpartitioned_execution(context.envelope())
+            .map_err(|_| {
+                Failure::Wire(WireError::Invalid(
+                    "grouped scoped execution is unsupported",
+                ))
+            })?;
         // Caller/host cancellation flows down, but this execution's deadline or
         // abandoned response must never cancel that shared parent or siblings.
         let execution_cancellation = context.cancellation().child();
@@ -632,13 +1382,15 @@ impl MessageBus {
         let mut guard = CancelOnDrop(Some(context.cancellation().clone()));
         let cancellation = context.cancellation().clone();
         let job_cancellation = cancellation.clone();
-        let submit = queue.submit(async move {
+        let job: BoxFuture<'static, Result<(), QueueError>> = Box::pin(async move {
             if job_cancellation.is_cancelled() {
                 let _ = sender.send(Err(Failure::Cancelled));
                 return Err(QueueError::Cancelled);
             }
             let result = match store.begin().await {
-                Ok(scope) => scoped::run::<M, H>(handler, scope, context, deadline, flush).await,
+                Ok(scope) => {
+                    scoped::run::<M, H>(handler, scope, context, deadline, flush, |_| ()).await
+                }
                 Err(error) => Err(Failure::Database(error)),
             };
             let outcome = match &result {
@@ -649,6 +1401,7 @@ impl MessageBus {
             let _ = sender.send(result);
             outcome
         });
+        let submit = queue.submit_boxed(job);
         tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(Failure::Cancelled),
@@ -702,7 +1455,7 @@ fn key<M: WireMessage>() -> Result<Key, BusError> {
         .map_err(|_| BusError::Invalid("invalid contract"))?;
     Ok((M::NAME.to_owned(), M::VERSION))
 }
-fn validate_timeout(timeout: Duration) -> Result<(), BusError> {
+pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), BusError> {
     if timeout < Duration::from_millis(1) || timeout > Duration::from_secs(3600) {
         return Err(BusError::Invalid("deadline outside 1ms..=1h"));
     }

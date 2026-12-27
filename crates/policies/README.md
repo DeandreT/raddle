@@ -12,3 +12,6 @@ not replace durable inbox/outbox state or backend-specific guarantees.
 
 See the repository's [policy and encryption guide](../../docs/native-policy-crypto.md)
 for execution semantics and remaining integration boundaries.
+The [rate-limiting section](../../docs/native-policy-crypto.md#in-process-rate-limits)
+covers endpoint precedence, elapsed and UTC fixed windows, direct weighted
+acquisition, and sharing a quota within one process.

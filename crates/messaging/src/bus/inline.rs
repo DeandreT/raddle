@@ -45,6 +45,7 @@ impl MessageBus {
         &self,
         mut message: M,
         envelope: &Envelope,
+        deadline: tokio::time::Instant,
     ) -> Result<M::Reply, InvokeError<M::Error>> {
         let Some((policies, replay)) = self.0.invocation_policies.get(&TypeId::of::<M>()) else {
             return self
@@ -56,17 +57,44 @@ impl MessageBus {
         };
         let mut attempt = 1u64;
         loop {
-            let error = match self.0.runtime.invoke(message).await {
+            // timeout_at polls execution first. A retry waking from cooldown
+            // or waiting for runtime admission must not win a deadline tie.
+            let result = {
+                let mut invocation = std::pin::pin!(self.0.runtime.invoke(message));
+                std::future::poll_fn(|cx| {
+                    if attempt > 1 && tokio::time::Instant::now() >= deadline {
+                        return std::task::Poll::Ready(Err(InvokeError::<M::Error>::TimedOut));
+                    }
+                    invocation.as_mut().poll(cx).map(Ok)
+                })
+                .await?
+            };
+            let error = match result {
                 Ok(reply) => return Ok(reply),
                 Err(ExecutionError::Handler(error)) => error,
                 Err(other) => return Err(InvokeError::Local(other)),
             };
             let mut jitter = DefaultHasher::new();
             (envelope.id(), attempt).hash(&mut jitter);
-            let delay = policies
-                .apply_inline_recovery(M::NAME, &error, attempt, jitter.finish(), *replay)
-                .await
-                .map_err(BusError::Policy)?;
+            let delay = {
+                // timeout_at polls execution first, including when a failed
+                // handler or a pending repair becomes ready at the deadline.
+                let mut recovery = std::pin::pin!(policies.apply_inline_recovery(
+                    M::NAME,
+                    &error,
+                    attempt,
+                    jitter.finish(),
+                    *replay,
+                ));
+                std::future::poll_fn(|cx| {
+                    if tokio::time::Instant::now() >= deadline {
+                        return std::task::Poll::Ready(Err(InvokeError::<M::Error>::TimedOut));
+                    }
+                    recovery.as_mut().poll(cx).map(Ok)
+                })
+                .await?
+                .map_err(BusError::Policy)?
+            };
             let Some(delay) = delay else {
                 return Err(InvokeError::Local(ExecutionError::Handler(error)));
             };

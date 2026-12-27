@@ -15,6 +15,129 @@ impl Request for Work {
     type Error = FailedWork;
 }
 
+#[tokio::test(start_paused = true)]
+async fn cooldown_at_invocation_deadline_does_not_start_a_second_attempt() {
+    let timeout = Duration::from_secs(1);
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<FailedWork>(),
+        plan: Plan::new(
+            vec![Step::new(Action::Cooldown(timeout))],
+            Tail::Terminal(Action::DeadLetter),
+            Jitter::None,
+        )
+        .unwrap(),
+    });
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(move |work: Work| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Err(FailedWork(work.0)) }
+        })
+        .unwrap();
+    let mut builder = BusBuilder::new(runtime.build());
+    builder
+        .local_invoke_policy::<Work>(policies, ReplaySafety::Idempotent)
+        .unwrap();
+    let options = InvokeOptions {
+        timeout: Some(timeout),
+        ..Default::default()
+    };
+    let bus = builder.build();
+    assert!(matches!(
+        bus.invoke_with(Work(0), origin(), options).await,
+        Err(InvokeError::TimedOut)
+    ));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn handler_failure_at_invocation_deadline_does_not_start_recovery() {
+    recovery_deadline_tie(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_recovery_does_not_resume_at_invocation_deadline() {
+    recovery_deadline_tie(false).await;
+}
+
+async fn recovery_deadline_tie(hold_handler: bool) {
+    use std::task::{Context, Poll, Waker};
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let failures = Arc::new(AtomicUsize::new(0));
+    let starts = Arc::new(AtomicUsize::new(0));
+    let effects = Arc::new(AtomicUsize::new(0));
+    let mut runtime = RuntimeBuilder::default();
+    let handler_gate = gate.clone();
+    let failed = failures.clone();
+    runtime
+        .handle(move |work: Work| {
+            let gate = handler_gate.clone();
+            let failed = failed.clone();
+            async move {
+                if hold_handler {
+                    gate.notified().await;
+                }
+                failed.fetch_add(1, Ordering::SeqCst);
+                Err(FailedWork(work.0))
+            }
+        })
+        .unwrap();
+    let repair_gate = gate.clone();
+    let started = starts.clone();
+    let applied = effects.clone();
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<FailedWork>(),
+        plan: Plan::do_then_retry(2, move |_| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let gate = repair_gate.clone();
+            let applied = applied.clone();
+            Box::pin(async move {
+                if !hold_handler {
+                    gate.notified().await;
+                }
+                applied.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        })
+        .unwrap(),
+    });
+    let mut builder = BusBuilder::new(runtime.build());
+    builder
+        .local_invoke_policy::<Work>(policies, ReplaySafety::Idempotent)
+        .unwrap();
+    let bus = builder.build();
+    let timeout = Duration::from_secs(1);
+    let options = InvokeOptions {
+        timeout: Some(timeout),
+        ..Default::default()
+    };
+    // Keep the invocation off the executor until both the timeout and the
+    // gated future are ready, then poll them together at the exact tie.
+    let mut call = std::pin::pin!(bus.invoke_with(Work(0), origin(), options));
+    assert!(
+        call.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    let before = usize::from(!hold_handler);
+    assert_eq!(failures.load(Ordering::SeqCst), before);
+    assert_eq!(starts.load(Ordering::SeqCst), before);
+    tokio::time::advance(timeout).await;
+    gate.notify_one();
+    assert!(matches!(
+        call.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(Err(InvokeError::TimedOut))
+    ));
+    assert_eq!(failures.load(Ordering::SeqCst), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), before);
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn same_recovery_rule_retries_inline_and_in_host_queue_with_distinct_terminal_outcomes() {
     let plan = |actions: &[Action]| {

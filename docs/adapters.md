@@ -75,6 +75,16 @@ use the original `envelope.created_at()` as the delivery due time, not a fresh
 wall-clock value on every attempt. The source and tenant come from trusted
 listener configuration/authentication, never from message headers.
 
+## Claim checks
+
+See [Claim checks](claim-check.md) for filesystem and optional S3 binary
+storage and whole-envelope offload on native TCP.
+
+## Amazon SQS and SNS
+
+See [Amazon SQS and SNS](aws-messaging.md) for SQS receipt custody, explicit
+topology and SNS publishing with SQS subscriptions.
+
 ## Qualification
 
 Normal workspace tests include real-file SQLite and unignored Axum PostgreSQL

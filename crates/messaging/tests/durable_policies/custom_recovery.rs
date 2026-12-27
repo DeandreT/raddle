@@ -1,6 +1,6 @@
 use super::*;
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn durable_recovery_runs_after_each_rollback_and_stops_at_its_attempt_bound(pool: PgPool) {
     schema(&pool).await;

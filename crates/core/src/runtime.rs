@@ -5,13 +5,22 @@ use std::sync::Arc;
 use futures_util::stream::FuturesUnordered;
 use tokio::sync::Semaphore;
 
+#[cfg(feature = "execution-metrics")]
+use crate::execution_metrics::ExecutionMetrics;
 use crate::handler::{self, ErasedRequest, Subscriber};
-use crate::{Event, ExecutionContext, ExecutionError, PublishReport, Request, SubscriptionOutcome};
+use crate::handler_policy::{HandlerInvocation, HandlerPolicies};
+use crate::{
+    Event, ExecutionContext, ExecutionError, PublishReport, Request, SubscriptionName,
+    SubscriptionOutcome,
+};
 
 struct Registry {
     requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
     events: HashMap<TypeId, Vec<Subscriber>>,
+    policies: HandlerPolicies,
     admission: Semaphore,
+    #[cfg(feature = "execution-metrics")]
+    execution_metrics: Option<ExecutionMetrics>,
 }
 
 /// An immutable registry and bounded local executor.
@@ -31,13 +40,18 @@ impl Runtime {
     pub(crate) fn new(
         requests: HashMap<TypeId, Box<dyn ErasedRequest>>,
         events: HashMap<TypeId, Vec<Subscriber>>,
+        policies: HandlerPolicies,
         concurrency: usize,
+        #[cfg(feature = "execution-metrics")] execution_metrics: Option<ExecutionMetrics>,
     ) -> Self {
         Self {
             registry: Arc::new(Registry {
                 requests,
                 events,
+                policies,
                 admission: Semaphore::new(concurrency),
+                #[cfg(feature = "execution-metrics")]
+                execution_metrics,
             }),
         }
     }
@@ -46,6 +60,18 @@ impl Runtime {
     /// Applications can choose local-first routing without consuming a request.
     pub fn has_request<M: Request>(&self) -> bool {
         self.registry.requests.contains_key(&TypeId::of::<M>())
+    }
+
+    /// Checks an exact event type and subscription name without executing it.
+    pub fn has_subscriber<E: Event>(&self, name: &SubscriptionName) -> bool {
+        self.registry
+            .events
+            .get(&TypeId::of::<E>())
+            .is_some_and(|subscribers| {
+                subscribers
+                    .iter()
+                    .any(|subscriber| &subscriber.name == name)
+            })
     }
 
     /// Executes one local handler, preserving its typed reply and domain error.
@@ -84,14 +110,44 @@ impl Runtime {
             .acquire()
             .await
             .map_err(|_| ExecutionError::Closed)?;
-        let result = handler
-            .call(Box::new(message), context)
-            .instrument(tracing::debug_span!(
-                "raddle.invoke",
-                message = any::type_name::<M>()
-            ))
+        #[cfg(feature = "execution-metrics")]
+        let measurement = self
+            .registry
+            .execution_metrics
+            .as_ref()
+            .map(|metrics| (metrics, std::time::Instant::now()));
+        let span = tracing::debug_span!(
+            "raddle.invoke",
+            message = any::type_name::<M>(),
+            otel.status_code = tracing::field::Empty,
+        );
+        let result = self
+            .registry
+            .policies
+            .run(
+                TypeId::of::<M>(),
+                HandlerInvocation {
+                    message: any::type_name::<M>(),
+                    subscription: None,
+                },
+                context,
+                handler.call(Box::new(message), context),
+            )
+            .instrument(span.clone())
             .await;
-        handler::typed_result(result)
+        let result = handler::typed_result(result);
+        #[cfg(feature = "execution-metrics")]
+        if let Some((metrics, started)) = measurement {
+            metrics.record::<M>(
+                started.elapsed(),
+                matches!(&result, Err(ExecutionError::Handler(_))),
+            );
+        }
+        span.record(
+            "otel.status_code",
+            if result.is_ok() { "OK" } else { "ERROR" },
+        );
+        result
     }
 
     /// Runs independent local subscribers and returns every outcome.
@@ -129,9 +185,18 @@ impl Runtime {
             pending.push(async move {
                 let result = match self.registry.admission.acquire().await {
                     Ok(_permit) => {
-                        let result = subscriber
-                            .handler
-                            .call(event, context)
+                        let result = self
+                            .registry
+                            .policies
+                            .run(
+                                TypeId::of::<E>(),
+                                HandlerInvocation {
+                                    message: any::type_name::<E>(),
+                                    subscription: Some(&subscriber.name),
+                                },
+                                context,
+                                subscriber.handler.call(event, context),
+                            )
                             .instrument(tracing::debug_span!(
                                 "raddle.publish",
                                 message = any::type_name::<E>(),

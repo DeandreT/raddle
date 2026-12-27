@@ -11,6 +11,9 @@ pub enum ConfigurationError {
     /// The registry, concurrency or duration budget exceeded supported bounds.
     #[error("invalid RPC budget")]
     InvalidBudget,
+    /// The supplied protobuf descriptor set does not describe the configured methods.
+    #[error("invalid protobuf descriptor for configured RPC methods")]
+    InvalidDescriptor,
 }
 
 /// A typed client call failed. Serialization diagnostics never expose payload data.
@@ -32,4 +35,17 @@ pub enum ClientError {
     /// Standard gRPC status, including deadline, authorization and admission errors.
     #[error(transparent)]
     Rpc(#[from] tonic::Status),
+}
+
+pub(crate) fn runtime_status<E>(error: raddle::ExecutionError<E>) -> tonic::Status {
+    use raddle::ExecutionError;
+    use tonic::Status;
+
+    match error {
+        ExecutionError::Handler(_) => Status::failed_precondition("request rejected"),
+        ExecutionError::Closed | ExecutionError::Unregistered { .. } => {
+            Status::unavailable("runtime unavailable")
+        }
+        _ => Status::internal("internal execution failure"),
+    }
 }

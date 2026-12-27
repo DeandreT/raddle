@@ -370,6 +370,7 @@ impl AmqpConnectionScope {
         let resource = endpoint.clone();
         let required_claims = vec![service_bus_claim::SEND.to_string()];
 
+        let accept_next = matches!(&receiver_type, ReceiverType::Session { session_id: None });
         let mut source_builder = Source::builder().address(endpoint.clone());
 
         source_builder = match receiver_type {
@@ -415,10 +416,19 @@ impl AmqpConnectionScope {
             builder = builder.credit_mode(CreditMode::Manual);
         }
 
-        let receiver = builder.attach(&mut self.session.handle).await?;
+        let receiver = builder.attach(&mut self.session.handle).await;
+        if accept_next && receiver.is_err() {
+            // Empty accepts can recur for the life of the listener. A refused
+            // link must not leave a CBS refresher behind.
+            let _ = self
+                .cbs_link
+                .command_sender()
+                .send(amqp_cbs_link::Command::RemoveAuthorizationRefresher(link_identifier))
+                .await;
+        }
         Ok((
             link_identifier,
-            receiver,
+            receiver?,
             self.cbs_link.command_sender().clone(),
         ))
     }
@@ -529,7 +539,7 @@ cfg_not_wasm32! {
                     log::error!("Error ending session during recovering: {:?}", err);
                 }
 
-                self.session.handle = Session::begin(&mut self.connection.handle).await?;
+                self.session = AmqpSession::new(Session::begin(&mut self.connection.handle).await?);
 
                 // Transaction controller link must be re-created
                 // TODO: can txn controller be re-attached?
@@ -622,7 +632,7 @@ cfg_wasm32! {
                     Session::builder().begin_on_current_local_set(&mut self.connection.handle)
                 )
                 .await??;
-                self.session.handle = session_handle;
+                self.session = AmqpSession::new(session_handle);
 
                 // Transaction controller link must be re-created
                 // TODO: can txn controller be re-attached?

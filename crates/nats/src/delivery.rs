@@ -5,6 +5,9 @@ use raddle::wire::{Envelope, WireError};
 
 use crate::{Error, JetStream, Receipt, Source};
 
+#[cfg(test)]
+mod tests;
+
 /// Stable native identity; stream sequence survives redelivery independently of envelope parsing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Position {
@@ -22,6 +25,7 @@ pub struct Position {
 /// Drop does not acknowledge; broker redelivers after AckWait.
 pub struct HeldMessage {
     message: Message,
+    payload_too_large: bool,
     jetstream: JetStream,
     source: Source,
     position: Position,
@@ -32,7 +36,7 @@ pub struct HeldMessage {
 }
 impl HeldMessage {
     pub(crate) fn new(
-        message: Message,
+        mut message: Message,
         jetstream: JetStream,
         source: Source,
         ack_wait: Duration,
@@ -48,11 +52,18 @@ impl HeldMessage {
             sequence: info.stream_sequence,
             attempt: info.delivered,
         };
+        let payload_too_large = message.payload.len() > jetstream.core.bounds.envelope.max_bytes;
+        if payload_too_large {
+            // Release the SDK's body reference but keep the reply subject and metadata
+            // needed to settle or retry this exact delivery.
+            message.message.payload = Default::default();
+        }
         // This request uses a fresh SDK inbox and collects for at most half AckWait.
         // A delivery cannot predate its request; SDK dequeue time alone is not a safe
         // lease anchor. Long empty waits use later requests, not this same timestamp.
         Ok(Self {
             message,
+            payload_too_large,
             jetstream,
             source,
             position,
@@ -70,13 +81,16 @@ impl HeldMessage {
             crate::config::headers(headers, self.jetstream.core.bounds.envelope.max_headers)
                 .map_err(|_| WireError::Invalid("native headers"))?;
         }
+        if self.payload_too_large {
+            return Err(WireError::Invalid("envelope exceeds byte limit"));
+        }
         Envelope::from_slice(&self.message.payload, self.jetstream.core.bounds.envelope)
     }
     /// Bounded raw native body for an application-owned custom mapper.
     pub fn body(&self) -> Result<&[u8], WireError> {
         self.owned()
             .map_err(|_| WireError::Invalid("delivery lease expired or settled"))?;
-        if self.message.payload.len() > self.jetstream.core.bounds.envelope.max_bytes {
+        if self.payload_too_large {
             return Err(WireError::Invalid("body limit"));
         }
         Ok(&self.message.payload)
@@ -84,6 +98,31 @@ impl HeldMessage {
     /// Native headers are untrusted data; only Source supplies authenticated tenant context.
     pub fn headers(&self) -> Option<&async_nats::HeaderMap> {
         self.message.headers.as_ref()
+    }
+    /// Actual broker subject on which this JetStream delivery arrived.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn subject(&self) -> &str {
+        self.message.subject.as_str()
+    }
+    /// Optional wire reply subject on this JetStream message (untrusted until allowlisted).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn reply(&self) -> Option<&str> {
+        self.message.reply.as_ref().map(|s| s.as_str())
+    }
+    /// Bounded raw body validated under Wolverine interop header rules
+    /// (permitting bare `\n` and up to 64 headers / 16 KiB values).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn body_interop(&self) -> Result<&[u8], WireError> {
+        self.owned()
+            .map_err(|_| WireError::Invalid("delivery lease expired or settled"))?;
+        if let Some(headers) = &self.message.headers {
+            crate::config::interop_headers(headers)
+                .map_err(|_| WireError::Invalid("interop headers"))?;
+        }
+        if self.payload_too_large {
+            return Err(WireError::Invalid("body limit"));
+        }
+        Ok(&self.message.payload)
     }
     /// Invokes a custom raw/foreign mapper while preserving the held acknowledgement and
     /// validating its resulting envelope. Native position can seed a stable foreign identity.
@@ -161,7 +200,7 @@ impl HeldMessage {
         if subject.as_str() == self.message.subject.as_str() {
             return Err(Error::Invalid("DLQ must differ from source"));
         }
-        if self.message.payload.len() > self.jetstream.core.bounds.envelope.max_bytes {
+        if self.payload_too_large {
             return Err(Error::Invalid("DLQ payload too large"));
         }
         let message = PublishMessage::build()
@@ -179,6 +218,47 @@ impl HeldMessage {
             .header("Raddle-Source-Stream", self.position.stream.as_str())
             .header("Raddle-Source-Sequence", self.position.sequence.to_string())
             .header("Raddle-Delivery-Attempt", self.position.attempt.to_string());
+        let receipt = self.jetstream.publish_message(subject, message).await?;
+        self.settle(AckKind::Term).await?;
+        Ok(receipt)
+    }
+    /// Publishes a Wolverine-formatted JetStream DLQ copy (preserving payload
+    /// and non-`"Nats-"` headers with `Nats-Msg-Id = "{orig}.dead-letter"`) to
+    /// an allowlisted DLQ route, then terminates the original (`+TERM`).
+    /// If the DLQ copy fails, source ownership is retained so the caller can
+    /// `-NAK` (`retry(Some(5s))`) for redelivery.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn dead_letter_wolverine(
+        &mut self,
+        alias: &str,
+        mut headers: async_nats::HeaderMap,
+        dlq_msg_id: String,
+        body: Vec<u8>,
+    ) -> Result<Receipt, Error> {
+        self.owned()?;
+        let subject = self
+            .jetstream
+            .core
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("DLQ alias"))?;
+        if subject.as_str() == self.message.subject.as_str() {
+            return Err(Error::Invalid("DLQ must differ from source"));
+        }
+        if body.len() > self.jetstream.core.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("DLQ payload too large"));
+        }
+        if dlq_msg_id.is_empty()
+            || dlq_msg_id.len() > 256
+            || dlq_msg_id.bytes().any(|b| b < 32 || b == 127)
+        {
+            return Err(Error::Invalid("DLQ message id"));
+        }
+        crate::config::interop_headers(&headers)?;
+        headers.insert(async_nats::header::NATS_MESSAGE_ID, dlq_msg_id);
+        let message = PublishMessage::build()
+            .headers(headers)
+            .payload(body.into());
         let receipt = self.jetstream.publish_message(subject, message).await?;
         self.settle(AckKind::Term).await?;
         Ok(receipt)

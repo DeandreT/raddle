@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::{ErrorFilter, PolicyErrorCode};
 
-/// Receive circuit configuration. Windows use a caller-owned monotonic clock.
+/// Endpoint circuit configuration. Windows use a caller-owned monotonic clock.
 pub struct CircuitOptions {
     /// Minimum completed samples before ratio can trip the circuit.
     pub minimum_samples: usize,
@@ -46,7 +46,7 @@ pub enum CircuitAdmission {
     Probe,
 }
 
-/// Bounded receive-side failure sampling; shutdown is never an observation.
+/// Bounded endpoint failure sampling; shutdown is never an observation.
 pub struct CircuitBreaker {
     options: CircuitOptions,
     samples: VecDeque<(Duration, bool)>,
@@ -147,6 +147,11 @@ impl CircuitBreaker {
     /// Number of retained observations, useful for payload-free diagnostics.
     pub fn samples(&self) -> usize {
         self.samples.len()
+    }
+    /// Cooldown deadline while the circuit is tripped, including while a
+    /// half-open probe is pending. A successful probe clears the deadline.
+    pub fn paused_until(&self) -> Option<Duration> {
+        self.paused_until
     }
     /// Releases an interrupted probe without success/failure observation.
     pub fn cancel_probe(&mut self) {
