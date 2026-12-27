@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
@@ -14,8 +15,8 @@ use raddle_axum::native::{
     ApiVersion, BindingPolicy, BodyMode, Endpoint, EndpointContext, EndpointContract,
     EndpointEffect, EndpointOutput, EndpointRegistration, EndpointResponse, HttpMethod,
     MissingResponse, NativeApiBuilder, Negotiation, Parameter, ParameterSource, Problem,
-    RequestInput, ResourceWriter, ResponseKind, RoutePrefixes, Validation, VersionReader,
-    Versioning,
+    RateAlgorithm, RateLimiter, RatePolicy, RequestInput, ResourceWriter, ResponseKind,
+    RoutePrefixes, Validation, VersionReader, Versioning,
 };
 use raddle_axum::{Api, ApiError, Permission, Principal};
 use serde_json::{Value, json};
@@ -577,6 +578,159 @@ async fn return_categories_validation_and_configured_writer_negotiation_match_wi
 }
 
 #[tokio::test]
+async fn repeated_accept_fields_preserve_configured_writer_order() {
+    let mut runtime = RuntimeBuilder::default();
+    let mut negotiated = contract(HttpMethod::Get, "/accept", "accept", false);
+    negotiated.negotiation = Negotiation::Strict;
+    let endpoint =
+        EndpointRegistration::prepare(&mut runtime, negotiated, Probe::<31>::new(false)).unwrap();
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder.endpoint(endpoint).unwrap();
+    let api = builder.build();
+    let (url, task) = serve(&api).await;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .unwrap();
+    for (first, second, content_type, body) in [
+        (
+            "application/json",
+            "application/custom",
+            "application/custom",
+            "second",
+        ),
+        (
+            "application/custom",
+            "text/csv;q=0",
+            "text/csv",
+            "first,csv",
+        ),
+    ] {
+        let response = client
+            .get(format!("{url}/accept"))
+            .bearer_auth("allowed")
+            .header("accept", first)
+            .header("accept", second)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], content_type);
+        assert_eq!(response.text().await.unwrap(), body);
+    }
+    task.abort();
+    let _ = task.await;
+}
+
+struct MissingProbe<const N: u8>(MissingResponse);
+
+impl<const N: u8> Endpoint for MissingProbe<N> {
+    type Input = ();
+    type Resource = String;
+    type Error = Infallible;
+
+    async fn bind(&self, _: &mut RequestInput) -> Result<(), Problem> {
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: &mut EndpointContext,
+        (): (),
+    ) -> Result<EndpointOutput<String>, Infallible> {
+        Ok(EndpointResponse::Missing.into())
+    }
+
+    fn missing_response_default(&self) -> MissingResponse {
+        self.0
+    }
+}
+
+fn prepare_missing<const N: u8>(
+    runtime: &mut RuntimeBuilder,
+    method: HttpMethod,
+    name: &str,
+    policy: MissingResponse,
+    type_default: MissingResponse,
+) -> Result<EndpointRegistration<MissingProbe<N>>, Problem> {
+    let mut contract = EndpointContract::new(method, &format!("/{name}"), name);
+    contract.responses = vec![ResponseKind::Missing];
+    if policy != MissingResponse::Inherit {
+        contract.missing = policy;
+    }
+    EndpointRegistration::prepare(runtime, contract, MissingProbe(type_default))
+}
+
+#[tokio::test]
+async fn missing_response_precedence_and_startup_guards_agree_with_wire_and_schema() {
+    use HttpMethod::{Get, Post, Query};
+    use MissingResponse::{Inherit, NoContent, NotFound};
+
+    let mut runtime = RuntimeBuilder::default();
+    let global = prepare_missing::<0>(&mut runtime, Get, "global", Inherit, Inherit).unwrap();
+    let query = prepare_missing::<1>(&mut runtime, Query, "query", Inherit, Inherit).unwrap();
+    let typed = prepare_missing::<2>(&mut runtime, Get, "typed", Inherit, NotFound).unwrap();
+    let explicit =
+        prepare_missing::<3>(&mut runtime, Get, "explicit", NoContent, NotFound).unwrap();
+    let opt_out = prepare_missing::<4>(&mut runtime, Get, "opt-out", NotFound, NoContent).unwrap();
+    let command = prepare_missing::<5>(&mut runtime, Post, "command", Inherit, Inherit).unwrap();
+    assert!(
+        prepare_missing::<6>(&mut runtime, Post, "invalid-explicit", NoContent, NotFound).is_err()
+    );
+    assert!(prepare_missing::<6>(&mut runtime, Post, "invalid-type", Inherit, NoContent).is_err());
+    let command_override =
+        prepare_missing::<6>(&mut runtime, Post, "command-override", NotFound, NoContent).unwrap();
+
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder
+        .missing_response_default(NoContent)
+        .unwrap()
+        .endpoint(global)
+        .unwrap()
+        .endpoint(query)
+        .unwrap()
+        .endpoint(typed)
+        .unwrap()
+        .endpoint(explicit)
+        .unwrap()
+        .endpoint(opt_out)
+        .unwrap()
+        .endpoint(command)
+        .unwrap()
+        .endpoint(command_override)
+        .unwrap();
+    assert!(builder.missing_response_default(NotFound).is_err());
+    let api = builder.build();
+    let (url, task) = serve(&api).await;
+    let client = reqwest::Client::new();
+    for (method, operation, path, status) in [
+        ("GET", "get", "/global", 204),
+        ("QUERY", "x-http-query-operation", "/query", 204),
+        ("GET", "get", "/typed", 404),
+        ("GET", "get", "/explicit", 204),
+        ("GET", "get", "/opt-out", 404),
+        ("POST", "post", "/command", 404),
+        ("POST", "post", "/command-override", 404),
+    ] {
+        let reply = client
+            .request(method.parse().unwrap(), format!("{url}{path}"))
+            .bearer_auth("allowed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), status, "{path}");
+        assert!(reply.bytes().await.unwrap().is_empty());
+        let responses = &api.specification()["paths"][path][operation]["responses"];
+        assert_eq!(responses["204"].is_object(), status == 204, "{path}");
+        if status == 204 {
+            assert!(responses["204"]["content"].is_null());
+        }
+    }
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
 async fn optional_json_transport_presence_over_chunked_http1_and_real_http2() {
     let mut runtime = RuntimeBuilder::default();
     let reg = EndpointRegistration::prepare(
@@ -682,6 +836,115 @@ async fn optional_json_transport_presence_over_chunked_http1_and_real_http2() {
     );
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn offline_version_documents_separate_variants_and_neutral_routes() {
+    let versioning = |mapped: Vec<String>, readers, neutral| Versioning {
+        supported: vec![ApiVersion::new("1"), ApiVersion::new("2")],
+        mapped,
+        readers,
+        default: None,
+        neutral,
+    };
+    let mut runtime = RuntimeBuilder::default();
+    let mut one = contract(HttpMethod::Post, "/variants", "one", true);
+    one.versioning = Some(versioning(
+        vec!["1".into()],
+        vec![VersionReader::Header("x-version".into())],
+        false,
+    ));
+    let one = EndpointRegistration::prepare(&mut runtime, one, Probe::<60>::new(true)).unwrap();
+    let mut two = contract(HttpMethod::Post, "/variants", "two", true);
+    two.versioning = Some(versioning(
+        vec!["2".into()],
+        vec![VersionReader::Header("x-version".into())],
+        false,
+    ));
+    let two = EndpointRegistration::prepare(&mut runtime, two, Probe::<61>::new(true)).unwrap();
+    let mut expanded = contract(HttpMethod::Get, "/v/{version}/expanded", "expanded", false);
+    expanded.versioning = Some(versioning(
+        Vec::new(),
+        vec![VersionReader::UrlSegment],
+        false,
+    ));
+    let expanded =
+        EndpointRegistration::prepare(&mut runtime, expanded, Probe::<62>::new(false)).unwrap();
+    let mut neutral = contract(HttpMethod::Get, "/neutral", "neutral", false);
+    neutral.versioning = Some(versioning(
+        Vec::new(),
+        vec![VersionReader::Header("x-version".into())],
+        true,
+    ));
+    let neutral =
+        EndpointRegistration::prepare(&mut runtime, neutral, Probe::<63>::new(false)).unwrap();
+    let plain = EndpointRegistration::prepare(
+        &mut runtime,
+        contract(HttpMethod::Get, "/plain", "plain", false),
+        Probe::<64>::new(false),
+    )
+    .unwrap();
+
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder
+        .endpoint(two)
+        .unwrap()
+        .endpoint(one)
+        .unwrap()
+        .endpoint(expanded)
+        .unwrap()
+        .endpoint(neutral)
+        .unwrap()
+        .endpoint(plain)
+        .unwrap();
+    assert!(builder.specification_for_version(Some("3")).is_none());
+    for (version, name, omitted, sibling) in [("1", "one", "two", "2"), ("2", "two", "one", "1")] {
+        let document = builder.specification_for_version(Some(version)).unwrap();
+        assert_eq!(document["info"]["version"], version);
+        assert!(document["paths"][format!("/v/{version}/expanded")]["get"].is_object());
+        assert!(document["paths"][format!("/v/{sibling}/expanded")].is_null());
+        assert!(document["paths"]["/neutral"].is_null());
+        assert!(document["paths"]["/plain"].is_null());
+        let operation = &document["paths"]["/variants"]["post"];
+        assert_eq!(operation["x-route-name"], name);
+        assert_eq!(operation["x-api-versions"], json!([version]));
+        let selector = operation["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|parameter| parameter["name"] == "x-version")
+            .unwrap();
+        assert_eq!(selector["schema"]["enum"], json!([version]));
+        let schemas = &document["components"]["schemas"];
+        assert!(schemas["Problem"].is_object());
+        assert!(schemas[format!("Body_{name}")].is_object());
+        assert!(schemas[format!("Body_{omitted}")].is_null());
+    }
+    let neutral_doc = builder.specification_for_version(None).unwrap();
+    let operation = &neutral_doc["paths"]["/neutral"]["get"];
+    assert_eq!(operation["x-api-version-neutral"], true);
+    assert!(operation["responses"]["200"]["headers"]["api-supported-versions"].is_null());
+    assert!(neutral_doc["paths"]["/plain"]["get"].is_object());
+    assert!(neutral_doc["paths"]["/variants"].is_null());
+
+    let api = builder.build();
+    assert!(api.specification()["paths"]["/v/1/expanded"]["get"].is_object());
+    assert!(api.specification()["paths"]["/v/2/expanded"]["get"].is_object());
+    let (url, task) = serve(&api).await;
+    let response = reqwest::Client::new()
+        .get(format!("{url}/neutral"))
+        .bearer_auth("allowed")
+        .header("x-version", "unsupported")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    for name in ["api-supported-versions", "sunset", "deprecation", "link"] {
+        assert!(!response.headers().contains_key(name), "{name}");
+    }
+    assert!(response.json::<Value>().await.unwrap()["api_version"].is_null());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -792,6 +1055,109 @@ async fn version_expansion_header_query_media_metadata_and_headers_on_validation
     assert!(api.specification()["paths"]["/v/2/items"]["get"].is_object());
     task.abort();
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn resolved_url_version_headers_survive_auth_and_rate_middleware() {
+    const SUNSET: &str = "Sun, 01 Nov 2026 00:00:00 GMT";
+    const DEPRECATION: &str = "@1793491200";
+    const LINK: &str = "</migration>; rel=\"sunset\"";
+    let mut version = ApiVersion::new("1");
+    version.sunset = Some(SUNSET.into());
+    version.deprecation = Some(DEPRECATION.into());
+    version.link = Some(LINK.into());
+    let mut route = contract(
+        HttpMethod::Get,
+        "/v/{version}/items",
+        "limited-version",
+        false,
+    );
+    route.versioning = Some(Versioning {
+        supported: vec![version, ApiVersion::new("2"), ApiVersion::new("3")],
+        mapped: vec!["1".into(), "2".into()],
+        readers: vec![
+            VersionReader::UrlSegment,
+            VersionReader::Header("x-api-version".into()),
+        ],
+        default: None,
+        neutral: false,
+    });
+    let window = Duration::from_secs(3600);
+    route.rate = Some(
+        RatePolicy::new(
+            "versioned-read",
+            RateLimiter::new(RateAlgorithm::Fixed { permits: 1, window }, 4, window).unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut runtime = RuntimeBuilder::default();
+    let probe = Probe::<42>::new(false);
+    let calls = Arc::clone(&probe.calls);
+    let registration = EndpointRegistration::prepare(&mut runtime, route, probe).unwrap();
+    let mut builder = NativeApiBuilder::new(runtime.build(), authenticate);
+    builder.endpoint(registration).unwrap();
+    let spec = builder.specification_for_version(Some("1")).unwrap();
+    for status in ["200", "401", "403", "429"] {
+        let headers = &spec["paths"]["/v/1/items"]["get"]["responses"][status]["headers"];
+        for name in ["api-supported-versions", "sunset", "deprecation", "link"] {
+            assert_eq!(headers[name]["schema"]["type"], "string", "{status} {name}");
+        }
+    }
+    assert!(builder.specification_for_version(Some("3")).is_none());
+    let (url, server) = serve(&builder.build()).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    for (token, status) in [
+        (None, 401),
+        (Some("denied"), 403),
+        (Some("allowed"), 200),
+        (Some("allowed"), 429),
+    ] {
+        let request = client.get(format!("{url}/v/1/items"));
+        let request = match token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["api-supported-versions"], "1, 2");
+        assert_eq!(response.headers()["sunset"], SUNSET);
+        assert_eq!(response.headers()["deprecation"], DEPRECATION);
+        assert_eq!(response.headers()["link"], LINK);
+        assert_eq!(
+            response.headers().contains_key("www-authenticate"),
+            status == 401
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let second = client
+        .get(format!("{url}/v/2/items"))
+        .bearer_auth("other")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.headers()["api-supported-versions"], "1, 2");
+    for name in ["sunset", "deprecation", "link"] {
+        assert!(!second.headers().contains_key(name));
+    }
+    let conflict = client
+        .get(format!("{url}/v/1/items"))
+        .header("x-api-version", "2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 400);
+    assert!(!conflict.headers().contains_key("api-supported-versions"));
+    let unmapped = client.get(format!("{url}/v/3/items")).send().await.unwrap();
+    assert_eq!(unmapped.status(), 404);
+    assert!(!unmapped.headers().contains_key("api-supported-versions"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]

@@ -4,12 +4,18 @@
 use std::error::Error;
 use std::time::Duration;
 
-use lapin::options::{ExchangeDeclareOptions, ExchangeDeleteOptions, QueueDeleteOptions};
+use lapin::options::{
+    ExchangeDeclareOptions, ExchangeDeleteOptions, QueueBindOptions, QueueDeclareOptions,
+    QueueDeleteOptions,
+};
 use lapin::types::FieldTable;
 use lapin::{Connection as AmqpConnection, ConnectionProperties};
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, WireMessage};
-use raddle_rabbitmq::{Binding, Connection, Exchange, ExchangeKind, Queue, Route, Topology};
+use raddle_rabbitmq::{
+    Binding, Connection, DeadLetter, Exchange, ExchangeBinding, ExchangeKind, ManagedResource,
+    Queue, QueueKind, QueueOptions, Requeue, Route, Topology, TopologyOptions,
+};
 use serde::{Deserialize, Serialize};
 
 fn exchange(name: &str, kind: ExchangeKind) -> Exchange {
@@ -31,6 +37,641 @@ fn binding(exchange: &str, queue: &str, key: &str) -> Binding {
         queue: queue.into(),
         routing_key: key.into(),
     }
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable same-vhost RabbitMQ fixture"]
+async fn identifier_prefix_scopes_routes_bindings_dead_letters_and_idle_removal()
+-> Result<(), Box<dyn Error>> {
+    let admin = Connection::connect(&std::env::var("RADDLE_RABBITMQ_TEST_URI")?).await?;
+    let application = Connection::connect(&std::env::var("RADDLE_RABBITMQ_APP_URI")?).await?;
+    let left = application.with_identifier_prefix("raddle-owned-left")?;
+    let right = application.with_identifier_prefix("raddle-owned-right")?;
+    let external = Topology::new(
+        [exchange("operator-dlx", ExchangeKind::Direct)],
+        [queue("incoming"), queue("operator-dead")],
+        [binding("operator-dlx", "operator-dead", "terminal")],
+    )?;
+    admin.declare_topology(&external).await?;
+    let plan = Topology::new_with_options(
+        [
+            exchange("orders", ExchangeKind::Topic),
+            exchange("work", ExchangeKind::Direct),
+            exchange("local-dlx", ExchangeKind::Direct),
+        ],
+        [
+            queue("incoming"),
+            queue("dead"),
+            queue("external-source"),
+            queue("default-source"),
+        ],
+        [
+            binding("work", "incoming", "order.created"),
+            binding("local-dlx", "dead", "terminal"),
+        ],
+        TopologyOptions {
+            exchange_bindings: vec![ExchangeBinding {
+                source: "orders".into(),
+                destination: "work".into(),
+                routing_key: "order.*".into(),
+            }],
+            queues: [
+                (
+                    "incoming".into(),
+                    QueueOptions {
+                        dead_letter: Some(DeadLetter {
+                            exchange: "local-dlx".into(),
+                            routing_key: Some("terminal".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "external-source".into(),
+                    QueueOptions {
+                        dead_letter: Some(DeadLetter {
+                            exchange: "operator-dlx".into(),
+                            routing_key: Some("terminal".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "default-source".into(),
+                    QueueOptions {
+                        dead_letter: Some(DeadLetter {
+                            exchange: "".into(),
+                            routing_key: Some("dead".into()),
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ]
+            .into(),
+            external_exchanges: vec!["operator-dlx".into()],
+            ..Default::default()
+        },
+    )?;
+    let collision = Topology::new_with_options(
+        [],
+        [queue("incoming")],
+        [],
+        TopologyOptions {
+            external_queues: vec!["raddle-owned-left-incoming".into()],
+            ..Default::default()
+        },
+    )?;
+    assert!(matches!(
+        left.declare_topology(&collision).await,
+        Err(raddle_rabbitmq::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        left.remove_idle(&collision, ManagedResource::Queue("incoming"))
+            .await,
+        Err(raddle_rabbitmq::Error::Invalid(_))
+    ));
+    left.declare_topology(&plan).await?;
+    left.declare_topology(&plan).await?;
+    right.declare_topology(&plan).await?;
+    let routes = || {
+        [
+            Route {
+                alias: "event".into(),
+                exchange: "orders".into(),
+                routing_key: "order.created".into(),
+            },
+            Route {
+                alias: "direct".into(),
+                exchange: "".into(),
+                routing_key: "incoming".into(),
+            },
+            Route {
+                alias: "external".into(),
+                exchange: "".into(),
+                routing_key: "external-source".into(),
+            },
+            Route {
+                alias: "default".into(),
+                exchange: "".into(),
+                routing_key: "default-source".into(),
+            },
+        ]
+    };
+    let left_sender = left.publisher(routes()).await?;
+    let right_sender = right.publisher(routes()).await?;
+    let mut left_listener = left.receiver("incoming", 1).await?;
+    let mut right_listener = right.receiver("incoming", 1).await?;
+    let mut left_dead = left.receiver("dead", 1).await?;
+    let mut external_source = left.receiver("external-source", 1).await?;
+    let mut default_source = left.receiver("default-source", 1).await?;
+    let mut operator_dead = admin.receiver("operator-dead", 1).await?;
+    let mut sentinel = admin.receiver("incoming", 1).await?;
+    let [this_order, external_order, sibling_order, default_order] =
+        [(); 4].map(|()| Envelope::encode(&Probe).unwrap());
+    let wait = Duration::from_secs(5);
+    let quiet = Duration::from_millis(250);
+
+    left_sender.publish("event", &this_order).await?;
+    let mut held = left_listener
+        .receive(wait)
+        .await?
+        .ok_or("prefixed binding missed")?;
+    assert_eq!(held.decode()?.id(), this_order.id());
+    held.reject(Requeue::No).await?;
+    let mut moved = left_dead
+        .receive(wait)
+        .await?
+        .ok_or("prefixed DLX missed")?;
+    assert_eq!(moved.decode()?.id(), this_order.id());
+    moved.complete().await?;
+    assert!(right_listener.receive(quiet).await?.is_none());
+    assert!(sentinel.receive(quiet).await?.is_none());
+
+    left_sender.publish("default", &default_order).await?;
+    let mut held = default_source
+        .receive(wait)
+        .await?
+        .ok_or("default DLX source missed")?;
+    held.reject(Requeue::No).await?;
+    let mut moved = left_dead
+        .receive(wait)
+        .await?
+        .ok_or("default DLX queue name missed")?;
+    assert_eq!(moved.decode()?.id(), default_order.id());
+    moved.complete().await?;
+
+    left_sender.publish("external", &external_order).await?;
+    let mut held = external_source
+        .receive(wait)
+        .await?
+        .ok_or("prefixed default route missed")?;
+    held.reject(Requeue::No).await?;
+    let mut moved = operator_dead
+        .receive(wait)
+        .await?
+        .ok_or("literal external DLX missed")?;
+    assert_eq!(moved.decode()?.id(), external_order.id());
+    moved.complete().await?;
+    assert!(matches!(
+        left.remove_idle(&plan, ManagedResource::Exchange("operator-dlx"))
+            .await,
+        Err(raddle_rabbitmq::Error::Invalid(_))
+    ));
+
+    left_listener.close().await?;
+    left.remove_idle(&plan, ManagedResource::Queue("incoming"))
+        .await?;
+    assert!(matches!(
+        left_sender.publish("direct", &this_order).await,
+        Err(TransportError::Rejected)
+    ));
+    right_sender.publish("direct", &sibling_order).await?;
+    let mut remaining = right_listener
+        .receive(wait)
+        .await?
+        .ok_or("sibling queue removed")?;
+    assert_eq!(remaining.decode()?.id(), sibling_order.id());
+    remaining.complete().await?;
+    assert!(sentinel.receive(quiet).await?.is_none());
+    right_listener.close().await?;
+    left_dead.close().await?;
+    external_source.close().await?;
+    default_source.close().await?;
+    operator_dead.close().await?;
+    sentinel.close().await?;
+    left_sender.close().await?;
+    right_sender.close().await?;
+    application.close().await?;
+    admin.close().await?;
+    println!(
+        "same logical plan in two prefixes routed, dead-lettered and removed only within the selected prefix; literal operator resources survived"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires one disposable RabbitMQ with two separately authorized loopback vhosts"]
+async fn same_names_in_two_vhosts_keep_delivery_and_reopen_isolated() -> Result<(), Box<dyn Error>>
+{
+    let left_uri = std::env::var("RADDLE_RABBITMQ_LEFT_VHOST_URI")?;
+    let right_uri = std::env::var("RADDLE_RABBITMQ_RIGHT_VHOST_URI")?;
+    let mut left_on_right = url::Url::parse(&left_uri)?;
+    let right_url = url::Url::parse(&right_uri)?;
+    assert_eq!(left_on_right.scheme(), "amqp");
+    assert_eq!(left_on_right.host_str(), Some("127.0.0.1"));
+    assert_eq!(left_on_right.host(), right_url.host());
+    assert_eq!(left_on_right.port(), right_url.port());
+    assert_ne!(left_on_right.path(), right_url.path());
+    assert_ne!(left_on_right.username(), right_url.username());
+    left_on_right.set_path(right_url.path());
+    assert!(matches!(
+        Connection::connect(left_on_right.as_str()).await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+
+    let left = Connection::connect(&left_uri).await?;
+    let right = Connection::connect(&right_uri).await?;
+    let id = uuid::Uuid::new_v4().simple();
+    let source = format!("raddle-owned-source-{id}");
+    let topic = format!("raddle-owned-topic-{id}");
+    let topology = Topology::new(
+        vec![exchange(&topic, ExchangeKind::Direct)],
+        vec![queue(&source)],
+        vec![binding(&topic, &source, "work")],
+    )?;
+    left.declare_topology(&topology).await?;
+    right.declare_topology(&topology).await?;
+    let route = || {
+        [Route {
+            alias: "input".into(),
+            exchange: topic.clone(),
+            routing_key: "work".into(),
+        }]
+    };
+    let left_sender = left.publisher(route()).await?;
+    let right_sender = right.publisher(route()).await?;
+    let left_input = Envelope::encode(&Probe)?.with_header("tenant".into(), "right".into())?;
+    let right_input = Envelope::encode(&Probe)?;
+    let mut left_listener = left.receiver(&source, 1).await?;
+    let mut right_listener = right.receiver(&source, 1).await?;
+    left_sender.publish("input", &left_input).await?;
+    assert!(
+        right_listener
+            .receive(Duration::from_millis(250))
+            .await?
+            .is_none()
+    );
+    let held = left_listener
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("left original missing")?;
+    assert_eq!(held.decode()?.id(), left_input.id());
+    drop(held);
+    left_listener.close().await?;
+    left_sender.close().await?;
+    left.close().await?;
+
+    right_sender.publish("input", &right_input).await?;
+    let mut neighbor = right_listener
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("right original missing")?;
+    assert_eq!(neighbor.decode()?.id(), right_input.id());
+    neighbor.complete().await?;
+    let reopened = Connection::connect(&left_uri).await?;
+    let mut successor = reopened.receiver(&source, 1).await?;
+    let mut original = successor
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("left original lost after reopen")?;
+    assert_eq!(original.decode()?.id(), left_input.id());
+    original.complete().await?;
+    assert!(
+        right_listener
+            .receive(Duration::from_millis(250))
+            .await?
+            .is_none()
+    );
+    successor.close().await?;
+    reopened.close().await?;
+    right_listener.close().await?;
+    right_sender.close().await?;
+    right.close().await?;
+    println!(
+        "identically named routes stayed vhost-local; broker refused cross-vhost credentials; held original reopened only in its configured vhost"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable RabbitMQ with separate application and fixture-admin users"]
+async fn idle_removal_only_affects_the_explicit_owned_resources() -> Result<(), Box<dyn Error>> {
+    let admin = AmqpConnection::connect(
+        &std::env::var("RADDLE_RABBITMQ_TEST_URI")?,
+        ConnectionProperties::default(),
+    )
+    .await?;
+    let operator = admin.create_channel().await?;
+    let application = Connection::connect(&std::env::var("RADDLE_RABBITMQ_APP_URI")?).await?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let first_queue = format!("raddle-owned-first-queue-{suffix}");
+    let first_exchange = format!("raddle-owned-first-exchange-{suffix}");
+    let second_queue = format!("raddle-owned-second-queue-{suffix}");
+    let second_exchange = format!("raddle-owned-second-exchange-{suffix}");
+    let external_queue = format!("raddle-external-queue-{suffix}");
+    let external_exchange = format!("raddle-external-exchange-{suffix}");
+    operator
+        .queue_declare(
+            external_queue.clone().into(),
+            QueueDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .exchange_declare(
+            external_exchange.clone().into(),
+            lapin::ExchangeKind::Direct,
+            ExchangeDeclareOptions {
+                durable: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .queue_bind(
+            external_queue.clone().into(),
+            external_exchange.clone().into(),
+            "work".into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+
+    let first = Topology::new_with_options(
+        vec![exchange(&first_exchange, ExchangeKind::Direct)],
+        vec![queue(&first_queue)],
+        vec![binding(&first_exchange, &first_queue, "work")],
+        TopologyOptions {
+            external_queues: vec![external_queue.clone()],
+            external_exchanges: vec![external_exchange.clone()],
+            ..Default::default()
+        },
+    )?;
+    let second = Topology::new(
+        vec![exchange(&second_exchange, ExchangeKind::Direct)],
+        vec![queue(&second_queue)],
+        vec![binding(&second_exchange, &second_queue, "work")],
+    )?;
+    application.declare_topology(&first).await?;
+    application.declare_topology(&second).await?;
+    for resource in [
+        ManagedResource::Queue(&external_queue),
+        ManagedResource::Exchange(&external_exchange),
+        ManagedResource::Queue(&second_queue),
+        ManagedResource::Exchange(&second_exchange),
+    ] {
+        assert!(matches!(
+            application.remove_idle(&first, resource).await,
+            Err(raddle_rabbitmq::Error::Invalid(_))
+        ));
+    }
+    let publisher = application
+        .publisher([
+            Route {
+                alias: "first".into(),
+                exchange: first_exchange.clone(),
+                routing_key: "work".into(),
+            },
+            Route {
+                alias: "second".into(),
+                exchange: second_exchange.clone(),
+                routing_key: "work".into(),
+            },
+            Route {
+                alias: "external".into(),
+                exchange: external_exchange.clone(),
+                routing_key: "work".into(),
+            },
+        ])
+        .await?;
+    let original = Envelope::encode(&Probe)?;
+    publisher.publish("first", &original).await?;
+    assert!(matches!(
+        application
+            .remove_idle(&first, ManagedResource::Queue(&first_queue))
+            .await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+    assert!(matches!(
+        application
+            .remove_idle(&first, ManagedResource::Exchange(&first_exchange))
+            .await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+    let mut worker = application.receiver(&first_queue, 1).await?;
+    let mut held = worker
+        .receive(Duration::from_secs(5))
+        .await?
+        .ok_or("missing original")?;
+    assert_eq!(held.decode()?.id(), original.id());
+    held.complete().await?;
+    assert!(matches!(
+        application
+            .remove_idle(&first, ManagedResource::Queue(&first_queue))
+            .await,
+        Err(raddle_rabbitmq::Error::Broker)
+    ));
+    worker.close().await?;
+    application
+        .remove_idle(&first, ManagedResource::Queue(&first_queue))
+        .await?;
+    application
+        .remove_idle(&first, ManagedResource::Exchange(&first_exchange))
+        .await?;
+
+    let absent_queue = admin.create_channel().await?;
+    assert!(
+        absent_queue
+            .queue_declare(
+                first_queue.into(),
+                QueueDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+                FieldTable::default()
+            )
+            .await
+            .is_err()
+    );
+    let absent_exchange = admin.create_channel().await?;
+    assert!(
+        absent_exchange
+            .exchange_declare(
+                first_exchange.into(),
+                lapin::ExchangeKind::Direct,
+                ExchangeDeclareOptions {
+                    passive: true,
+                    ..Default::default()
+                },
+                FieldTable::default()
+            )
+            .await
+            .is_err()
+    );
+    for (route, queue) in [("second", second_queue), ("external", external_queue)] {
+        publisher.publish(route, &original).await?;
+        let remaining = operator
+            .basic_get(queue.into(), Default::default())
+            .await?
+            .ok_or("neighbor lost")?;
+        assert_eq!(
+            Envelope::from_slice(&remaining.delivery.data, Default::default())?.id(),
+            original.id()
+        );
+        remaining.ack(Default::default()).await?;
+    }
+    publisher.close().await?;
+    application.close().await?;
+    admin.close(200, "done".into()).await?;
+    println!(
+        "scoped application removed only its idle queue and exchange; populated, active, bound, other-prefix and external controls retained custody"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable RabbitMQ fixture with separately scoped application and fixture-admin users"]
+async fn typed_queue_arguments_exchange_chain_and_externally_owned_objects()
+-> Result<(), Box<dyn Error>> {
+    let admin = AmqpConnection::connect(
+        &std::env::var("RADDLE_RABBITMQ_TEST_URI")?,
+        ConnectionProperties::default(),
+    )
+    .await?;
+    let operator = admin.create_channel().await?;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let operator_exchange = format!("raddle-external-dead-{suffix}");
+    let operator_queue = format!("raddle-external-audit-{suffix}");
+    operator
+        .exchange_declare(
+            operator_exchange.clone().into(),
+            lapin::ExchangeKind::Direct,
+            ExchangeDeclareOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .queue_declare(
+            operator_queue.clone().into(),
+            QueueDeclareOptions {
+                durable: true,
+                ..QueueDeclareOptions::default()
+            },
+            FieldTable::default(),
+        )
+        .await?;
+    operator
+        .queue_bind(
+            operator_queue.clone().into(),
+            operator_exchange.clone().into(),
+            "terminal".into(),
+            QueueBindOptions::default(),
+            FieldTable::default(),
+        )
+        .await?;
+    let owned = |kind: &str| format!("raddle-owned-{kind}-{suffix}");
+    let ingress = owned("ingress");
+    let routing = owned("routing");
+    let orders = owned("quorum");
+    let stream = owned("stream");
+    let control = owned("classic");
+    let plan = |limit| {
+        Topology::new_with_options(
+            [
+                exchange(&ingress, ExchangeKind::Topic),
+                exchange(&routing, ExchangeKind::Direct),
+            ],
+            [queue(&orders), queue(&stream), queue(&control)],
+            [
+                binding(&routing, &orders, "market.order"),
+                binding(&routing, &stream, "retain"),
+            ],
+            TopologyOptions {
+                default_queue_kind: Some(QueueKind::Quorum),
+                queues: [
+                    (
+                        orders.clone(),
+                        QueueOptions {
+                            delivery_limit: Some(limit),
+                            dead_letter: Some(DeadLetter {
+                                exchange: operator_exchange.clone(),
+                                routing_key: Some("terminal".into()),
+                            }),
+                            ..QueueOptions::default()
+                        },
+                    ),
+                    (
+                        stream.clone(),
+                        QueueOptions {
+                            kind: Some(QueueKind::Stream),
+                            ..QueueOptions::default()
+                        },
+                    ),
+                    (
+                        control.clone(),
+                        QueueOptions {
+                            kind: Some(QueueKind::Classic),
+                            ..QueueOptions::default()
+                        },
+                    ),
+                ]
+                .into(),
+                exchange_bindings: vec![ExchangeBinding {
+                    source: ingress.clone(),
+                    destination: routing.clone(),
+                    routing_key: "market.*".into(),
+                }],
+                external_queues: vec![
+                    operator_queue.clone(),
+                    format!("raddle-external-missing-{suffix}"),
+                ],
+                external_exchanges: vec![operator_exchange.clone()],
+            },
+        )
+    };
+    let connection = Connection::connect(&std::env::var("RADDLE_RABBITMQ_APP_URI")?).await?;
+    let configured = plan(25)?;
+    connection.declare_topology(&configured).await?;
+    connection.declare_topology(&configured).await?;
+    assert!(connection.declare_topology(&plan(26)?).await.is_err());
+    let publisher = connection
+        .publisher([
+            Route {
+                alias: "orders".into(),
+                exchange: ingress.clone(),
+                routing_key: "market.order".into(),
+            },
+            Route {
+                alias: "wrong".into(),
+                exchange: ingress,
+                routing_key: "other.order".into(),
+            },
+            Route {
+                alias: "archive".into(),
+                exchange: routing,
+                routing_key: "retain".into(),
+            },
+        ])
+        .await?;
+    let mut source = connection.receiver(&orders, 1).await?;
+    let mut control = connection.receiver(&operator_queue, 1).await?;
+    let original = Envelope::encode(&Probe)?;
+    assert_eq!(
+        publisher.publish("wrong", &original).await,
+        Err(TransportError::Rejected)
+    );
+    publisher.publish("orders", &original).await?;
+    let mut delivery = source.receive(Duration::from_secs(5)).await?.unwrap();
+    assert_eq!(delivery.decode()?.id(), original.id());
+    delivery.reject(Requeue::No).await?;
+    let mut terminal = control.receive(Duration::from_secs(5)).await?.unwrap();
+    assert_eq!(terminal.decode()?.id(), original.id());
+    terminal.complete().await?;
+    publisher.publish("archive", &original).await?;
+    source.close().await?;
+    control.close().await?;
+    publisher.close().await?;
+    connection.close().await?;
+    operator.close(200, "complete".into()).await?;
+    admin.close(200, "complete".into()).await?;
+    println!(
+        "topology_suffix={suffix}: managed E2E routing, confirmed stream publish, external DLX/queue received the original, identical redeclare accepted and quorum drift refused"
+    );
+    Ok(())
 }
 
 #[test]

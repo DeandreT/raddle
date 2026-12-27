@@ -143,6 +143,10 @@ pub async fn exercise(connection: &Connection) -> TestResult {
         .map_err(|error| format!("receiving subscription dead letters: {error}"))?;
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].decode()?.id(), envelope.id());
+    assert_eq!(
+        received[0].dead_letter_metadata().reason,
+        Some("test-subscription-poison")
+    );
     eprintln!(
         "adapter contract: complete subscription dead letter at {:?}",
         started.elapsed()

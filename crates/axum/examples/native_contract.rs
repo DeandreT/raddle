@@ -1,4 +1,5 @@
-//! Minimal explicit native endpoint registration (not a production identity issuer).
+//! Minimal explicit native endpoint registration. Pass `openapi --list` or
+//! `openapi --route /items --output items.json` to work offline.
 
 use std::convert::Infallible;
 
@@ -84,6 +85,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registration = EndpointRegistration::prepare(&mut runtime, contract, CreateItemEndpoint)?;
     let mut api = NativeApiBuilder::new(runtime.build(), development_authentication);
     api.endpoint(registration)?;
+    let mut args = std::env::args_os().skip(1);
+    if let Some(command) = args.next() {
+        if command != "openapi" {
+            return Err("expected the openapi command or no arguments to serve".into());
+        }
+        api.run_openapi_command(args, std::io::stdout().lock())?;
+        return Ok(());
+    }
     let api = api.build();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     axum::serve(listener, api.router()).await?;

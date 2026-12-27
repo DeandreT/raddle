@@ -2,11 +2,18 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use futures_util::stream::{Stream, StreamExt};
+pub use raddle::storage::StorageAction;
 use raddle::wire::Envelope;
 use raddle_postgres::{Delivery, Scope};
 
 use crate::{BoxFuture, MessageContext};
+
+mod postgres_documents;
+mod postgres_events;
+pub use postgres_documents::PostgresDocuments;
+pub use postgres_events::{EventIntent, PostgresEvents};
 
 /// An outgoing intent resolved before commit. Every delivery must use durable custody.
 #[derive(Clone, Debug)]
@@ -17,6 +24,59 @@ pub struct Outgoing {
     pub deliveries: Vec<Delivery>,
 }
 
+impl Outgoing {
+    /// Sets the due time of every destination before the effects are staged.
+    #[must_use]
+    pub fn with_available_at(mut self, available_at: DateTime<Utc>) -> Self {
+        for delivery in &mut self.deliveries {
+            delivery.available_at = available_at;
+        }
+        self
+    }
+}
+
+/// A prepared local child to return from a grouped PostgreSQL transaction.
+/// Its routing, logical group and exemption are resolved before staging.
+pub struct PreparedOutgoing {
+    pub(crate) store: raddle_postgres::Store,
+    pub(crate) grouping: raddle_postgres::grouping::Grouping,
+    pub(crate) delivery: Delivery,
+    pub(crate) original: Arc<Envelope>,
+    pub(crate) final_envelope: Envelope,
+    pub(crate) path: Vec<(String, u32)>,
+    pub(crate) route_plan: [u8; 32],
+    pub(crate) exempt: bool,
+}
+
+impl PreparedOutgoing {
+    pub(crate) async fn stage(
+        &self,
+        scope: &mut Scope<'static>,
+        context: &MessageContext,
+    ) -> Result<uuid::Uuid, raddle_postgres::Error> {
+        if !scope.shares_grouped_store(&self.store) {
+            return Err(raddle_postgres::Error::Invalid(
+                "returned grouped child must share the parent store",
+            ));
+        }
+        let prepared = self.grouping.prepare(
+            context.origin().tenant(),
+            &self.final_envelope,
+            &self.delivery,
+            self.exempt,
+        )?;
+        scope
+            .stage_grouped_branch(
+                context.origin().source(),
+                &self.original,
+                &self.path,
+                Some(&self.route_plan),
+                prepared,
+            )
+            .await
+    }
+}
+
 /// Failure of an inline action, without converting it into an independent child retry.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -24,6 +84,9 @@ pub enum EffectError {
     /// A SQL/staging operation failed; the root transaction is rolled back.
     #[error("transactional effect failed")]
     Storage(#[from] raddle_postgres::Error),
+    /// A returned event operation failed in the parent transaction.
+    #[error("transactional event effect failed")]
+    Event(#[from] raddle_postgres::events::EventError),
     /// An application-provided action failed. Use a fixed classification, not data.
     #[error("inline effect failed: {0}")]
     Failed(&'static str),
@@ -49,6 +112,8 @@ type Inline<S> = Box<
 pub enum Effect<S> {
     /// Persist in the root transaction; execute/retry as an independent child later.
     Outgoing(Outgoing),
+    /// Stage the resolved child in the parent's actual grouped transaction.
+    Prepared(Box<PreparedOutgoing>),
     /// Execute before commit using exactly the root's SQL session and resources.
     Inline(Inline<S>),
     /// Execute inline, but acknowledge that file/network actions cannot be rolled back.
@@ -58,6 +123,11 @@ pub enum Effect<S> {
 }
 
 impl<S: Send + 'static> Effect<S> {
+    /// Converts a grouped child into an effect using the same finite budget.
+    pub fn prepared(outgoing: PreparedOutgoing) -> Self {
+        Self::Prepared(Box::new(outgoing))
+    }
+
     /// Builds an inline transactional action. SQL must use the provided scope.
     pub fn inline<F>(action: F) -> Self
     where
@@ -101,25 +171,6 @@ impl<S: Send + 'static> Effect<S> {
     }
 }
 
-/// Pure typed storage decisions. `Store` means update-existing, not implicit upsert.
-/// A repository must implement `Upsert` separately or reject it explicitly.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub enum StorageAction<T> {
-    /// Require absence.
-    Insert(T),
-    /// Require an existing record.
-    Update(T),
-    /// Store/update an existing record (never silently reinterpret as upsert).
-    Store(T),
-    /// Explicit insert-or-update, if supported by this repository.
-    Upsert(T),
-    /// Delete the supplied record identity.
-    Delete(T),
-    /// Do not perform storage I/O.
-    Nothing,
-}
-
 /// Typed repository boundary; implementations use only the enrolled SQL session.
 pub trait Storage<T, S>: Send + Sync {
     /// Executes one decision inline. Rejected decisions must return an error.
@@ -156,6 +207,15 @@ impl<S> Effects<S> {
         self.0.push(effect);
         Ok(())
     }
+    /// Inspects ordinary outgoing intents in return order without executing them.
+    /// Prepared grouped children and inline or post-commit actions are excluded.
+    pub fn outgoing(&self) -> impl Iterator<Item = &Outgoing> {
+        self.0.iter().filter_map(|effect| match effect {
+            Effect::Outgoing(intent) => Some(intent),
+            _ => None,
+        })
+    }
+
     /// Collects an explicit async stream under cancellation and the same budget.
     /// Nothing is persisted until the complete stream succeeds, so cancellation
     /// rolls back the root rather than losing a partially acknowledged return.

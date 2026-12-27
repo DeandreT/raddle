@@ -1,10 +1,15 @@
 //! Migration compatibility with already persisted legacy job states.
 #![allow(clippy::unwrap_used)]
 
+use std::{borrow::Cow, collections::BTreeMap};
+
 use chrono::Utc;
-use raddle::wire::{Envelope, WireMessage};
-use raddle_postgres::{JobStatus, Store};
+use raddle::wire::{Codecs, Envelope, WireMessage};
+use raddle_postgres::{
+    Delivery, DeliveryKind, Error, HandlerFailure, JobStatus, RetryPolicy, Store, Worker,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -73,4 +78,265 @@ async fn migration_upgrades_populated_four_state_schema_without_reclassifying_su
         JobStatus::Discarded
     );
     assert_eq!(store.statistics("tenant").await.unwrap().completed, 1);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn edited_replay_preserves_ordinary_and_recovered_admission(pool: PgPool) {
+    const EDIT_MIGRATION: i64 = 20261203202000;
+    let mut predecessor = sqlx::migrate!();
+    let incoming = predecessor
+        .iter()
+        .find(|migration| migration.version == EDIT_MIGRATION)
+        .unwrap()
+        .checksum
+        .to_vec();
+    predecessor.migrations = Cow::Owned(
+        predecessor
+            .iter()
+            .filter(|migration| migration.version != EDIT_MIGRATION)
+            .cloned()
+            .collect(),
+    );
+    predecessor.run(&pool).await.unwrap();
+    let mut expected = migration_checksums(&pool).await;
+    assert!(
+        !expected
+            .iter()
+            .any(|(version, _)| *version == EDIT_MIGRATION)
+    );
+
+    let store = Store::new(pool.clone());
+    sqlx::query("CREATE TABLE corrected_effects(body text NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut worker = Worker::new(store.clone(), RetryPolicy::default());
+    worker
+        .handle::<Failed, _>("orders", Codecs::default(), |message, scope| {
+            Box::pin(async move {
+                if message.private == "bad" {
+                    return Err(HandlerFailure::Reject);
+                }
+                sqlx::query("INSERT INTO corrected_effects VALUES($1)")
+                    .bind(message.private)
+                    .execute(scope.connection())
+                    .await
+                    .map_err(|_| HandlerFailure::Reject)?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let original = || {
+        Envelope::encode(&Failed {
+            private: "bad".into(),
+        })
+        .unwrap()
+        .with_header("key".into(), "retained".into())
+        .unwrap()
+    };
+    let ordinary = original();
+    let recovered = original();
+    let delivery = Delivery::new(DeliveryKind::Local, "orders", Utc::now());
+    let deliveries = std::slice::from_ref(&delivery);
+    let mut scope = store.begin().await.unwrap();
+    let ids = scope
+        .stage("upstream", "tenant", &ordinary, deliveries)
+        .await
+        .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+    assert_eq!(worker.run_once(1).await.unwrap(), 1);
+    let diagnostics = BTreeMap::from([("native-reason".into(), "rejected".into())]);
+    let recovered_id = store
+        .recover_dead_letter("native-error", "tenant", "orders", &recovered, &diagnostics)
+        .await
+        .unwrap();
+    let fingerprint = || async {
+        sqlx::query_scalar::<_, Vec<u8>>("SELECT fingerprint FROM raddle_jobs WHERE id=$1")
+            .bind(recovered_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let original_fingerprint = fingerprint().await;
+    assert!(
+        store
+            .replay(
+                "tenant",
+                recovered_id,
+                "operator",
+                "try original",
+                Utc::now()
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(worker.run_once(1).await.unwrap(), 1);
+
+    store.migrate().await.unwrap();
+    expected.push((EDIT_MIGRATION, incoming));
+    expected.sort_by_key(|(version, _)| *version);
+    assert_eq!(migration_checksums(&pool).await, expected);
+    eprintln!(
+        "retained {} installed SQLx versions and checksums; added only {EDIT_MIGRATION}",
+        expected.len() - 1
+    );
+
+    let edit = |tenant, id, value| {
+        store.edit_and_replay_dead_letter(
+            tenant,
+            id,
+            json!({ "private": value }),
+            "operator",
+            "correct bad input",
+            Utc::now(),
+        )
+    };
+    assert!(
+        !edit("other-tenant", recovered_id, "wrong tenant")
+            .await
+            .unwrap()
+    );
+    sqlx::query("ALTER TABLE raddle_replay_audit ADD CONSTRAINT fixture_reject_new_audit CHECK (false) NOT VALID")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(edit("tenant", recovered_id, "rolled back").await.is_err());
+    let failed_edit: (String, Vec<u8>, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT status,envelope,admitted_envelope FROM raddle_jobs WHERE id=$1")
+            .bind(recovered_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        failed_edit,
+        ("dead".into(), recovered.to_vec().unwrap(), None)
+    );
+    sqlx::query("ALTER TABLE raddle_replay_audit DROP CONSTRAINT fixture_reject_new_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        edit("tenant", ids[0], "ordinary corrected"),
+        edit("tenant", ids[0], "ordinary corrected")
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    assert!(
+        edit("tenant", recovered_id, "recovered corrected")
+            .await
+            .unwrap()
+    );
+
+    let mut scope = store.begin().await.unwrap();
+    assert_eq!(
+        scope
+            .stage("upstream", "tenant", &ordinary, deliveries)
+            .await
+            .unwrap(),
+        ids
+    );
+    assert_eq!(
+        scope
+            .stage_received("upstream", "tenant", &ordinary, deliveries)
+            .await
+            .unwrap(),
+        ids
+    );
+    scope.commit(Utc::now()).await.unwrap();
+    let corrected_recovered = Envelope::from_parts(
+        recovered.metadata(),
+        json!({"private":"recovered corrected"}),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        store
+            .recover_dead_letter("native-error", "tenant", "orders", &recovered, &diagnostics)
+            .await
+            .unwrap(),
+        recovered_id
+    );
+    assert!(matches!(
+        store
+            .recover_dead_letter(
+                "native-error",
+                "tenant",
+                "orders",
+                &corrected_recovered,
+                &diagnostics
+            )
+            .await,
+        Err(Error::IdentityConflict)
+    ));
+    assert!(matches!(
+        store
+            .recover_dead_letter(
+                "native-error",
+                "tenant",
+                "orders",
+                &recovered,
+                &BTreeMap::new()
+            )
+            .await,
+        Err(Error::IdentityConflict)
+    ));
+    assert_eq!(worker.run_once(2).await.unwrap(), 2);
+    assert_eq!(worker.run_once(2).await.unwrap(), 0);
+    assert_eq!(
+        store
+            .recover_dead_letter("native-error", "tenant", "orders", &recovered, &diagnostics)
+            .await
+            .unwrap(),
+        recovered_id
+    );
+
+    let effects: Vec<String> =
+        sqlx::query_scalar("SELECT body FROM corrected_effects ORDER BY body")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(effects, ["ordinary corrected", "recovered corrected"]);
+    let stored: (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT envelope,admitted_envelope FROM raddle_jobs WHERE id=$1")
+            .bind(recovered_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored,
+        (
+            corrected_recovered.to_vec().unwrap(),
+            recovered.to_vec().unwrap()
+        )
+    );
+    assert_eq!(fingerprint().await, original_fingerprint);
+    assert_eq!(
+        store
+            .recovered_dead_letter_diagnostics("tenant", recovered_id)
+            .await
+            .unwrap(),
+        Some(diagnostics)
+    );
+    assert!(
+        store
+            .recovered_dead_letter_diagnostics("other-tenant", recovered_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT reason FROM raddle_replay_audit WHERE job_id=$1 ORDER BY replayed_at",
+    )
+    .bind(recovered_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit, ["try original", "correct bad input"]);
+}
+
+async fn migration_checksums(pool: &PgPool) -> Vec<(i64, Vec<u8>)> {
+    sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }

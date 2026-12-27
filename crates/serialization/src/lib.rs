@@ -13,6 +13,8 @@ mod http_attributes;
 mod protection;
 mod registry;
 mod strict_json;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use bounds::Limits;
 pub use codecs::{BodyCodec, Json, MessagePack, MessagePackLayout, Protobuf};
