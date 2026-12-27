@@ -7,6 +7,8 @@ use futures_util::io::{AsyncRead, AsyncWrite};
 use raddle_policies::FixedWindowAcquisition;
 use tiberius::Client;
 
+pub mod logical_claims;
+
 const TICKS_PER_SECOND: i64 = 10_000_000;
 const SECONDS_FROM_ORIGIN_TO_UNIX: i64 = 62_135_596_800;
 
