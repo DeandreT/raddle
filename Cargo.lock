@@ -5007,6 +5007,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "raddle-sqlserver"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures-util",
+ "raddle-policies",
+ "thiserror 2.0.21",
+ "tiberius",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "raddle-sqs"
 version = "0.1.0"
 dependencies = [

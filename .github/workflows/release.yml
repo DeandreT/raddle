@@ -177,8 +177,8 @@ jobs:
           assert excluded == ["raddle-servicebus"], (
               f"Expected only raddle-servicebus to have publish = false, found {excluded!r}"
           )
-          assert len(publishable) == 31, (
-              f"Expected 31 publishable workspace crates, found {len(publishable)}: {publishable!r}"
+          assert len(publishable) == 32, (
+              f"Expected 32 publishable workspace crates, found {len(publishable)}: {publishable!r}"
           )
 
           for crate in publishable:

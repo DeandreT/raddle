@@ -1,0 +1,25 @@
+[package]
+name = "raddle-sqlserver"
+description = "SQL Server shared rate-limit counters for raddle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+chrono.workspace = true
+futures-util = { workspace = true, features = ["io"] }
+raddle-policies = { path = "../policies", version = "0.1.0" }
+thiserror.workspace = true
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+uuid.workspace = true
+
+[lints]
+workspace = true
