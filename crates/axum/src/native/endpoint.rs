@@ -17,12 +17,17 @@ use raddle_postgres::{Scope, Store};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tracing::{Instrument, Span, field};
+use uuid::Uuid;
 
 use super::{
-    CsrfPolicy, EndpointContract, EndpointResponse, Problem, RequestInput, ResourceWriter,
-    Validation,
+    CsrfPolicy, EndpointContract, EndpointResponse, HttpForwarding, MissingEntity, MissingResponse,
+    Problem, RequestInput, ResourceWriter, ResponseCache, Validation,
 };
-use crate::{Authenticator, Permission, Principal};
+use crate::{Permission, Principal};
+
+use super::AuthenticationFailure;
+use super::authentication::Verify;
 
 /// Explicit native endpoint with typed input, resource and domain error.
 /// All runtime hooks, including binding and resource authorization, execute while
@@ -48,6 +53,18 @@ pub trait Endpoint: Send + Sync + 'static {
         &self,
         input: &mut RequestInput,
     ) -> impl Future<Output = Result<Self::Input, Problem>> + Send;
+    /// Replaces or enriches the bound input before resource authorization and
+    /// validation. The replacement is passed to both checks and to the handler.
+    /// Returning a problem short-circuits the endpoint. The principal and
+    /// replay fingerprint remain those of the original authenticated request.
+    fn transform_input(
+        &self,
+        _context: &mut EndpointContext,
+        _parameters: &super::Parameters,
+        input: Self::Input,
+    ) -> impl Future<Output = Result<Self::Input, Problem>> + Send {
+        async move { Ok(input) }
+    }
     /// Loads/checks resource permissions on *every* request, before cache lookup.
     /// The default still requires the authenticated Invoke permission globally.
     fn authorize(
@@ -65,8 +82,8 @@ pub trait Endpoint: Send + Sync + 'static {
     ) -> impl Future<Output = Validation> + Send {
         async { Validation::NoProblems }
     }
-    /// Executes application behavior. Any replay scope is already the same scope
-    /// used by claim/response recording; use `context.scope()` for business writes.
+    /// Executes application behavior. PostgreSQL replay enrolls business writes
+    /// through `context.scope()`; SQLite claims do not enroll business writes.
     fn handle(
         &self,
         context: &mut EndpointContext,
@@ -100,10 +117,28 @@ pub trait Endpoint: Send + Sync + 'static {
     fn writers(&self) -> Vec<ResourceWriter<Self::Resource>> {
         Vec::new()
     }
+    /// OpenAPI schema for a configured writer's wire representation.
+    /// Writers without a schema retain the default string representation.
+    /// Evaluated when routes are mounted, never while writing a response.
+    fn writer_schema(&self, _media_type: &str) -> Option<serde_json::Value> {
+        None
+    }
+    /// Default for a missing resource returned by this endpoint. An explicit
+    /// route policy wins; if both inherit, the application default applies.
+    /// This policy does not govern entity loading or binding errors.
+    fn missing_response_default(&self) -> MissingResponse {
+        MissingResponse::Inherit
+    }
+    /// Cache headers for this endpoint type when its route supplies no policy.
+    /// Evaluated at preparation so execution and OpenAPI share the decision.
+    fn response_cache(&self) -> Option<ResponseCache> {
+        None
+    }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
     /// roll back committed work and must retain the response claim. In separate
     /// claim mode this precedes recording; in same-transaction mode it follows
-    /// atomic response recording. Do not use this hook for transactional writes.
+    /// atomic response recording. SQLite replay does not enroll a business
+    /// scope or run this hook. Do not use this hook for transactional writes.
     fn after_commit(
         &self,
         _context: &mut EndpointContext,
@@ -114,6 +149,11 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Override for the exact body DTO; Serde controls converters and aliases.
     fn body_schema(&self) -> serde_json::Value {
         serde_json::json!({})
+    }
+    /// Declared messaging provenance, frozen when the endpoint is prepared.
+    /// Dynamic messages are omitted unless explicitly declared here.
+    fn forwarding(&self) -> Vec<HttpForwarding> {
+        Vec::new()
     }
 }
 
@@ -146,6 +186,7 @@ impl<R> From<(EndpointResponse<R>, Vec<EndpointEffect>)> for EndpointOutput<R> {
 /// Per-call context. Trusted identity is separate from untrusted binding values.
 pub struct EndpointContext {
     principal: Option<Principal>,
+    tenant: Option<String>,
     /// Validated selected native API version, separate from raw caller headers.
     pub api_version: Option<String>,
     /// Original URI including raw query.
@@ -156,6 +197,7 @@ pub struct EndpointContext {
     /// replay intentionally does not restore these; version/cache policy headers
     /// are recomputed separately for every response.
     pub response_headers: HeaderMap,
+    request_span: Span,
     scope: Option<Scope<'static>>,
     // Context ownership keeps concurrency admission through Finally and header
     // postprocessing, not only through the handler/cache phase.
@@ -167,6 +209,19 @@ impl EndpointContext {
     pub fn principal(&self) -> Option<&Principal> {
         self.principal.as_ref()
     }
+    /// Records an application-selected correlation ID on the native request span.
+    /// The application remains responsible for validating the value and choosing
+    /// where to persist or forward it; this does not grant authority or alter routing.
+    pub fn record_trace_correlation(&self, correlation: Uuid) {
+        self.request_span
+            .record("correlation_id", field::display(correlation));
+    }
+    /// Effective authorized tenant for application storage and outgoing work.
+    /// The authenticated principal remains unchanged and can have a different
+    /// home tenant. Non-tenanted calls always return `None`.
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
     /// The exact enrolled replay/business transaction, never a hidden second scope.
     pub fn scope(&mut self) -> Result<&mut Scope<'static>, Problem> {
         self.scope
@@ -175,11 +230,11 @@ impl EndpointContext {
     }
 }
 
-/// Selected nonzero replay identity dimensions. Values always come from the
-/// verified principal and stable endpoint name, never caller-selected tenant hints.
+/// Selected nonzero replay identity dimensions. Values come from authorized
+/// tenancy, the verified principal and the stable endpoint name.
 #[derive(Clone, Copy, Debug)]
 pub struct ReplayScope {
-    /// Include verified tenant.
+    /// Include the effective authorized tenant.
     pub tenant: bool,
     /// Include verified subject.
     pub user: bool,
@@ -241,16 +296,38 @@ pub struct EndpointRegistration<E: Endpoint> {
     pub(crate) endpoint: Arc<E>,
     pub(crate) contract: Arc<EndpointContract>,
     pub(crate) writers: Arc<Vec<ResourceWriter<E::Resource>>>,
+    pub(crate) forwarding: Arc<[HttpForwarding]>,
+    pub(crate) required_entity: Option<Arc<RequiredEntity<E::Input>>>,
 }
+
+type EntityLookup<I> = dyn for<'a> Fn(&'a mut EndpointContext, &'a mut I) -> BoxFuture<'a, Result<bool, Problem>>
+    + Send
+    + Sync;
+
+pub(crate) struct RequiredEntity<I> {
+    pub on_missing: MissingEntity,
+    lookup: Box<EntityLookup<I>>,
+}
+
 impl<E: Endpoint> EndpointRegistration<E> {
     /// Validates before registration. One endpoint type owns one runtime pipeline;
     /// use distinct newtypes for independent definitions of the same business code.
     pub fn prepare(
         runtime: &mut RuntimeBuilder,
-        contract: EndpointContract,
+        mut contract: EndpointContract,
         endpoint: E,
     ) -> Result<Self, Problem> {
+        if contract.missing == MissingResponse::Inherit {
+            contract.missing = endpoint.missing_response_default();
+        }
+        if contract.response_cache.is_none() {
+            contract.response_cache = endpoint.response_cache();
+        }
         contract.validate()?;
+        let forwarding = endpoint.forwarding();
+        for declaration in &forwarding {
+            declaration.validate(contract.replay.is_some())?;
+        }
         let writers = endpoint.writers();
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {
             return Err(Problem::invalid(
@@ -263,7 +340,7 @@ impl<E: Endpoint> EndpointRegistration<E> {
         {
             return Err(Problem::invalid("resource writer"));
         }
-        if contract.replay.is_some()
+        if contract.replay_required().is_some()
             && (!writers.is_empty()
                 || contract.responses.iter().all(|kind| {
                     matches!(
@@ -274,20 +351,54 @@ impl<E: Endpoint> EndpointRegistration<E> {
         {
             return Err(Problem::invalid("unsupported replay response"));
         }
+        if let Some(replay) = &contract.replay
+            && match contract.tenancy {
+                super::Tenancy::Principal => false,
+                super::Tenancy::Disabled => replay.scope.tenant,
+                super::Tenancy::Required(_) | super::Tenancy::Optional(_) => !replay.scope.tenant,
+            }
+        {
+            return Err(Problem::invalid("replay tenant scope"));
+        }
         runtime
             .handle(|call: NativeCall<E>| async move { execute(call).await })
             .map_err(|_| Problem::invalid("duplicate endpoint type"))?;
-        if contract.query_policy == super::BindingPolicy::Lenient {
-            tracing::warn!(
-                endpoint = contract.name,
-                "native HTTP query parsing uses explicit 6.x leniency"
-            );
-        }
         Ok(Self {
             endpoint: Arc::new(endpoint),
             contract: Arc::new(contract),
             writers: Arc::new(writers),
+            forwarding: forwarding.into(),
+            required_entity: None,
         })
+    }
+
+    /// Registers one required lookup after resource authorization and before
+    /// validation, response replay, caching, or the handler. Return `false`
+    /// for absence, `Err` for a lookup failure, or `true` after putting the
+    /// loaded data in the bound input. The lookup runs on every request and
+    /// owns its storage access; no business transaction has been opened yet.
+    pub fn require_entity(
+        mut self,
+        on_missing: MissingEntity,
+        lookup: impl for<'a> Fn(
+            &'a mut EndpointContext,
+            &'a mut E::Input,
+        ) -> BoxFuture<'a, Result<bool, Problem>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, Problem> {
+        if self.required_entity.is_some()
+            || (on_missing == MissingEntity::NoContent
+                && !self.contract.method.supports_empty_missing())
+        {
+            return Err(Problem::invalid("required entity policy"));
+        }
+        self.required_entity = Some(Arc::new(RequiredEntity {
+            on_missing,
+            lookup: Box::new(lookup),
+        }));
+        Ok(self)
     }
 }
 
@@ -295,9 +406,10 @@ pub(crate) struct NativeCall<E: Endpoint> {
     pub endpoint: Arc<E>,
     pub contract: Arc<EndpointContract>,
     pub request: axum::extract::Request,
-    pub auth: Arc<dyn Authenticator>,
+    pub auth: Arc<Verify>,
     pub url_version: Option<String>,
     pub writers: Arc<Vec<ResourceWriter<E::Resource>>>,
+    pub required_entity: Option<Arc<RequiredEntity<E::Input>>>,
 }
 impl<E: Endpoint> Request for NativeCall<E> {
     type Reply = Response;
@@ -312,6 +424,7 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         auth,
         url_version,
         writers,
+        required_entity,
     } = call;
     let (mut parts, body) = request.into_parts();
     let captures = Path::<BTreeMap<String, String>>::from_request_parts(&mut parts, &())
@@ -326,60 +439,92 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         .map(|config| config.select(&input, url_version.as_deref()))
         .transpose()?
         .flatten();
+    let request_span = tracing::debug_span!(
+        "native_http_request",
+        endpoint = contract.name.as_str(),
+        method = contract.method.as_str(),
+        authenticated = field::Empty,
+        correlation_id = field::Empty,
+    );
     let mut context = EndpointContext {
         principal: None,
+        tenant: None,
         api_version: selected.clone(),
         uri: input.uri.clone(),
         headers: input.parameters.headers().clone(),
         response_headers: HeaderMap::new(),
+        request_span: request_span.clone(),
         scope: None,
         _rate: None,
         lifecycle_started: false,
     };
-    let result = execute_inner(
-        endpoint.as_ref(),
-        &contract,
-        &auth,
-        &mut input,
-        &mut context,
-        writers.as_slice(),
-    )
-    .await;
-    let mut response = match result {
-        Ok(response) => response,
-        Err(problem) => problem.into_response(),
-    };
-    if context.lifecycle_started {
-        endpoint.finally(&mut context, response.status()).await;
+    async {
+        let result = execute_inner(
+            endpoint.as_ref(),
+            &contract,
+            auth.as_ref(),
+            &mut input,
+            &mut context,
+            writers.as_slice(),
+            required_entity.as_deref(),
+        )
+        .await;
+        let result = match result {
+            Ok(response) if contract.conditional_json => crate::caching::revalidate_json(
+                response,
+                input
+                    .parameters
+                    .headers()
+                    .get_all(axum::http::header::IF_NONE_MATCH)
+                    .iter(),
+            )
+            .await
+            .map_err(|()| Problem::new(StatusCode::INTERNAL_SERVER_ERROR)),
+            result => result,
+        };
+        let mut response = match result {
+            Ok(response) => response,
+            Err(problem) => problem.into_response(),
+        };
+        if context.lifecycle_started {
+            endpoint.finally(&mut context, response.status()).await;
+        }
+        if let Some(config) = &contract.versioning {
+            config.apply(selected.as_deref(), &mut response)?;
+        }
+        if let Some(cache) = &contract.response_cache {
+            cache.apply(&mut response)?;
+        }
+        Ok(response)
     }
-    if let Some(config) = &contract.versioning {
-        config.apply(selected.as_deref(), &mut response)?;
-    }
-    if let Some(cache) = &contract.response_cache {
-        cache.apply(&mut response)?;
-    }
-    Ok(response)
+    .instrument(request_span)
+    .await
 }
 
 async fn execute_inner<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
-    auth: &Arc<dyn Authenticator>,
+    auth: &Verify,
     input: &mut RequestInput,
     context: &mut EndpointContext,
     writers: &[ResourceWriter<E::Resource>],
+    required_entity: Option<&RequiredEntity<E::Input>>,
 ) -> Result<Response, Problem> {
-    if contract.anonymous {
-        context.principal = auth.authenticate(input.parameters.headers()).ok();
-    } else {
-        let principal = auth
-            .authenticate(input.parameters.headers())
-            .map_err(|_| Problem::new(StatusCode::UNAUTHORIZED))?;
-        principal
-            .require(Permission::Invoke)
-            .map_err(|_| Problem::new(StatusCode::FORBIDDEN))?;
-        context.principal = Some(principal);
-    }
+    context.principal = match auth(input.parameters.headers()).await {
+        Ok(principal) => {
+            if !contract.anonymous {
+                principal
+                    .require(Permission::Invoke)
+                    .map_err(|_| Problem::new(StatusCode::FORBIDDEN))?;
+            }
+            Some(principal)
+        }
+        Err(AuthenticationFailure::InvalidCredentials) if contract.anonymous => None,
+        Err(failure) => return Err(failure.problem()),
+    };
+    context
+        .request_span
+        .record("authenticated", context.principal.is_some());
     context._rate = contract
         .rate
         .as_ref()
@@ -388,6 +533,14 @@ async fn execute_inner<E: Endpoint>(
     if let CsrfPolicy::Session(sessions) = &contract.csrf {
         sessions.check_csrf(input.parameters.headers(), context.principal())?;
     }
+    context.tenant = contract
+        .tenancy
+        .select(super::TenantRequest {
+            parameters: &input.parameters,
+            uri: &input.uri,
+            principal: context.principal(),
+        })
+        .await?;
     context.lifecycle_started = true;
     for parameter in &contract.parameters {
         if !parameter.required {
@@ -399,6 +552,11 @@ async fn execute_inner<E: Endpoint>(
                 .parameters
                 .headers()
                 .contains_key(parameter.name.as_str()),
+            super::ParameterSource::Form => {
+                let form = input.form().await?;
+                form.values.contains_key(&parameter.name)
+                    || form.files(&parameter.name).next().is_some()
+            }
             _ => true,
         };
         if !present {
@@ -406,7 +564,7 @@ async fn execute_inner<E: Endpoint>(
         }
     }
     // Capture exact bytes before application binding can normalize the request.
-    let fingerprint = if contract.replay.is_some() {
+    let fingerprint = if contract.replay_required().is_some() {
         let method = contract.method.as_str().as_bytes();
         let uri = input.uri.clone();
         let raw = input.capture().await?;
@@ -426,8 +584,16 @@ async fn execute_inner<E: Endpoint>(
     };
     endpoint.before_bind(input).await?;
     let bound = endpoint.bind(input).await?;
+    let mut bound = endpoint
+        .transform_input(context, &input.parameters, bound)
+        .await?;
     // This check cannot be bypassed by output-cache hits or response replay.
     endpoint.authorize(context, &bound).await?;
+    if let Some(required) = required_entity
+        && !(required.lookup)(context, &mut bound).await?
+    {
+        return Ok(required.on_missing.response());
+    }
     if let Validation::Reject(problem) = endpoint.validate(context, &bound).await {
         return Err(problem);
     }
@@ -444,6 +610,7 @@ async fn execute_inner<E: Endpoint>(
                     ),
                     input,
                     context.principal(),
+                    context.tenant(),
                 )
                 .map(|key| (policy, key))
         })
@@ -513,12 +680,10 @@ async fn start_replay(
         };
     };
     let tenant = if policy.scope.tenant {
-        Some(
-            context
-                .principal()
-                .ok_or_else(|| Problem::new(StatusCode::UNAUTHORIZED))?
-                .tenant(),
-        )
+        if context.principal().is_none() {
+            return Err(Problem::new(StatusCode::UNAUTHORIZED));
+        }
+        Some(context.tenant().ok_or_else(super::tenant::missing)?)
     } else {
         None
     };
@@ -596,6 +761,9 @@ async fn begin_claimed_work(
     }
 }
 
+#[cfg(feature = "sqlite-replay")]
+use super::sqlite_replay::Start;
+
 async fn execute_work<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
@@ -604,15 +772,37 @@ async fn execute_work<E: Endpoint>(
     fingerprint: Option<[u8; 32]>,
     writers: &[ResourceWriter<E::Resource>],
 ) -> Result<Response, Problem> {
+    #[cfg(feature = "sqlite-replay")]
+    let sqlite = if let Some(policy) = &contract.sqlite_replay {
+        match policy
+            .start(
+                contract,
+                context,
+                fingerprint.ok_or_else(Problem::internal)?,
+            )
+            .await?
+        {
+            Start::Replay(response) => return replayed(response),
+            Start::Claimed(claim) => Some(claim),
+        }
+    } else {
+        None
+    };
     let mut replay = match start_replay(contract, context, fingerprint).await? {
         ReplayStart::Return(response) => return Ok(response),
         ReplayStart::Run(replay) => replay,
     };
     let result = async {
-        let mut output = endpoint
-            .handle(context, bound)
-            .await
-            .map_err(|error| endpoint.map_error(error))?;
+        let mut output = match endpoint.handle(context, bound).await {
+            Ok(output) => output,
+            Err(error) => {
+                #[cfg(feature = "sqlite-replay")]
+                if let Some(claim) = sqlite {
+                    claim.release().await?;
+                }
+                return Err(endpoint.map_error(error));
+            }
+        };
         endpoint.after(context, &mut output).await?;
         if !contract.responses.contains(&output.response.kind()) {
             return Err(Problem::internal().detail("Undeclared endpoint response"));
@@ -630,6 +820,19 @@ async fn execute_work<E: Endpoint>(
             .response
             .headers_mut()
             .extend(context.response_headers.clone());
+        #[cfg(feature = "sqlite-replay")]
+        if let Some(claim) = sqlite {
+            if rendered.response.status().as_u16() >= 400 {
+                claim.release().await?;
+                return Ok(rendered.response);
+            }
+            if !rendered.replayable {
+                return Ok(rendered.response);
+            }
+            let (response, stored) = capture_response(rendered.response).await?;
+            claim.record(stored.ok_or_else(Problem::internal)?).await?;
+            return Ok(response);
+        }
         let Some(replay) = replay.as_mut() else {
             if let Some(scope) = context.scope.take()
                 && rendered.response.status().as_u16() < 400

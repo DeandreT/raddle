@@ -56,7 +56,7 @@ pub type Handler<'a> = Pin<Box<dyn Future<Output = Result<Settlement, Error>> + 
 /// time. This mode is not a replacement for independent idempotency claims.
 #[derive(Clone)]
 pub struct Inbox {
-    pub(crate) store: Store,
+    store: Store,
     identity: Identity,
     retain: TimeDelta,
 }
@@ -110,12 +110,19 @@ impl Inbox {
         envelope: &Envelope,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
-        let mut scope = self.store.begin().await?;
+        let mut scope = self.begin_admission().await?;
         let stored = self
-            .admit(&mut scope, tenant, destination, envelope, now, None)
+            .admit(
+                &mut scope,
+                tenant,
+                destination,
+                std::slice::from_ref(envelope),
+                now,
+                None,
+            )
             .await?;
         scope.commit(now).await?;
-        Ok(stored)
+        Ok(stored == 1)
     }
 
     /// Stores an explicitly scheduled original delivery. The current time is
@@ -128,12 +135,28 @@ impl Inbox {
         due: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<bool, Error> {
-        let mut scope = self.store.begin().await?;
+        let mut scope = self.begin_admission().await?;
         let stored = self
-            .admit(&mut scope, tenant, destination, envelope, now, Some(due))
+            .admit(
+                &mut scope,
+                tenant,
+                destination,
+                std::slice::from_ref(envelope),
+                now,
+                Some(due),
+            )
             .await?;
         scope.commit(now).await?;
-        Ok(stored)
+        Ok(stored == 1)
+    }
+
+    pub(crate) async fn begin_admission(&self) -> Result<Scope<'static>, Error> {
+        let mut scope = self.store.begin().await?;
+        // The content check needs a fresh snapshot after waiting for another admission.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(scope.connection())
+            .await?;
+        Ok(scope)
     }
 
     pub(crate) async fn admit(
@@ -141,39 +164,77 @@ impl Inbox {
         scope: &mut Scope<'_>,
         tenant: &str,
         destination: &str,
-        envelope: &Envelope,
+        envelopes: &[Envelope],
         now: DateTime<Utc>,
         due: Option<DateTime<Utc>>,
-    ) -> Result<bool, Error> {
+    ) -> Result<u64, Error> {
         validate_tenant(tenant)?;
         validate_destination(destination)?;
-        envelope.validate(Default::default())?;
+        let identity = self.identity_destination(destination);
+        // Status-local keys cannot arbitrate simultaneous incoming and scheduled
+        // inserts. Lock admissions in a stable order, then retain transport order.
+        // Handlers do not take these locks: the documented transition race remains.
+        let ids: Vec<_> = envelopes.iter().map(Envelope::id).collect();
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(k) FROM (
+                SELECT DISTINCT hashtextextended(
+                    ROW(current_schema(), 'raddle_partitioned_inbox'::text, $1::text, $2::text, id)::text, 0
+                ) AS k FROM unnest($3::uuid[]) AS ids(id) ORDER BY k
+             ) AS keys",
+        )
+        .bind(tenant)
+        .bind(identity)
+        .bind(&ids)
+        .execute(scope.connection())
+        .await?;
         let state = if due.is_some() {
             "scheduled"
         } else {
             "incoming"
         };
-        let inserted = sqlx::query(
-            "INSERT INTO raddle_partitioned_inbox
-                (tenant,identity_destination,destination,message_id,state,available_at,envelope)
-             SELECT $1,$2,$3,$4,$5,$6,$7
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM raddle_partitioned_inbox
-                 WHERE tenant=$1 AND identity_destination=$2 AND message_id=$4
-                       AND state='handled' AND handled_until>$8)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(tenant)
-        .bind(self.identity_destination(destination))
-        .bind(destination)
-        .bind(envelope.id())
-        .bind(state)
-        .bind(due.unwrap_or(now))
-        .bind(envelope.to_vec()?)
-        .bind(now)
-        .execute(scope.connection())
-        .await?;
-        Ok(inserted.rows_affected() == 1)
+        let mut stored = 0;
+        for envelope in envelopes {
+            envelope.require_legacy_dispatch()?;
+            envelope.validate(Default::default())?;
+            let bytes = envelope.to_vec()?;
+            let conflict: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM raddle_partitioned_inbox
+                 WHERE tenant=$1 AND identity_destination=$2 AND message_id=$3
+                   AND (state <> 'handled' OR handled_until > $4) AND envelope <> $5)",
+            )
+            .bind(tenant)
+            .bind(identity)
+            .bind(envelope.id())
+            .bind(now)
+            .bind(&bytes)
+            .fetch_one(scope.connection())
+            .await?;
+            if conflict {
+                return Err(Error::IdentityConflict);
+            }
+            let inserted = sqlx::query(
+                "INSERT INTO raddle_partitioned_inbox
+                    (tenant,identity_destination,destination,message_id,state,available_at,envelope)
+                 SELECT $1,$2,$3,$4,$5,$6,$7
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM raddle_partitioned_inbox
+                     WHERE tenant=$1 AND identity_destination=$2 AND message_id=$4
+                           AND state='handled' AND handled_until>$8)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant)
+            .bind(identity)
+            .bind(destination)
+            .bind(envelope.id())
+            .bind(state)
+            .bind(due.unwrap_or(now))
+            .bind(bytes)
+            .bind(now)
+            .execute(scope.connection())
+            .await?;
+            stored += inserted.rows_affected();
+        }
+        Ok(stored)
     }
 
     /// Processes due scheduled rows in timestamp and sequence order. An
@@ -187,15 +248,34 @@ impl Inbox {
     ) -> Result<Promotion, Error> {
         validate_tenant(tenant)?;
         validate_limit(limit)?;
+        let mut tx = self
+            .store
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        let due: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT identity_destination, message_id FROM raddle_partitioned_inbox
+             WHERE state='scheduled' AND tenant=$1 AND available_at<=$2
+             ORDER BY available_at, queue_order LIMIT $3 FOR UPDATE SKIP LOCKED",
+        )
+        .bind(tenant)
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        if due.is_empty() {
+            tx.commit().await?;
+            return Ok(Promotion::default());
+        }
+        // A retry can delete its incoming copy while leaving this scheduled
+        // sibling unchanged. Recheck custody on a fresh snapshot after locking
+        // the sibling. Never lock incoming here: handlers acquire it first.
+        let (destinations, ids): (Vec<_>, Vec<_>) = due.into_iter().unzip();
         let (promoted, removed): (i64, i64) = sqlx::query_as(
-            "WITH due AS (
-                SELECT tenant, identity_destination, message_id
-                FROM raddle_partitioned_inbox
-                WHERE state='scheduled' AND tenant=$1 AND available_at<=$2
-                ORDER BY available_at, queue_order LIMIT $3 FOR UPDATE SKIP LOCKED
-             ), moved AS (
-                DELETE FROM raddle_partitioned_inbox pending USING due
-                WHERE pending.state='scheduled' AND pending.tenant=due.tenant
+            "WITH moved AS (
+                DELETE FROM raddle_partitioned_inbox pending
+                USING unnest($3::text[], $4::uuid[]) AS due(identity_destination, message_id)
+                WHERE pending.state='scheduled' AND pending.tenant=$1
                       AND pending.identity_destination=due.identity_destination
                       AND pending.message_id=due.message_id
                 RETURNING pending.*
@@ -212,8 +292,15 @@ impl Inbox {
                 ORDER BY available_at, queue_order
                 ON CONFLICT DO NOTHING
                 RETURNING message_id
-             ) SELECT (SELECT count(*) FROM incoming),(SELECT count(*) FROM moved)"
-        ).bind(tenant).bind(now).bind(i64::from(limit)).fetch_one(&self.store.pool).await?;
+             ) SELECT (SELECT count(*) FROM incoming),(SELECT count(*) FROM moved)",
+        )
+        .bind(tenant)
+        .bind(now)
+        .bind(destinations)
+        .bind(ids)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(Promotion {
             promoted: promoted as u64,
             superseded: (removed - promoted) as u64,
@@ -251,6 +338,7 @@ impl Inbox {
             return Ok(None);
         };
         let envelope = Envelope::from_slice(&bytes, Default::default())?;
+        envelope.require_legacy_dispatch()?;
         if envelope.id() != id {
             return Err(Error::Invalid("partitioned inbox identity mismatch"));
         }
@@ -264,7 +352,14 @@ impl Inbox {
             },
             &mut scope,
         )
-        .await?;
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                scope.rollback().await?;
+                return Err(error);
+            }
+        };
         let (state, available, attempts, retained_until) = match outcome {
             Settlement::Handled => {
                 let retention = now
@@ -273,6 +368,8 @@ impl Inbox {
                 ("handled", now, attempts, Some(retention))
             }
             Settlement::RetryAt(due) => {
+                // Rewind SQL effects only. Scope::commit must still reject a
+                // swallowed staging failure and roll back the status change.
                 sqlx::query("ROLLBACK TO SAVEPOINT raddle_partitioned_inbox_handler")
                     .execute(scope.connection())
                     .await?;
@@ -288,7 +385,9 @@ impl Inbox {
                 (tenant,identity_destination,destination,message_id,state,available_at,envelope,attempts,handled_until)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
              ON CONFLICT (tenant,identity_destination,message_id,state) DO UPDATE
-                 SET handled_until=excluded.handled_until
+                 SET handled_until=excluded.handled_until, envelope=excluded.envelope,
+                     destination=excluded.destination, attempts=excluded.attempts,
+                     available_at=excluded.available_at
                  WHERE retained.state='handled' AND retained.handled_until<=$10"
         ).bind(tenant).bind(identity_destination).bind(destination).bind(id).bind(state)
         .bind(available).bind(bytes).bind(attempts).bind(retained_until).bind(now)

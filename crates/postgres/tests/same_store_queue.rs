@@ -111,6 +111,13 @@ async fn reopened_outbox_transfers_a_same_store_queue_atomically_and_keeps_remot
             })
         })
         .unwrap();
+    assert_eq!(
+        outbox
+            .run_once_for_receipt(TENANT, QUEUE, &[outgoing, external])
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(worker.run_once(8).await.unwrap(), 0);
     assert_eq!(outbox.run_once_for(QUEUE, 8).await.unwrap(), 2);
     let failed = store.inspect(TENANT, outgoing).await.unwrap().unwrap();
@@ -149,8 +156,12 @@ async fn reopened_outbox_transfers_a_same_store_queue_atomically_and_keeps_remot
     if let Ok(wait) = (retry_at - Utc::now()).to_std() {
         tokio::time::sleep(wait + Duration::from_millis(1)).await;
     }
-    let (first, second) = tokio::join!(outbox.run_once(8), outbox.run_once(8));
-    assert_eq!(first.unwrap() + second.unwrap(), 1);
+    let recovered = outbox
+        .run_recovery_pass(8, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(recovered.claimed, 1);
+    assert!(!recovered.has_more_work());
     assert_eq!(
         store
             .inspect(TENANT, outgoing)

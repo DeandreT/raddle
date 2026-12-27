@@ -1,0 +1,191 @@
+//! Stored responses for explicitly bound application request handlers.
+
+use std::{future::Future, pin::Pin, time::Duration};
+
+use raddle::SubscriptionName;
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, MySqlConnection};
+
+use crate::Store;
+
+const MAX_PAYLOAD_BYTES: usize = 1_048_576;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Failure to execute a request or read its stored response.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// A binding, key, request, or response is outside the supported bounds.
+    #[error("invalid stored-response request: {0}")]
+    Invalid(&'static str),
+    /// The same key already committed a response for different request content.
+    #[error("request key was used for different input")]
+    Mismatch,
+    /// The application refused the request; no response or effects are retained.
+    #[error("request was rejected")]
+    Rejected,
+    /// The stored response row violated the provider's custody invariant.
+    #[error("invalid stored-response state")]
+    Conflict,
+    /// A database operation failed; an interrupted commit may have succeeded.
+    #[error("stored-response database operation failed")]
+    Database(#[from] sqlx::Error),
+    /// The request deadline elapsed; an interrupted commit may have succeeded.
+    #[error("stored-response request timed out")]
+    Timeout,
+}
+
+/// A committed response. Both variants contain the original response bytes.
+#[derive(PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// This call ran the handler and committed its response and effects.
+    Executed(Vec<u8>),
+    /// A previous call committed this result. The handler was not run again.
+    Replayed(Vec<u8>),
+}
+
+/// A request handler borrowing the transaction that will store its result.
+pub type ResponseFuture<'scope> =
+    Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'scope>>;
+
+/// One registered request operation and its trusted tenant binding.
+pub struct RequestHandler<F> {
+    store: Store,
+    tenant: String,
+    operation: SubscriptionName,
+    handler: F,
+}
+
+impl Store {
+    /// Registers a request handler in a trusted, authorized tenant and operation.
+    ///
+    /// The handler receives the request bytes and the InnoDB connection. Its
+    /// response and database effects commit together. Use InnoDB tables and
+    /// ordinary business SQL; transaction/session control, implicitly
+    /// committing SQL (such as DDL), and nontransactional effects break this
+    /// contract.
+    pub fn request_handler<F>(
+        &self,
+        tenant: &str,
+        operation: &str,
+        handler: F,
+    ) -> Result<RequestHandler<F>, Error>
+    where
+        F: for<'scope> Fn(&'scope [u8], &'scope mut MySqlConnection) -> ResponseFuture<'scope>
+            + Send
+            + Sync,
+    {
+        if tenant.len() > 128 || tenant.trim().is_empty() || tenant.chars().any(char::is_control) {
+            return Err(Error::Invalid("tenant"));
+        }
+        Ok(RequestHandler {
+            store: self.clone(),
+            tenant: tenant.into(),
+            operation: SubscriptionName::try_new(operation)
+                .map_err(|_| Error::Invalid("operation"))?,
+            handler,
+        })
+    }
+}
+
+impl<F> RequestHandler<F>
+where
+    F: for<'scope> Fn(&'scope [u8], &'scope mut MySqlConnection) -> ResponseFuture<'scope>
+        + Send
+        + Sync,
+{
+    /// Executes one keyed request or returns the committed response for the
+    /// same key and exact request bytes. Keys are retained with their results.
+    ///
+    /// Keys must contain 1–128 printable ASCII bytes without spaces. Request
+    /// and response bytes are each limited to 1 MiB. Include every input
+    /// that determines the operation's result in the request bytes.
+    ///
+    /// Concurrent callers wait on the key within the 30-second deadline. If
+    /// the first call rolls back, another can execute. A different request
+    /// fingerprint is rejected once a response is committed. After an
+    /// uncertain commit, retry with the same key and request.
+    pub async fn execute(&self, key: &str, request: &[u8]) -> Result<Outcome, Error> {
+        if key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(Error::Invalid("request key"));
+        }
+        if request.len() > MAX_PAYLOAD_BYTES {
+            return Err(Error::Invalid("request exceeds 1 MiB"));
+        }
+        tokio::time::timeout(REQUEST_TIMEOUT, self.execute_inner(key, request))
+            .await
+            .map_err(|_| Error::Timeout)?
+    }
+
+    async fn execute_inner(&self, key: &str, request: &[u8]) -> Result<Outcome, Error> {
+        let fingerprint: [u8; 32] = Sha256::digest(request).into();
+        let tenant = self.tenant.as_bytes();
+        let operation = self.operation.as_str().as_bytes();
+        let key = key.as_bytes();
+        let mut connection = self.store.pool.acquire().await?;
+        connection.close_on_drop();
+        // A deadlock can end the transaction inside a handler. Keep its later
+        // DML uncommitted and require the original savepoint before commit.
+        sqlx::query("SET SESSION autocommit=0")
+            .execute(&mut *connection)
+            .await?;
+        let mut tx = connection.begin().await?;
+        // The no-op duplicate update takes an exclusive row lock without
+        // replacing the original fingerprint. Only this transaction can see
+        // a claim without a response: recording the response precedes commit.
+        sqlx::query(
+            "INSERT INTO raddle_mysql_stored_responses (tenant,operation,request_key,fingerprint)
+             VALUES (?,?,?,?)
+             ON DUPLICATE KEY UPDATE fingerprint=raddle_mysql_stored_responses.fingerprint",
+        )
+        .bind(tenant)
+        .bind(operation)
+        .bind(key)
+        .bind(fingerprint.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        let (stored, response): (Vec<u8>, Option<Vec<u8>>) = sqlx::query_as(
+            "SELECT fingerprint,response FROM raddle_mysql_stored_responses
+             WHERE tenant=? AND operation=? AND request_key=? FOR UPDATE",
+        )
+        .bind(tenant)
+        .bind(operation)
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if stored != fingerprint {
+            return Err(Error::Mismatch);
+        }
+        if let Some(response) = response {
+            tx.rollback().await?;
+            return Ok(Outcome::Replayed(response));
+        }
+
+        sqlx::query("SAVEPOINT raddle_response_handler")
+            .execute(&mut *tx)
+            .await?;
+        let response = (self.handler)(request, &mut tx).await?;
+        if response.len() > MAX_PAYLOAD_BYTES {
+            return Err(Error::Invalid("response exceeds 1 MiB"));
+        }
+        sqlx::query("RELEASE SAVEPOINT raddle_response_handler")
+            .execute(&mut *tx)
+            .await?;
+        let recorded = sqlx::query(
+            "UPDATE raddle_mysql_stored_responses SET response=?
+             WHERE tenant=? AND operation=? AND request_key=? AND response IS NULL",
+        )
+        .bind(&response)
+        .bind(tenant)
+        .bind(operation)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+        if recorded.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        tx.commit().await?;
+        Ok(Outcome::Executed(response))
+    }
+}

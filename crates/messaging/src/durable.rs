@@ -3,29 +3,63 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
+use raddle::transport::Transport;
 use raddle::wire::WireMessage;
-use raddle_host::{Host, HostError, RestartPolicy, ServiceFailure};
+use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
+use raddle_postgres::grouping::{Grouping, Mode};
 use raddle_postgres::{Claim, DeliveryKind, Error, FailureDisposition, RetryPolicy, Scope, Store};
 use tokio::sync::{Mutex, watch};
+use tracing::{Instrument, Span};
 
 use crate::scoped::{self, Failure, Flush, ScopedHandler};
-use crate::{BoxFuture, Cancellation, MessageContext, TrustedOrigin};
+use crate::tracking::ActivityKind;
+use crate::{BoxFuture, Cancellation, ExceptionHooks, MessageContext, TrustedOrigin};
 
 type Handler = Box<
-    dyn Fn(Scope<'static>, MessageContext) -> BoxFuture<'static, Result<(), FailureDisposition>>
+    dyn for<'a> Fn(
+            Scope<'static>,
+            MessageContext,
+            &'a mut (dyn FnMut(&MessageContext) + Send),
+        ) -> BoxFuture<'a, Result<(), LegacyFailure>>
         + Send
         + Sync,
 >;
+
+enum LegacyFailure {
+    Classified(FailureDisposition),
+    Uncertain,
+    Infrastructure(Error),
+}
 type PolicyHandler = Box<
-    dyn Fn(
+    dyn for<'a> Fn(
             Scope<'static>,
             MessageContext,
             tokio::time::Instant,
-        ) -> BoxFuture<'static, Result<(), crate::policy::AttemptFailure>>
+            &'a Claim,
+            &'a mut (dyn FnMut(&MessageContext) + Send),
+        ) -> BoxFuture<'a, Result<(), crate::policy::AttemptFailure>>
         + Send
         + Sync,
 >;
+
+pub(crate) struct SettledFailure<'a> {
+    pub(crate) envelope: &'a raddle::wire::Envelope,
+    pub(crate) tenant: &'a str,
+    pub(crate) source: &'a str,
+    pub(crate) handling: u64,
+    pub(crate) disposition: raddle_policies::FailureDisposition,
+    pub(crate) error: &'a (dyn std::error::Error + Send + Sync + 'static),
+}
+
+type NotifyFault = Box<dyn for<'a> Fn(SettledFailure<'a>) -> BoxFuture<'a, ()> + Send + Sync>;
+
+pub(crate) struct PolicyRegistration {
+    pub(crate) handler: PolicyHandler,
+    pub(crate) fault: Option<NotifyFault>,
+    pub(crate) replay: raddle_policies::ReplaySafety,
+    exception_hooks: bool,
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ClaimOutcome {
@@ -71,10 +105,11 @@ pub struct DurableEndpoint {
     receiving: Mutex<()>,
     pub(crate) bus: Option<crate::MessageBus>,
     pub(crate) policies: Option<crate::EndpointPolicies>,
-    pub(crate) policy_handlers:
-        BTreeMap<(String, u32), (PolicyHandler, raddle_policies::ReplaySafety)>,
+    pub(crate) policy_handlers: BTreeMap<(String, u32), PolicyRegistration>,
     pub(crate) started: tokio::time::Instant,
     pub(crate) unknown: Mutex<raddle_policies::UnknownMessageHandler>,
+    pub(crate) grouping: Option<Grouping>,
+    trace_attempts: bool,
 }
 
 impl DurableEndpoint {
@@ -109,6 +144,8 @@ impl DurableEndpoint {
                 raddle_policies::UnknownMessageHandler::new(Default::default(), Default::default())
                     .map_err(|_| Error::Invalid("invalid unknown-message options"))?,
             ),
+            grouping: None,
+            trace_attempts: false,
         })
     }
     /// Sets the global pre-commit budget before typed handlers are registered.
@@ -129,10 +166,56 @@ impl DurableEndpoint {
         self.control.clone()
     }
 
+    /// Joins a PostgreSQL sequencing domain. Configure after selecting optional
+    /// typed policies and enroll the resulting subscription on the bus.
+    pub fn partitioned(&mut self, domain: &str, slots: usize) -> Result<(), Error> {
+        if self.grouping.is_some() {
+            return Err(Error::Invalid("duplicate durable grouping"));
+        }
+        if self
+            .policy_handlers
+            .values()
+            .any(|entry| entry.exception_hooks)
+        {
+            return Err(Error::Invalid(
+                "exception hooks require ordinary durable custody",
+            ));
+        }
+        let mode = if self.policies.is_some() {
+            Mode::Policy
+        } else {
+            Mode::Direct
+        };
+        self.grouping = Some(Grouping::new(domain, slots, mode)?);
+        Ok(())
+    }
+
+    pub(crate) fn contracts(&self) -> impl Iterator<Item = &(String, u32)> {
+        self.handlers.keys().chain(self.policy_handlers.keys())
+    }
+
     /// Binds the same frozen application routes used for durable admission.
     /// Handlers can return `context.returned(...)` instead of assembling aliases.
+    /// Typed tracking waits observe committed completion and persisted terminal
+    /// failure of decoded handlers. Policy retries are recorded after they are
+    /// committed to the queue tail and do not satisfy the wait.
     pub fn message_bus(&mut self, bus: crate::MessageBus) {
         self.bus = Some(bus);
+    }
+
+    /// Enables a tracing span and phase events for each admitted handler attempt.
+    /// This records custody identity and validated trace IDs, but never a message
+    /// body, arbitrary header, error text, or stack trace.
+    pub fn trace_attempts(&mut self, enabled: bool) {
+        self.trace_attempts = enabled;
+    }
+
+    pub(crate) fn attempt_span(&self, context: &mut MessageContext) -> Span {
+        if !self.trace_attempts {
+            return Span::none();
+        }
+        context.enable_durable_attempt_trace();
+        crate::attempt_telemetry::span(&self.name, context)
     }
 
     /// Opts this subscription into policy-owned retry budgets, instead of the
@@ -141,7 +224,7 @@ impl DurableEndpoint {
     /// Receive circuits require parallelism one; unsupported concurrent probe
     /// ownership is rejected rather than approximated.
     pub fn policies(&mut self, mut policies: crate::EndpointPolicies) -> Result<(), Error> {
-        if !self.handlers.is_empty() || self.policies.is_some() {
+        if !self.handlers.is_empty() || self.policies.is_some() || self.grouping.is_some() {
             return Err(Error::Invalid("late or duplicate endpoint policies"));
         }
         if self.parallelism > 1 && policies.admission.get_mut().circuit.is_some() {
@@ -180,6 +263,117 @@ impl DurableEndpoint {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
+        self.register_policy::<M, H>(handler, flush, replay, None, None)
+    }
+
+    /// Opts a typed handler into one best-effort `Fault<M>` send after committed
+    /// dead-letter or selected discard. No error text is copied. Publication
+    /// failure or timeout cannot reopen custody; delivery is not guaranteed.
+    pub fn handle_policy_with_faults<M, H, T>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        destination: &str,
+        transport: T,
+        options: raddle_policies::FaultOptions,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+        T: Transport + 'static,
+    {
+        use raddle_policies::{AttemptCounters, ExceptionNode, FailureOrigin, Fault};
+
+        if matches!(
+            M::NAME,
+            "raddle.fault" | raddle_postgres::HandlerFault::NAME
+        ) {
+            return Err(Error::Invalid("recursive policy fault"));
+        }
+        raddle::SubscriptionName::try_new(destination)
+            .map_err(|_| Error::Invalid("invalid fault destination"))?;
+        let destination = destination.to_owned();
+        let transport = Arc::new(transport);
+        let notify: NotifyFault = Box::new(move |failure| {
+            let transport = transport.clone();
+            let destination = destination.clone();
+            Box::pin(async move {
+                if !failure.error.is::<H::Error>()
+                    || !options.should_emit(
+                        failure.disposition,
+                        FailureOrigin::Handler,
+                        false,
+                        failure.envelope,
+                    )
+                {
+                    return;
+                }
+                let notification = Fault::<M>::from_envelope(
+                    failure.envelope,
+                    AttemptCounters {
+                        handling: failure.handling,
+                        sending: 0,
+                    },
+                    Utc::now().timestamp_millis(),
+                    failure.source.to_owned(),
+                    Some(failure.tenant.to_owned()),
+                    failure.disposition,
+                    ExceptionNode {
+                        summary: "handler failed".into(),
+                        cause: None,
+                    },
+                )
+                .and_then(|fault| raddle::wire::Envelope::encode(&fault));
+                if let Ok(envelope) = notification
+                    && transport
+                        .publish_scoped(&destination, Some(failure.tenant), &envelope)
+                        .await
+                        .is_ok()
+                {
+                    return;
+                }
+                tracing::warn!(message_id = %failure.envelope.id(), "terminal policy fault failed");
+            })
+        });
+        self.register_policy::<M, H>(handler, flush, replay, None, Some(notify))
+    }
+
+    /// Registers ordered, typed application-error hooks on an ordinary
+    /// policy endpoint. A match completes the original claim and commits its
+    /// outgoing intents after the failed handler has rolled back and joined
+    /// cleanup. If no hook matches, the ordinary retry policy still applies.
+    pub fn handle_policy_with_exception_hooks<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        hooks: ExceptionHooks<H::Error>,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
+        if self.grouping.is_some() {
+            return Err(Error::Invalid(
+                "exception hooks require ordinary durable custody",
+            ));
+        }
+        self.register_policy::<M, H>(handler, flush, replay, Some(Arc::new(hooks)), None)
+    }
+
+    fn register_policy<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        hooks: Option<Arc<ExceptionHooks<H::Error>>>,
+        fault: Option<NotifyFault>,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
         let key = (M::NAME.to_owned(), M::VERSION);
         raddle::routing::WireMessageType::of::<M>()
             .map_err(|_| Error::Invalid("invalid wire contract"))?;
@@ -190,21 +384,45 @@ impl DurableEndpoint {
         {
             return Err(Error::Invalid("missing policies or duplicate handler"));
         }
+        let store = self.store.clone();
         self.policy_handlers.insert(
             key,
-            (
-                Box::new(move |scope, context, deadline| {
+            PolicyRegistration {
+                fault,
+                replay,
+                exception_hooks: hooks.is_some(),
+                handler: Box::new(move |scope, context, deadline, claim, on_decoded| {
                     let handler = Arc::clone(&handler);
                     let flush = Arc::clone(&flush);
+                    let recovery = hooks
+                        .as_ref()
+                        .map(|hooks| {
+                            (
+                                Arc::clone(hooks),
+                                store.clone(),
+                                context.clone(),
+                                Arc::clone(&flush),
+                            )
+                        });
                     Box::pin(async move {
-                        scoped::run_strict::<M, H>(handler, scope, context, deadline, flush)
-                            .await
-                            .map(|_| ())
-                            .map_err(crate::policy::AttemptFailure::scoped)
+                        let result = scoped::run_strict::<M, H>(
+                            handler, scope, context, deadline, flush, on_decoded,
+                        )
+                        .await
+                        .map(|_| ());
+                        if let (Err(Failure::Handler(error)), Some((hooks, store, context, flush))) =
+                            (&result, recovery)
+                            && hooks
+                                .recover(error, &store, claim, &context, deadline, flush.as_ref())
+                                .await
+                                .map_err(crate::policy::AttemptFailure::scoped)?
+                        {
+                            return Ok(());
+                        }
+                        result.map_err(crate::policy::AttemptFailure::scoped)
                     })
                 }),
-                replay,
-            ),
+            },
         );
         Ok(())
     }
@@ -258,21 +476,31 @@ impl DurableEndpoint {
         let classify = Arc::new(classify);
         self.handlers.insert(
             key,
-            Box::new(move |scope, context| {
+            Box::new(move |scope, context, on_decoded| {
                 let handler = Arc::clone(&handler);
                 let flush = Arc::clone(&flush);
                 let classify = Arc::clone(&classify);
                 Box::pin(async move {
+                    let grouped = scope.is_grouped_execution();
                     scoped::run::<M, H>(
                         handler,
                         scope,
                         context,
                         tokio::time::Instant::now() + timeout,
                         flush,
+                        on_decoded,
                     )
                     .await
                     .map(|_| ())
-                    .map_err(|error| classify(&error))
+                    .map_err(|error| match error {
+                        Failure::UncertainDatabase(_) if grouped => LegacyFailure::Uncertain,
+                        Failure::Database(error)
+                            if grouped && scoped::shared_completion_failure(&error) =>
+                        {
+                            LegacyFailure::Infrastructure(error)
+                        }
+                        error => LegacyFailure::Classified(classify(&error)),
+                    })
                 })
             }),
         );
@@ -292,7 +520,17 @@ impl DurableEndpoint {
         if self.control.is_paused() || cancellation.is_cancelled() {
             return Ok(0);
         }
-        let claims = if self.policies.is_some() {
+        let claims = if let Some(grouping) = &self.grouping {
+            self.store
+                .claim_grouped_while(
+                    &self.name,
+                    grouping,
+                    self.parallelism,
+                    self.lease_timeout + Duration::from_secs(5),
+                    || !self.control.is_paused() && !cancellation.is_cancelled(),
+                )
+                .await?
+        } else if self.policies.is_some() {
             self.store
                 .claim_policy_for(
                     &self.name,
@@ -322,6 +560,87 @@ impl DurableEndpoint {
             result?;
         }
         Ok(count)
+    }
+
+    async fn run_grouped_hosted(
+        &self,
+        grouping: &Grouping,
+        context: &mut ServiceContext,
+        interval: Duration,
+    ) -> Result<(), Error> {
+        self.store.enroll_grouping(&self.name, grouping).await?;
+        context.set_ready(true);
+        let stop = Cancellation::new();
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut active = FuturesUnordered::new();
+        let mut error = None;
+        'serving: loop {
+            tokio::select! {
+                biased;
+                () = context.cancelled() => break,
+                Some(result) = active.next() => {
+                    if let Err(failure) = result {
+                        error = Some(failure);
+                        break;
+                    }
+                }
+                _ = ticker.tick(), if active.len() < self.parallelism as usize => {
+                    if self.control.is_paused() {
+                        continue;
+                    }
+                    let admit = self.store.claim_grouped_while(
+                        &self.name,
+                        grouping,
+                        self.parallelism - active.len() as u32,
+                        self.lease_timeout + Duration::from_secs(5),
+                        || !self.control.is_paused() && !stop.is_cancelled(),
+                    );
+                    tokio::pin!(admit);
+                    // Claim I/O must not keep an already admitted handler or
+                    // its shutdown path from being polled.
+                    let claims = loop {
+                        tokio::select! {
+                            biased;
+                            () = context.cancelled() => break 'serving,
+                            Some(result) = active.next() => {
+                                if let Err(failure) = result {
+                                    error = Some(failure);
+                                    break 'serving;
+                                }
+                            }
+                            result = &mut admit => break result,
+                        }
+                    };
+                    match claims {
+                        Ok(claims) => {
+                            for claim in claims {
+                                active.push(self.process_claim(claim, stop.clone()));
+                            }
+                        }
+                        Err(failure) => {
+                            error = Some(failure);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if error.is_none() {
+            stop.cancel();
+        }
+        while !active.is_empty() {
+            tokio::select! {
+                biased;
+                () = context.cancelled(), if !stop.is_cancelled() => stop.cancel(),
+                result = active.next() => {
+                    if let Some(Err(failure)) = result {
+                        error.get_or_insert(failure);
+                    }
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     async fn process_claim(
@@ -357,8 +676,9 @@ impl DurableEndpoint {
                     .await;
             }
         };
-        let mut context =
-            MessageContext::new(origin, envelope, Utc::now()).with_cancellation(shutdown.child());
+        let mut context = MessageContext::new(origin, envelope, Utc::now())
+            .with_kafka_coordinates(claim.kafka_coordinates().cloned())
+            .with_cancellation(shutdown.child());
         if let Some(bus) = &self.bus {
             context = context.with_bus(bus.clone());
         }
@@ -367,14 +687,43 @@ impl DurableEndpoint {
             Err(Error::StaleClaim) => return Ok(ClaimOutcome::OwnershipLost),
             Err(error) => return Err(error),
         };
-        match handler(scope, context).await {
+        let span = self.attempt_span(&mut context);
+        let tap = self
+            .bus
+            .as_ref()
+            .and_then(|bus| bus.durable_attempt_tap(&self.name, &context));
+        let mut observation = None;
+        let result = handler(scope, context, &mut |context| {
+            observation = context.bus().and_then(|bus| {
+                bus.activity_tracker()
+                    .received(&self.name, context, Some(claim.id()))
+            });
+        })
+        .instrument(span)
+        .await;
+        if let Some((event, tap)) = tap {
+            event.record(&tap, result.is_ok());
+        }
+        let outcome = match result {
             Ok(()) => Ok(ClaimOutcome::Completed),
-            Err(_) if shutdown.is_cancelled() => Ok(ClaimOutcome::Recoverable),
-            Err(disposition) => {
+            Err(LegacyFailure::Uncertain) => Ok(ClaimOutcome::UncertainRetained),
+            Err(LegacyFailure::Infrastructure(error)) => Err(error),
+            Err(LegacyFailure::Classified(_)) if shutdown.is_cancelled() => {
+                Ok(ClaimOutcome::Recoverable)
+            }
+            Err(LegacyFailure::Classified(disposition)) => {
                 self.record_failure(&claim, disposition, "handler-failed")
                     .await
             }
+        }?;
+        if let Some(observation) = observation {
+            match outcome {
+                ClaimOutcome::Completed => observation.outcome(ActivityKind::Succeeded),
+                ClaimOutcome::Quarantined => observation.outcome(ActivityKind::Failed),
+                _ => {}
+            }
         }
+        Ok(outcome)
     }
 
     async fn record_failure(
@@ -405,9 +754,15 @@ impl DurableEndpoint {
         }
         let name = self.name.clone();
         let endpoint = Arc::new(self);
-        host.service(&name, RestartPolicy::NEVER, move |mut context| {
+        host.messaging_service(&name, RestartPolicy::NEVER, move |mut context| {
             let endpoint = Arc::clone(&endpoint);
             async move {
+                if let Some(grouping) = &endpoint.grouping {
+                    return endpoint
+                        .run_grouped_hosted(grouping, &mut context, interval)
+                        .await
+                        .map_err(|_| ServiceFailure::Transient);
+                }
                 context.set_ready(true);
                 loop {
                     let cancellation = Cancellation::new();

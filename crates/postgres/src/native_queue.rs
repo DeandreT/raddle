@@ -13,6 +13,9 @@ use uuid::Uuid;
 use crate::partitioned_inbox::Inbox;
 use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 
+mod shards;
+pub use shards::{AssignedShard, QueueShard, QueueShards, ShardPoll, ShardPublisher};
+
 /// A queue name inside a transport schema. Application envelope tables live
 /// in the schema selected by their own application store's connection.
 #[derive(Clone, Debug)]
@@ -196,14 +199,11 @@ impl Queue {
     ) -> Result<usize, Error> {
         let mut scope = store.begin().await?;
         let delivery = Delivery::new(DeliveryKind::Local, destination, now);
-        let envelopes = self.drain(&mut scope, now, limit).await?;
-        for envelope in &envelopes {
-            scope
-                .stage_received(source, tenant, envelope, std::slice::from_ref(&delivery))
-                .await?;
-        }
+        let accepted = self
+            .stage_drained(&mut scope, source, tenant, &delivery, limit)
+            .await?;
         scope.commit(now).await?;
-        Ok(envelopes.len())
+        Ok(accepted)
     }
 
     /// Drains one queue into an opt-in partitioned app inbox in the same
@@ -217,13 +217,11 @@ impl Queue {
         now: DateTime<Utc>,
         limit: u32,
     ) -> Result<usize, Error> {
-        let mut scope = inbox.store.begin().await?;
+        let mut scope = inbox.begin_admission().await?;
         let envelopes = self.drain(&mut scope, now, limit).await?;
-        for envelope in &envelopes {
-            inbox
-                .admit(&mut scope, tenant, destination, envelope, now, None)
-                .await?;
-        }
+        inbox
+            .admit(&mut scope, tenant, destination, &envelopes, now, None)
+            .await?;
         scope.commit(now).await?;
         Ok(envelopes.len())
     }
@@ -255,6 +253,23 @@ impl Queue {
         }
         tx.commit().await?;
         Ok(count)
+    }
+
+    async fn stage_drained(
+        &self,
+        scope: &mut Scope<'_>,
+        source: &str,
+        tenant: &str,
+        delivery: &Delivery,
+        limit: u32,
+    ) -> Result<usize, Error> {
+        let envelopes = self.drain(scope, delivery.available_at, limit).await?;
+        for envelope in &envelopes {
+            scope
+                .stage_received(source, tenant, envelope, std::slice::from_ref(delivery))
+                .await?;
+        }
+        Ok(envelopes.len())
     }
 
     async fn insert(

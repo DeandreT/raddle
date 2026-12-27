@@ -12,22 +12,43 @@ readme = "README.md"
 name = "postgres_durable"
 test = true
 
+[[example]]
+name = "phase2_wolverine_pg_peer"
+required-features = ["wolverine-interop"]
+
+[[test]]
+name = "wolverine_interop"
+required-features = ["wolverine-interop"]
+
+[features]
+default = []
+store-metrics = ["dep:opentelemetry"]
+wolverine-interop = ["dep:raddle-serialization"]
+
 [dependencies]
 raddle.workspace = true
+raddle-policies = { path = "../policies", version = "0.1.0" }
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true, features = ["wolverine-interop"] }
 sqlx.workspace = true
 chrono.workspace = true
+chrono-tz = "=0.10.4"
+croner = { version = "=5.0.1", default-features = false, features = ["chrono", "std"] }
 uuid.workspace = true
+url.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
 futures-util.workspace = true
-tokio = { workspace = true, features = ["time", "macros"] }
+tokio = { workspace = true, features = ["time", "macros", "sync"] }
+tracing.workspace = true
 
 [dev-dependencies]
-raddle-testkit.workspace = true
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread"] }
 
 [lints]
 workspace = true
