@@ -10,5 +10,16 @@ IDs settle new work. Invalid envelopes retain source custody. Quarantine snapsho
 use explicit framing so empty native poison can be inspected without being
 mistaken for a retained-message deletion.
 
+Enable `enhanced-auth` to use `AuthenticatedSession` for subscriptions that
+require MQTT 5 AUTH. The application supplies an `Authenticator` for the
+configured method. `refresh` completes on the subscribed connection and
+preserves its held QoS 1 receipts. On a refused or interrupted exchange, open a
+new session; it cannot settle receipts from the old connection. This profile
+supports `mqtts` and numeric loopback `mqtt`, QoS 0 and manually acknowledged
+QoS 1 subscriptions, and clean sessions with no MQTT keepalive.
+The adapter uses the unmodified, MIT-or-Apache-2.0
+[Mercurio packet codecs](https://github.com/frenzox/mercurio), which retain
+their upstream licensing and attribution.
+
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for session recovery, snapshot decoding, security and interoperability boundaries.

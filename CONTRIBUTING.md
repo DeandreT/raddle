@@ -30,10 +30,14 @@ Use focused issues and conventional commit subjects. Pull request descriptions
 summarize implemented changes and link their issues. Keep qualification results
 in issue updates rather than pull request descriptions.
 
-Run the local checks in the README on the exact commit being merged. Merge with
-an exact-head guard after the relevant checks pass; do not wait for hosted CI.
-Do not add standalone CI pipeline definitions. An unqualified feature must not
-be described as production ready.
+Run the local checks in the README on the exact commit being merged. Ordinary
+branches and pull requests rely on local verification and merge with an
+exact-head guard once relevant checks pass; do not wait for hosted CI on
+ordinary pull requests. Release branches (`release/v*`) and release tags (`v*`)
+run `.github/workflows/release.yml`, and milestone releases wait for that
+workflow to pass before cutting or publishing release assets. Do not add
+unrelated PR or push-to-`main` CI workflows. An unqualified feature must not be
+described as production ready.
 
 Test Service Bus and Switchyard independently. Search for an existing upstream
 issue before reporting a Switchyard defect. Include a minimal sanitized

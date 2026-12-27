@@ -1,0 +1,29 @@
+syntax = "proto3";
+
+package examples.v1;
+
+service Telemetry {
+  rpc Lookup (LookupRequest) returns (Reading);
+  rpc Read (ReadRequest) returns (stream Reading);
+  rpc Upload (stream Reading) returns (UploadSummary);
+  rpc Exchange (stream ReadRequest) returns (stream Reading);
+}
+
+message LookupRequest {
+  string sensor = 1;
+}
+
+message ReadRequest {
+  string sensor = 1;
+  uint32 limit = 2;
+}
+
+message Reading {
+  string sensor = 1;
+  uint32 sequence = 2;
+  bytes sample = 3;
+}
+
+message UploadSummary {
+  uint64 received = 1;
+}

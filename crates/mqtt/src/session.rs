@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use raddle::wire::Envelope;
 use rumqttc::v5::mqttbytes::v5::{
-    Packet, PubAckReason, PubCompReason, PubRecReason, Publish, PublishProperties,
-    SubscribeReasonCode,
+    ConnectReturnCode, Packet, PubAckReason, PubCompReason, PubRecReason, Publish,
+    PublishProperties, SubscribeReasonCode,
 };
-use rumqttc::v5::{AsyncClient, Event, EventLoop, MqttOptions};
+use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions};
 use rumqttc::{Outgoing, Transport};
 
 use crate::config;
@@ -67,19 +67,30 @@ impl Session {
             return Err(Error::Invalid("client id"));
         }
         let (host, _) = options.broker_address();
-        let host = if matches!(options.transport(), Transport::Ws | Transport::Wss(_)) {
-            url::Url::parse(&host)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .ok_or(Error::Invalid("websocket URL"))?
-        } else {
-            host
+        let transport = options.transport();
+        let host = match transport {
+            Transport::Ws | Transport::Wss(_) => {
+                let parsed = url::Url::parse(&host).map_err(|_| Error::Invalid("websocket URL"))?;
+                let expected = if matches!(transport, Transport::Ws) {
+                    "ws"
+                } else {
+                    "wss"
+                };
+                if parsed.scheme() != expected {
+                    return Err(Error::Invalid("WebSocket scheme differs from transport"));
+                }
+                parsed
+                    .host_str()
+                    .ok_or(Error::Invalid("websocket URL"))?
+                    .to_owned()
+            }
+            _ => host,
         };
         let local = host
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-        if !local && matches!(options.transport(), Transport::Tcp | Transport::Ws) {
+        if !local && matches!(transport, Transport::Tcp | Transport::Ws) {
             return Err(Error::Invalid("TLS required outside numeric loopback"));
         }
         if routes.is_empty() || routes.len() > 256 {
@@ -188,6 +199,81 @@ impl Session {
         self.send(topic, Vec::new(), qos, PublishProperties::default(), true)
             .await
     }
+    /// Publishes raw Wolverine MQTT 5 payload bytes with `ContentType` and
+    /// `UserProperties` to an allowlisted route alias. Refuses `QoS::AtMostOnce`
+    /// when `require_confirmed` is true (strict QoS 1 interop profile).
+    #[cfg(feature = "wolverine-interop")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_wolverine(
+        &mut self,
+        alias: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        user_properties: Vec<(String, String)>,
+        qos: QoS,
+        retain: bool,
+        require_confirmed: bool,
+    ) -> Result<Acceptance, Error> {
+        let topic = self
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?
+            .clone();
+        self.publish_wolverine_topic(
+            &topic,
+            body,
+            content_type,
+            user_properties,
+            qos,
+            retain,
+            require_confirmed,
+        )
+        .await
+    }
+    /// Publishes raw Wolverine MQTT 5 payload bytes with `ContentType` and
+    /// `UserProperties` to an already-allowlisted concrete topic (for example,
+    /// a `reply-uri` validated via `WolverineEndpointBinding::validate_reply_uri`).
+    #[cfg(feature = "wolverine-interop")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_wolverine_topic(
+        &mut self,
+        topic: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        user_properties: Vec<(String, String)>,
+        qos: QoS,
+        retain: bool,
+        require_confirmed: bool,
+    ) -> Result<Acceptance, Error> {
+        if require_confirmed && qos == QoS::AtMostOnce {
+            return Err(Error::Unsupported);
+        }
+        if body.len() > self.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if content_type.is_empty() || content_type.len() > 256 {
+            return Err(Error::Invalid("content type"));
+        }
+        config::interop_properties(&user_properties)?;
+        let properties = PublishProperties {
+            content_type: Some(content_type.to_owned()),
+            user_properties,
+            ..PublishProperties::default()
+        };
+        self.send_validated(topic, body, qos, properties, retain)
+            .await
+    }
+    /// Confirms an MQTT 5 shared subscription (`$share/{group}/{filter}`).
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn subscribe_shared(
+        &mut self,
+        group: &str,
+        filter: &str,
+        qos: QoS,
+    ) -> Result<(), Error> {
+        let shared = config::shared_subscription_filter(group, filter)?;
+        self.subscribe(&shared, qos).await
+    }
     fn properties(&self, options: PublishOptions) -> Result<PublishProperties, Error> {
         if options
             .user_properties
@@ -231,12 +317,23 @@ impl Session {
         properties: PublishProperties,
         retain: bool,
     ) -> Result<Acceptance, Error> {
-        self.ready()?;
-        config::validate_topic(topic, false)?;
         config::properties(
             &properties.user_properties,
             self.bounds.envelope.max_headers,
         )?;
+        self.send_validated(topic, bytes, qos, properties, retain)
+            .await
+    }
+    async fn send_validated(
+        &mut self,
+        topic: &str,
+        bytes: Vec<u8>,
+        qos: QoS,
+        properties: PublishProperties,
+        retain: bool,
+    ) -> Result<Acceptance, Error> {
+        self.ready()?;
+        config::validate_topic(topic, false)?;
         self.unresolved = true;
         self.client
             .try_publish_with_properties(topic, qos, retain, bytes, properties)
@@ -538,6 +635,15 @@ impl Session {
         match tokio::time::timeout_at(deadline, self.eventloop.poll()).await {
             // An ordinary idle receive deadline does not change the native session.
             Err(_) => Err(Error::Uncertain),
+            Ok(Err(ConnectionError::ConnectionRefused(
+                ConnectReturnCode::BadUserNamePassword
+                | ConnectReturnCode::NotAuthorized
+                | ConnectReturnCode::Banned
+                | ConnectReturnCode::BadAuthenticationMethod,
+            ))) => {
+                self.unresolved = true;
+                Err(Error::Refused)
+            }
             Ok(Err(_)) | Ok(Ok(Event::Incoming(Packet::Disconnect(_)))) => {
                 self.unresolved = true;
                 Err(Error::Uncertain)

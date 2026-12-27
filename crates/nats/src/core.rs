@@ -74,6 +74,68 @@ impl Core {
         .map_err(|_| Error::Uncertain)?
     }
 
+    /// Publishes raw Wolverine bytes with headers (and optional explicit reply
+    /// subject) to a configured route alias over Core NATS, then flushes.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn send_wolverine(
+        &self,
+        alias: &str,
+        reply_to: Option<&str>,
+        headers: async_nats::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<(), Error> {
+        let subject = self
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        self.send_wolverine_subject(subject, reply_to, headers, body)
+            .await
+    }
+
+    /// Publishes raw Wolverine bytes with headers (and optional reply subject)
+    /// to an already-validated NATS subject over Core NATS, then flushes.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn send_wolverine_subject(
+        &self,
+        subject: &str,
+        reply_to: Option<&str>,
+        headers: async_nats::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<(), Error> {
+        config::validate_subject(subject, false)?;
+        if let Some(reply) = reply_to {
+            config::validate_subject(reply, false)?;
+        }
+        if body.len() > self.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        config::interop_headers(&headers)?;
+        tokio::time::timeout(self.bounds.operation_timeout, async {
+            match reply_to {
+                Some(reply) => {
+                    self.client
+                        .publish_with_reply_and_headers(
+                            subject.to_owned(),
+                            reply.to_owned(),
+                            headers,
+                            body.into(),
+                        )
+                        .await
+                        .map_err(|_| Error::Uncertain)?;
+                }
+                None => {
+                    self.client
+                        .publish_with_headers(subject.to_owned(), headers, body.into())
+                        .await
+                        .map_err(|_| Error::Uncertain)?;
+                }
+            }
+            self.client.flush().await.map_err(|_| Error::Uncertain)
+        })
+        .await
+        .map_err(|_| Error::Uncertain)?
+    }
+
     /// Bounded Core request/reply, including a distinct no-responder result.
     /// Response bytes are decoded before returning; remote headers never select a route.
     pub async fn request(&self, alias: &str, envelope: &Envelope) -> Result<Envelope, Error> {
@@ -220,6 +282,45 @@ impl CoreMessage {
     /// Actual broker subject, not a trusted tenant identity.
     pub fn subject(&self) -> &str {
         &self.message.subject
+    }
+    /// Raw Core NATS payload bytes (untrusted until decoded).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn body(&self) -> &[u8] {
+        &self.message.payload
+    }
+    /// Raw Core NATS headers, when present (untrusted until validated).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn headers(&self) -> Option<&async_nats::HeaderMap> {
+        self.message.headers.as_ref()
+    }
+    /// Raw NATS wire reply subject, when present (must pass allowlist before use).
+    #[cfg(feature = "wolverine-interop")]
+    pub fn reply(&self) -> Option<&str> {
+        self.message.reply.as_ref().map(|s| s.as_str())
+    }
+    /// Publishes a Wolverine reply with headers to an already-allowlisted NATS
+    /// reply subject (supporting non-`_INBOX.` subjects like `wolverine.response.*`).
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn respond_wolverine(
+        &self,
+        reply_subject: &str,
+        headers: async_nats::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<(), Error> {
+        config::validate_subject(reply_subject, false)?;
+        if body.len() > self.limits.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        config::interop_headers(&headers)?;
+        tokio::time::timeout(self.timeout, async {
+            self.client
+                .publish_with_headers(reply_subject.to_owned(), headers, body.into())
+                .await
+                .map_err(|_| Error::Uncertain)?;
+            self.client.flush().await.map_err(|_| Error::Uncertain)
+        })
+        .await
+        .map_err(|_| Error::Uncertain)?
     }
     /// Responds only to the original NATS inbox. Arbitrary received reply URIs are refused.
     pub async fn respond(&self, envelope: &Envelope) -> Result<(), Error> {

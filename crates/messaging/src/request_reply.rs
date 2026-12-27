@@ -17,6 +17,16 @@ const REPLY_TO: &str = "raddle-reply-to";
 const TOKEN: &str = "raddle-request-token";
 const MODE: &str = "raddle-reply-mode";
 
+/// Successful command completion without a business result. A native success
+/// carries this named envelope with a JSON null payload, not an absent body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommandCompleted;
+
+impl WireMessage for CommandCompleted {
+    const NAME: &'static str = "raddle.command-completed";
+    const VERSION: u32 = 1;
+}
+
 /// Native raddle protocol frame, NOT a claim of Wolverine/.NET wire compatibility.
 #[derive(Serialize, Deserialize)]
 struct ReplyFrame {
@@ -31,6 +41,7 @@ impl WireMessage for ReplyFrame {
 struct ExpectedReply {
     tenant: String,
     contract: String,
+    request_id: Uuid,
     #[cfg(feature = "serialization-rpc")]
     selected: Option<SelectedExpected>,
 }
@@ -39,7 +50,6 @@ struct ExpectedReply {
 #[derive(Clone)]
 struct SelectedExpected {
     source: String,
-    request_id: Uuid,
     reply: ReplyContract,
 }
 
@@ -118,10 +128,11 @@ impl<T: Transport> ReplyHubInvoker<T> {
         Ok(self)
     }
 
-    /// Receives an independently authenticated reply. False means late, wrong
-    /// tenant/source/token/contract, duplicate or unrequested; acknowledge/drop
-    /// those according to the application's receive policy, never upgrade trust.
+    /// Receives an independently authenticated reply. Its causation ID must be
+    /// the original request ID. False means late, mismatched, duplicate or
+    /// unrequested; acknowledge/drop according to the application's receive policy.
     pub fn accept_reply(&self, origin: &TrustedOrigin, reply: Envelope) -> Result<bool, BusError> {
+        reply.require_legacy_dispatch()?;
         #[cfg(feature = "serialization-rpc")]
         if let Some(selected) = &self.selected {
             return self.accept_selected(origin, reply, selected);
@@ -139,7 +150,9 @@ impl<T: Transport> ReplyHubInvoker<T> {
         let Some(expected_reply) = expected.get(&token) else {
             return Ok(false);
         };
-        if expected_reply.tenant != origin.tenant() {
+        if expected_reply.tenant != origin.tenant()
+            || reply.causation_id() != Some(expected_reply.request_id)
+        {
             return Ok(false);
         }
         // Do not let an authenticated but invalid inner response consume the
@@ -148,6 +161,9 @@ impl<T: Transport> ReplyHubInvoker<T> {
             let Ok(inner) = Envelope::from_slice(&bytes, Default::default()) else {
                 return Ok(false);
             };
+            if inner.require_legacy_dispatch().is_err() {
+                return Ok(false);
+            }
             if inner.contract() != expected_reply.contract {
                 return Ok(false);
             }
@@ -185,7 +201,7 @@ impl<T: Transport> ReplyHubInvoker<T> {
         };
         if expected.tenant != origin.tenant()
             || details.source != origin.source()
-            || reply.causation_id() != Some(details.request_id)
+            || reply.causation_id() != Some(expected.request_id)
             || reply.validate(Default::default()).is_err()
         {
             return Ok(false);
@@ -247,12 +263,15 @@ impl<T: Transport + 'static> RemoteInvoker for ReplyHubInvoker<T> {
         reply_contract: &'a str,
     ) -> BoxFuture<'a, Result<Envelope, BusError>> {
         Box::pin(async move {
+            context.envelope().require_legacy_dispatch()?;
             raddle::SubscriptionName::try_new(reply_contract)
                 .map_err(|_| BusError::Invalid("invalid reply contract"))?;
             let responder = self
                 .responders
                 .get(destination)
                 .ok_or(BusError::RemoteDisabled)?;
+            let tenant = Some(context.origin().tenant());
+            self.transport.preflight_publish(destination, tenant)?;
             #[cfg(feature = "serialization-rpc")]
             let selected_reply = if let Some(selected) = &self.selected {
                 let pair = selected.pair(context.envelope())?;
@@ -278,10 +297,10 @@ impl<T: Transport + 'static> RemoteInvoker for ReplyHubInvoker<T> {
                     ExpectedReply {
                         tenant: context.origin().tenant().to_owned(),
                         contract: reply_contract.to_owned(),
+                        request_id: context.envelope().id(),
                         #[cfg(feature = "serialization-rpc")]
                         selected: selected_reply.map(|reply| SelectedExpected {
                             source: responder.clone(),
-                            request_id: context.envelope().id(),
                             reply,
                         }),
                     },
@@ -306,7 +325,9 @@ impl<T: Transport + 'static> RemoteInvoker for ReplyHubInvoker<T> {
             } else {
                 request
             };
-            self.transport.publish(destination, &request).await?;
+            self.transport
+                .publish_scoped(destination, tenant, &request)
+                .await?;
             // MessageBus owns the effective request deadline and drops this future
             // on timeout/cancellation, which removes BOTH registries through Drop.
             let reply = waiter
@@ -419,6 +440,7 @@ impl<T: Transport> RemoteResponder<T> {
     /// or negative acknowledgement. Settle the request only after this confirms.
     /// Request/reply is volatile; a caller timeout does not undo peer business work.
     pub async fn respond(&self, context: &MessageContext) -> Result<(), BusError> {
+        context.envelope().require_legacy_dispatch()?;
         self.validate_mode(context)?;
         let reply_to = context
             .envelope()
@@ -428,6 +450,8 @@ impl<T: Transport> RemoteResponder<T> {
         if !self.reply_endpoints.contains(reply_to) {
             return Err(BusError::RemoteDisabled);
         }
+        let tenant = Some(context.origin().tenant());
+        self.transport.preflight_publish(reply_to, tenant)?;
         let token = context
             .header::<Uuid>(TOKEN)
             .map_err(|_| BusError::Invalid("invalid request token"))?;
@@ -461,13 +485,17 @@ impl<T: Transport> RemoteResponder<T> {
                 response,
             })?
             .correlated(token, context.envelope().id())?;
-            self.transport.publish(reply_to, &reply).await?;
+            self.transport
+                .publish_scoped(reply_to, tenant, &reply)
+                .await?;
             return Ok(());
         }
         let body = body.as_ref().map(Envelope::to_vec).transpose()?;
         let reply =
             Envelope::encode(&ReplyFrame { body })?.correlated(token, context.envelope().id())?;
-        self.transport.publish(reply_to, &reply).await?;
+        self.transport
+            .publish_scoped(reply_to, tenant, &reply)
+            .await?;
         Ok(())
     }
 

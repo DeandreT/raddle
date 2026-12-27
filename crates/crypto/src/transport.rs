@@ -30,13 +30,26 @@ impl<T: Transport, P: KeyProvider> EncryptedTransport<T, P> {
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), EncryptedSendError> {
+        self.publish_encrypted_scoped(destination, None, envelope)
+            .await
+    }
+
+    async fn publish_encrypted_scoped(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+        envelope: &Envelope,
+    ) -> Result<(), EncryptedSendError> {
+        self.transport
+            .preflight_publish(destination, tenant)
+            .map_err(EncryptedSendError::Transport)?;
         let wire = self
             .codec
             .encode(envelope)
             .await
             .map_err(EncryptedSendError::Cryptography)?;
         self.transport
-            .publish(destination, &wire)
+            .publish_scoped(destination, tenant, &wire)
             .await
             .map_err(EncryptedSendError::Transport)
     }
@@ -53,8 +66,25 @@ pub enum EncryptedSendError {
     Transport(TransportError),
 }
 impl<T: Transport, P: KeyProvider> Transport for EncryptedTransport<T, P> {
+    fn preflight_publish(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.transport.preflight_publish(destination, tenant)
+    }
+
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
-        self.publish_encrypted(destination, envelope)
+        self.publish_scoped(destination, None, envelope).await
+    }
+
+    async fn publish_scoped(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.publish_encrypted_scoped(destination, tenant, envelope)
             .await
             .map_err(|error| match error {
                 EncryptedSendError::Cryptography(_) => TransportError::Rejected,

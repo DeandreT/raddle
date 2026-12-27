@@ -5,16 +5,17 @@ use std::time::Duration;
 use raddle::SubscriptionName;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, EnvelopeLimits};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header as NativeHeader, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use rdkafka::util::Timeout;
 use tokio::sync::{RwLock, Semaphore};
 use tokio_util::task::TaskTracker;
 
-use crate::Error;
 use crate::config::{ClientSettings, Limits, Topic};
 use crate::context::QuietContext;
 use crate::record::Record;
+use crate::{Error, Header, SchemaFrame};
 
 /// Positively observed Kafka delivery. It does not attest consumer execution or
 /// replication beyond the topic's configured in-sync replica requirements.
@@ -55,7 +56,7 @@ impl Publisher {
         }
         tokio::task::spawn_blocking(move || {
             let producer: FutureProducer<QuietContext> = settings
-                .producer_config()
+                .producer_config()?
                 .create_with_context(QuietContext)
                 .map_err(|_| Error::Configuration)?;
             // A metadata request for all visible topics cannot accidentally
@@ -132,6 +133,30 @@ impl Publisher {
         })
     }
 
+    /// Publishes a numeric schema-ID frame around already encoded body bytes.
+    /// The same native key, headers and broker-confirmation contract apply as
+    /// for an ordinary record. This does not register or resolve a schema.
+    pub async fn publish_schema(
+        &self,
+        destination: &str,
+        key: Option<&[u8]>,
+        frame: SchemaFrame<'_>,
+        headers: &[Header],
+    ) -> Result<Publication, Error> {
+        if frame.payload.len()
+            > self
+                .limits
+                .max_record_bytes
+                .saturating_sub(SchemaFrame::PREFIX_BYTES)
+            || self.limits.max_record_bytes < SchemaFrame::PREFIX_BYTES
+        {
+            return Err(Error::Rejected);
+        }
+        let bytes = frame.encode();
+        self.publish_record(destination, Record::value(key, &bytes, headers))
+            .await
+    }
+
     async fn ensure_topic(
         &self,
         topic: &Topic,
@@ -161,10 +186,19 @@ impl Publisher {
                 .tasks
                 .spawn_blocking(move || {
                     let _permit = permit;
-                    let metadata = producer
+                    let metadata = match producer
                         .client()
                         .fetch_metadata(Some(&name), Timeout::After(timeout))
-                        .map_err(|_| Error::Uncertain)?;
+                    {
+                        Ok(metadata) => metadata,
+                        // librdkafka can return a cached unknown-topic status
+                        // instead of a metadata item carrying that status.
+                        Err(KafkaError::MetadataFetch(
+                            RDKafkaErrorCode::UnknownTopic
+                            | RDKafkaErrorCode::UnknownTopicOrPartition,
+                        )) => return Ok(false),
+                        Err(_) => return Err(Error::Uncertain),
+                    };
                     Ok::<_, Error>(
                         metadata
                             .topics()

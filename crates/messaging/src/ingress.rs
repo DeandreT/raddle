@@ -93,6 +93,7 @@ pub enum IngressError<E: Error + 'static> {
 impl MessageBus {
     /// Applies the pre-custody decoder before any identity comparison, inbox write
     /// or route execution. Re-encrypted retries therefore compare canonical content.
+    /// Rate-limited receiving routes require a durable inbox for scheduled retry.
     /// The caller owns broker acknowledgement and must not acknowledge failed custody.
     pub async fn receive<D: IngressDecoder>(
         &self,
@@ -109,7 +110,7 @@ impl MessageBus {
         envelope
             .validate(EnvelopeLimits::default())
             .map_err(IngressError::Invalid)?;
-        self.dispatch(MessageContext::new(origin, envelope, now), require_route)
+        self.dispatch_received(MessageContext::new(origin, envelope, now), require_route)
             .await
             .map_err(IngressError::Admission)
     }

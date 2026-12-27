@@ -35,7 +35,7 @@ impl BusBuilder {
         let Entry::Vacant(entry) = self.invocation_policies.entry(TypeId::of::<M>()) else {
             return Err(BusError::Invalid("duplicate local invocation policy"));
         };
-        entry.insert(policies);
+        entry.insert((policies, replay));
         Ok(())
     }
 }
@@ -45,8 +45,9 @@ impl MessageBus {
         &self,
         mut message: M,
         envelope: &Envelope,
+        deadline: tokio::time::Instant,
     ) -> Result<M::Reply, InvokeError<M::Error>> {
-        let Some(policies) = self.0.invocation_policies.get(&TypeId::of::<M>()) else {
+        let Some((policies, _)) = self.0.invocation_policies.get(&TypeId::of::<M>()) else {
             return self
                 .0
                 .runtime
@@ -56,7 +57,19 @@ impl MessageBus {
         };
         let mut attempt = 1u64;
         loop {
-            let error = match self.0.runtime.invoke(message).await {
+            // timeout_at polls execution first. A retry waking from cooldown
+            // or waiting for runtime admission must not win a deadline tie.
+            let result = {
+                let mut invocation = std::pin::pin!(self.0.runtime.invoke(message));
+                std::future::poll_fn(|cx| {
+                    if attempt > 1 && tokio::time::Instant::now() >= deadline {
+                        return std::task::Poll::Ready(Err(InvokeError::<M::Error>::TimedOut));
+                    }
+                    invocation.as_mut().poll(cx).map(Ok)
+                })
+                .await?
+            };
+            let error = match result {
                 Ok(reply) => return Ok(reply),
                 Err(ExecutionError::Handler(error)) => error,
                 Err(other) => return Err(InvokeError::Local(other)),
