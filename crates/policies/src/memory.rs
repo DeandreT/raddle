@@ -93,6 +93,7 @@ pub struct InMemoryEndpoint {
     deliveries: Vec<MemoryDelivery>,
     queue: VecDeque<usize>,
     active: Option<usize>,
+    recovery_timeout: Duration,
     paused_until: Duration,
     circuit: Option<CircuitBreaker>,
     quotas: Option<Arc<crate::ScopedQuotas>>,
@@ -123,6 +124,7 @@ impl InMemoryEndpoint {
             deliveries: Vec::new(),
             queue: VecDeque::new(),
             active: None,
+            recovery_timeout: Duration::from_secs(60),
             paused_until: Duration::ZERO,
             circuit: None,
             quotas: None,
@@ -132,6 +134,14 @@ impl InMemoryEndpoint {
                 Ok(u64::from_le_bytes(bytes))
             }),
         })
+    }
+    /// Bounds each recovery callback independently from the handler.
+    pub fn with_recovery_timeout(mut self, timeout: Duration) -> Result<Self, DriverError> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&timeout) {
+            return Err(DriverError::Invalid);
+        }
+        self.recovery_timeout = timeout;
+        Ok(self)
     }
     /// Installs endpoint-local receive sampling; sending uses sending policies.
     pub fn with_circuit(mut self, circuit: CircuitBreaker) -> Result<Self, DriverError> {
@@ -548,6 +558,10 @@ impl InMemoryEndpoint {
     }
 }
 impl PolicyExecutorDriver for InMemoryEndpoint {
+    fn recovery_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.recovery_timeout
+    }
+
     async fn transition(&mut self, transition: Transition) -> Result<(), DriverError> {
         let index = self.active.ok_or(DriverError::Custody)?;
         let delivery = &mut self.deliveries[index];

@@ -269,7 +269,8 @@ impl PolicyQueueBuilder {
     /// Freezes configuration and returns the bus handle plus its sole Host owner.
     pub fn build(mut self) -> Result<(PolicyQueue, PolicyQueueRunner), DriverError> {
         let mut endpoint =
-            InMemoryEndpoint::new(self.name.clone(), Direction::Handling, self.capacity)?;
+            InMemoryEndpoint::new(self.name.clone(), Direction::Handling, self.capacity)?
+                .with_recovery_timeout(self.timeout)?;
         if let Some(circuit) = self.policies.admission.get_mut().circuit.take() {
             endpoint = endpoint.with_circuit(circuit)?;
         }

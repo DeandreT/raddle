@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+futures-util.workspace = true
 raddle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "macros", "rt"] }

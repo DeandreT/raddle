@@ -26,6 +26,7 @@ mod destinations;
 pub mod diagnostics;
 pub use destinations::{EndpointUriError, TopicDeliveryOptions};
 mod hosted_publish;
+mod inline;
 #[cfg(feature = "rabbitmq-receive")]
 mod rabbit_receive;
 #[cfg(feature = "rabbitmq-native-ack")]
@@ -383,6 +384,8 @@ pub struct BusBuilder {
     response_routes: BTreeMap<(String, String), String>,
     timeout: Duration,
     timeouts: BTreeMap<Key, Duration>,
+    invocation_policies:
+        BTreeMap<std::any::TypeId, (raddle_policies::PolicySet, raddle_policies::ReplaySafety)>,
     allow_remote: bool,
     propagated: BTreeSet<String>,
     execution: Option<LocalQueue>,
@@ -426,6 +429,7 @@ impl BusBuilder {
             response_routes: BTreeMap::new(),
             timeout: Duration::from_secs(60),
             timeouts: BTreeMap::new(),
+            invocation_policies: BTreeMap::new(),
             allow_remote: true,
             propagated: BTreeSet::new(),
             execution: None,
@@ -1127,6 +1131,21 @@ impl MessageBus {
         Some((observation, Arc::clone(tap)))
     }
 
+    /// Waits for [`crate::CommandCompleted`] from the local request handler or
+    /// one remote invocation route. Local errors stay typed; remote failures
+    /// are bus errors. Timeout or dropping the wait does not undo remote work.
+    /// Use `invoke_with` or `invoke_context` for deadlines or cancellation.
+    pub async fn send_and_wait<M>(
+        &self,
+        message: M,
+        origin: TrustedOrigin,
+    ) -> Result<(), InvokeError<M::Error>>
+    where
+        M: Request<Reply = crate::CommandCompleted> + WireMessage,
+    {
+        self.invoke(message, origin).await.map(|_| ())
+    }
+
     /// Local-first typed invocation. Remote serialization is opt-in through WireMessage.
     pub async fn invoke<M>(
         &self,
@@ -1190,14 +1209,12 @@ impl MessageBus {
         let timeout = options.timeout.unwrap_or(self.deadline::<M>()?);
         validate_timeout(timeout)?;
         validate_timeout(options.remote_timeout)?;
+        let deadline = tokio::time::Instant::now() + timeout;
         let execution = async {
             if self.0.runtime.has_request::<M>() {
                 return self
-                    .0
-                    .runtime
-                    .invoke(message)
-                    .await
-                    .map_err(InvokeError::Local);
+                    .invoke_local(message, context.envelope(), deadline)
+                    .await;
             }
             if !options.allow_remote || !self.0.allow_remote {
                 return Err(BusError::RemoteDisabled.into());
@@ -1227,7 +1244,7 @@ impl MessageBus {
         tokio::select! {
             biased;
             () = context.cancellation().cancelled() => Err(InvokeError::Cancelled),
-            result = tokio::time::timeout(timeout, execution) => result.unwrap_or(Err(InvokeError::TimedOut)),
+            result = tokio::time::timeout_at(deadline, execution) => result.unwrap_or(Err(InvokeError::TimedOut)),
         }
     }
 
