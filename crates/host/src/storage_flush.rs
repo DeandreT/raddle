@@ -38,8 +38,8 @@ impl StorageFlush {
         args: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Self, StorageFlushUsage> {
         let mut args = args.into_iter();
-        if !args.next().is_some_and(|v| v.as_ref() == "storage")
-            || !args.next().is_some_and(|v| v.as_ref() == "flush")
+        if args.next().is_none_or(|v| v.as_ref() != "storage")
+            || args.next().is_none_or(|v| v.as_ref() != "flush")
         {
             return Err(StorageFlushUsage);
         }

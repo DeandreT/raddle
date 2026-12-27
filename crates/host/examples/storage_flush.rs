@@ -55,7 +55,7 @@ async fn application(command: StorageFlush) -> Result<(String, bool), &'static s
         .map_err(|_| "missing orders database")?
         .parse()
         .map_err(|_| "invalid orders database")?;
-    if !options.get_socket().is_some_and(|s| s.is_absolute()) {
+    if options.get_socket().is_none_or(|s| !s.is_absolute()) {
         return Err("example requires a disposable local PostgreSQL socket");
     }
     let pool = PgPool::connect_with(options)
