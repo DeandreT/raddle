@@ -21,6 +21,7 @@ mod logical_deduplication;
 pub mod native_queue;
 pub mod operations;
 mod outgoing_maintenance;
+pub mod partitioned_inbox;
 pub mod rate_limits;
 pub mod recurring;
 mod saga;
