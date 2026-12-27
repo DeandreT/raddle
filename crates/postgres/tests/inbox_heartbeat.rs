@@ -98,6 +98,21 @@ async fn settling_four_held_deliveries_leaves_the_same_message_at_another_addres
         .unwrap();
     assert_eq!(claims.len(), 4);
     let page: Vec<_> = claims.iter().collect();
+    let inbox = store
+        .inbox(
+            "fixture",
+            "north",
+            raddle_postgres::inbox_admission::Identity::IdAndDestination,
+        )
+        .unwrap();
+    assert!(
+        !inbox
+            .lookup(wire.id(), "orders")
+            .await
+            .unwrap()
+            .unwrap()
+            .handled
+    );
     let before = jobs(&pool).await;
     assert_eq!(before.len(), 5);
     assert_eq!(before[0]["message_id"], before[1]["message_id"]);
@@ -110,6 +125,22 @@ async fn settling_four_held_deliveries_leaves_the_same_message_at_another_addres
     running.rollback().await.unwrap();
     assert_eq!(jobs(&pool).await, before);
     store.settle_handled_inbox(&page).await.unwrap();
+    assert!(
+        inbox
+            .lookup(wire.id(), "orders")
+            .await
+            .unwrap()
+            .unwrap()
+            .handled
+    );
+    assert!(
+        !inbox
+            .lookup(wire.id(), "audit")
+            .await
+            .unwrap()
+            .unwrap()
+            .handled
+    );
     let after = jobs(&pool).await;
     assert_eq!(after.len(), 5);
     assert_eq!(after[0], before[0]);
