@@ -14,6 +14,8 @@ pub struct ClearedCustody {
     pub external: u64,
     /// Replay audit records belonging to the external inbox.
     pub external_audits: u64,
+    /// Replay audit records belonging to the tenant's native queues.
+    pub native_audits: u64,
     /// Native queue and recipient rows, when clearing all custody.
     pub queued: u64,
 }
@@ -89,7 +91,8 @@ impl Store {
     }
 
     /// Clears envelope storage and native queue custody for the same tenant in
-    /// one transaction. Queue definitions remain available for later sends.
+    /// one transaction, including native replay audit rows. Queue definitions
+    /// remain available for later sends.
     ///
     /// Use the same pause and database confirmation required by
     /// [`Self::clear_envelope_storage`]. On an unknown commit outcome,
@@ -138,20 +141,28 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        let queued = if include_queues {
-            sqlx::query("DELETE FROM raddle_mysql_native_queue_items WHERE tenant=?")
+        let (native_audits, queued) = if include_queues {
+            let native_audits =
+                sqlx::query("DELETE FROM raddle_mysql_native_replay_audit WHERE tenant=?")
+                    .bind(tenant)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            let queued = sqlx::query("DELETE FROM raddle_mysql_native_queue_items WHERE tenant=?")
                 .bind(tenant)
                 .execute(&mut *tx)
                 .await?
-                .rows_affected()
+                .rows_affected();
+            (native_audits, queued)
         } else {
-            0
+            (0, 0)
         };
         tx.commit().await?;
         Ok(ClearedCustody {
             outgoing,
             external,
             external_audits,
+            native_audits,
             queued,
         })
     }

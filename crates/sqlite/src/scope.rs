@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
@@ -8,7 +8,18 @@ use uuid::Uuid;
 
 use crate::clock::Clock;
 use crate::execution::Execution;
+use crate::saga::SAGA_ID_HEADER;
 use crate::{Claim, Delivery, Error};
+
+mod documents;
+pub use documents::Documents;
+
+#[derive(Clone, Copy)]
+enum StageMode {
+    Ordinary,
+    Scheduled,
+    Received,
+}
 
 enum ScopeTransaction<'connection> {
     Enrolled(Transaction<'connection, Sqlite>),
@@ -43,30 +54,24 @@ pub struct Scope<'connection> {
     transaction: ScopeTransaction<'connection>,
     poisoned: bool,
     claim: Option<Claim>,
+    saga_id: Option<String>,
 }
 
-// A caller may drop only the borrowed staging future and retain this Scope.
-// Poison before that borrow is released unless the complete fan-out succeeded.
-struct StagingOperation<'scope, 'connection> {
-    scope: &'scope mut Scope<'connection>,
+// A caller may drop a borrowed write future and retain this Scope.
+// Poison before that borrow is released unless the complete operation succeeded.
+pub(super) struct WriteOperation<'scope, 'connection> {
+    pub(super) scope: &'scope mut Scope<'connection>,
     success: bool,
 }
 
-impl<'scope, 'connection> StagingOperation<'scope, 'connection> {
-    fn new(scope: &'scope mut Scope<'connection>) -> Self {
-        Self {
-            scope,
-            success: false,
-        }
-    }
-
-    fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
+impl WriteOperation<'_, '_> {
+    pub(super) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
         self.success = result.is_ok();
         result
     }
 }
 
-impl Drop for StagingOperation<'_, '_> {
+impl Drop for WriteOperation<'_, '_> {
     fn drop(&mut self) {
         if !self.success {
             self.scope.mark_rollback_only();
@@ -81,6 +86,7 @@ impl<'connection> Scope<'connection> {
             transaction: ScopeTransaction::Enrolled(transaction),
             poisoned: false,
             claim: None,
+            saga_id: None,
         }
     }
     /// Gives application repositories the same connection.
@@ -91,9 +97,24 @@ impl<'connection> Scope<'connection> {
     pub fn mark_rollback_only(&mut self) {
         self.poisoned = true;
     }
+    pub(super) fn write_operation(&mut self) -> Result<WriteOperation<'_, 'connection>, Error> {
+        if self.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        Ok(WriteOperation {
+            scope: self,
+            success: false,
+        })
+    }
     /// Authenticated tenant for a worker execution; absent on producer scopes.
     pub fn tenant(&self) -> Option<&str> {
         self.claim.as_ref().map(Claim::tenant)
+    }
+
+    /// Whether this handler received an explicitly scheduled delivery on its
+    /// initial promotion. Producer scopes and recovered attempts return false.
+    pub fn promoted_schedule(&self) -> bool {
+        self.claim.as_ref().is_some_and(Claim::promoted_schedule)
     }
 
     /// Original envelope for a worker execution, absent on producer scopes.
@@ -105,11 +126,16 @@ impl<'connection> Scope<'connection> {
         self
     }
 
+    pub(crate) fn bind_saga(&mut self, id: String) {
+        self.saga_id = Some(id);
+    }
+
     pub(crate) fn execution(execution: Execution) -> Self {
         Self {
             transaction: ScopeTransaction::Execution(execution),
             poisoned: false,
             claim: None,
+            saga_id: None,
         }
     }
 
@@ -129,6 +155,8 @@ impl<'connection> Scope<'connection> {
 
     /// Stages all local/remote destinations atomically with application writes.
     /// A failed or cancelled borrowed staging operation makes this scope rollback-only.
+    /// An active saga supplies a default `saga-id` and restricts staging to the
+    /// persisted inbox tenant.
     pub async fn stage(
         &mut self,
         source: &str,
@@ -136,13 +164,50 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
-        if self.poisoned {
-            return Err(Error::RollbackOnly);
-        }
-        let operation = StagingOperation::new(self);
+        self.stage_deliveries(source, tenant, envelope, deliveries, StageMode::Ordinary)
+            .await
+    }
+
+    /// Books one-off deliveries at their configured `available_at`, atomically
+    /// with application writes. The trusted tenant argument scopes the booking;
+    /// the original `saga-id` header, when present, is indexed for management.
+    /// Ordinary delayed staging and retry work do not become bookings.
+    pub async fn stage_scheduled(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+    ) -> Result<Vec<Uuid>, Error> {
+        self.stage_deliveries(source, tenant, envelope, deliveries, StageMode::Scheduled)
+            .await
+    }
+
+    /// Stages validated ingress while retaining the original arrival time on
+    /// redelivery. All other immutable delivery options must still match.
+    pub async fn stage_received(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+    ) -> Result<Vec<Uuid>, Error> {
+        self.stage_deliveries(source, tenant, envelope, deliveries, StageMode::Received)
+            .await
+    }
+
+    async fn stage_deliveries(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+        mode: StageMode,
+    ) -> Result<Vec<Uuid>, Error> {
+        let operation = self.write_operation()?;
         let result = operation
             .scope
-            .stage_inner(source, tenant, envelope, deliveries)
+            .stage_inner(source, tenant, envelope, deliveries, mode)
             .await;
         operation.finish(result)
     }
@@ -152,7 +217,9 @@ impl<'connection> Scope<'connection> {
         tenant: &str,
         envelope: &Envelope,
         deliveries: &[Delivery],
+        mode: StageMode,
     ) -> Result<Vec<Uuid>, Error> {
+        envelope.require_legacy_dispatch()?;
         if source.is_empty()
             || source.len() > 128
             || tenant.is_empty()
@@ -161,8 +228,28 @@ impl<'connection> Scope<'connection> {
         {
             return Err(Error::Invalid("invalid custody bounds"));
         }
+        let envelope = if let Some(id) = &self.saga_id {
+            if self.tenant() != Some(tenant) {
+                return Err(Error::Invalid(
+                    "outgoing tenant does not match saga execution",
+                ));
+            }
+            match envelope.headers().get(SAGA_ID_HEADER) {
+                Some(value) if !value.is_empty() => Cow::Borrowed(envelope),
+                _ => Cow::Owned(
+                    envelope
+                        .clone()
+                        .with_header(SAGA_ID_HEADER.into(), id.clone())?,
+                ),
+            }
+        } else {
+            Cow::Borrowed(envelope)
+        };
         envelope.validate(Default::default())?;
         let bytes = envelope.to_vec()?;
+        let scheduled = matches!(mode, StageMode::Scheduled);
+        let contract = scheduled.then(|| envelope.contract());
+        let saga = contract.and_then(|_| envelope.headers().get("saga-id"));
         let mut ids = Vec::with_capacity(deliveries.len());
         let mut added = false;
         for delivery in deliveries {
@@ -178,11 +265,28 @@ impl<'connection> Scope<'connection> {
                 ))
                 .map_err(raddle::wire::WireError::from)?,
             );
+            if scheduled {
+                digest.update(b"\0raddle.sqlite.scheduled");
+            }
             let fingerprint = digest.finalize().to_vec();
-            let existing=sqlx::query("SELECT id,fingerprint FROM raddle_jobs WHERE source=? AND tenant=? AND destination=? AND kind=? AND message_id=?")
+            let existing=sqlx::query("SELECT id,fingerprint,envelope,expires_at,partition_key,max_attempts,scheduled_contract FROM raddle_jobs WHERE source=? AND tenant=? AND destination=? AND kind=? AND message_id=?")
                 .bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id().to_string()).fetch_optional(self.transaction.connection()).await?;
             if let Some(existing) = existing {
-                if existing.try_get::<Vec<u8>, _>("fingerprint")? != fingerprint {
+                let equivalent = if matches!(mode, StageMode::Received) {
+                    existing.try_get::<Vec<u8>, _>("envelope")? == bytes
+                        && existing.try_get::<Option<i64>, _>("expires_at")?
+                            == delivery.expires_at.map(|time| time.timestamp_millis())
+                        && existing.try_get::<Option<String>, _>("partition_key")?
+                            == delivery.partition_key
+                        && existing.try_get::<i64, _>("max_attempts")?
+                            == i64::from(delivery.max_attempts)
+                        && existing
+                            .try_get::<Option<String>, _>("scheduled_contract")?
+                            .is_none()
+                } else {
+                    existing.try_get::<Vec<u8>, _>("fingerprint")? == fingerprint
+                };
+                if !equivalent {
                     return Err(Error::IdentityConflict);
                 }
                 ids.push(
@@ -192,8 +296,8 @@ impl<'connection> Scope<'connection> {
                 continue;
             }
             let id = Uuid::new_v4();
-            sqlx::query("INSERT INTO raddle_jobs(id,source,tenant,destination,kind,message_id,envelope,fingerprint,available_at,expires_at,partition_key,max_attempts) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-                .bind(id.to_string()).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id().to_string()).bind(&bytes).bind(fingerprint).bind(delivery.available_at.timestamp_millis()).bind(delivery.expires_at.map(|time|time.timestamp_millis())).bind(&delivery.partition_key).bind(i64::from(delivery.max_attempts)).execute(self.transaction.connection()).await?;
+            sqlx::query("INSERT INTO raddle_jobs(id,source,tenant,destination,kind,message_id,envelope,fingerprint,available_at,expires_at,partition_key,max_attempts,scheduled_contract,scheduled_saga) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+                .bind(id.to_string()).bind(source).bind(tenant).bind(&delivery.destination).bind(delivery.kind.as_str()).bind(envelope.id().to_string()).bind(&bytes).bind(fingerprint).bind(delivery.available_at.timestamp_millis()).bind(delivery.expires_at.map(|time|time.timestamp_millis())).bind(&delivery.partition_key).bind(i64::from(delivery.max_attempts)).bind(contract).bind(saga).execute(self.transaction.connection()).await?;
             ids.push(id);
             added = true;
         }

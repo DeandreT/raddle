@@ -2,9 +2,11 @@
 
 mod queue;
 mod transaction;
+mod worker;
 
 pub use queue::NativeQueue;
 pub use transaction::{BusinessFuture, Scope};
+pub use worker::{Outcome, Worker};
 
 use raddle::{SubscriptionName, wire::WireError};
 

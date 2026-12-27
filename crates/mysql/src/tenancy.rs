@@ -71,8 +71,8 @@ impl Registry {
 
     /// Registers a preprovisioned database at startup or while other tenants
     /// are active. The public mapping commits after migrations and queue setup.
-    /// If those fail, retrying the same registration is safe; no tenant key is
-    /// published until setup succeeds.
+    /// A failed first setup leaves the key unpublished. Inspect the tenant
+    /// schema before retrying because MySQL DDL may have committed.
     pub async fn register(
         &self,
         tenant: &str,
@@ -202,8 +202,5 @@ fn validate_database(database: &str) -> Result<(), Error> {
 }
 
 fn validate_tenant(tenant: &str) -> Result<(), Error> {
-    if tenant.trim().is_empty() || tenant.len() > 128 || tenant.chars().any(char::is_control) {
-        return Err(Error::Invalid);
-    }
-    Ok(())
+    outbox::validate_tenant(tenant).map_err(|_| Error::Invalid)
 }

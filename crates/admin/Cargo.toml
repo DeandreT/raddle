@@ -1,6 +1,6 @@
 [package]
 name = "raddle-admin"
-description = "Payload-free diagnostics and explicitly confirmed audited replay for raddle"
+description = "Payload-free diagnostics and explicitly confirmed PostgreSQL maintenance for raddle"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,13 +8,36 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+application-diagnostics = ["dep:raddle-axum", "dep:raddle-grpc", "dep:raddle-messaging", "dep:thiserror"]
+
+[[example]]
+name = "describe_application"
+required-features = ["application-diagnostics"]
+test = true
+
 [dependencies]
+raddle-axum = { path = "../axum", version = "0.1.0", optional = true }
+raddle-grpc = { workspace = true, optional = true }
+raddle-messaging = { path = "../messaging", version = "0.1.0", optional = true }
+raddle-mysql = { path = "../mysql", version = "0.1.0" }
 raddle-postgres.workspace = true
-sqlx.workspace = true
+raddle-sqlite = { path = "../sqlite", version = "0.1.0" }
+sqlx = { workspace = true, features = ["mysql", "sqlite"] }
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
 chrono.workspace = true
 uuid.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+thiserror = { workspace = true, optional = true }
+url.workspace = true
+
+[dev-dependencies]
+raddle.workspace = true
+raddle-policies = { path = "../policies", version = "0.1.0" }
+raddle-rabbitmq = { path = "../rabbitmq", version = "0.1.0" }
+tempfile = "3"
+tokio = { workspace = true, features = ["net"] }
 
 [lints]
 workspace = true

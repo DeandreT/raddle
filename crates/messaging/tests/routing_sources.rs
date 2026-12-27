@@ -162,6 +162,87 @@ fn conventions(config: &mut RoutingConfig) {
 }
 
 #[tokio::test]
+async fn offline_json_uses_frozen_full_contract_plans_without_opening_connections() {
+    let recorder = Recorder::default();
+    let mut builder = builder(&recorder);
+    let database = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = sqlx::postgres::PgConnectOptions::new()
+        .host("127.0.0.1")
+        .port(database.local_addr().unwrap().port())
+        .password("fixture-private-password");
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(options);
+    builder
+        .durable("offline", raddle_postgres::Store::new(pool.clone()))
+        .unwrap();
+    let mut config = config();
+    rule(&mut config, "explicit");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    config
+        .source(
+            "observe",
+            "Configured startup selection",
+            SourceOptions::PASS_THROUGH,
+            move |_: &MessageDeclaration| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            },
+        )
+        .unwrap();
+    config
+        .rule(
+            "other-rule",
+            "Publish-only rule",
+            MessageSelector::exact::<Other>().unwrap(),
+            vec![alias("offline")],
+        )
+        .unwrap();
+    let bus = builder.build_routed(config).unwrap();
+    let initial_calls = calls.load(Ordering::Relaxed);
+    assert!(initial_calls > 0);
+    let order = bus.explain_contract(Order::NAME, Order::VERSION).unwrap();
+    assert_eq!(order, &bus.explain::<Order>().unwrap());
+    assert!(
+        bus.explain_contract("unknown-partial-name", Order::VERSION)
+            .is_none()
+    );
+    assert!(bus.explain_contract(Order::NAME, 0).is_none());
+    let unbound = bus.explain_contract(V2::NAME, V2::VERSION).unwrap();
+    assert!(unbound.routes.is_empty());
+    let other = bus.explain_contract(Other::NAME, Other::VERSION).unwrap();
+    assert_eq!(other.routes[0].endpoint, "offline");
+    assert!(other.invocation.is_empty());
+    let dump = serde_json::to_value(bus.routing_plans().collect::<Vec<_>>()).unwrap();
+    assert_eq!(
+        dump,
+        serde_json::to_value(bus.routing_plans().collect::<Vec<_>>()).unwrap()
+    );
+    assert_eq!(dump.as_array().unwrap().len(), 3);
+    let published = dump
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plan| plan["routes"][0]["endpoint"] == "explicit")
+        .unwrap();
+    assert!(
+        published["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| { step["source"] == "observe" && step["options"]["pass_through"] == true })
+    );
+    assert!(!dump.to_string().contains("fixture-private-password"));
+    assert!(names(&recorder).is_empty());
+    assert_eq!(calls.load(Ordering::Relaxed), initial_calls);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), database.accept())
+            .await
+            .is_err()
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn custom_accumulation_pass_through_and_empty_terminating_stages() {
     for (options, expected) in [
         (SourceOptions::ADDITIVE, vec!["custom"]),

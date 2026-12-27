@@ -11,8 +11,8 @@ use futures_util::FutureExt;
 use raddle::wire::WireMessage;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceFailure};
 use raddle_policies::{
-    Direction, DriverError, InMemoryEndpoint, MemoryDelivery, PolicyError, ReplaySafety,
-    UnknownMessageHandler,
+    Direction, DriverError, InMemoryEndpoint, MemoryDelivery, MemoryStatus, PolicyError,
+    ReplaySafety, ScopedQuotas, UnknownMessageHandler,
 };
 use raddle_postgres::Store;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 use crate::policy::AttemptFailure;
 use crate::scoped::{self, Flush, ScopedHandler};
+use crate::tracking::ActivityKind;
 use crate::{BoxFuture, Cancellation, EndpointPolicies, MessageContext};
 
 type Key = (String, u32);
@@ -49,16 +50,30 @@ pub struct PolicyQueue {
     sender: mpsc::Sender<Command>,
     capacity: Arc<Semaphore>,
     state: Arc<StdMutex<Vec<MemoryDelivery>>>,
+    circuit_reports: watch::Receiver<Option<Duration>>,
     identities: SharedIdentities,
+    quotas: Option<Arc<ScopedQuotas>>,
+    pub(crate) diagnostics: Arc<crate::diagnostics::PolicyQueueDescription>,
 }
 impl PolicyQueue {
     /// Explicit configured name; bus aliases must match it.
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub(crate) fn limits(&self, contract: &str) -> bool {
+        self.quotas
+            .as_ref()
+            .is_some_and(|quotas| quotas.select(&self.name, contract).is_some())
+    }
     /// Nonblocking bounded memory custody. A full retained-identity budget is an
     /// explicit refusal rather than an indefinitely waiting hidden backlog.
+    /// Dispatch through `MessageBus` to observe attempts in that bus's tracking.
     pub async fn submit(&self, context: MessageContext) -> Result<(), DriverError> {
+        context
+            .envelope()
+            .require_legacy_dispatch()
+            .map_err(|_| DriverError::Invalid)?;
         context
             .envelope()
             .validate(Default::default())
@@ -89,6 +104,13 @@ impl PolicyQueue {
     /// Retained delivery states with redacted envelope Debug.
     pub fn deliveries(&self) -> Result<Vec<MemoryDelivery>, DriverError> {
         Ok(self.state.lock().map_err(|_| DriverError::Custody)?.clone())
+    }
+    /// Observes only the receive circuit, independently of ordinary pause and
+    /// quota policy. A value is a cooldown deadline on the runner's monotonic
+    /// clock. `None` means no trip. A tripped circuit keeps its deadline until
+    /// a probe succeeds; the observation source closes when the runner exits.
+    pub fn watch_circuit_pause(&self) -> watch::Receiver<Option<Duration>> {
+        self.circuit_reports.clone()
     }
     /// Operator retry only for the specified dead letter, never its siblings.
     pub async fn retry_dead_letter(&self, id: Uuid) -> Result<(), DriverError> {
@@ -136,6 +158,7 @@ impl PolicyQueueBuilder {
         raddle::SubscriptionName::try_new(name).map_err(|_| DriverError::Invalid)?;
         if !(1..=65536).contains(&capacity)
             || !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&timeout)
+            || policies.shared_rate_limits.is_some()
         {
             return Err(DriverError::Invalid);
         }
@@ -234,7 +257,7 @@ impl PolicyQueueBuilder {
                         .begin()
                         .await
                         .map_err(AttemptFailure::Infrastructure)?;
-                    scoped::run_strict::<M, H>(handler, scope, context, deadline, flush)
+                    scoped::run_strict::<M, H>(handler, scope, context, deadline, flush, |_| ())
                         .await
                         .map(|_| ())
                         .map_err(AttemptFailure::scoped)
@@ -246,30 +269,44 @@ impl PolicyQueueBuilder {
     /// Freezes configuration and returns the bus handle plus its sole Host owner.
     pub fn build(mut self) -> Result<(PolicyQueue, PolicyQueueRunner), DriverError> {
         let mut endpoint =
-            InMemoryEndpoint::new(self.name.clone(), Direction::Handling, self.capacity)?;
+            InMemoryEndpoint::new(self.name.clone(), Direction::Handling, self.capacity)?
+                .with_recovery_timeout(self.timeout)?;
         if let Some(circuit) = self.policies.admission.get_mut().circuit.take() {
             endpoint = endpoint.with_circuit(circuit)?;
         }
-        if let Some(quotas) = self.policies.quotas {
-            endpoint = endpoint.with_quotas(quotas);
+        if let Some(quotas) = &self.policies.quotas {
+            endpoint = endpoint.with_quotas(Arc::clone(quotas));
         }
         let (sender, receiver) = mpsc::channel(self.capacity);
+        let (circuit_status, circuit_reports) = watch::channel(None);
         let state = Arc::new(StdMutex::new(Vec::new()));
         let identities = Arc::new(StdMutex::new(BTreeMap::new()));
+        let diagnostics = Arc::new(crate::diagnostics::PolicyQueueDescription::new(
+            self.capacity,
+            self.timeout,
+            &self.name,
+            self.handlers.keys(),
+            self.policies.executor.policies(),
+        ));
         let queue = PolicyQueue {
-            name: self.name,
+            name: self.name.clone(),
             sender,
             capacity: Arc::new(Semaphore::new(self.capacity)),
             state: Arc::clone(&state),
+            circuit_reports,
             identities: Arc::clone(&identities),
+            quotas: self.policies.quotas,
+            diagnostics,
         };
         let runner = PolicyQueueRunner {
+            name: self.name,
             queue: endpoint,
             executor: self.policies.executor,
             handlers: self.handlers,
             receiver,
             contexts: BTreeMap::new(),
             state,
+            circuit_status,
             unknown: self.unknown,
             identities,
         };
@@ -284,12 +321,14 @@ pub struct PolicyTimeout;
 
 /// Sole owned receiving block; cannot be started twice or silently rebuilt empty.
 pub struct PolicyQueueRunner {
+    name: String,
     queue: InMemoryEndpoint,
     executor: raddle_policies::PolicyExecutor,
     handlers: Registry,
     receiver: mpsc::Receiver<Command>,
     contexts: BTreeMap<Uuid, (MessageContext, OwnedSemaphorePermit)>,
     state: Arc<StdMutex<Vec<MemoryDelivery>>>,
+    circuit_status: watch::Sender<Option<Duration>>,
     unknown: UnknownMessageHandler,
     identities: SharedIdentities,
 }
@@ -299,7 +338,7 @@ impl PolicyQueueRunner {
     /// than being acknowledged. Forced Host grace expiry cannot promise cleanup.
     pub fn attach(self, host: &mut Host, name: &str) -> Result<(), HostError> {
         let runner = Arc::new(Mutex::new(Some(self)));
-        host.service(name, RestartPolicy::NEVER, move |mut context| {
+        host.messaging_service(name, RestartPolicy::NEVER, move |mut context| {
             let runner = Arc::clone(&runner);
             async move {
                 let mut runner = runner.lock().await.take().ok_or(ServiceFailure::Permanent)?;
@@ -366,6 +405,9 @@ impl PolicyQueueRunner {
     }
     fn snapshot(&self) -> Result<(), DriverError> {
         *self.state.lock().map_err(|_| DriverError::Custody)? = self.queue.deliveries().to_vec();
+        let pause = self.queue.circuit_pause_until();
+        self.circuit_status
+            .send_if_modified(|last| std::mem::replace(last, pause) != pause);
         Ok(())
     }
     async fn once(
@@ -404,6 +446,8 @@ impl PolicyQueueRunner {
         }
         let handlers = &self.handlers;
         let contexts = &self.contexts;
+        let name = &self.name;
+        let mut observation = None;
         // run_joined already retains outer errors without a policy/circuit
         // sample. Distinguish this one typed outcome from shared infrastructure
         // failure without changing the lower-level driver's error contract.
@@ -412,13 +456,20 @@ impl PolicyQueueRunner {
         let mut result = self
             .queue
             .run_joined(&self.executor, now, stop, |envelope| {
-                let entry = contexts.get(&envelope.id());
-                let handler = handlers.get(&(envelope.contract().to_owned(), envelope.version()));
                 let message_id = envelope.id();
+                let context = contexts.get(&message_id).map(|(context, _)| {
+                    context.clone().with_cancellation(shutdown.child())
+                });
+                let handler = handlers.get(&(envelope.contract().to_owned(), envelope.version()));
+                // The typed body was checked before the driver admitted this attempt.
+                observation = context.as_ref().and_then(|context| {
+                    context
+                        .bus()
+                        .and_then(|bus| bus.activity_tracker().received(name, context, None))
+                });
                 async move {
-                    let (context, _) = entry.ok_or(DriverError::Custody)?;
+                    let context = context.ok_or(DriverError::Custody)?;
                     let registered = handler.ok_or(DriverError::Invalid)?;
-                    let context = context.clone().with_cancellation(shutdown.child());
                     let outcome = AssertUnwindSafe(async { (registered.handler)(context).await })
                         .catch_unwind()
                         .await
@@ -447,8 +498,7 @@ impl PolicyQueueRunner {
             && matches!(result, Err(DriverError::Custody))
             && active_id.is_some_and(|id| {
                 self.queue.deliveries().iter().any(|delivery| {
-                    delivery.envelope.id() == id
-                        && delivery.status == raddle_policies::MemoryStatus::Interrupted
+                    delivery.envelope.id() == id && delivery.status == MemoryStatus::Interrupted
                 })
             })
         {
@@ -459,6 +509,27 @@ impl PolicyQueueRunner {
         if result.is_err() {
             let _ = self.queue.recover_interrupted();
         }
+        // Capture this attempt's settlement before operator commands can
+        // change it; publish the outcome only after updating the snapshot.
+        let activity = observation
+            .filter(|_| result.is_ok())
+            .and_then(|observation| {
+                let id = active_id?;
+                let delivery = self
+                    .queue
+                    .deliveries()
+                    .iter()
+                    .find(|delivery| delivery.envelope.id() == id)?;
+                let kind = match delivery.status {
+                    MemoryStatus::Ready => ActivityKind::RetryScheduled,
+                    MemoryStatus::Completed => ActivityKind::Succeeded,
+                    MemoryStatus::Discarded | MemoryStatus::DeadLetter { .. } => {
+                        ActivityKind::Failed
+                    }
+                    MemoryStatus::Interrupted | MemoryStatus::Active => return None,
+                };
+                Some((observation, kind))
+            });
         // Admission acknowledgements can arrive through the bounded channel
         // while this owner executes a handler. Merge that accepted frontier
         // before giving a recovered item its actual application queue-tail slot.
@@ -472,13 +543,15 @@ impl PolicyQueueRunner {
         }
         if let Some(id) = active_id
             && self.queue.deliveries().iter().any(|delivery| {
-                delivery.envelope.id() == id
-                    && delivery.status == raddle_policies::MemoryStatus::Ready
+                delivery.envelope.id() == id && delivery.status == MemoryStatus::Ready
             })
         {
             self.queue.move_ready_to_tail(id)?;
         }
         self.snapshot()?;
+        if let Some((observation, kind)) = activity {
+            observation.outcome(kind);
+        }
         result.map(|_| ())
     }
 }

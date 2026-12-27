@@ -18,12 +18,44 @@ pub struct Scope<'scope> {
     staging_failed: &'scope mut bool,
 }
 
-impl Scope<'_> {
+impl<'scope> Scope<'scope> {
+    pub(crate) fn new(
+        connection: &'scope mut MySqlConnection,
+        tenant: &'scope str,
+        staging_failed: &'scope mut bool,
+    ) -> Self {
+        Self {
+            connection,
+            tenant,
+            staging_failed,
+        }
+    }
+
     /// Runs ordinary transactional business SQL. Use InnoDB tables; issuing
     /// transaction/session control or implicitly committing SQL (such as DDL)
     /// breaks this contract.
     pub fn connection(&mut self) -> &mut MySqlConnection {
         self.connection
+    }
+
+    /// Stages one unchanged envelope for an application-configured remote
+    /// destination alias. Pending IDs are unique within the tenant, alias,
+    /// and delivery mode. Failed or cancelled staging prevents commit.
+    pub async fn stage(&mut self, destination: &str, envelope: &Envelope) -> Result<(), Error> {
+        self.begin_staging(destination, envelope)?;
+        sqlx::query(
+            "INSERT INTO raddle_mysql_outbox
+                (envelope_id, envelope, tenant, destination, delivery)
+             VALUES (?, ?, ?, ?, 'remote')",
+        )
+        .bind(envelope.id())
+        .bind(envelope.to_vec()?)
+        .bind(self.tenant.as_bytes())
+        .bind(destination.as_bytes())
+        .execute(&mut *self.connection)
+        .await?;
+        *self.staging_failed = false;
+        Ok(())
     }
 
     /// Stages one unchanged envelope for a provisioned native queue in this
@@ -60,12 +92,7 @@ impl Scope<'_> {
         envelope: &Envelope,
         not_before: Option<DateTime<Utc>>,
     ) -> Result<(), Error> {
-        if *self.staging_failed {
-            return Err(Error::StagingFailed);
-        }
-        *self.staging_failed = true;
-        validate_destination(destination)?;
-        envelope.validate(EnvelopeLimits::default())?;
+        self.begin_staging(destination, envelope)?;
         let ready_at = not_before.map(round_deadline).transpose()?;
         let inserted = sqlx::query(
             "INSERT INTO raddle_mysql_outbox
@@ -85,6 +112,16 @@ impl Scope<'_> {
             return Err(Error::UnregisteredQueue);
         }
         *self.staging_failed = false;
+        Ok(())
+    }
+
+    fn begin_staging(&mut self, destination: &str, envelope: &Envelope) -> Result<(), Error> {
+        if *self.staging_failed {
+            return Err(Error::StagingFailed);
+        }
+        *self.staging_failed = true;
+        validate_destination(destination)?;
+        envelope.validate(EnvelopeLimits::default())?;
         Ok(())
     }
 }
@@ -130,12 +167,7 @@ impl Store {
             .await
             .map_err(Error::from)?;
         let mut staging_failed = false;
-        let result = work(Scope {
-            connection: &mut tx,
-            tenant,
-            staging_failed: &mut staging_failed,
-        })
-        .await?;
+        let result = work(Scope::new(&mut tx, tenant, &mut staging_failed)).await?;
         if staging_failed {
             return Err(Error::StagingFailed.into());
         }

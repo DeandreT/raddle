@@ -20,6 +20,13 @@ const WAIT: Duration = Duration::from_secs(30);
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure() {
     let (pool, config) = fixture().await;
+    let journal = || {
+        sqlx::query_as::<_, (i64, Vec<u8>)>(
+            "SELECT version, checksum FROM _sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&pool)
+    };
+    let installed = journal().await.unwrap();
     let store = Store::new(pool.clone());
     let database: String = sqlx::query_scalar("SELECT DATABASE()")
         .fetch_one(&pool)
@@ -116,8 +123,40 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
                 ..CustodyCounts::default()
             }
         );
+        assert_eq!(queue.admit_once().await.unwrap(), Some(id));
+        let mut reject = Worker::for_native_queue(queue, WAIT).unwrap();
+        reject
+            .handle::<Order, _>(Codecs::default(), |_, _| {
+                Box::pin(async { Err(HandlerFailure::Reject) })
+            })
+            .unwrap();
+        assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+        assert_eq!(
+            store.custody_counts(tenant).await.unwrap(),
+            CustodyCounts {
+                scheduled: 1,
+                dead_lettered: 1,
+                handled,
+                ..CustodyCounts::default()
+            }
+        );
+        let failure = queue.dead_letter(id).await.unwrap().unwrap();
+        assert!(
+            store
+                .replay_dead_letter(tenant, &failure, "operator", "retry")
+                .await
+                .unwrap()
+        );
     }
 
+    let native_audit_tenants = || {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT tenant FROM raddle_mysql_native_replay_audit ORDER BY tenant",
+        )
+        .fetch_all(&pool)
+    };
+    let audit_tenants = native_audit_tenants().await.unwrap();
+    assert_eq!(audit_tenants.len(), 2);
     assert!(
         store
             .clear_all_custody("wrong-database", &config.tenant)
@@ -138,6 +177,7 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
             .is_err()
     );
     assert!(source.admitted(failed).await.unwrap().is_some());
+    assert_eq!(native_audit_tenants().await.unwrap(), audit_tenants);
     assert_eq!(
         store.custody_counts(&config.tenant).await.unwrap(),
         CustodyCounts {
@@ -160,17 +200,27 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
             outgoing: 1,
             external: 1,
             external_audits: 1,
+            native_audits: 0,
             queued: 0
         },
     );
     assert!(selected.received(id).await.unwrap().is_some());
     assert!(source.admitted(failed).await.unwrap().is_none());
+    assert_eq!(native_audit_tenants().await.unwrap(), audit_tenants);
+    assert_eq!(
+        store.custody_counts(&config.tenant).await.unwrap(),
+        CustodyCounts {
+            incoming: 1,
+            ..CustodyCounts::default()
+        }
+    );
     assert_eq!(
         store
             .clear_all_custody(&database, &config.tenant)
             .await
             .unwrap(),
         ClearedCustody {
+            native_audits: 1,
             queued: 1,
             ..ClearedCustody::default()
         },
@@ -184,6 +234,10 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
     );
     assert!(selected.received(id).await.unwrap().is_none());
     assert!(neighbor.received(id).await.unwrap().is_some());
+    assert_eq!(
+        native_audit_tenants().await.unwrap(),
+        [b"neighbor".to_vec()]
+    );
     assert_eq!(
         store.custody_counts(&config.tenant).await.unwrap(),
         CustodyCounts::default()
@@ -210,6 +264,7 @@ async fn selected_clear_distinguishes_native_queues_and_rolls_back_late_failure(
         .await
         .unwrap();
     assert_eq!(selected.handoff_once().await.unwrap(), Some(id));
+    assert_eq!(journal().await.unwrap(), installed);
     pool.close().await;
 }
 

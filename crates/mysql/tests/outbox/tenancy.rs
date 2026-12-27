@@ -7,6 +7,36 @@ use super::{Envelope, Order, WAIT, database};
 
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
+async fn failed_registration_publishes_neither_key_nor_database_binding() {
+    let master = database().await;
+    let master_db: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&master)
+        .await
+        .unwrap();
+    let registrar = Registry::open(master.clone(), 1).await.unwrap();
+    let reader = Registry::open(master, 1).await.unwrap();
+    assert!(matches!(
+        registrar.register("red", &master_db, &[]).await,
+        Err(Error::Invalid)
+    ));
+    let missing = format!("missing_{}", uuid::Uuid::new_v4().simple());
+    assert!(matches!(
+        registrar.register("red", &missing, &[]).await,
+        Err(Error::Database(_))
+    ));
+    assert!(reader.resolve("red").await.unwrap().is_none());
+    assert!(reader.tenants_after(None, 1).await.unwrap().is_empty());
+    let target = database().await;
+    let db: String = sqlx::query_scalar("SELECT DATABASE()")
+        .fetch_one(&target)
+        .await
+        .unwrap();
+    registrar.register("red", &db, &["orders"]).await.unwrap();
+    assert_eq!(reader.resolve("red").await.unwrap().unwrap().key(), "red");
+}
+
+#[tokio::test]
+#[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn registry_routes_existing_and_new_tenants_to_disjoint_databases() {
     let master = database().await;
     let red = database().await;
