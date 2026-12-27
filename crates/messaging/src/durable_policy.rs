@@ -20,6 +20,7 @@ struct Driver<'a> {
     claim: &'a Claim,
     policies: &'a EndpointPolicies,
     clock: tokio::time::Instant,
+    deadline: tokio::time::Instant,
     error: Option<Error>,
 }
 impl Driver<'_> {
@@ -57,6 +58,10 @@ impl Driver<'_> {
     }
 }
 impl PolicyExecutorDriver for Driver<'_> {
+    fn recovery_deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
     async fn transition(&mut self, transition: Transition) -> Result<(), DriverError> {
         let settlement = match transition {
             Transition::QueueAt(due) => PolicySettlement::QueueAt(self.wall(due)?),
@@ -107,6 +112,7 @@ impl DurableEndpoint {
             claim: &claim,
             policies,
             clock: self.started,
+            deadline: self.started,
             error: None,
         };
         let envelope = match claim.envelope() {
@@ -175,6 +181,7 @@ impl DurableEndpoint {
                 }
             };
             let deadline = tokio::time::Instant::now() + self.lease_timeout;
+            driver.deadline = deadline;
             let attempts = match self
                 .store
                 .begin_policy_attempt(
@@ -334,9 +341,35 @@ impl DurableEndpoint {
                             }
                             return Ok(ClaimOutcome::FailureRecorded);
                         }
-                        Ok(Transition::Discard | Transition::DeadLetter { .. }) => {
+                        Ok(terminal @ (Transition::Discard | Transition::DeadLetter { .. })) => {
                             if let Some(observation) = observation {
                                 observation.outcome(ActivityKind::Failed);
+                            }
+                            // The fenced terminal transaction has committed. Keep the
+                            // notification outside both the policy and business retries.
+                            if let Some(notify) = &registration.fault {
+                                use futures_util::FutureExt;
+                                use raddle_policies::FailureDisposition;
+
+                                let send = notify(crate::durable::SettledFailure {
+                                    envelope: &envelope,
+                                    tenant: claim.tenant(),
+                                    source: &self.name,
+                                    handling: attempts,
+                                    disposition: if terminal == Transition::Discard {
+                                        FailureDisposition::Discard
+                                    } else {
+                                        FailureDisposition::DeadLetter
+                                    },
+                                    error: &*error,
+                                });
+                                let send = std::panic::AssertUnwindSafe(send).catch_unwind();
+                                if !matches!(
+                                    tokio::time::timeout(self.lease_timeout, send).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    tracing::warn!(message_id = %envelope.id(), "terminal policy fault interrupted");
+                                }
                             }
                             return Ok(ClaimOutcome::FailureRecorded);
                         }

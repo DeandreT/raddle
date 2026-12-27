@@ -32,6 +32,8 @@ use uuid::Uuid;
 mod cases;
 #[path = "rollback_only_faults.rs"]
 mod faults;
+#[path = "rollback_only_followup.rs"]
+mod followup;
 
 const GATE: i64 = 58002;
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +54,7 @@ struct Handler {
     pool: PgPool,
     victim: i32,
     poison: Poison,
+    stage_direct: bool,
     returned: bool,
     corrected: AtomicBool,
     calls: Mutex<BTreeMap<i32, u64>>,
@@ -73,6 +76,7 @@ impl Handler {
             pool: pool.clone(),
             victim,
             poison,
+            stage_direct: true,
             returned,
             corrected: AtomicBool::new(false),
             calls: Mutex::new(BTreeMap::new()),
@@ -89,6 +93,29 @@ impl Handler {
             cancelled: AtomicUsize::new(0),
         }
     }
+    async fn apply(&self, work: &Work, scope: &mut Scope<'static>) {
+        *self.calls.lock().await.entry(work.0).or_default() += 1;
+        sqlx::query("INSERT INTO business(id) VALUES($1)")
+            .bind(work.0)
+            .execute(scope.connection())
+            .await
+            .unwrap();
+        if self.stage_direct {
+            scope
+                .stage(
+                    "source",
+                    "tenant",
+                    &child(work.0, false),
+                    &[delivery(DeliveryKind::Remote, "direct")],
+                )
+                .await
+                .unwrap();
+        }
+        if work.0 == self.victim && !self.corrected.load(Ordering::SeqCst) {
+            self.poison(scope, work).await;
+        }
+    }
+
     async fn poison(&self, scope: &mut Scope<'static>, work: &Work) {
         match self.poison {
             Poison::Dispatch { grouped } => {
@@ -212,24 +239,7 @@ impl ScopedHandler<Work> for Handler {
     ) -> BoxFuture<'a, Result<HandlerOutput<(), ()>, TypedFailure>> {
         Box::pin(async move {
             assert!(context.envelope().dispatch().is_none());
-            *self.calls.lock().await.entry(work.0).or_default() += 1;
-            sqlx::query("INSERT INTO business(id) VALUES($1)")
-                .bind(work.0)
-                .execute(scope.connection())
-                .await
-                .unwrap();
-            scope
-                .stage(
-                    "source",
-                    "tenant",
-                    &child(work.0, false),
-                    &[delivery(DeliveryKind::Remote, "direct")],
-                )
-                .await
-                .unwrap();
-            if work.0 == self.victim && !self.corrected.load(Ordering::SeqCst) {
-                self.poison(scope, work).await;
-            }
+            self.apply(work, scope).await;
             let mut output = HandlerOutput::reply(());
             if self.returned {
                 output

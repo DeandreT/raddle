@@ -114,7 +114,7 @@ async fn diagnostic_groups_are_stable_and_literal_filters_share_batch_selection(
     let store = Store::open(&path).await.unwrap();
     store.migrate().await.unwrap();
     let mut scope = store.begin().await.unwrap();
-    let after: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(MIGRATION_HISTORY)
+    let mut after: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(MIGRATION_HISTORY)
         .fetch_all(scope.connection())
         .await
         .unwrap();
@@ -122,11 +122,15 @@ async fn diagnostic_groups_are_stable_and_literal_filters_share_batch_selection(
         .iter()
         .find(|migration| migration.version == DIAGNOSTICS_MIGRATION)
         .unwrap();
-    assert_eq!(after[..before.len()], before);
+    let index = after
+        .iter()
+        .position(|entry| entry.0 == DIAGNOSTICS_MIGRATION)
+        .unwrap();
     assert_eq!(
-        after[before.len()..],
-        [(DIAGNOSTICS_MIGRATION, added.checksum.to_vec(), true)]
+        after.remove(index),
+        (DIAGNOSTICS_MIGRATION, added.checksum.to_vec(), true)
     );
+    assert_eq!(after, before);
     let retained: Vec<u8> =
         sqlx::query_scalar("SELECT envelope FROM raddle_jobs WHERE id=? AND tenant='north'")
             .bind(legacy.to_string())

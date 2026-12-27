@@ -18,6 +18,18 @@ with the current ETag and private cache headers. The limit is 1 MiB; this policy
 does not combine with output caching, response replay or separate cache headers.
 The application cache default does not override its private revalidation.
 
+With `sqlite-replay`, set `EndpointContract::sqlite_replay` to a
+`SqliteReplayPolicy` with `store.enable_response_claims().await?` and a
+retention period. Authenticated POSTs require an `Idempotency-Key` scoped to
+the effective tenant, subject, version and route. An unanswered duplicate
+returns 409; a changed request fingerprint returns 422. Completed JSON
+responses replay the status, body and Location. Claims and answers commit
+separately from application effects. `AfterCommit` forwarding requires an
+enrolled PostgreSQL business transaction. Registration allows it with either
+PostgreSQL replay mode and rejects it with SQLite replay. Reap expired claims
+explicitly with `delete_expired`; a superseded handler cannot change its
+successor's claim, but expiry cannot undo external effects.
+
 Authenticated Axum ingress over raddle's execution contracts. Typed synchronous
 requests use the local runtime; durable acceptance uses the PostgreSQL store.
 The router and its OpenAPI 3.1 document are generated from the same registrations.

@@ -10,6 +10,7 @@ use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::partitioned_inbox::Inbox;
 use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 
 mod shards;
@@ -203,6 +204,26 @@ impl Queue {
             .await?;
         scope.commit(now).await?;
         Ok(accepted)
+    }
+
+    /// Drains one queue into an opt-in partitioned app inbox in the same
+    /// database. Retained duplicates settle the queue copy; genuine admission
+    /// errors roll back queue removal and inbox writes together.
+    pub async fn poll_into_partitioned(
+        &self,
+        inbox: &Inbox,
+        tenant: &str,
+        destination: &str,
+        now: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<usize, Error> {
+        let mut scope = inbox.begin_admission().await?;
+        let envelopes = self.drain(&mut scope, now, limit).await?;
+        inbox
+            .admit(&mut scope, tenant, destination, &envelopes, now, None)
+            .await?;
+        scope.commit(now).await?;
+        Ok(envelopes.len())
     }
 
     /// Polls buffered work without an inbox. Once returned, work has been

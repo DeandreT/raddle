@@ -14,6 +14,16 @@ Use the resolved names in both topology definitions and AMQP routes. An
 empty prefix preserves established names; explicit queue overrides keep
 their full names. Application queues and topics keep their existing names.
 
+`Definition::PartitionedQueue` and `Definition::PartitionedTopic` request
+`EnablePartitioning=true` at creation. They accept the same optional duplicate
+history as ordinary queues and topics. Startup reads the stored definition
+after creation, on conflict and on reuse. A missing, ambiguous or non-true
+value stops startup without modifying or deleting the entity. Ordinary and
+system queues and ordinary topics leave partitioning unspecified and accept
+either mode. `ExternalTopic` checks only name and kind. The scripted Atom
+fixture checks the wire contract; Switchyard coverage does not establish
+broker support for partitioning.
+
 Commit durable custody before completing an incoming delivery. Publisher success
 means broker acceptance, not business completion. Retries must retain stable
 message identities.

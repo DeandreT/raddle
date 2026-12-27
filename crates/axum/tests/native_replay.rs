@@ -675,7 +675,11 @@ fn replay_crash_child() {
             endpoint.crash = Some(stage);
             let app = api(Store::new(pool), mode, endpoint);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            println!("NATIVE_HTTP_ADDR=http://{}", listener.local_addr().unwrap());
+            // Single-threaded libtest can leave its test-name prefix on the same line.
+            println!(
+                "\nNATIVE_HTTP_ADDR=http://{}",
+                listener.local_addr().unwrap()
+            );
             axum::serve(listener, app.router()).await.unwrap();
         });
 }

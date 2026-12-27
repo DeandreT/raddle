@@ -167,7 +167,7 @@ async fn recent_events_survive_departure_expiry_and_reopen(pool: PgPool) {
 }
 
 async fn migration_checksums(pool: &PgPool) -> Vec<(i64, Vec<u8>)> {
-    sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations ORDER BY version")
+    sqlx::query_as("SELECT version,checksum FROM _sqlx_migrations WHERE success ORDER BY version")
         .fetch_all(pool)
         .await
         .unwrap()
@@ -226,15 +226,22 @@ async fn node_history_prunes_only_older_rows_and_zero_retention_disables_cleanup
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn node_event_upgrade_preserves_populated_membership_and_checksums(pool: PgPool) {
-    let mut initial = sqlx::migrate!();
-    initial.migrations = Cow::Owned(
-        initial
+    const NODE_EVENTS: i64 = 20261203220000;
+    let catalog = Store::migration_catalog();
+    let target = catalog.partition_point(|m| m.version < NODE_EVENTS);
+    assert_eq!(catalog[target].version, NODE_EVENTS);
+    let prefix = |end| sqlx::migrate::Migrator {
+        migrations: Cow::Borrowed(&catalog[..end]),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    let checksums = |end| {
+        catalog[..end]
             .iter()
-            .filter(|migration| migration.version < 20261203220000)
-            .cloned()
-            .collect(),
-    );
-    initial.run(&pool).await.unwrap();
+            .filter(|m| m.migration_type.is_up_migration())
+            .map(|m| (m.version, m.checksum.to_vec()))
+            .collect::<Vec<_>>()
+    };
+    prefix(target).run(&pool).await.unwrap();
     let options = options("legacy").with_max_members(1).unwrap();
     let cluster = Cluster::connect(pool.clone(), options.clone())
         .await
@@ -251,12 +258,12 @@ async fn node_event_upgrade_preserves_populated_membership_and_checksums(pool: P
     .await
     .unwrap();
     let original_checksums = migration_checksums(&pool).await;
+    assert_eq!(original_checksums, checksums(target));
 
-    Store::new(pool.clone()).migrate().await.unwrap();
+    prefix(target + 1).run(&pool).await.unwrap();
     let migrated_checksums = migration_checksums(&pool).await;
-    let (added, unchanged) = migrated_checksums.split_last().unwrap();
-    assert_eq!(unchanged, original_checksums);
-    assert_eq!(added.0, 20261203220000);
+    assert_eq!(migrated_checksums, checksums(target + 1));
+    assert_eq!(migrated_checksums.len(), original_checksums.len() + 1);
     let after: Json<serde_json::Value> =
         sqlx::query_scalar("SELECT to_jsonb(m) FROM raddle_cluster_members m WHERE instance=$1")
             .bind(legacy)
@@ -264,12 +271,31 @@ async fn node_event_upgrade_preserves_populated_membership_and_checksums(pool: P
             .await
             .unwrap();
     assert_eq!(after.0, before.0);
-    assert_eq!(cluster.members(10).await.unwrap()[0].instance, legacy);
+    assert!(cluster.recent_node_events(10).await.unwrap().is_empty());
+
+    // Current membership reads need warmup, and reconnect needs agent authority.
+    Store::new(pool.clone()).migrate().await.unwrap();
+    let reopened = Cluster::connect(pool.clone(), options).await.unwrap();
+    assert_eq!(migration_checksums(&pool).await, checksums(catalog.len()));
+    let current: Json<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(m) FROM raddle_cluster_members m
+         WHERE namespace='legacy' AND instance=$1 AND NOT warmup AND node_id IS NULL",
+    )
+    .bind(legacy)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (key, value) in before.0.as_object().unwrap() {
+        assert_eq!(current.0.get(key), Some(value));
+    }
+    let members = reopened.members(10).await.unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].instance, legacy);
     assert!(matches!(
-        cluster.register("over-capacity", &["worker"]).await,
+        reopened.register("over-capacity", &["worker"]).await,
         Err(ClusterError::Capacity)
     ));
-    assert!(cluster.recent_node_events(10).await.unwrap().is_empty());
+    assert!(reopened.recent_node_events(10).await.unwrap().is_empty());
     eprintln!(
         "populated upgrade preserved the exact legacy membership row and prior SQLx checksums; it created no synthetic history"
     );
