@@ -173,11 +173,6 @@ impl Envelope {
         Ok(())
     }
 
-    /// Canonical body for explicit property access, after protection refusal.
-    pub fn plaintext_payload(&self) -> Result<&Value, WireError> {
-        self.require_plaintext()?;
-        Ok(&self.payload)
-    }
     /// Builds a validated canonical envelope from explicit metadata and JSON
     /// content. Native codecs must project their typed models into this canonical
     /// representation, diagnosing unsupported/lossy conversions themselves.
@@ -386,6 +381,22 @@ impl Envelope {
     /// Bounded application metadata, not authenticated claims.
     pub fn headers(&self) -> &BTreeMap<String, String> {
         &self.headers
+    }
+
+    /// Borrows the canonical JSON body for adapters that only carry plaintext.
+    /// Protected framing must be decoded explicitly before using this view.
+    pub fn plaintext_payload(&self) -> Result<&Value, WireError> {
+        if self
+            .payload
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|format| format.starts_with("raddle-aes"))
+        {
+            return Err(WireError::Invalid(
+                "protected message requires canonical decoding",
+            ));
+        }
+        Ok(&self.payload)
     }
 
     /// Decodes an exact matching contract without implicit schema conversion.

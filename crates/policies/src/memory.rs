@@ -184,6 +184,10 @@ impl InMemoryEndpoint {
     pub fn deliveries(&self) -> &[MemoryDelivery] {
         &self.deliveries
     }
+    /// Receive circuit cooldown, independent of policy or quota pauses.
+    pub fn circuit_pause_until(&self) -> Option<Duration> {
+        self.circuit.as_ref().and_then(CircuitBreaker::paused_until)
+    }
     /// The next eligible queue identity in actual queue-tail order. An endpoint
     /// pause or active claim makes no additional work eligible.
     pub fn next_ready(&self, now: Duration) -> Option<&MemoryDelivery> {
@@ -325,6 +329,7 @@ impl InMemoryEndpoint {
     /// retries). Cancellation drops the running future and retains the item.
     /// Closures receive owned wire copies, not mutable endpoint messages. If
     /// this future itself is dropped, call `recover_interrupted` before reuse.
+    /// UTC quotas use their wall clock; `now` still drives endpoint scheduling.
     pub async fn run_once<F, Fut>(
         &mut self,
         executor: &PolicyExecutor,
@@ -433,13 +438,14 @@ impl InMemoryEndpoint {
                     // retaining the first one.
                     let _permit = match &quota {
                         Some(quota) => {
-                            let (admission, quota_now) = if joined {
+                            let use_quota_clock = joined || quota.uses_utc_clock();
+                            let (admission, quota_now) = if use_quota_clock {
                                 quota.acquire_current().map_err(|_| DriverError::Invalid)?
                             } else { (quota.acquire(current).map_err(|_| DriverError::Invalid)?, current) };
                             match admission {
                             crate::QuotaAdmission::Granted(permit) => Some(permit),
                             crate::QuotaAdmission::Limited { retry_at } => {
-                                let retry_at = if joined {
+                                    let retry_at = if use_quota_clock {
                                     let local_now = now.checked_add(started.elapsed()).ok_or(DriverError::Invalid)?;
                                     retry_at.map(|due| local_now.checked_add(due.saturating_sub(quota_now)).ok_or(DriverError::Invalid)).transpose()?
                                 } else { retry_at };

@@ -175,7 +175,9 @@ where
             identifier_str: identifier,
             retry_policy: Box::new(retry_policy) as Box<dyn ServiceBusRetryPolicy>,
             sender,
-            management_link,
+            sender_session: connection_scope.session.identifier,
+            management_link: Some(management_link),
+            schedule_recovery_pending: false,
             cbs_command_sender,
             connection_scope: self.connection_scope.clone(),
         })

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use raddle::routing::EndpointAlias;
 use raddle::wire::WireMessage;
+use serde::Serialize;
 
 use super::projection::Projection;
 use super::{Key, MessageDeclaration, MessageRole, MessageSelector, RoutingError, key, name};
@@ -21,7 +22,7 @@ pub enum LocalRouting {
 }
 
 /// Independent source continuation and contribution semantics.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct SourceOptions {
     /// False stops when accumulated non-pass-through contributions are nonempty,
     /// even if this source itself found nothing.
@@ -89,6 +90,10 @@ impl RoutingConfig {
     /// Additive grouping configuration; consumed by the same compiled resolver.
     pub fn grouping(&mut self) -> &mut super::GroupingConfig {
         &mut self.grouping
+    }
+
+    pub(crate) fn propagates_group_key(&self) -> bool {
+        self.grouping.propagate
     }
 
     /// Adds local topology routes and its ordered grouping rules atomically.

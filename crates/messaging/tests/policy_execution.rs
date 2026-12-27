@@ -2,22 +2,23 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
+use raddle_messaging::tracking::{ActivityKind, WaitError};
 use raddle_messaging::{
     BusBuilder, EndpointPolicies, MessageContext, PolicyQueue, PolicyQueueBuilder, TrustedOrigin,
 };
 use raddle_policies::{
-    Action, ErrorFilter, Jitter, MemoryDelivery, MemoryStatus, Plan, PolicySet, ReplaySafety, Rule,
-    Step, Tail,
+    Action, ErrorFilter, Jitter, MemoryDelivery, MemoryStatus, Plan, PolicySet, Quota, QuotaKind,
+    ReplaySafety, Rule, ScopedQuotas, Step, Tail,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 #[derive(Serialize, Deserialize)]
 struct Work(u32);
@@ -25,6 +26,14 @@ impl WireMessage for Work {
     const NAME: &'static str = "test.policy-work";
     const VERSION: u32 = 1;
 }
+
+#[derive(Serialize, Deserialize)]
+struct Unmetered;
+impl WireMessage for Unmetered {
+    const NAME: &'static str = "test.policy-unmetered";
+    const VERSION: u32 = 1;
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("scripted typed failure")]
 struct TypedFailure;
@@ -158,32 +167,200 @@ async fn message_rule_precedes_endpoint_and_global_and_scheduled_counter_survive
     .unwrap();
     builder
         .handle::<Work, TypedFailure, _, _>(
-            |_, _| async { Err(TypedFailure) },
+            |work, _| async move {
+                if work.0 == 0 {
+                    Err(TypedFailure)
+                } else {
+                    Ok(())
+                }
+            },
             ReplaySafety::Idempotent,
         )
         .unwrap();
     let (queue, runner) = builder.build().unwrap();
-    queue
-        .submit(MessageContext::new(
-            origin(),
-            Envelope::encode(&Work(0)).unwrap(),
-            Utc::now(),
-        ))
-        .await
-        .unwrap();
+    let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+    bus.policy_queue(queue.clone()).unwrap();
+    bus.route::<Work>("orders").unwrap();
+    let bus = bus.build();
+    let session = bus.track_activity().unwrap();
+    bus.send(&Work(0), origin()).await.unwrap();
     let mut host = Host::new(Duration::from_secs(2)).unwrap();
     runner.attach(&mut host, "orders").unwrap();
     let handle = host.handle();
     let task = tokio::spawn(host.run());
     let states = wait(&queue, |s| s.len() == 1 && s[0].attempts.handling == 1).await;
     assert_eq!(states[0].status, MemoryStatus::Ready);
+    let id = states[0].envelope.id();
+    let retry_history = session.history();
+    assert_eq!(retry_history.records.len(), 2);
+    assert_eq!(retry_history.records[0].kind, ActivityKind::Received);
+    let retry = &retry_history.records[1];
+    assert_eq!(retry.kind, ActivityKind::RetryScheduled);
+    assert_eq!(retry.message_id, id);
+    assert_eq!(retry.delivery_id, None);
+    assert!(matches!(
+        session
+            .wait_for_message::<Work>(Duration::from_millis(10))
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
     tokio::time::advance(Duration::from_secs(19)).await;
     assert_eq!(queue.deliveries().unwrap()[0].attempts.handling, 1);
     tokio::time::advance(Duration::from_secs(2)).await;
     let states = wait(&queue, |s| s[0].status == MemoryStatus::Discarded).await;
     assert_eq!(states[0].attempts.handling, 2);
+    let failure = session
+        .wait_for_message::<Work>(Duration::from_millis(10))
+        .await
+        .unwrap();
+    assert_eq!(failure.kind, ActivityKind::Failed);
+    assert_eq!(failure.message_id, id);
+    drop(session);
+
+    let session = bus.track_activity().unwrap();
+    bus.send(&Work(1), origin()).await.unwrap();
+    let success = session
+        .wait_for_message::<Work>(Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(success.kind, ActivityKind::Succeeded);
+    let states = queue.deliveries().unwrap();
+    assert_eq!(states[1].status, MemoryStatus::Completed);
+    assert_eq!(success.message_id, states[1].envelope.id());
+    assert_eq!(success.delivery_id, None);
+    drop(session);
+
+    let session = bus.track_activity().unwrap();
+    let invalid = Envelope::from_parts(
+        Envelope::encode(&Work(2)).unwrap().metadata(),
+        serde_json::json!("not a number"),
+        Default::default(),
+    )
+    .unwrap();
+    let invalid_id = invalid.id();
+    bus.receiving_endpoint("orders", origin())
+        .unwrap()
+        .dispatch(invalid)
+        .await
+        .unwrap();
+    let states = wait(&queue, |states| {
+        states.iter().any(|state| {
+            state.envelope.id() == invalid_id
+                && matches!(state.status, MemoryStatus::DeadLetter { .. })
+        })
+    })
+    .await;
+    assert_eq!(states[2].attempts.handling, 0);
+    assert!(session.history().records.is_empty());
+
     handle.shutdown();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_schedule_and_listener_pause_share_one_additive_jitter_sample() {
+    let base = Duration::from_millis(500);
+    let pause = Duration::from_millis(50);
+    let slack = Duration::from_millis(5);
+    let (observed, mut events) = mpsc::unbounded_channel();
+    for (jitter, maximum) in [
+        (Jitter::Full, Duration::from_millis(1000)),
+        (Jitter::BoundedPercent(25), Duration::from_millis(625)),
+        (Jitter::Exponential, Duration::from_millis(1500)),
+    ] {
+        let mut policies = PolicySet::default();
+        policies.global(Rule {
+            filter: ErrorFilter::typed::<TypedFailure>(),
+            plan: Plan::new(
+                vec![Step::new(Action::Schedule(base)).pausing(pause)],
+                Tail::Terminal(Action::DeadLetter),
+                jitter,
+            )
+            .unwrap(),
+        });
+        let mut builder = PolicyQueueBuilder::new(
+            "orders",
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(policies),
+        )
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let observed = observed.clone();
+        let failed_attempts = Arc::new(AtomicUsize::new(0));
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |Work(value), context| {
+                    let first_failure =
+                        value == 0 && failed_attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                    observed
+                        .send((value, context.envelope().id(), started.elapsed()))
+                        .unwrap();
+                    async move {
+                        if first_failure {
+                            return Err(TypedFailure);
+                        }
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Idempotent,
+            )
+            .unwrap();
+        let (queue, runner) = builder.build().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>("orders").unwrap();
+        let bus = bus.build();
+        bus.send(&Work(0), origin()).await.unwrap();
+        bus.send(&Work(1), origin()).await.unwrap();
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        runner.attach(&mut host, "orders").unwrap();
+        let handle = host.handle();
+        let run = tokio::spawn(host.run());
+        let states = wait(&queue, |states| {
+            states.iter().any(|delivery| {
+                delivery.attempts.handling == 1
+                    && delivery.status == MemoryStatus::Ready
+                    && !delivery.due.is_zero()
+            })
+        })
+        .await;
+        let (_, failed_id, failed_at) = events.try_recv().unwrap();
+        let original = states
+            .iter()
+            .find(|delivery| delivery.envelope.id() == failed_id)
+            .unwrap();
+        let delay = original.due - failed_at;
+        assert!((base..=maximum).contains(&delay), "{jitter:?}: {delay:?}");
+        let (healthy, _, healthy_at) = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(healthy, 1);
+        let expected_pause = delay / 10;
+        assert!((expected_pause..=expected_pause + slack).contains(&(healthy_at - failed_at)));
+        let (retried, retry_id, retry_at) =
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!((retried, retry_id), (0, failed_id));
+        assert!((original.due..=original.due + slack).contains(&retry_at));
+        let done = wait(&queue, |states| {
+            states
+                .iter()
+                .all(|delivery| delivery.status == MemoryStatus::Completed)
+        })
+        .await;
+        assert_eq!(
+            done.iter()
+                .map(|delivery| delivery.attempts.handling)
+                .sum::<u64>(),
+            3
+        );
+        handle.shutdown();
+        run.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
@@ -436,6 +613,336 @@ async fn typed_handler_panic_is_quarantined_without_stopping_healthy_siblings() 
     assert!(states.iter().all(|d| d.attempts.handling == 1));
     handle.shutdown();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn endpoint_rate_overrides_message_default_in_host_owned_dispatch() {
+    let endpoint_window = Duration::from_secs(10);
+    let message_window = Duration::from_secs(20);
+    let mut quotas = ScopedQuotas::default();
+    quotas
+        .endpoint(
+            "override".into(),
+            Quota::new(QuotaKind::FixedWindow {
+                permits: 2,
+                window: endpoint_window,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    quotas
+        .message(
+            Work::NAME.into(),
+            Quota::new(QuotaKind::FixedWindow {
+                permits: 1,
+                window: message_window,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let quotas = Arc::new(quotas);
+    let handled = Arc::new(Mutex::new(Vec::new()));
+    let mut host = Host::new(Duration::from_secs(2)).unwrap();
+    let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+    let mut queues = Vec::new();
+    for name in ["override", "default"] {
+        let mut builder = PolicyQueueBuilder::new(
+            name,
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(PolicySet::default()).with_quotas(Arc::clone(&quotas)),
+        )
+        .unwrap();
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |work, context| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        assert!(context.bus().is_some());
+                        seen.lock().await.push((name, work.0));
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        if name == "default" {
+            let seen = Arc::clone(&handled);
+            builder
+                .handle::<Unmetered, TypedFailure, _, _>(
+                    move |_, _| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock().await.push((name, 0));
+                            Ok(())
+                        }
+                    },
+                    ReplaySafety::Never,
+                )
+                .unwrap();
+        }
+        let (queue, runner) = builder.build().unwrap();
+        runner.attach(&mut host, name).unwrap();
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>(name).unwrap();
+        queues.push(queue);
+    }
+    let [overridden, fallback] = queues.as_slice() else {
+        unreachable!()
+    };
+    let bus = bus.build();
+    let stop = host.handle();
+    let task = tokio::spawn(host.run());
+
+    bus.send(&Work(1), origin()).await.unwrap();
+    for queue in &queues {
+        wait(queue, |s| {
+            s.len() == 1 && s[0].status == MemoryStatus::Completed
+        })
+        .await;
+    }
+    bus.send(&Work(2), origin()).await.unwrap();
+    wait(overridden, |s| {
+        s.len() == 2 && s[1].status == MemoryStatus::Completed
+    })
+    .await;
+    let states = wait(fallback, |s| s.len() == 2 && s[1].due == message_window).await;
+    let default_deferred = states[1].envelope.id();
+    assert_eq!(states[1].status, MemoryStatus::Ready);
+    assert_eq!(states[1].attempts.handling, 0);
+
+    bus.send_to("override", &Work(3), origin()).await.unwrap();
+    let states = wait(overridden, |s| s.len() == 3 && s[2].due == endpoint_window).await;
+    let override_deferred = states[2].envelope.id();
+    assert_eq!(states[2].status, MemoryStatus::Ready);
+    assert_eq!(states[2].attempts.handling, 0);
+
+    // This contract has no quota, but this endpoint's pause also defers it.
+    bus.send_to("default", &Unmetered, origin()).await.unwrap();
+    let states = wait(fallback, |s| s.len() == 3).await;
+    assert_eq!(states[2].due, Duration::ZERO);
+    assert_eq!(states[2].status, MemoryStatus::Ready);
+
+    tokio::time::advance(endpoint_window - Duration::from_secs(1)).await;
+    assert_eq!(overridden.deliveries().unwrap()[2].attempts.handling, 0);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let states = wait(overridden, |s| s[2].status == MemoryStatus::Completed).await;
+    assert_eq!(states[2].envelope.id(), override_deferred);
+    assert_eq!(states[2].attempts.handling, 1);
+    let states = fallback.deliveries().unwrap();
+    assert_eq!(states[1].attempts.handling, 0);
+    assert_eq!(states[2].attempts.handling, 0);
+
+    tokio::time::advance(message_window - endpoint_window).await;
+    let states = wait(fallback, |s| s[1].status == MemoryStatus::Completed).await;
+    assert_eq!(states[1].envelope.id(), default_deferred);
+    assert_eq!(states[1].attempts.handling, 1);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    wait(fallback, |s| s[2].status == MemoryStatus::Completed).await;
+
+    let mut calls = handled.lock().await.clone();
+    calls.sort_unstable();
+    assert_eq!(
+        calls,
+        [
+            ("default", 0),
+            ("default", 1),
+            ("default", 2),
+            ("override", 1),
+            ("override", 2),
+            ("override", 3)
+        ]
+    );
+    stop.shutdown();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn separate_policy_clients_resume_at_the_same_utc_window_boundary() {
+    // 2026-01-01T00:00:00Z is four seconds into a seven-second window
+    // measured from 0001-01-01, but exactly on a Unix-epoch boundary.
+    let midnight = UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    let started = tokio::time::Instant::now();
+    let boundary = Duration::from_secs(3);
+    let mut clients = Vec::new();
+    for offset in [Duration::ZERO, Duration::from_secs(2)] {
+        tokio::time::advance(offset).await;
+        let mut quotas = ScopedQuotas::default();
+        quotas
+            .message(
+                Work::NAME.into(),
+                Quota::fixed_window_utc_with_clock(1, Duration::from_secs(7), move || {
+                    midnight + started.elapsed()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let mut builder = PolicyQueueBuilder::new(
+            "orders",
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(PolicySet::default()).with_quotas(Arc::new(quotas)),
+        )
+        .unwrap();
+        let handled = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |work, _| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().await.push(work.0);
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        let (queue, runner) = builder.build().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>("orders").unwrap();
+        let bus = bus.build();
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        runner.attach(&mut host, "orders").unwrap();
+        let stop = host.handle();
+        let task = tokio::spawn(host.run());
+
+        bus.send(&Work(1), origin()).await.unwrap();
+        wait(&queue, |s| {
+            s.len() == 1 && s[0].status == MemoryStatus::Completed
+        })
+        .await;
+        bus.send(&Work(2), origin()).await.unwrap();
+        let due = boundary - offset;
+        let states = wait(&queue, |s| s.len() == 2 && s[1].due == due).await;
+        assert_eq!(states[1].status, MemoryStatus::Ready);
+        assert_eq!(states[1].attempts.handling, 0);
+        assert_eq!(*handled.lock().await, [1]);
+        clients.push((queue, handled, states[1].envelope.id(), stop, task));
+    }
+
+    tokio::time::advance(boundary - started.elapsed() - Duration::from_millis(1)).await;
+    for (queue, handled, _, _, _) in &clients {
+        assert_eq!(queue.deliveries().unwrap()[1].attempts.handling, 0);
+        assert_eq!(*handled.lock().await, [1]);
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for (queue, handled, deferred, stop, task) in clients {
+        let states = wait(&queue, |s| s[1].status == MemoryStatus::Completed).await;
+        assert_eq!(states[1].envelope.id(), deferred);
+        assert_eq!(states[1].attempts.handling, 1);
+        assert_eq!(*handled.lock().await, [1, 2]);
+        stop.shutdown();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn separately_configured_buses_share_one_quota_but_not_another_rule() {
+    let window = Duration::from_secs(10);
+    let shared = Quota::new(QuotaKind::FixedWindow { permits: 2, window }).unwrap();
+    let mut clients = Vec::new();
+    for name in ["first", "second"] {
+        let mut quotas = ScopedQuotas::default();
+        quotas.message(Work::NAME.into(), shared.clone()).unwrap();
+        quotas
+            .message(
+                Unmetered::NAME.into(),
+                Quota::new(QuotaKind::FixedWindow { permits: 1, window }).unwrap(),
+            )
+            .unwrap();
+        let mut builder = PolicyQueueBuilder::new(
+            name,
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(PolicySet::default()).with_quotas(Arc::new(quotas)),
+        )
+        .unwrap();
+        let handled = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |work, _| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().await.push(work.0);
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        let seen = Arc::clone(&handled);
+        builder
+            .handle::<Unmetered, TypedFailure, _, _>(
+                move |_, _| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().await.push(0);
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Never,
+            )
+            .unwrap();
+        let (queue, runner) = builder.build().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>(name).unwrap();
+        bus.route::<Unmetered>(name).unwrap();
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        runner.attach(&mut host, name).unwrap();
+        let stop = host.handle();
+        clients.push((bus.build(), queue, handled, stop, tokio::spawn(host.run())));
+    }
+    let [
+        (first, first_queue, first_seen, ..),
+        (second, second_queue, second_seen, ..),
+    ] = clients.as_slice()
+    else {
+        unreachable!()
+    };
+
+    first.send(&Work(1), origin()).await.unwrap();
+    wait(first_queue, |s| {
+        s.len() == 1 && s[0].status == MemoryStatus::Completed
+    })
+    .await;
+    second.send(&Work(2), origin()).await.unwrap();
+    wait(second_queue, |s| {
+        s.len() == 1 && s[0].status == MemoryStatus::Completed
+    })
+    .await;
+    second.send(&Work(3), origin()).await.unwrap();
+    let states = wait(second_queue, |s| s.len() == 2 && s[1].due == window).await;
+    let deferred = states[1].envelope.id();
+    assert_eq!(states[1].status, MemoryStatus::Ready);
+    assert_eq!(states[1].attempts.handling, 0);
+    assert_eq!(*first_seen.lock().await, [1]);
+    assert_eq!(*second_seen.lock().await, [2]);
+
+    // The denying endpoint is paused, but a different rule key on the first
+    // endpoint still has its full allowance before the shared window resets.
+    first.send(&Unmetered, origin()).await.unwrap();
+    wait(first_queue, |s| {
+        s.len() == 2 && s[1].status == MemoryStatus::Completed
+    })
+    .await;
+    assert_eq!(*first_seen.lock().await, [1, 0]);
+
+    tokio::time::advance(window - Duration::from_millis(1)).await;
+    assert_eq!(second_queue.deliveries().unwrap()[1].attempts.handling, 0);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let states = wait(second_queue, |s| s[1].status == MemoryStatus::Completed).await;
+    assert_eq!(states[1].envelope.id(), deferred);
+    assert_eq!(states[1].attempts.handling, 1);
+    assert_eq!(*second_seen.lock().await, [2, 3]);
+    for (_, _, _, stop, task) in clients {
+        stop.shutdown();
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]

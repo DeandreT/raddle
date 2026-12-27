@@ -27,7 +27,9 @@ pub use memory::{InMemoryEndpoint, MemoryDelivery, MemoryStatus, ReplaySafety};
 pub use policy::{
     Action, AttemptCounters, Direction, Jitter, Plan, PolicyErrorCode, PolicySet, Rule, Step, Tail,
 };
-pub use quota::{Quota, QuotaAdmission, QuotaKind, QuotaPermit, ScopedQuotas};
+pub use quota::{
+    FixedWindowAcquisition, Quota, QuotaAdmission, QuotaKind, QuotaPermit, ScopedQuotas,
+};
 pub use terminal::{FaultPublication, TerminalFaultPublisher};
 pub use unknown::{
     MissingHandlerFuture, UnknownMessageHandler, UnknownMessageReport, UnknownRecord,

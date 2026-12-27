@@ -14,9 +14,135 @@ Opt-in [buffered native grouping](../../docs/native-grouping.md) adds logical
 group resolution and finite process-local slots over the same publication
 resolver. Unsupported custody and codec profiles are explicitly refused.
 
+## Opt-in message start logging
+
+Use `BusBuilder::handle_with_start_audit` in place of `handle` to register a
+`MessageStartAudit` with a level and typed member selections. For example,
+`MessageStartAudit::new(tracing::Level::INFO).member("category", |m: &Notice| &m.category)`
+logs only the declared business value when the decoded message enters the
+handler. Each declared member has its own structured `message_start_audit`
+event at that level. Ordinary registrations and `LevelFilter::OFF` emit no
+business-member events.
+
+## Opt-in endpoint outcomes
+
+Use `BusBuilder::wire_tap` after registering a local handler endpoint or direct
+remote publisher. The callback receives the endpoint, wire contract/version,
+message ID, operation and result. Local observations report what the typed
+handler returned; remote observations report what the publisher returned.
+Bodies, headers, tenant and error details are omitted. Keep the callback short:
+it runs synchronously, and its panic cannot change the operation's result.
+
+## Tracking local handlers in tests
+
+Start `bus.track_activity()?` before sending messages on the normal `MessageBus`.
+Call `session.wait_for_message::<Answer>(timeout).await` to wait for the first
+recorded success or failure of that exact wire contract and version. Inspect
+the returned record's `kind` to distinguish success from failure. Receipt and
+explicit cancellation do not satisfy the wait. `session.history()` returns
+payload-free records, including after a timeout.
+
+A selected local endpoint without a matching contract and version records
+`NoHandler` with that endpoint's alias. It does not satisfy a typed wait.
+
+The session observes decoded messages at `BusBuilder::handle` registrations and
+PostgreSQL `DurableEndpoint` handlers bound with `message_bus`. PostgreSQL
+records carry a delivery ID. Success requires a committed handler scope, and
+failure requires a persisted terminal disposition. A policy retry is visible
+after it is persisted (`RetryScheduled`), but does not satisfy a typed wait.
+Scheduled admission, unpersisted retry decisions, broker confirmation, and
+remote execution do not produce typed outcomes.
+
+For Host-owned volatile policy queues, attempts dispatched through the bus
+produce outcomes after the queue updates its in-memory state. These records
+have no durable delivery ID. `RetryScheduled` also does not satisfy a typed wait
+for these queues.
+
+Use `also_track` to enroll another bus and `wait_for_message_at` to select it
+for a typed wait. Tenant, correlation and causation do not filter the wait
+itself; observation filters can select which handler records are retained.
+History keeps the first 1024 records; if records are lost before a match, the
+wait returns `HistoryFull`. Dropping the session stops observation. A timeout
+leaves handlers running.
+
+For a test action followed by a wait for the observed local deliveries, use
+`session.execute_and_wait(timeout, async { /* ordinary bus sends */ }).await`.
+The operation counts only deliveries dispatched to ordinary local
+`BusBuilder::handle` registrations on enrolled buses during the
+action and the subsequent wait. Counting starts before queue admission, so
+both deliveries waiting for capacity and buffered deliveries whose handler
+hasn't started can keep the wait pending. Downstream sends count when they
+reach these registrations. Unrelated traffic on an enrolled bus can also extend
+the wait, even from another tenant or message chain. Work dispatched before
+the operation began, scoped transactional work, remote peers, and durable
+settlement are outside the wait's scope.
+
+The supplied duration applies separately to the action and the completion wait.
+After the action succeeds, all observed deliveries share one fresh wait budget
+of the full duration.
+For example, a 5-second timeout can spend almost 5 seconds running the action
+and another 5 seconds waiting for deliveries. Handler deadlines are separate.
+An action error returns immediately; a failed, cancelled, or dropped delivery
+fails an otherwise completed wait. Inspect the session's bounded history for
+dispatch and handler records. If history truncates, the operation reports
+`HistoryFull`.
+
+If either stage times out, already queued buffered work stays with the host
+and can still run; the timeout neither removes it from the queue nor cancels
+it. An action timeout drops the action future and any inline work it owns.
+A delivery-wait timeout stops only the wait. The session's history remains
+available after either timeout.
+
 ## Local streaming
 
 The application bus also supports caller-polled typed output streams and
 input-stream aggregation. Both require local registration and never fall back to
 remote routing. See [local streaming](../../docs/local-streaming.md) for source
 ownership, backpressure, cancellation and timeout boundaries.
+
+`event_relay::attach` mounts one PostgreSQL event-to-outbox relay on a host.
+It polls bounded pages, retries transient failures and pauses the affected
+binding on a permanent error. Restart a repaired binding with the same
+projection name and stream to resume from the committed checkpoint.
+
+## Application heartbeats
+
+Route `ApplicationHeartbeat` with the normal bus builder and opt in through
+`MessageBus::attach_heartbeats`. The default interval is 30 seconds. Each
+message reports the configured service and node, UTC send time, and elapsed
+uptime. With no subscriber, the heartbeat is a no-op. Set
+`HeartbeatPolicy::enabled` to `false` to disable it per environment.
+
+## PostgreSQL documents
+
+Configure `effects::PostgresDocuments` with a collection name and a typed
+identity selector. Load optional or required documents into the handler's
+resources to make them available to `Before` and the handler. Return decisions
+using `Effect::storage`; document writes share the scope and trusted tenant
+with the handler and its outgoing messages. Use `Upsert` explicitly when a
+document may not exist. Documents are limited to 1 MiB of serialized JSON.
+
+## Serverless with a PostgreSQL outbox
+
+Pair a `ServerlessWithOutbox` host with `BusBuilder::serverless_with_outbox`.
+Register local aliases with `serverless_local` and confirmed publishers with
+`remote`. The bus uses one PostgreSQL store and starts no worker.
+
+`MessageBus::execute_serverless` commits the scoped handler and its delivery
+intents before trying to confirm the remote jobs on that receipt. Check
+`Committed::post_commit` separately from the root response: a flush error
+leaves the root committed. Routed `send` and `publish` also commit their work
+before confirmation; `BusError::OutboxPending` means the dispatch is already
+in durable custody. `schedule` books work without sending it, even when due.
+
+Configure a PostgreSQL `DurabilityPass` with `bus.outbox_transport()` and
+the handlers for the configured local aliases. Run it explicitly through
+`HostHandle::run_durability_pass`. The pass can deliver due local work and
+retry unconfirmed sends without releasing future bookings.
+
+## Node-local broadcast
+
+`MessageBus::broadcast_local` delivers a typed event only on the current node.
+It uses the node's configured local routes or invokes typed runtime subscribers
+directly when those routes are absent. Plain serverless uses direct invocation;
+mediator-only mode refuses broadcasts.

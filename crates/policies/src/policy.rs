@@ -47,7 +47,8 @@ impl AttemptCounters {
 }
 
 /// One recovery operation. Listener pause is an orthogonal `Step` decoration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Action {
     /// Retry within the current execution, only with explicit replay safety.
@@ -65,7 +66,7 @@ pub enum Action {
 }
 
 /// A recovery action optionally pauses only this endpoint before transition.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Step {
     /// Queue or inline recovery operation.
     pub action: Action,
@@ -88,7 +89,8 @@ impl Step {
 }
 
 /// Explicit behavior after all finite recovery slots have been consumed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tail {
     /// A terminal action, validated to discard or dead-letter.
     Terminal(Action),
@@ -97,7 +99,8 @@ pub enum Tail {
 }
 
 /// A rule-wide additive jitter strategy; samples are supplied by the caller.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Jitter {
     /// Preserve base delay.
     #[default]
@@ -136,10 +139,12 @@ impl Jitter {
 }
 
 /// Immutable validated finite slots plus an explicit terminal/indefinite tail.
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct Plan {
     steps: Vec<Step>,
     tail: Tail,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_pause: Option<Duration>,
     jitter: Jitter,
 }
 impl Plan {
@@ -165,6 +170,7 @@ impl Plan {
         Ok(Self {
             steps,
             tail,
+            terminal_pause: None,
             jitter,
         })
     }
@@ -177,8 +183,11 @@ impl Plan {
             .ok()
             .and_then(|i| self.steps.get(i))
             .copied()
-            .unwrap_or_else(|| match self.tail {
-                Tail::Terminal(action) => Step::new(action),
+            .unwrap_or(match self.tail {
+                Tail::Terminal(action) => Step {
+                    action,
+                    pause: self.terminal_pause,
+                },
                 Tail::Repeat(step) => step,
             });
         step.action = match step.action {
@@ -210,6 +219,64 @@ pub struct PolicySet {
     messages: BTreeMap<String, Vec<Rule>>,
 }
 impl PolicySet {
+    /// Configured handling rules in selection order without invoking filters.
+    /// Only plans applicable to this exact endpoint and wire contract are returned.
+    pub fn handling_rules(
+        &self,
+        endpoint: &str,
+        contract: &str,
+    ) -> impl Iterator<Item = (&'static str, &Rule)> {
+        self.messages
+            .get(contract)
+            .into_iter()
+            .flatten()
+            .map(|rule| ("message", rule))
+            .chain(
+                self.endpoints
+                    .get(endpoint)
+                    .into_iter()
+                    .flatten()
+                    .map(|rule| ("endpoint", rule)),
+            )
+            .chain(self.global.iter().map(|rule| ("global", rule)))
+    }
+
+    /// Projects configured handling policy onto a transport that has no
+    /// original to requeue. On this endpoint the first requeue-shaped slot
+    /// discards the message; later slots cannot be reached for that message.
+    /// Local scheduling and an accompanying endpoint pause remain available.
+    /// Returns whether to warn at startup.
+    pub fn discard_requeues(&mut self) -> bool {
+        let mut changed = false;
+        for rule in self
+            .global
+            .iter_mut()
+            .chain(self.endpoints.values_mut().flatten())
+            .chain(self.messages.values_mut().flatten())
+        {
+            let plan = &mut rule.plan;
+            if let Some(index) = plan
+                .steps
+                .iter()
+                .position(|step| step.action == Action::Requeue)
+            {
+                plan.terminal_pause = plan.steps[index].pause;
+                plan.steps.truncate(index);
+            } else if let Tail::Repeat(Step {
+                action: Action::Requeue,
+                pause,
+            }) = plan.tail
+            {
+                plan.terminal_pause = pause;
+            } else {
+                continue;
+            }
+            plan.tail = Tail::Terminal(Action::Discard);
+            changed = true;
+        }
+        changed
+    }
+
     /// Appends a global fall-through rule.
     pub fn global(&mut self, rule: Rule) {
         self.global.push(rule);

@@ -1,0 +1,109 @@
+// Wire subset of the public Google Cloud Pub/Sub v1 RPC schema.
+// https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1
+syntax = "proto3";
+
+package google.pubsub.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service Publisher {
+  rpc Publish(PublishRequest) returns (PublishResponse);
+  rpc CreateTopic(Topic) returns (Topic);
+  rpc GetTopic(GetTopicRequest) returns (Topic);
+}
+
+service Subscriber {
+  rpc Pull(PullRequest) returns (PullResponse);
+  rpc StreamingPull(stream StreamingPullRequest) returns (stream StreamingPullResponse);
+  rpc Acknowledge(AcknowledgeRequest) returns (google.protobuf.Empty);
+  rpc ModifyAckDeadline(ModifyAckDeadlineRequest) returns (google.protobuf.Empty);
+  rpc CreateSubscription(Subscription) returns (Subscription);
+  rpc GetSubscription(GetSubscriptionRequest) returns (Subscription);
+}
+
+message Topic { string name = 1; }
+message GetTopicRequest { string topic = 1; }
+message GetSubscriptionRequest { string subscription = 1; }
+
+message Subscription {
+  string name = 1;
+  string topic = 2;
+  PushConfig push_config = 4;
+  int32 ack_deadline_seconds = 5;
+  bool enable_message_ordering = 10;
+  string filter = 12;
+  DeadLetterPolicy dead_letter_policy = 13;
+  bool detached = 15;
+  bool enable_exactly_once_delivery = 16;
+  BigQueryConfig bigquery_config = 18;
+  CloudStorageConfig cloud_storage_config = 22;
+  BigtableConfig bigtable_config = 27;
+}
+
+message PushConfig { string push_endpoint = 1; }
+message BigQueryConfig {}
+message CloudStorageConfig {}
+message BigtableConfig {}
+
+message DeadLetterPolicy {
+  string dead_letter_topic = 1;
+  int32 max_delivery_attempts = 2;
+}
+
+message PublishRequest {
+  string topic = 1;
+  repeated PubsubMessage messages = 2;
+}
+
+message PublishResponse {
+  repeated string message_ids = 1;
+}
+
+message PullRequest {
+  string subscription = 1;
+  reserved 2; // Deprecated return_immediately; use server's default.
+  int32 max_messages = 3;
+}
+
+message PullResponse {
+  repeated ReceivedMessage received_messages = 1;
+}
+
+message ReceivedMessage {
+  string ack_id = 1;
+  PubsubMessage message = 2;
+  int32 delivery_attempt = 3;
+}
+
+message PubsubMessage {
+  bytes data = 1;
+  map<string, string> attributes = 2;
+  string message_id = 3;
+  google.protobuf.Timestamp publish_time = 4;
+  string ordering_key = 5;
+}
+
+message AcknowledgeRequest {
+  string subscription = 1;
+  repeated string ack_ids = 2;
+}
+
+message ModifyAckDeadlineRequest {
+  string subscription = 1;
+  int32 ack_deadline_seconds = 3;
+  repeated string ack_ids = 4;
+}
+
+// The initial request only. Settlement uses the unary RPCs above.
+message StreamingPullRequest {
+  string subscription = 1;
+  int32 stream_ack_deadline_seconds = 5;
+  string client_id = 6;
+  int64 max_outstanding_messages = 7;
+  int64 max_outstanding_bytes = 8;
+}
+
+message StreamingPullResponse {
+  repeated ReceivedMessage received_messages = 1;
+}

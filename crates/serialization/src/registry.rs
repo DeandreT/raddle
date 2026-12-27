@@ -305,6 +305,79 @@ impl EndpointCodecs {
         Ok(envelope)
     }
 
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) fn encode_body_with_dispatch(
+        &self,
+        envelope: &Envelope,
+        media: &str,
+    ) -> Result<Vec<u8>, Error> {
+        validate_media(media).map_err(|_| Error::Unsupported)?;
+        let registration = self.lookup(media, envelope.contract(), envelope.version())?;
+        (registration.encode)(envelope, self.limits)
+    }
+
+    #[cfg(feature = "wolverine-interop")]
+    pub(crate) fn decode_body_with_dispatch(
+        &self,
+        metadata: EnvelopeMetadata,
+        dispatch: Option<raddle::grouping::Dispatch>,
+        media: &str,
+        bytes: &[u8],
+    ) -> Result<Envelope, Error> {
+        self.limits.encoded(bytes)?;
+        validate_media(media).map_err(|_| Error::Unsupported)?;
+        // Validate metadata and dispatch before invoking application callbacks.
+        Envelope::from_parts_with_dispatch(
+            metadata.clone(),
+            serde_json::Value::Null,
+            dispatch.clone(),
+            self.limits.canonical,
+        )
+        .map_err(|_| Error::Malformed)?;
+        let registration = self.lookup(media, &metadata.contract, metadata.version)?;
+        let decoded = (registration.decode)(bytes, metadata, self.limits)?;
+        let envelope = match dispatch {
+            Some(dispatch) => {
+                let payload = decoded
+                    .plaintext_payload()
+                    .map_err(|_| Error::UnsupportedProtection)?
+                    .clone();
+                Envelope::from_parts_with_dispatch(
+                    decoded.metadata(),
+                    payload,
+                    Some(dispatch),
+                    self.limits.canonical,
+                )
+                .map_err(|_| Error::Limits)?
+            }
+            None => decoded,
+        };
+        self.limits.envelope(&envelope)?;
+        if let Some(canonicalize) = &self.canonicalize {
+            let before = envelope.metadata();
+            let before_dispatch = envelope.dispatch().cloned();
+            let envelope = canonicalize(envelope)?;
+            let after = envelope.metadata();
+            if before.id != after.id
+                || before.created_at != after.created_at
+                || before.correlation_id != after.correlation_id
+                || before.causation_id != after.causation_id
+                || before.headers != after.headers
+                || before_dispatch.as_ref() != envelope.dispatch()
+            {
+                return Err(Error::Projection);
+            }
+            self.limits.envelope(&envelope)?;
+            return Ok(envelope);
+        }
+        Ok(envelope)
+    }
+
     fn lookup(&self, media: &str, contract: &str, version: u32) -> Result<&Registration, Error> {
         let key = (media.to_owned(), contract.to_owned(), version);
         self.local

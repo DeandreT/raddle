@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use axum::http::{Method, StatusCode};
+use axum::http::Method;
 
 use super::{
     BindingPolicy, CsrfPolicy, MissingResponse, Negotiation, OutputCachePolicy, Parameter,
@@ -46,6 +46,10 @@ impl HttpMethod {
     }
     pub(crate) fn matches(self, method: &Method) -> bool {
         self.as_str() == method.as_str()
+    }
+
+    pub(crate) fn supports_empty_missing(self) -> bool {
+        matches!(self, Self::Get | Self::Query)
     }
 }
 
@@ -127,8 +131,11 @@ pub struct EndpointContract {
     pub method: HttpMethod,
     /// Absolute route, optionally ending in `{id?}` or `{*rest}`.
     pub path: String,
-    /// Stable route name and operation identity. Must be unique within an API.
+    /// Stable route name and default source for operation identity. Unique within an API.
     pub name: String,
+    /// Optional OpenAPI operation ID. When one registration expands to several
+    /// paths, the override gets a stable suffix for each concrete path.
+    pub operation_id: Option<String>,
     /// Prefix precedence settings.
     pub prefixes: RoutePrefixes,
     /// Exactly one selected body reader.
@@ -145,7 +152,8 @@ pub struct EndpointContract {
     pub responses: Vec<ResponseKind>,
     /// Additional/overridden OpenAPI responses, required for arbitrary started responses.
     pub response_metadata: std::collections::BTreeMap<String, serde_json::Value>,
-    /// Missing resource policy, legal only on GET/QUERY when 204 is selected.
+    /// Missing resource policy. Inherited by default; explicit 204 is only
+    /// legal on GET/QUERY.
     pub missing: MissingResponse,
     /// Configured resource writer negotiation behavior.
     pub negotiation: Negotiation,
@@ -153,10 +161,15 @@ pub struct EndpointContract {
     pub accepts: Option<String>,
     /// Explicit anonymous override. Authentication is required by default.
     pub anonymous: bool,
+    /// Effective tenant selection and membership policy.
+    pub tenancy: super::Tenancy,
     /// Opt-in session-bound antiforgery enforcement.
     pub csrf: CsrfPolicy,
     /// Optional output caching, distinct from conditional GET and response headers.
     pub output_cache: Option<OutputCachePolicy>,
+    /// Revalidate a finite JSON GET using an ETag over the emitted bytes.
+    /// The handler still runs and the response is always private.
+    pub conditional_json: bool,
     /// Optional response-cache headers.
     pub response_cache: Option<ResponseCache>,
     /// Optional named partitioned rate policy; None is an explicit exemption.
@@ -216,6 +229,7 @@ impl EndpointContract {
             method,
             path: path.into(),
             name: name.into(),
+            operation_id: None,
             prefixes: RoutePrefixes::default(),
             body: BodyMode::None,
             parameters: Vec::new(),
@@ -224,12 +238,14 @@ impl EndpointContract {
             route_failure: RouteParseFailure::NotFound,
             responses: vec![ResponseKind::Json],
             response_metadata: std::collections::BTreeMap::new(),
-            missing: MissingResponse::NotFound,
+            missing: MissingResponse::Inherit,
             negotiation: Negotiation::Loose,
             accepts: None,
             anonymous: false,
+            tenancy: super::Tenancy::Principal,
             csrf: CsrfPolicy::Disabled,
             output_cache: None,
+            conditional_json: false,
             response_cache: None,
             rate: None,
             versioning: None,
@@ -310,6 +326,13 @@ impl EndpointContract {
         {
             return Err(Problem::invalid("endpoint name or responses"));
         }
+        if self.operation_id.as_ref().is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || id.chars().any(|c| c.is_control() || c.is_whitespace())
+        }) {
+            return Err(Problem::invalid("operation ID"));
+        }
         if self.responses.contains(&ResponseKind::Started) && self.response_metadata.is_empty() {
             return Err(Problem::invalid("started response metadata"));
         }
@@ -335,9 +358,7 @@ impl EndpointContract {
         {
             return Err(Problem::invalid("GET/HEAD body reader"));
         }
-        if self.missing == MissingResponse::NoContent
-            && !matches!(self.method, HttpMethod::Get | HttpMethod::Query)
-        {
+        if self.missing == MissingResponse::NoContent && !self.method.supports_empty_missing() {
             return Err(Problem::invalid("missing response policy"));
         }
         match self.body {
@@ -361,7 +382,10 @@ impl EndpointContract {
                 || parameter.name.len() > 128
                 || !parameters.insert((
                     format!("{:?}", parameter.source),
-                    if parameter.source == ParameterSource::Header {
+                    if matches!(
+                        parameter.source,
+                        ParameterSource::Header | ParameterSource::Form
+                    ) {
                         parameter.name.to_ascii_lowercase()
                     } else {
                         parameter.name.clone()
@@ -376,11 +400,29 @@ impl EndpointContract {
             {
                 return Err(Problem::invalid("header"));
             }
+            if parameter.source == ParameterSource::Form
+                && (!matches!(self.body, BodyMode::Form(_))
+                    || parameter.schema == serde_json::Value::Bool(false))
+            {
+                return Err(Problem::invalid("form parameter"));
+            }
         }
         if let Some(media) = &self.accepts
             && (!media.contains('/') || media.contains(';') || media.len() > 128)
         {
             return Err(Problem::invalid("media type"));
+        }
+        if let Some(media) = self.accepts.as_deref()
+            && match self.body {
+                BodyMode::Form(_) => !matches!(
+                    media,
+                    "multipart/form-data" | "application/x-www-form-urlencoded"
+                ),
+                BodyMode::Multipart(_) => media != "multipart/form-data",
+                _ => false,
+            }
+        {
+            return Err(Problem::invalid("body reader media type"));
         }
         if let Some(versioning) = &self.versioning {
             versioning.validate()?;
@@ -391,14 +433,21 @@ impl EndpointContract {
                 return Err(Problem::invalid("output cache method"));
             }
         }
-        if let Some(cache) = &self.response_cache
-            && (cache.vary.len() > 64
-                || cache
-                    .vary
-                    .iter()
-                    .any(|name| axum::http::HeaderName::try_from(name).is_err()))
+        if self.conditional_json
+            && (self.method != HttpMethod::Get
+                || self.output_cache.is_some()
+                || self.response_cache.is_some()
+                || self.replay.is_some()
+                || !(self.responses.contains(&ResponseKind::Json)
+                    || (self.responses.contains(&ResponseKind::Started)
+                        && self.response_metadata.get("200").is_some_and(|response| {
+                            response["content"].get("application/json").is_some()
+                        }))))
         {
-            return Err(Problem::invalid("response cache headers"));
+            return Err(Problem::invalid("conditional JSON response policy"));
+        }
+        if let Some(cache) = &self.response_cache {
+            cache.validate()?;
         }
         if let Some(replay) = &self.replay {
             replay.validate()?;
@@ -410,13 +459,6 @@ impl EndpointContract {
             if matches!(self.body, BodyMode::Form(_) | BodyMode::Multipart(_)) {
                 return Err(Problem::invalid("replay body reader"));
             }
-        }
-        if matches!(self.body, BodyMode::Form(_))
-            && self.parameters.iter().any(|p| {
-                p.source == ParameterSource::Form && p.schema == serde_json::Value::Bool(false)
-            })
-        {
-            return Err(Problem::new(StatusCode::BAD_REQUEST));
         }
         Ok(())
     }

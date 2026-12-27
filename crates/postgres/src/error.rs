@@ -20,10 +20,28 @@ pub enum Error {
     /// The worker no longer owns the claimed generation.
     #[error("claim was lost or expired")]
     StaleClaim,
+    /// Renewal exceeded its deadline; a commit can have succeeded.
+    #[error("inbox heartbeat timed out")]
+    InboxHeartbeatTimeout,
+    /// The maintenance deadline elapsed. A timed-out commit can have succeeded.
+    #[error("stale inbox recovery timed out")]
+    InboxRecoveryTimeout,
+    /// Membership or the hosted exclusive listener assignment could not be used.
+    #[error("exclusive inbox coordination failed")]
+    Cluster(#[from] crate::cluster::ClusterError),
     /// A failed operation made this transaction unsafe to commit.
     #[error("transaction is rollback-only")]
     RollbackOnly,
     /// Accepting more pending work would exceed the configured tenant budget.
     #[error("durable queue capacity reached")]
     Capacity,
+    /// No configured recurring schedule owns this key.
+    #[error("unknown recurring schedule")]
+    UnknownSchedule,
+    /// A paused schedule does not accept manual triggers.
+    #[error("recurring schedule is paused")]
+    SchedulePaused,
+    /// A cancelled schedule must be explicitly replaced before new triggers.
+    #[error("recurring schedule is cancelled")]
+    ScheduleCancelled,
 }

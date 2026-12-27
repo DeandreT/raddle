@@ -8,7 +8,7 @@ use chrono::{TimeDelta, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_sqlite::{Delivery, DeliveryKind, FailureDisposition, Store, Worker};
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Connection, SqlitePool};
 
 // Finite even on the unfixed implementation, but far longer than the worker budget.
@@ -29,7 +29,10 @@ async fn fixture() -> (tempfile::TempDir, Store, SqlitePool) {
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(directory.path().join("deadline.sqlite"))
-                .create_if_missing(true),
+                .create_if_missing(true)
+                // These VM and connection-cleanup budgets include commits.
+                // Keep a real rollback journal without timing disk flushes.
+                .synchronous(SqliteSynchronous::Off),
         )
         .await
         .unwrap();

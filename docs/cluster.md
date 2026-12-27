@@ -54,6 +54,12 @@ These handles are an API misuse boundary, not database authorization: code with
 direct SQL write access can bypass coordination. Use trusted application code
 and appropriate database privileges.
 
+Members register in serving mode by default. The additive warm-up migration
+keeps existing members serving. `register_with_mode` can create a warm-up
+incarnation that heartbeats and advertises its configured roles but cannot
+own a named assignment, including leadership. Mode is fixed for that
+incarnation. Stop and leave before registering as serving for cutover.
+
 Namespaces, roles and ordinary agent names are lowercase ASCII identifiers,
 1–64 bytes, starting with a letter and otherwise using letters, digits, `_`, `-`
 and `.`. Labels are 1–128 bytes without control characters. Policy has 1–32
@@ -71,9 +77,9 @@ values are validation bounds, not a real-time performance guarantee.
 
 `members(limit)`, `assignments(limit)` and `expire_dead(limit)` are bounded reads
 or maintenance calls, not an unbounded cluster scan. Membership pages allow at
-most 1024 rows, assignment pages at most 256. Registration removes expired
-membership rows before checking capacity; assignment rows are bounded by the
-configured set and are never pruned or recreated by this API.
+most 1024 rows, assignment pages at most 256. By default, registration removes
+expired membership rows before checking capacity. Assignment rows are bounded
+by the configured set and are never pruned or recreated by this API.
 
 ## Database clock, heartbeats and recovery
 
@@ -81,9 +87,9 @@ Membership and lease expiry use PostgreSQL `clock_timestamp()`, including after
 waiting for locks. No method accepts a caller wall clock for cluster validity.
 Heartbeat updates only an unexpired member; an expired incarnation must register
 again. A paused process cannot revive its old node or lease after the deadline.
-Either an expired lease or an expired/missing owning member makes an agent
-eligible for takeover. `expire_dead` is optional bounded housekeeping, not a
-prerequisite for recovery.
+Unless an agent is paused, either an expired lease or an expired/missing owning
+member makes it eligible for takeover. Membership cleanup is not a prerequisite
+for takeover.
 
 Every acquisition increments a persisted `bigint` epoch. Release and graceful
 leave clear ownership without deleting the agent row or resetting its epoch.
@@ -96,6 +102,107 @@ even to its current owner: retain the lease handle and renew it instead.
 `acquire_leadership` acquires the reserved `_leader` named agent defined by
 `AgentSpec::leader`. This is database-backed singleton leadership, not a separate
 consensus election or a claim of availability without the database.
+
+## Node event history
+
+`Cluster::register` and `Cluster::leave` commit a `Registered` or `Departed`
+event with the membership change. `recent_node_events(limit)` returns up to
+1,024 events for this coordinator's namespace, newest insertion first.
+Each event carries the incarnation UUID, display label, transition, and
+PostgreSQL timestamp. The records remain after a membership row is removed.
+
+`Departed` means the application called `leave`; it does not attest that
+the process exited. Heartbeats and removal of expired membership do not
+write events. The migration does not infer history for existing members.
+During a rolling upgrade, older cluster clients still manage membership
+but do not write these records. Reads are bounded; this API does not prune
+retained history.
+
+## Pausing and resuming a named PostgreSQL agent lease
+
+Use `cluster.pause_agent(&leadership, "cleanup").await?` with the current
+leadership lease to pause one configured ordinary agent. The pause is persisted
+in the namespace and revokes the current lease without resetting its epoch.
+It survives departure, reconnect, and leadership succession. `_leader` cannot
+be paused. Other agents remain eligible under their usual rules.
+
+Pause uses the same namespace lock as `Scope::enforce_agent`. It returns
+successfully after transactions already holding that fence have finished and
+the hold is persisted. The revoked lease cannot fence new transactions, and
+eligible nodes receive `None` when they try to acquire the paused agent.
+Pause does not stop or await application tasks or external work. Apply the
+migrations before using the pause API; older workers that attempt to claim a
+paused row receive a PostgreSQL constraint error. Updated workers return `None`.
+
+Use `is_agent_paused` to inspect the persisted state, including after an
+ambiguous timeout. `cluster.resume_agent(&leadership, "cleanup").await?` removes
+the pause. Normal acquisition issues a new, higher epoch; resume does not start
+the agent or restore its previous lease.
+
+## Opt-in stale-node health checks
+
+For a new namespace, add `with_stale_node_policy(stale_after)` to its options.
+Every participant must agree on the persisted setting. `stale_after` must be
+shorter than the membership TTL, so a slow but still live member can renew.
+Create one `cluster.stale_node_observer(&node)?` for each observing node and
+retain it across scheduled `observer.tick().await?` calls. The application
+schedules those calls and keeps its heartbeat and leadership renewal/acquisition
+on their own cadence. The observer must have live membership; it can be a
+follower. Drop or restart loses its observations.
+
+A tick uses the PostgreSQL clock to sample up to 1024 stale peers, earliest
+membership expiry first. One observation never removes a row. A peer is
+eligible for removal only when it is also past its membership deadline and the
+same observer saw the same stale heartbeat on its preceding successful tick.
+A live observation or changed heartbeat breaks the streak. A peer omitted from
+the sample starts over when next observed. Registration still counts only live
+members against the capacity budget, but leaves expired rows alone, so a new
+process can register even when cleanup is behind. `expire_dead` is unavailable
+in these namespaces. Voluntary `leave` continues to remove only its own member.
+
+The namespace transaction that samples and deletes peers also fences
+heartbeats, releases, and takeovers. An expired row still recorded as `_leader`
+is protected from cleanup, even if its lease is no longer live. Only normal
+leadership acquisition by a live, role-eligible node can replace that owner
+after failure; ordinary voluntary release or leave may clear a live owner.
+Once takeover is committed, the old owner is an ordinary peer, and the existing
+streak can qualify it on a later tick. `release` clears the recorded owner and
+deadline in the same transaction and retains its epoch. It leaves membership
+intact; once that member expires, the observer can remove it without a new
+election. Cleanup never rewrites an assignment or its epoch. Leadership
+eligibility and takeover timing are unchanged.
+
+### Reference behavior and provider boundary
+
+In Wolverine V6.62.0, the [shared node controller][stale-controller] filters
+stale peers out of the assignment grid immediately and applies consecutive
+observations (default two) before deleting their rows. A live observation clears
+the streak. For a stale peer marked as leader in the snapshot, the controller
+checks whether the **observer** holds the provider's leadership lock. Losing or
+releasing that lock does not by itself clear the recorded assignment, so a
+follower still cannot delete the recorded leader in the gap before election.
+On the normal [takeover path][leader-transition], the lock is acquired first
+and the recorded assignment is then moved to the new holder. The runtime
+schedules health checks and heartbeats separately. [Oracle node
+persistence][oracle-nodes] supplies the heartbeat, lock and deletion
+primitives and attempts to release the deleted node's inbox and outbox
+ownership.
+
+Raddle uses the actual PostgreSQL `_leader` assignment as its deletion guard.
+The same assignment row holds the recorded owner, epoch and lease deadline.
+Application fencing requires both live membership and an unexpired lease;
+cleanup protects the recorded owner even when that fence has lapsed. Raddle
+has no separate advisory lock and assignment to reconcile: acquisition moves
+the recorded owner and advances the fence in one transaction, and explicit
+release clears the owner in one transaction. An early stale observation has
+no routing effect. The observer only deletes membership rows. It does not
+recover inbox messages, and its PostgreSQL identities are not bound to Oracle
+inbox members. Oracle's caller-driven expiry scan and later binding recovery
+remain separate.
+
+[stale-controller]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs#L583-L648
+[leader-transition]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Wolverine/Runtime/Agents/NodeAgentController.HeartBeat.cs#L274-L437
+[oracle-nodes]: https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Persistence/Oracle/Wolverine.Oracle/OracleNodePersistence.cs
 
 ## Transaction-held fences
 
@@ -159,6 +266,26 @@ its outstanding scopes, release individual live leases if desired, then call
 all fencing epochs. Unexpected process exit relies on database rollback plus
 membership/lease expiry; it never requires a whole-cluster stop.
 
+## Mode-aware broadcasts
+
+With `raddle-grpc` features `postgres-agent` and `messaging`, an application can
+call `raddle_grpc::postgres_agent::broadcast_to_nodes` with its host, message
+bus and prepared message context. A Balanced host with explicit authenticated
+node routes admits the event on self and live serving peers. A Balanced host
+without node routes, Solo, and either serverless mode stay local. With a
+matching ServerlessWithOutbox bus, configured local routes are booked in its
+bound store for the explicit durability pass. The bus and host modes must match;
+MediatorOnly and ProjectionWarmup refuse. Configured local routes use the
+supplied trusted origin. Broadcast bypasses the ordinary remote publisher. A
+peer's acknowledgment confirms volatile inbox admission, even if no subscriber
+handles the event. An unconfirmed peer entry does not trigger an automatic resend.
+
+A transactional `raddle-messaging` handler can prepare a broadcast envelope
+in its scoped resources and call `broadcast_to_nodes` from
+`ScopedHandler::after_commit`. The hook runs after the root transaction and
+confirmed outbox flush succeed. A post-commit error leaves the root committed,
+and the root transaction does not replay the broadcast.
+
 ## Disposable-database checks
 
 The opt-in `raddle-postgres` integration test target `cluster` uses SQLx-created
@@ -172,6 +299,10 @@ cargo test -p raddle-postgres --test cluster -- --include-ignored
 The tests exercise independent connection pools, concurrent singleton and leader
 claims, database-clock heartbeat/expiry, takeover, retained epochs, stale-owner
 rejection, transaction commit/rollback, snapshot fencing and bounded contention.
+The opt-in stale-node checks cover independent observation streaks and renewal.
+The leadership lifecycle cases wait on real database-clock deadlines and use
+the public APIs to distinguish a held fence, a lapsed but still-recorded owner,
+and an owner cleared by explicit release.
 An abrupt subprocess-exit check verifies rollback of fenced business work and
 restart with a fresh incarnation and higher retained epoch.
 Controlled test-only SQL expires rows in each test's own isolated database;

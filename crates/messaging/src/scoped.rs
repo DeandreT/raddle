@@ -11,6 +11,7 @@ use raddle_postgres::{Scope, Store};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+use crate::attempt_telemetry::phase as observe_phase;
 use crate::effects::{Effect, EffectError, HandlerOutput};
 use crate::{BoxFuture, MessageContext};
 
@@ -82,6 +83,17 @@ pub struct CommitReceipt {
     pub jobs: Vec<Uuid>,
     /// Remote jobs that must be confirmed before AfterCommit is called.
     pub remote: Vec<(Uuid, String)>,
+}
+
+impl CommitReceipt {
+    pub(crate) fn record(&mut self, jobs: Vec<Uuid>, deliveries: &[raddle_postgres::Delivery]) {
+        for (id, delivery) in jobs.iter().zip(deliveries) {
+            if delivery.kind == raddle_postgres::DeliveryKind::Remote {
+                self.remote.push((*id, delivery.destination.clone()));
+            }
+        }
+        self.jobs.extend(jobs);
+    }
 }
 
 /// Post-commit callback/flush/cleanup failures never roll back or replay the parent.
@@ -233,12 +245,14 @@ pub(crate) async fn run<M, H>(
     context: MessageContext,
     deadline: Instant,
     flush: Arc<dyn Flush>,
+    on_decoded: impl FnOnce(&MessageContext),
 ) -> Result<Committed<H::Reply>, Failure<H::Error>>
 where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    run_inner::<M, H>(handler, scope, context, deadline, flush, false).await
+    let strict = scope.is_grouped_execution();
+    run_inner::<M, H>(handler, scope, context, deadline, flush, strict, on_decoded).await
 }
 
 // Policy retries must never hide a rollback failure as an ordinary domain error.
@@ -248,12 +262,13 @@ pub(crate) async fn run_strict<M, H>(
     context: MessageContext,
     deadline: Instant,
     flush: Arc<dyn Flush>,
+    on_decoded: impl FnOnce(&MessageContext),
 ) -> Result<Committed<H::Reply>, Failure<H::Error>>
 where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    run_inner::<M, H>(handler, scope, context, deadline, flush, true).await
+    run_inner::<M, H>(handler, scope, context, deadline, flush, true, on_decoded).await
 }
 
 async fn run_inner<M, H>(
@@ -263,13 +278,26 @@ async fn run_inner<M, H>(
     deadline: Instant,
     flush: Arc<dyn Flush>,
     strict_rollback: bool,
+    on_decoded: impl FnOnce(&MessageContext),
 ) -> Result<Committed<H::Reply>, Failure<H::Error>>
 where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
-    context.envelope().require_legacy_dispatch()?;
-    let message = context.envelope().decode::<M>()?;
+    if !scope.is_grouped_execution() {
+        context.envelope().require_legacy_dispatch()?;
+    }
+    if context.trace_durable_attempt() {
+        tracing::Span::current().record("handler_type", std::any::type_name::<H>());
+    }
+    let decoded = context.envelope().decode::<M>();
+    observe_phase(&context, "deserialization", decoded.is_ok());
+    if decoded.is_err() {
+        observe_phase(&context, "attempt_finished", false);
+    }
+    let message = decoded?;
+    // A rejected wire body never enters the typed handler pipeline.
+    on_decoded(&context);
     let mut scope = scope;
     let mut resources = match bounded(deadline, &context, async {
         handler
@@ -281,7 +309,10 @@ where
     {
         Ok(resources) => resources,
         Err(error) => {
-            if let Err(rollback) = scope.rollback().await {
+            let rollback = scope.rollback().await;
+            observe_phase(&context, "rollback", rollback.is_ok());
+            observe_phase(&context, "attempt_finished", false);
+            if let Err(rollback) = rollback {
                 return Err(if strict_rollback {
                     Failure::UncertainDatabase(rollback)
                 } else {
@@ -301,12 +332,15 @@ where
         Ok((reply, receipt)) => {
             // Never drop an in-progress commit on caller cancellation. Commit I/O
             // failure has an uncertain outcome and needs identity reconciliation.
-            match scope.commit(Utc::now()).await {
+            let commit = scope.commit(Utc::now()).await;
+            observe_phase(&context, "commit", commit.is_ok());
+            match commit {
                 Ok(()) => {
-                    let post_commit = match AssertUnwindSafe(async { flush.flush(&receipt).await })
+                    let flushed = AssertUnwindSafe(async { flush.flush(&receipt).await })
                         .catch_unwind()
-                        .await
-                    {
+                        .await;
+                    observe_phase(&context, "outbox_flush", matches!(flushed, Ok(Ok(()))));
+                    let post_commit = match flushed {
                         Ok(Ok(())) => match AssertUnwindSafe(async {
                             handler
                                 .after_commit(&mut resources, &receipt, &context)
@@ -332,28 +366,23 @@ where
                 Err(raddle_postgres::Error::RollbackOnly) => {
                     Err(Failure::Database(raddle_postgres::Error::RollbackOnly))
                 }
-                Err(error) => Err(
-                    if strict_rollback
-                        && !known_commit_rejection(&error)
-                        && !shared_completion_failure(&error)
-                    {
-                        Failure::UncertainDatabase(error)
-                    } else {
-                        Failure::Database(error)
-                    },
-                ),
+                Err(error) if strict_rollback => Err(strict_commit_failure(error)),
+                Err(error) => Err(Failure::Database(error)),
             }
         }
         Err(error) => {
             // Keep the original failure if rollback also fails; the connection's
             // drop still prevents it being reused as a successful transaction.
-            match scope.rollback().await {
+            let rollback = scope.rollback().await;
+            observe_phase(&context, "rollback", rollback.is_ok());
+            match rollback {
                 Err(rollback) if strict_rollback => Err(Failure::UncertainDatabase(rollback)),
                 _ => Err(error),
             }
         }
     };
     if let Err(error) = &result {
+        observe_phase(&context, "exception", false);
         let _ =
             AssertUnwindSafe(async { handler.on_exception(error, &mut resources, &context).await })
                 .catch_unwind()
@@ -371,6 +400,7 @@ where
     let dispose_result = AssertUnwindSafe(async { handler.dispose(resources, &context).await })
         .catch_unwind()
         .await;
+    observe_phase(&context, "attempt_finished", result.is_ok());
     match result {
         Ok(mut committed) => {
             if committed.post_commit.is_ok()
@@ -407,7 +437,7 @@ fn known_commit_rejection(error: &raddle_postgres::Error) -> bool {
 // reports infrastructure failure. This classification does NOT attest rollback
 // or authorize recovery: existing tainted custody stays untouched. In particular,
 // do not include data/constraint errors, 40003, transport errors or FATAL here.
-fn shared_completion_failure(error: &raddle_postgres::Error) -> bool {
+pub(crate) fn shared_completion_failure(error: &raddle_postgres::Error) -> bool {
     let raddle_postgres::Error::Database(sqlx::Error::Database(error)) = error else {
         return false;
     };
@@ -420,7 +450,17 @@ fn shared_completion_failure(error: &raddle_postgres::Error) -> bool {
         })
 }
 
-async fn bounded<T, E: StdError + 'static>(
+pub(crate) fn strict_commit_failure<E: StdError + 'static>(
+    error: raddle_postgres::Error,
+) -> Failure<E> {
+    if known_commit_rejection(&error) || shared_completion_failure(&error) {
+        Failure::Database(error)
+    } else {
+        Failure::UncertainDatabase(error)
+    }
+}
+
+pub(crate) async fn bounded<T, E: StdError + 'static>(
     deadline: Instant,
     context: &MessageContext,
     future: impl std::future::Future<Output = Result<T, Failure<E>>>,
@@ -450,17 +490,22 @@ where
             .await
             .map_err(Failure::Handler)?;
     }
+    observe_phase(context, "handler_started", true);
     let output = handler
         .handle(message, resources, scope, context)
         .await
-        .map_err(Failure::Handler)?;
+        .map_err(Failure::Handler);
+    observe_phase(context, "handler_finished", output.is_ok());
+    let output = output?;
     let mut outgoing = Vec::new();
+    let mut prepared_outgoing = Vec::new();
     for effect in output.effects.into_items() {
         match effect {
             Effect::Inline(action) | Effect::External(action) => {
                 action(resources, scope, context).await?
             }
             Effect::Outgoing(intent) => outgoing.push(intent),
+            Effect::Prepared(intent) => prepared_outgoing.push(intent),
             Effect::Nothing => {}
         }
     }
@@ -474,6 +519,19 @@ where
         tenant: context.origin().tenant().to_owned(),
         ..Default::default()
     };
+    for outgoing in prepared_outgoing {
+        receipt.jobs.push(outgoing.stage(scope, context).await?);
+    }
+    stage_outgoing(scope, context, &mut receipt, outgoing).await?;
+    Ok((output.reply, receipt))
+}
+
+pub(crate) async fn stage_outgoing<E: StdError + 'static>(
+    scope: &mut Scope<'static>,
+    context: &MessageContext,
+    receipt: &mut CommitReceipt,
+    outgoing: Vec<crate::effects::Outgoing>,
+) -> Result<(), Failure<E>> {
     for outgoing in outgoing {
         let envelope = outgoing
             .envelope
@@ -486,18 +544,13 @@ where
                 &outgoing.deliveries,
             )
             .await?;
-        for (id, delivery) in jobs.iter().zip(&outgoing.deliveries) {
-            if delivery.kind == raddle_postgres::DeliveryKind::Remote {
-                receipt.remote.push((*id, delivery.destination.clone()));
-            }
-        }
-        receipt.jobs.extend(jobs);
+        receipt.record(jobs, &outgoing.deliveries);
     }
-    Ok((output.reply, receipt))
+    Ok(())
 }
 
 /// Confirmed outbox flush using the existing worker and real fenced job settlement.
-/// One bounded send pass is attempted per destination. Pending/failing jobs remain
+/// Only commit receipt jobs are attempted, in bounded groups per destination. Pending/failing jobs remain
 /// recoverable; no parent retry is manufactured and AfterCommit is not called early.
 pub struct ConfirmedFlush<T> {
     store: Store,
@@ -518,16 +571,19 @@ impl<T: raddle::transport::Transport + 'static> Flush for ConfirmedFlush<T> {
         receipt: &'a CommitReceipt,
     ) -> BoxFuture<'a, Result<(), PostCommitError>> {
         Box::pin(async move {
-            let destinations: std::collections::BTreeSet<_> = receipt
-                .remote
-                .iter()
-                .map(|(_, destination)| destination)
-                .collect();
-            for destination in destinations {
-                self.worker
-                    .run_once_for(destination, 256)
-                    .await
-                    .map_err(|_| PostCommitError::Flush)?;
+            let mut destinations =
+                std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+            for (id, destination) in &receipt.remote {
+                destinations.entry(destination).or_default().insert(*id);
+            }
+            for (destination, jobs) in destinations {
+                let jobs = jobs.into_iter().collect::<Vec<_>>();
+                for page in jobs.chunks(256) {
+                    self.worker
+                        .run_once_for_receipt(&receipt.tenant, destination, page)
+                        .await
+                        .map_err(|_| PostCommitError::Flush)?;
+                }
             }
             for (id, _) in &receipt.remote {
                 if !self

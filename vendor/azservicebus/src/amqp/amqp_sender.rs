@@ -44,7 +44,9 @@ pub struct AmqpSender {
     pub(crate) identifier_str: String,
     pub(crate) retry_policy: Box<dyn ServiceBusRetryPolicy>,
     pub(crate) sender: fe2o3_amqp::Sender,
-    pub(crate) management_link: AmqpManagementLink,
+    pub(crate) sender_session: u32,
+    pub(crate) management_link: Option<AmqpManagementLink>,
+    pub(crate) schedule_recovery_pending: bool,
     pub(crate) cbs_command_sender: mpsc::Sender<amqp_cbs_link::Command>,
 
     // This is ONLY used for recovery
@@ -55,35 +57,59 @@ impl RecoverableTransport for AmqpSender {
     type RecoverError = RecoverSenderError;
 
     async fn recover(&mut self) -> Result<(), Self::RecoverError> {
-        let mut connection_scope = self.connection_scope.lock().await;
-        connection_scope.recover().await?;
-
-        let endpoint = format!("{}/{}", self.service_endpoint, self.entity_path);
-        let resource = endpoint.clone();
-        connection_scope
-            .request_refreshable_authorization_using_cbs(
-                self.id,
-                endpoint,
-                resource,
-                vec![service_bus_claim::SEND.to_string()],
-            )
-            .await?;
-        self.sender
-            .detach_then_resume_on_session(&connection_scope.session.handle)
-            .await?;
-        self.management_link = connection_scope
-            .open_management_link(
-                &self.service_endpoint,
-                &self.entity_path,
-                &self.identifier_str,
-            )
-            .await?;
-        self.cbs_command_sender = connection_scope.cbs_link.command_sender().clone();
-        Ok(())
+        self.recover_links(true).await
     }
 }
 
 impl AmqpSender {
+    async fn recover_links(&mut self, recover_sender: bool) -> Result<(), RecoverSenderError> {
+        let mut connection_scope = self.connection_scope.lock().await;
+        connection_scope.recover().await?;
+
+        if recover_sender || self.sender_session != connection_scope.session.identifier {
+            let endpoint = format!("{}/{}", self.service_endpoint, self.entity_path);
+            let resource = endpoint.clone();
+            connection_scope
+                .request_refreshable_authorization_using_cbs(
+                    self.id,
+                    endpoint,
+                    resource,
+                    vec![service_bus_claim::SEND.to_string()],
+                )
+                .await?;
+            self.sender
+                .detach_then_resume_on_session(&connection_scope.session.handle)
+                .await?;
+            self.sender_session = connection_scope.session.identifier;
+            self.cbs_command_sender = connection_scope.cbs_link.command_sender().clone();
+        }
+        if let Some(previous) = self.management_link.take() {
+            // Retire the surviving half of a failed management link before
+            // allocating new link handles. The failed half may already be closed.
+            let _ = previous.close().await;
+        }
+        self.management_link = Some(
+            connection_scope
+                .open_management_link(
+                    &self.service_endpoint,
+                    &self.entity_path,
+                    &self.identifier_str,
+                )
+                .await?,
+        );
+        self.schedule_recovery_pending = false;
+        Ok(())
+    }
+
+    async fn prepare_schedule_management(&mut self) -> Result<(), azure_core::Error> {
+        if self.schedule_recovery_pending || self.management_link.is_none() {
+            self.recover_links(false)
+                .await
+                .map_err(RetryError::Operation)?;
+        }
+        Ok(())
+    }
+
     async fn send_batch_envelope(
         &mut self,
         batch: &mut BatchEnvelope,
@@ -99,7 +125,10 @@ impl AmqpSender {
         let server_timeout = try_timeout.as_millis() as u32;
         request.set_server_timeout(Some(server_timeout));
 
-        let response = self.management_link.call(request).await?;
+        let link = self.management_link.as_mut().ok_or_else(|| {
+            ManagementError::Send(fe2o3_amqp::link::LinkStateError::IllegalSessionState.into())
+        })?;
+        let response = link.call(request).await?;
         Ok(response.into_sequence_numbers())
     }
 
@@ -111,7 +140,10 @@ impl AmqpSender {
         let server_timeout = try_timeout.as_millis() as u32;
         request.set_server_timeout(Some(server_timeout));
 
-        let _response = self.management_link.call(request).await?;
+        let link = self.management_link.as_mut().ok_or_else(|| {
+            ManagementError::Send(fe2o3_amqp::link::LinkStateError::IllegalSessionState.into())
+        })?;
+        let _response = link.call(request).await?;
         Ok(())
     }
 }
@@ -163,7 +195,7 @@ mod tests;
 
 impl TransportSender for AmqpSender {
     type SendError = RetryError<AmqpSendError>;
-    type ScheduleError = RetryError<AmqpRequestResponseError>;
+    type ScheduleError = azure_core::Error;
     type CloseError = DetachError;
     type MessageBatch = AmqpMessageBatch;
     type CreateMessageBatchError = RequestedSizeOutOfRange;
@@ -260,7 +292,7 @@ impl TransportSender for AmqpSender {
         messages: impl Iterator<Item = ServiceBusMessage> + Send,
     ) -> Result<Vec<i64>, Self::ScheduleError> {
         use super::scheduled_message::ScheduledBatchEnvelope;
-        use fe2o3_amqp::link::SendError;
+        use fe2o3_amqp::link::{RecvError, SendError};
 
         let encoded_messages = messages
             .map(|m| m.amqp_message)
@@ -273,20 +305,29 @@ impl TransportSender for AmqpSender {
 
         match encoded_messages {
             Some(messages) => {
-                // Use a wrapper type to avoid mistakes
-                let mut try_timeout = self.retry_policy.calculate_try_timeout(0);
-                let associated_link_name = self.sender.name().to_string();
-                let mut request = ScheduleMessageRequest::new(messages, Some(associated_link_name));
-
-                let result = run_operation! {
-                    {&self.retry_policy},
-                    AmqpRequestResponseError,
-                    try_timeout,
-                    self.schedule_message_inner(&mut request, try_timeout),
-                    self.recover()
-                };
-                #[allow(clippy::let_and_return)]
-                result
+                let try_timeout = self.retry_policy.calculate_try_timeout(0);
+                crate::util::time::timeout(try_timeout, async {
+                    self.prepare_schedule_management().await?;
+                    let associated_link_name = self.sender.name().to_string();
+                    let mut request =
+                        ScheduleMessageRequest::new(messages, Some(associated_link_name));
+                    // A cancelled wait can leave a live link with a late reply.
+                    // Keep using correlation on that link. Repair a link-state
+                    // failure only for the next explicit request.
+                    let result = self.schedule_message_inner(&mut request, try_timeout).await;
+                    self.schedule_recovery_pending = matches!(
+                        result,
+                        Err(AmqpRequestResponseError::RequestResponse(
+                            ManagementError::Send(SendError::LinkStateError(_))
+                                | ManagementError::Recv(RecvError::LinkStateError(_))
+                                | ManagementError::Disposition(_)
+                        ))
+                    );
+                    result.map_err(|error| RetryError::Operation(error).into())
+                })
+                .await
+                .map_err(AmqpRequestResponseError::from)
+                .map_err(RetryError::Operation)?
             }
             None => Ok(vec![]),
         }
@@ -300,20 +341,27 @@ impl TransportSender for AmqpSender {
             return Ok(());
         }
 
-        // TODO: solve lifetime issue if link name is borrowed
+        let mut try_timeout = self.retry_policy.calculate_try_timeout(0);
+        crate::util::time::timeout(try_timeout, self.prepare_schedule_management())
+            .await
+            .map_err(AmqpRequestResponseError::from)
+            .map_err(RetryError::Operation)??;
         let mut request = CancelScheduledMessageRequest::new(
             Array(sequence_numbers),
             Some(self.sender.name().to_string()),
         );
 
-        let mut try_timeout = self.retry_policy.calculate_try_timeout(0);
-        run_operation!(
-            { &self.retry_policy },
-            AmqpRequestResponseError,
-            try_timeout,
-            self.cancel_scheduled_messages_inner(&mut request, &try_timeout),
-            self.recover()
-        )
+        async {
+            run_operation!(
+                { &self.retry_policy },
+                AmqpRequestResponseError,
+                try_timeout,
+                self.cancel_scheduled_messages_inner(&mut request, &try_timeout),
+                self.recover()
+            )
+        }
+        .await
+        .map_err(Into::into)
     }
 
     /// Closes the connection to the transport producer instance.
@@ -326,7 +374,9 @@ impl TransportSender for AmqpSender {
             ))
             .await;
         self.sender.close().await?;
-        self.management_link.close().await?;
+        if let Some(link) = self.management_link {
+            link.close().await?;
+        }
         Ok(())
     }
 }

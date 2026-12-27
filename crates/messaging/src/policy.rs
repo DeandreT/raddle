@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use raddle_policies::{
     CircuitAdmission, CircuitBreaker, DriverError, PolicyError, PolicyExecutor, PolicySet,
     QuotaAdmission, QuotaPermit, ScopedQuotas,
@@ -10,13 +11,15 @@ use raddle_policies::{
 use tokio::sync::Mutex;
 
 use crate::scoped::Failure;
+use crate::shared_rate_limits::{SharedAdmission, SharedRateLimits};
 
-/// Opt-in endpoint policy ownership. Quotas/circuits are process-local, never a
-/// distributed admission claim. Retry authorization is supplied per handler.
+/// Opt-in endpoint policy ownership. In-process quotas and circuits are local;
+/// durable endpoints can explicitly configure a shared time-window quota.
 pub struct EndpointPolicies {
     pub(crate) executor: PolicyExecutor,
     pub(crate) admission: Mutex<Admission>,
     pub(crate) quotas: Option<Arc<ScopedQuotas>>,
+    pub(crate) shared_rate_limits: Option<Arc<SharedRateLimits>>,
 }
 
 pub(crate) struct Admission {
@@ -27,6 +30,8 @@ pub(crate) struct Admission {
 pub(crate) enum Permit {
     Granted(Option<QuotaPermit>),
     Limited(Duration),
+    SharedLimited(DateTime<Utc>),
+    SharedUnavailable,
 }
 
 impl EndpointPolicies {
@@ -39,6 +44,7 @@ impl EndpointPolicies {
                 paused_until: Duration::ZERO,
             }),
             quotas: None,
+            shared_rate_limits: None,
         }
     }
     /// Installs one endpoint-local receive circuit.
@@ -49,6 +55,15 @@ impl EndpointPolicies {
     /// Checks scoped quotas anew before every actual attempt.
     pub fn with_quotas(mut self, quotas: Arc<ScopedQuotas>) -> Self {
         self.quotas = Some(quotas);
+        self.shared_rate_limits = None;
+        self
+    }
+
+    /// Replaces in-process quotas with a shared durable fixed-window policy.
+    /// Buffered endpoints refuse this configuration.
+    pub fn with_shared_rate_limits(mut self, limits: Arc<SharedRateLimits>) -> Self {
+        self.quotas = None;
+        self.shared_rate_limits = Some(limits);
         self
     }
 
@@ -56,6 +71,7 @@ impl EndpointPolicies {
         &self,
         endpoint: &str,
         contract: &str,
+        version: u32,
         now: Duration,
     ) -> Result<Permit, DriverError> {
         let entered = tokio::time::Instant::now();
@@ -75,6 +91,20 @@ impl EndpointPolicies {
             return Ok(Permit::Limited(
                 until.max(now.saturating_add(Duration::from_millis(1))),
             ));
+        }
+        if let Some(limits) = &self.shared_rate_limits {
+            // The circuit is sequential when installed. Don't serialize
+            // unrelated durable claims behind the quota store round-trip.
+            drop(admission);
+            let decision = limits.acquire(endpoint, contract, version).await;
+            if !matches!(decision, SharedAdmission::Granted) {
+                self.cancel_probe().await;
+            }
+            return Ok(match decision {
+                SharedAdmission::Granted => Permit::Granted(None),
+                SharedAdmission::Limited(until) => Permit::SharedLimited(until),
+                SharedAdmission::Unavailable => Permit::SharedUnavailable,
+            });
         }
         let quota = self
             .quotas
