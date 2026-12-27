@@ -358,12 +358,36 @@ independently supplied `TrustedOrigin`, never envelope headers. Unknown tracking
 at this canonical application boundary retains canonical envelope bytes, not the
 original encrypted/framing bytes.
 
-These registrations do not apply policies to ordinary Invoke, remote sends,
+For local requests, register `BusBuilder::local_invoke_policy` with explicit
+replay authorization. The invocation deadline covers recovery and all retries.
+`Plan::do_then_retry(n, ...)` counts the original; exhaustion returns the typed
+handler error for Invoke and dead-letters queued work. `with_recovery` attaches
+an action to a one-based finite slot; inline use requires `Stop` or `TryAgain`.
+
+Return `DriverError::RecoveryFailed` for an application repair that failed.
+Invoke returns the original typed error. On a managed queue, either that failure
+or an expired callback deadline retains the original for explicit reconciliation:
+`Interrupted` in memory, or the active uncertain PostgreSQL attempt. No automatic
+retry, success, or dead letter is inferred. A memory action has its own queue
+timeout; durable actions use the remaining attempt budget after rollback. Stop
+interrupts the action without reporting a repair failure. Callbacks must yield
+and be cancellation-safe; dropping a future cannot undo external effects.
+On unwind builds a panic constructing or polling a queued handler repair also
+retains that delivery. This cannot contain a process abort.
+`Custody` and `Invalid` remain infrastructure errors, not order-local failures.
+
+These queue registrations do not apply policies to remote sends,
 the legacy `LocalQueue` or the legacy SQL worker. They do not add broker-native
-custody, distributed quotas/circuit observations, automatic terminal fault
-publication, resumable AfterCommit callbacks or arbitrary custom recovery actions.
-Terminal `Fault<M>` remains an explicit separate post-settlement publication
-boundary. No full error-policy/runtime family parity is claimed.
+custody, distributed quotas/circuit observations, or resumable AfterCommit callbacks.
+
+`DurableEndpoint::handle_policy_with_faults` opts a typed handler into one
+best-effort `Fault<M>` send after its application error reaches a committed
+dead letter (or an explicitly enabled discard). The configured transport gets
+the persisted tenant, not a header. Authorize the destination for the original
+message and headers; the exception summary is fixed. Publication is bounded by
+the endpoint attempt timeout and is not atomic with settlement. Failure,
+interruption or lost confirmation can leave no confirmed notification; none
+reopens the original. Ordinary `handle_policy` does not publish faults.
 
 A bus adapter must retain one active delivery across `RetryInline`, advance the
 appropriate counter only when actual execution starts, preserve counters across

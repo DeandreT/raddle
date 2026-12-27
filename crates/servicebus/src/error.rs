@@ -11,4 +11,7 @@ pub enum Error {
     /// The connection was explicitly closed.
     #[error("Service Bus connection is closed")]
     Closed,
+    /// The broker did not have an available session for an accept-next request.
+    #[error("no Service Bus session is available")]
+    NoSessionAvailable,
 }

@@ -2,13 +2,14 @@
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::Utc;
 use raddle::RuntimeBuilder;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_host::Host;
+use raddle_messaging::tracking::{ActivityKind, WaitError};
 use raddle_messaging::{
     BusBuilder, EndpointPolicies, MessageContext, PolicyQueue, PolicyQueueBuilder, TrustedOrigin,
 };
@@ -17,7 +18,10 @@ use raddle_policies::{
     ReplaySafety, Rule, ScopedQuotas, Step, Tail,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
+
+#[path = "policy_execution/inline_invoke.rs"]
+mod inline_invoke;
 
 #[derive(Serialize, Deserialize)]
 struct Work(u32);
@@ -46,6 +50,71 @@ fn rule(steps: Vec<Step>, tail: Action) -> Rule {
         plan: Plan::new(steps, Tail::Terminal(tail), Jitter::None).unwrap(),
     }
 }
+#[tokio::test]
+async fn plan_description_keeps_declarative_json_and_opaque_callback_identity() {
+    let builtin = Plan::new(
+        vec![Step::new(Action::Immediate)],
+        Tail::Terminal(Action::DeadLetter),
+        Jitter::None,
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let make_plan = || {
+        let calls = calls.clone();
+        let captured = String::from("private-recovery-capture");
+        builtin
+            .clone()
+            .with_recovery(
+                1,
+                move |_| {
+                    assert!(!captured.is_empty());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                },
+                None,
+            )
+            .unwrap()
+    };
+    let callback = make_plan();
+    assert_eq!(callback, callback.clone());
+    assert_ne!(callback, make_plan());
+    assert_ne!(callback, builtin);
+    assert!(!format!("{callback:?}").contains("private-recovery-capture"));
+    let expected = serde_json::json!({
+        "steps": [{"action": "immediate", "pause": null}],
+        "tail": {"terminal": "dead_letter"},
+        "jitter": "none"
+    });
+    assert_eq!(serde_json::to_value(&builtin).unwrap(), expected);
+
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<TypedFailure>(),
+        plan: callback,
+    });
+    let mut queue = PolicyQueueBuilder::new(
+        "orders",
+        4,
+        Duration::from_secs(1),
+        EndpointPolicies::new(policies),
+    )
+    .unwrap();
+    queue
+        .handle::<Work, TypedFailure, _, _>(|_, _| async { Ok(()) }, ReplaySafety::Idempotent)
+        .unwrap();
+    let (queue, _runner) = queue.build().unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.policy_queue(queue).unwrap();
+    let description = builder.build().describe();
+    assert!(!format!("{description:?}").contains("private-recovery-capture"));
+    let json = serde_json::to_value(description).unwrap();
+    assert_eq!(
+        json["endpoints"][0]["policy"]["handlers"][0]["rules"][0]["plan"],
+        expected
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 async fn wait(
     queue: &PolicyQueue,
     condition: impl Fn(&[MemoryDelivery]) -> bool,
@@ -166,32 +235,200 @@ async fn message_rule_precedes_endpoint_and_global_and_scheduled_counter_survive
     .unwrap();
     builder
         .handle::<Work, TypedFailure, _, _>(
-            |_, _| async { Err(TypedFailure) },
+            |work, _| async move {
+                if work.0 == 0 {
+                    Err(TypedFailure)
+                } else {
+                    Ok(())
+                }
+            },
             ReplaySafety::Idempotent,
         )
         .unwrap();
     let (queue, runner) = builder.build().unwrap();
-    queue
-        .submit(MessageContext::new(
-            origin(),
-            Envelope::encode(&Work(0)).unwrap(),
-            Utc::now(),
-        ))
-        .await
-        .unwrap();
+    let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+    bus.policy_queue(queue.clone()).unwrap();
+    bus.route::<Work>("orders").unwrap();
+    let bus = bus.build();
+    let session = bus.track_activity().unwrap();
+    bus.send(&Work(0), origin()).await.unwrap();
     let mut host = Host::new(Duration::from_secs(2)).unwrap();
     runner.attach(&mut host, "orders").unwrap();
     let handle = host.handle();
     let task = tokio::spawn(host.run());
     let states = wait(&queue, |s| s.len() == 1 && s[0].attempts.handling == 1).await;
     assert_eq!(states[0].status, MemoryStatus::Ready);
+    let id = states[0].envelope.id();
+    let retry_history = session.history();
+    assert_eq!(retry_history.records.len(), 2);
+    assert_eq!(retry_history.records[0].kind, ActivityKind::Received);
+    let retry = &retry_history.records[1];
+    assert_eq!(retry.kind, ActivityKind::RetryScheduled);
+    assert_eq!(retry.message_id, id);
+    assert_eq!(retry.delivery_id, None);
+    assert!(matches!(
+        session
+            .wait_for_message::<Work>(Duration::from_millis(10))
+            .await,
+        Err(WaitError::TimedOut { .. })
+    ));
     tokio::time::advance(Duration::from_secs(19)).await;
     assert_eq!(queue.deliveries().unwrap()[0].attempts.handling, 1);
     tokio::time::advance(Duration::from_secs(2)).await;
     let states = wait(&queue, |s| s[0].status == MemoryStatus::Discarded).await;
     assert_eq!(states[0].attempts.handling, 2);
+    let failure = session
+        .wait_for_message::<Work>(Duration::from_millis(10))
+        .await
+        .unwrap();
+    assert_eq!(failure.kind, ActivityKind::Failed);
+    assert_eq!(failure.message_id, id);
+    drop(session);
+
+    let session = bus.track_activity().unwrap();
+    bus.send(&Work(1), origin()).await.unwrap();
+    let success = session
+        .wait_for_message::<Work>(Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(success.kind, ActivityKind::Succeeded);
+    let states = queue.deliveries().unwrap();
+    assert_eq!(states[1].status, MemoryStatus::Completed);
+    assert_eq!(success.message_id, states[1].envelope.id());
+    assert_eq!(success.delivery_id, None);
+    drop(session);
+
+    let session = bus.track_activity().unwrap();
+    let invalid = Envelope::from_parts(
+        Envelope::encode(&Work(2)).unwrap().metadata(),
+        serde_json::json!("not a number"),
+        Default::default(),
+    )
+    .unwrap();
+    let invalid_id = invalid.id();
+    bus.receiving_endpoint("orders", origin())
+        .unwrap()
+        .dispatch(invalid)
+        .await
+        .unwrap();
+    let states = wait(&queue, |states| {
+        states.iter().any(|state| {
+            state.envelope.id() == invalid_id
+                && matches!(state.status, MemoryStatus::DeadLetter { .. })
+        })
+    })
+    .await;
+    assert_eq!(states[2].attempts.handling, 0);
+    assert!(session.history().records.is_empty());
+
     handle.shutdown();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_schedule_and_listener_pause_share_one_additive_jitter_sample() {
+    let base = Duration::from_millis(500);
+    let pause = Duration::from_millis(50);
+    let slack = Duration::from_millis(5);
+    let (observed, mut events) = mpsc::unbounded_channel();
+    for (jitter, maximum) in [
+        (Jitter::Full, Duration::from_millis(1000)),
+        (Jitter::BoundedPercent(25), Duration::from_millis(625)),
+        (Jitter::Exponential, Duration::from_millis(1500)),
+    ] {
+        let mut policies = PolicySet::default();
+        policies.global(Rule {
+            filter: ErrorFilter::typed::<TypedFailure>(),
+            plan: Plan::new(
+                vec![Step::new(Action::Schedule(base)).pausing(pause)],
+                Tail::Terminal(Action::DeadLetter),
+                jitter,
+            )
+            .unwrap(),
+        });
+        let mut builder = PolicyQueueBuilder::new(
+            "orders",
+            4,
+            Duration::from_secs(1),
+            EndpointPolicies::new(policies),
+        )
+        .unwrap();
+        let started = tokio::time::Instant::now();
+        let observed = observed.clone();
+        let failed_attempts = Arc::new(AtomicUsize::new(0));
+        builder
+            .handle::<Work, TypedFailure, _, _>(
+                move |Work(value), context| {
+                    let first_failure =
+                        value == 0 && failed_attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                    observed
+                        .send((value, context.envelope().id(), started.elapsed()))
+                        .unwrap();
+                    async move {
+                        if first_failure {
+                            return Err(TypedFailure);
+                        }
+                        Ok(())
+                    }
+                },
+                ReplaySafety::Idempotent,
+            )
+            .unwrap();
+        let (queue, runner) = builder.build().unwrap();
+        let mut bus = BusBuilder::new(RuntimeBuilder::default().build());
+        bus.policy_queue(queue.clone()).unwrap();
+        bus.route::<Work>("orders").unwrap();
+        let bus = bus.build();
+        bus.send(&Work(0), origin()).await.unwrap();
+        bus.send(&Work(1), origin()).await.unwrap();
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        runner.attach(&mut host, "orders").unwrap();
+        let handle = host.handle();
+        let run = tokio::spawn(host.run());
+        let states = wait(&queue, |states| {
+            states.iter().any(|delivery| {
+                delivery.attempts.handling == 1
+                    && delivery.status == MemoryStatus::Ready
+                    && !delivery.due.is_zero()
+            })
+        })
+        .await;
+        let (_, failed_id, failed_at) = events.try_recv().unwrap();
+        let original = states
+            .iter()
+            .find(|delivery| delivery.envelope.id() == failed_id)
+            .unwrap();
+        let delay = original.due - failed_at;
+        assert!((base..=maximum).contains(&delay), "{jitter:?}: {delay:?}");
+        let (healthy, _, healthy_at) = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(healthy, 1);
+        let expected_pause = delay / 10;
+        assert!((expected_pause..=expected_pause + slack).contains(&(healthy_at - failed_at)));
+        let (retried, retry_id, retry_at) =
+            tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!((retried, retry_id), (0, failed_id));
+        assert!((original.due..=original.due + slack).contains(&retry_at));
+        let done = wait(&queue, |states| {
+            states
+                .iter()
+                .all(|delivery| delivery.status == MemoryStatus::Completed)
+        })
+        .await;
+        assert_eq!(
+            done.iter()
+                .map(|delivery| delivery.attempts.handling)
+                .sum::<u64>(),
+            3
+        );
+        handle.shutdown();
+        run.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]

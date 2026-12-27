@@ -49,6 +49,7 @@ struct Read<const N: usize> {
     delay: Duration,
     entered: Option<Arc<Notify>>,
     release: Option<Arc<Notify>>,
+    cache_headers: Option<ResponseCache>,
 }
 impl<const N: usize> Read<N> {
     fn new(counts: Counters) -> Self {
@@ -57,6 +58,7 @@ impl<const N: usize> Read<N> {
             delay: Duration::ZERO,
             entered: None,
             release: None,
+            cache_headers: None,
         }
     }
 }
@@ -64,6 +66,9 @@ impl<const N: usize> Endpoint for Read<N> {
     type Input = String;
     type Resource = Value;
     type Error = Infallible;
+    fn response_cache(&self) -> Option<ResponseCache> {
+        self.cache_headers.clone()
+    }
     async fn before_bind(&self, _input: &mut RequestInput) -> Result<(), Problem> {
         if let Some(entered) = &self.entered {
             entered.notify_one();
@@ -108,6 +113,128 @@ async fn serve(api: &Api) -> (String, tokio::task::JoinHandle<()>) {
         axum::serve(listener, router).await.unwrap();
     });
     (url, task)
+}
+
+#[tokio::test]
+async fn response_cache_headers_follow_route_type_and_application_precedence() {
+    let mut runtime = RuntimeBuilder::default();
+    let counts = Counters::new();
+    let globals = EndpointRegistration::prepare(
+        &mut runtime,
+        EndpointContract::new(HttpMethod::Get, "/application", "application"),
+        Read::<1>::new(counts.clone()),
+    )
+    .unwrap();
+    let type_policy = ResponseCache {
+        max_age: Some(Duration::from_secs(5)),
+        public: false,
+        vary: vec!["Accept-Language".into()],
+    };
+    let mut typed = Read::<2>::new(counts.clone());
+    typed.cache_headers = Some(type_policy.clone());
+    let typed = EndpointRegistration::prepare(
+        &mut runtime,
+        EndpointContract::new(HttpMethod::Get, "/type", "type-policy"),
+        typed,
+    )
+    .unwrap();
+    let mut override_route = EndpointContract::new(HttpMethod::Get, "/route", "route-policy");
+    override_route.response_cache = Some(ResponseCache {
+        max_age: None,
+        public: false,
+        vary: vec![],
+    });
+    let mut route_endpoint = Read::<3>::new(counts.clone());
+    route_endpoint.cache_headers = Some(type_policy);
+    let route =
+        EndpointRegistration::prepare(&mut runtime, override_route, route_endpoint).unwrap();
+
+    let default = ResponseCache {
+        max_age: Some(Duration::from_secs(30)),
+        public: false,
+        vary: vec!["Accept-Encoding".into()],
+    };
+    let mut builder = NativeApiBuilder::new(runtime.build(), auth);
+    assert!(
+        builder
+            .default_response_cache(ResponseCache {
+                public: true,
+                ..default.clone()
+            })
+            .is_err()
+    );
+    builder.default_response_cache(default.clone()).unwrap();
+    builder.endpoint(globals).unwrap();
+    assert!(builder.default_response_cache(default).is_err());
+    builder.endpoint(typed).unwrap().endpoint(route).unwrap();
+    let api = builder.build();
+    let (url, server) = serve(&api).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for (path, age, cache, vary) in [
+        (
+            "/application",
+            json!(30),
+            "private, max-age=30",
+            Some("Accept-Encoding"),
+        ),
+        (
+            "/type",
+            json!(5),
+            "private, max-age=5",
+            Some("Accept-Language"),
+        ),
+        ("/route", Value::Null, "no-store", None),
+    ] {
+        let response = client
+            .get(format!("{url}{path}"))
+            .bearer_auth("allowed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], cache);
+        assert_eq!(
+            response
+                .headers()
+                .get("vary")
+                .map(|value| value.to_str().unwrap()),
+            vary
+        );
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["tenant"],
+            "tenant-a"
+        );
+        let operation = &api.specification()["paths"][path]["get"];
+        assert_eq!(operation["x-response-cache"]["maxAge"], age);
+        assert!(operation["responses"]["200"]["headers"]["Cache-Control"].is_object());
+        assert_eq!(
+            operation["responses"]["200"]["headers"]["Vary"].is_object(),
+            vary.is_some()
+        );
+    }
+    let response = client
+        .get(format!("{url}/application"))
+        .bearer_auth("other")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["tenant"],
+        "tenant-b"
+    );
+    assert_eq!(counts.calls.load(Ordering::SeqCst), 4);
+    let response = client
+        .get(format!("{url}/application"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(counts.calls.load(Ordering::SeqCst), 4);
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]

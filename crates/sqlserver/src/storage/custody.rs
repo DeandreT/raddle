@@ -92,6 +92,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     /// Binds publication to an explicitly authorized queue and tenant.
+    /// Use `Transport::publish_scoped` with that trusted tenant.
     pub fn queue_publisher(
         &self,
         tenant: &str,
@@ -116,10 +117,29 @@ where
     O: Future<Output = Result<Client<S>, Error>> + Send,
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
-        if destination != self.target {
+    fn preflight_publish(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+    ) -> Result<(), TransportError> {
+        if destination != self.target || tenant != Some(self.tenant.as_str()) {
             return Err(TransportError::Rejected);
         }
+        Ok(())
+    }
+
+    async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
+        Err(TransportError::Rejected)
+    }
+
+    async fn publish_scoped(
+        &self,
+        destination: &str,
+        tenant: Option<&str>,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        self.preflight_publish(destination, tenant)?;
+        self.preflight_dispatch(destination, envelope)?;
         let delivery = Delivery::new(&self.source, Lane::Queue, &self.target, Utc::now())
             .map_err(|_| TransportError::Rejected)?;
         let envelope = envelope.clone();
@@ -205,6 +225,8 @@ where
     /// connection rolls back uncommitted work and releases the server lock.
     /// For a transactional native handoff, the callback can stage into a
     /// different authorized lane and commit the original in the same scope.
+    /// Delivery cannot start inside another write callback: a second savepoint
+    /// with the same name would hide the outer handler's rollback boundary.
     pub async fn process_one<F>(
         &mut self,
         lane: Lane,
@@ -216,7 +238,7 @@ where
     where
         F: for<'a> FnOnce(Envelope, &'a mut Scope<'connection, S>) -> Work<'a, Disposition> + Send,
     {
-        self.start_write();
+        self.unfinished_writes.begin_delivery()?;
         let result = self.deliver(lane, target, layout, now, work).await;
         self.finish_write(result)
     }
@@ -339,8 +361,10 @@ where
         if id.is_nil() || episode <= 0 {
             return Err(Error::Invalid("message identity or failure episode"));
         }
+        let available_at = deadline(now)?;
         let table = self.table("raddle_custody");
-        let row = self
+        self.start_write();
+        let result = self
             .one(
                 format!(
                     "UPDATE {table} SET state=0,available_at=@P7,failure_code=NULL,failed_at=NULL
@@ -355,11 +379,11 @@ where
                     &delivery.source.as_bytes(),
                     &id.as_bytes().as_slice(),
                     &episode,
-                    &deadline(now)?,
+                    &available_at,
                 ],
             )
-            .await?;
-        Ok(row.is_some())
+            .await;
+        self.finish_write(result).map(|row| row.is_some())
     }
 }
 
@@ -377,7 +401,48 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::storage::UnfinishedWrites;
     use tiberius::{ColumnData, ToSql};
+
+    #[test]
+    fn delivery_refuses_reentry_without_disturbing_outer_writes() {
+        let mut writes = UnfinishedWrites(0);
+        writes.begin_delivery().unwrap();
+        writes.start();
+        writes.finish(Ok(())).unwrap();
+        assert!(matches!(writes.begin_delivery(), Err(Error::Invalid(_))));
+        assert!(matches!(writes.require_idle(), Err(Error::RollbackOnly)));
+        writes.finish(Ok(())).unwrap();
+        writes.begin_delivery().unwrap();
+        writes.finish(Ok(())).unwrap();
+        writes.require_idle().unwrap();
+    }
+
+    #[test]
+    fn only_confirmed_writes_clear_the_commit_guard() {
+        use futures_util::FutureExt;
+
+        let mut writes = UnfinishedWrites(0);
+        writes.start();
+        assert!(writes.finish(Ok(None::<Uuid>)).unwrap().is_none());
+        writes.require_idle().unwrap();
+        writes.start();
+        assert!(matches!(
+            writes.finish::<()>(Err(Error::Timeout)),
+            Err(Error::Timeout)
+        ));
+        assert!(matches!(writes.require_idle(), Err(Error::RollbackOnly)));
+
+        let mut writes = UnfinishedWrites(0);
+        let interrupted = async {
+            writes.start();
+            let result = std::future::pending::<Result<(), Error>>().await;
+            writes.finish(result)
+        };
+        assert!(interrupted.now_or_never().is_none());
+        assert!(matches!(writes.begin_delivery(), Err(Error::Invalid(_))));
+        assert!(matches!(writes.require_idle(), Err(Error::RollbackOnly)));
+    }
 
     #[test]
     fn native_deadlines_and_sql_lane_values_use_explicit_precision() {

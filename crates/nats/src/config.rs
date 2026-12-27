@@ -156,12 +156,48 @@ pub(crate) fn headers(headers: &async_nats::HeaderMap, limit: usize) -> Result<(
     for (name, values) in headers.iter() {
         count += values.len();
         let name: &str = name.as_ref();
-        if name.len() > 64 || values.iter().any(|v| v.as_str().len() > 2048) {
+        if !(1..=64).contains(&name.len())
+            || name.bytes().any(|b| !b.is_ascii_graphic() || b == b':')
+            || values.iter().any(|v| {
+                let value = v.as_str();
+                value.len() > 2048 || value.contains(['\r', '\n', '\0'])
+            })
+        {
             return Err(Error::Invalid("native headers"));
         }
     }
     if count > limit {
         return Err(Error::Invalid("native header count"));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "wolverine-interop")]
+pub(crate) const INTEROP_MAX_HEADERS: usize = 64;
+#[cfg(feature = "wolverine-interop")]
+pub(crate) const INTEROP_MAX_HEADER_VALUE_BYTES: usize = 16_384;
+
+/// Opt-in Wolverine interop NATS header validator: permits bare `\n` (multiline
+/// DLQ `exception-stack`), up to 64 headers, and 16 KiB values while still
+/// strictly rejecting `\r` and `\0`.
+#[cfg(feature = "wolverine-interop")]
+pub(crate) fn interop_headers(headers: &async_nats::HeaderMap) -> Result<(), Error> {
+    let mut count = 0;
+    for (name, values) in headers.iter() {
+        count += values.len();
+        let name: &str = name.as_ref();
+        if !(1..=64).contains(&name.len())
+            || name.bytes().any(|b| !b.is_ascii_graphic() || b == b':')
+            || values.iter().any(|v| {
+                let value = v.as_str();
+                value.len() > INTEROP_MAX_HEADER_VALUE_BYTES || value.contains(['\r', '\0'])
+            })
+        {
+            return Err(Error::Invalid("interop headers"));
+        }
+    }
+    if count > INTEROP_MAX_HEADERS {
+        return Err(Error::Invalid("interop header count"));
     }
     Ok(())
 }
