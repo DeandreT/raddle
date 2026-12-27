@@ -23,6 +23,8 @@ pub use postgres_recovery::{
     attach_postgres_dead_letter_recovery_with_mapper,
 };
 pub use publisher::{Publication, Publisher, Route};
+#[cfg(feature = "managed-polling")]
+pub use receiver::managed::{ListenerControl, ListenerSnapshot, ListenerStatus};
 pub use receiver::{Delivery, Disposition, ListenMode, ReceiveSettings, Receiver};
 pub use standard::{StandardBinding, StandardPublisher, TenantSelection, UnmatchedTenant};
 pub use topology::{QueueDefinition, Redrive, Topology};

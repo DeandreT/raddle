@@ -21,6 +21,9 @@ use crate::{
     Canonical, DeliveryOptions, EnvelopeMapper, Error, Inbound, Message, Queue, Timing, fragments,
 };
 
+#[cfg(feature = "managed-polling")]
+pub(crate) mod managed;
+
 /// Listener execution contract.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ListenMode {
