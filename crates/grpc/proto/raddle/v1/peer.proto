@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package raddle.peer.v1;
+
+service Peer {
+  rpc Ping (PingRequest) returns (PingReply);
+  rpc Send (EnvelopeFrame) returns (Receipt);
+  rpc SendBatch (EnvelopeBatch) returns (Receipts);
+  rpc Call (CallRequest) returns (EnvelopeFrame);
+}
+
+message PingRequest {}
+message PingReply {}
+
+message EnvelopeFrame {
+  // Canonical Raddle Envelope encoding. Transport does not reinterpret payload
+  // headers as peer identity or remove message identity when retrying.
+  bytes envelope = 1;
+}
+
+message EnvelopeBatch {
+  repeated EnvelopeFrame members = 1;
+}
+
+enum Disposition {
+  DISPOSITION_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  RETRY = 2;
+  REJECTED = 3;
+}
+
+message Receipt {
+  Disposition disposition = 1;
+}
+
+message Receipts {
+  // One receipt per member, in input order.
+  repeated Receipt members = 1;
+}
+
+message CallRequest {
+  EnvelopeFrame message = 1;
+  string reply_contract = 2;
+}

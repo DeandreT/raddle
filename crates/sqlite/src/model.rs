@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use uuid::Uuid;
@@ -21,6 +23,9 @@ pub enum Error {
     /// Existing identity has different immutable content.
     #[error("message identity conflict")]
     IdentityConflict,
+    /// A required document did not exist in the authorized tenant and collection.
+    #[error("required SQLite document not found")]
+    MissingDocument,
     /// Transaction encountered a staging failure.
     #[error("transaction is rollback-only")]
     RollbackOnly,
@@ -30,6 +35,12 @@ pub enum Error {
     /// The configured tenant budget is full.
     #[error("durable queue capacity reached")]
     Capacity,
+    /// The saga already exists, or the expected instance or revision no longer matches.
+    #[error("saga revision conflict")]
+    SagaConflict,
+    /// Typed saga state could not be encoded or decoded.
+    #[error("invalid persisted saga state")]
+    SagaState(#[source] serde_json::Error),
 }
 
 /// Whether a delivery runs locally or through a confirmed remote transport.
@@ -56,6 +67,9 @@ impl DeliveryKind {
 pub enum FailureDisposition {
     /// Retry with bounded exponential backoff.
     Retry,
+    /// Retry after an explicit number of milliseconds, subject to the same
+    /// delivery attempt and expiry limits.
+    RetryAfter(NonZeroU32),
     /// Dead-letter immediately.
     Reject,
 }
@@ -124,6 +138,7 @@ pub struct Claim {
     pub(crate) tenant: String,
     pub(crate) attempts: i64,
     pub(crate) max_attempts: i64,
+    pub(crate) promoted_schedule: bool,
 }
 
 impl std::fmt::Debug for Claim {
@@ -147,6 +162,11 @@ impl Claim {
     /// Original resolved destination.
     pub fn destination(&self) -> &str {
         &self.destination
+    }
+    /// True only for the first claim of an explicitly booked delivery. Retry
+    /// and recovery claims keep the original envelope without promoting it again.
+    pub fn promoted_schedule(&self) -> bool {
+        self.promoted_schedule
     }
     /// Validates the original stored envelope.
     pub fn envelope(&self) -> Result<Envelope, Error> {

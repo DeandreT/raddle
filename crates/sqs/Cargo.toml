@@ -1,0 +1,45 @@
+[package]
+name = "raddle-sqs"
+description = "Native Amazon SQS publishing, receiving and explicit receipt custody for raddle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[features]
+postgres-recovery = ["dep:raddle-host", "dep:raddle-postgres"]
+wolverine-interop = ["raddle-serialization/wolverine-interop"]
+
+[dependencies]
+aws-sdk-sqs.workspace = true
+base64 = "0.22.1"
+chrono.workspace = true
+raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
+raddle-postgres = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time", "macros"] }
+url.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+
+[dev-dependencies]
+raddle-messaging = { path = "../messaging", version = "0.1.0" }
+sqlx.workspace = true
+tokio = { workspace = true, features = ["rt", "test-util"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "phase2_wolverine_sqs_peer"
+required-features = ["wolverine-interop"]
+
+[[example]]
+name = "wolverine_sqs_application"
+required-features = ["wolverine-interop"]

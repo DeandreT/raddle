@@ -1,7 +1,10 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use raddle::KafkaRecordCoordinates;
 use raddle::wire::Envelope;
+use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::Error;
@@ -14,6 +17,13 @@ pub enum DeliveryKind {
     Local,
     /// An outbox destination alias.
     Remote,
+    /// A durable inbox addressed to an explicitly configured exclusive listener.
+    ExclusiveInbox,
+    /// A durable inbox whose listener runs under an elected leadership lease.
+    LeaderPinnedInbox,
+    /// An outbox delivery to a durable local subscription in this same store.
+    /// The outbox worker transfers it to the inbox without invoking a transport.
+    SameStoreQueue,
 }
 
 /// Whether a failed attempt can run again.
@@ -27,10 +37,13 @@ pub enum FailureDisposition {
 }
 
 impl DeliveryKind {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
             Self::Remote => "remote",
+            Self::ExclusiveInbox => "exclusive-inbox",
+            Self::LeaderPinnedInbox => "leader-pinned-inbox",
+            Self::SameStoreQueue => "same-store-queue",
         }
     }
 }
@@ -123,8 +136,13 @@ pub struct Claim {
     pub(crate) tenant: String,
     pub(crate) source: String,
     pub(crate) destination: String,
+    pub(crate) same_store_queue: bool,
+    pub(crate) ordinary_inbox: bool,
     pub(crate) attempts: i32,
     pub(crate) max_attempts: i32,
+    kafka_coordinates: Option<KafkaRecordCoordinates>,
+    pub(crate) grouping_mode: Option<crate::grouping::Mode>,
+    pub(crate) slot: Option<Arc<crate::grouping::Reservation>>,
 }
 
 impl std::fmt::Debug for Claim {
@@ -138,6 +156,41 @@ impl std::fmt::Debug for Claim {
 }
 
 impl Claim {
+    pub(crate) fn terminal(&self, disposition: FailureDisposition) -> bool {
+        disposition == FailureDisposition::Reject || self.attempts >= self.max_attempts
+    }
+
+    pub(crate) fn from_row(
+        row: &PgRow,
+        grouping_mode: Option<crate::grouping::Mode>,
+        slot: Option<Arc<crate::grouping::Reservation>>,
+    ) -> Result<Self, Error> {
+        let kafka_coordinates = match row.try_get::<Option<String>, _>("kafka_topic")? {
+            Some(topic) => Some(KafkaRecordCoordinates::try_new(
+                topic,
+                row.try_get::<i32, _>("kafka_partition")?,
+                row.try_get::<i64, _>("kafka_offset")?,
+            )?),
+            None => None,
+        };
+        Ok(Self {
+            id: row.try_get("id")?,
+            owner: row.try_get("owner")?,
+            generation: row.try_get("generation")?,
+            envelope: row.try_get("envelope")?,
+            tenant: row.try_get("tenant")?,
+            source: row.try_get("source")?,
+            destination: row.try_get("destination")?,
+            same_store_queue: false,
+            ordinary_inbox: false,
+            attempts: row.try_get("attempts")?,
+            max_attempts: row.try_get("max_attempts")?,
+            kafka_coordinates,
+            grouping_mode,
+            slot,
+        })
+    }
+
     /// Delivery identity, distinct from message identity during fan-out.
     pub fn id(&self) -> Uuid {
         self.id
@@ -153,6 +206,10 @@ impl Claim {
     /// Resolved destination alias.
     pub fn destination(&self) -> &str {
         &self.destination
+    }
+    /// Native Kafka coordinates retained from the first admission, if supplied.
+    pub fn kafka_coordinates(&self) -> Option<&KafkaRecordCoordinates> {
+        self.kafka_coordinates.as_ref()
     }
     /// Validates stored framing before dispatch.
     pub fn envelope(&self) -> Result<Envelope, Error> {

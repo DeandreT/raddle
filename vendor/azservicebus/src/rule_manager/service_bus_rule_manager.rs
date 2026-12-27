@@ -2,12 +2,11 @@
 
 
 
+pub use crate::amqp::amqp_request_message::add_rule::CreateRuleFilter;
+
 use crate::{
     administration::RuleProperties,
-    amqp::{
-        amqp_request_message::add_rule::CreateRuleFilter,
-        amqp_rule_manager::AmqpRuleManager,
-    },
+    amqp::amqp_rule_manager::AmqpRuleManager,
     core::TransportRuleManager, util::IntoAzureCoreError,
 };
 
@@ -87,10 +86,7 @@ impl ServiceBusRuleManager {
         let mut skip = 0;
         let mut buffer = Vec::new();
         loop {
-            let rule_descriptions = self
-                .inner
-                .get_rules(skip, Self::MAX_RULES_PER_REQUEST)
-                .await?;
+            let rule_descriptions = self.get_rules_page(skip, Self::MAX_RULES_PER_REQUEST).await?;
             let len = rule_descriptions.len();
             skip += len as i32;
 
@@ -101,5 +97,14 @@ impl ServiceBusRuleManager {
         }
 
         Ok(buffer)
+    }
+
+    /// Requests a single page of subscription rules.
+    pub async fn get_rules_page(
+        &mut self,
+        skip: i32,
+        limit: i32,
+    ) -> Result<Vec<RuleProperties>, azure_core::Error> {
+        self.inner.get_rules(skip, limit).await.map_err(Into::into)
     }
 }

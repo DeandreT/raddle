@@ -9,11 +9,46 @@ use super::Problem;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum MissingResponse {
+    /// Use the endpoint type's policy, then the application's read default.
+    Inherit,
     /// Empty 404.
     #[default]
     NotFound,
     /// Empty 204, permitted only for GET/QUERY at registration.
     NoContent,
+}
+
+/// Early response when a registered required lookup finds no entity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum MissingEntity {
+    /// Empty 404.
+    NotFound,
+    /// Empty 204, permitted only for GET/QUERY at registration.
+    NoContent,
+    /// 400 with Problem Details.
+    BadRequestProblem,
+    /// 404 with Problem Details.
+    NotFoundProblem,
+}
+
+impl MissingEntity {
+    pub(crate) fn response(self) -> Response {
+        match self {
+            Self::NotFound => StatusCode::NOT_FOUND.into_response(),
+            Self::NoContent => StatusCode::NO_CONTENT.into_response(),
+            Self::BadRequestProblem | Self::NotFoundProblem => {
+                let status = if self == Self::BadRequestProblem {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                Problem::new(status)
+                    .detail("Required entity was not found")
+                    .into_response()
+            }
+        }
+    }
 }
 
 /// Released writer selection semantics, not RFC Accept preference negotiation.
@@ -120,14 +155,14 @@ impl<R: Serialize> EndpointResponse<R> {
         let mut replayable = true;
         let response = match self {
             Self::Json(resource) => {
-                let accept = headers
-                    .get(header::ACCEPT)
-                    .and_then(|header| header.to_str().ok())
-                    .unwrap_or("");
-                if let Some(writer) = writers
-                    .iter()
-                    .find(|writer| accept.contains(writer.media_type))
-                {
+                let accept = headers.get_all(header::ACCEPT);
+                if let Some(writer) = writers.iter().find(|writer| {
+                    accept.iter().any(|value| {
+                        value
+                            .to_str()
+                            .is_ok_and(|value| value.contains(writer.media_type))
+                    })
+                }) {
                     replayable = false;
                     (
                         [(header::CONTENT_TYPE, writer.media_type)],
@@ -147,7 +182,7 @@ impl<R: Serialize> EndpointResponse<R> {
             Self::Status(status) => status.into_response(),
             Self::Empty => StatusCode::NO_CONTENT.into_response(),
             Self::Missing => match missing {
-                MissingResponse::NotFound => StatusCode::NOT_FOUND,
+                MissingResponse::Inherit | MissingResponse::NotFound => StatusCode::NOT_FOUND,
                 MissingResponse::NoContent => StatusCode::NO_CONTENT,
             }
             .into_response(),

@@ -8,25 +8,58 @@ license.workspace = true
 repository.workspace = true
 readme = "README.md"
 
+[features]
+default = []
+host = ["dep:raddle-host"]
+model-callouts = ["dep:futures-util", "dep:schemars", "tokio/macros"]
+model-callout-metrics = ["model-callouts", "dep:opentelemetry"]
+wolverine-interop = ["dep:raddle-serialization"]
+
 [[example]]
 name = "sqlite_durable"
 test = true
 
+[[example]]
+name = "phase2_wolverine_sqlite_peer"
+required-features = ["wolverine-interop"]
+
 [dependencies]
 raddle.workspace = true
+raddle-host = { workspace = true, optional = true }
+raddle-serialization = { path = "../serialization", version = "0.1.0", optional = true, features = ["wolverine-interop"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 chrono.workspace = true
 uuid.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+futures-util = { workspace = true, optional = true }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["metrics"], optional = true }
+schemars = { workspace = true, optional = true }
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-raddle-testkit.workspace = true
-serde.workspace = true
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["testing"] }
+raddle-host.workspace = true
+raddle-postgres.workspace = true
+raddle-tcp = { path = "../tcp", version = "0.1.0" }
 tokio = { workspace = true, features = ["macros", "rt"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tempfile = "3"
+uuid = { workspace = true, features = ["v5"] }
+
+[[test]]
+name = "model_callouts"
+required-features = ["model-callouts"]
+
+[[test]]
+name = "projection_callouts"
+required-features = ["model-callouts"]
+
+[[test]]
+name = "wolverine_interop"
+required-features = ["wolverine-interop"]
 
 [lints]
 workspace = true
