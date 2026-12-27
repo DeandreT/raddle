@@ -26,7 +26,35 @@ use super::{CONNECTION, Node, Order, TestResult};
 const LEASE: Duration = Duration::from_secs(3);
 const WATCHDOG: Duration = Duration::from_secs(30);
 
-type FollowerCompletion = (LockToken, Option<Result<CommandOutcome, BrokerRejection>>);
+type Completion = (LockToken, Option<Result<CommandOutcome, BrokerRejection>>);
+
+#[derive(Default)]
+struct SettlementTrace {
+    locks: Vec<LockToken>,
+    attempts: Vec<Completion>,
+}
+
+impl SettlementTrace {
+    fn assert_settled(&self, sequence: u64, token: LockToken) {
+        println!(
+            "sequence={sequence} locks={:?} attempts={:?}",
+            self.locks, self.attempts
+        );
+        let (confirmed, cleanup) = self.attempts.split_first().expect("confirmed completion");
+        assert_eq!(*confirmed, (token, Some(Ok(CommandOutcome::Completed))));
+        // After management confirms deletion, link credit cleanup may
+        // submit the same completion once more for the deleted sequence.
+        if !cleanup.is_empty() {
+            let missing = BrokerError::MessageNotFound {
+                sequence: SequenceNumber::new(sequence),
+            };
+            assert_eq!(
+                cleanup,
+                [(token, Some(Err(BrokerRejection::Refused(missing))))]
+            );
+        }
+    }
+}
 
 #[derive(Default)]
 struct Events {
@@ -37,10 +65,23 @@ struct Events {
     session_required: Notify,
     completions_for_first: AtomicUsize,
     follower_refused: Notify,
-    follower_locks: Mutex<Vec<LockToken>>,
-    follower_completions: Mutex<Vec<FollowerCompletion>>,
+    leader: Mutex<SettlementTrace>,
+    follower: Mutex<SettlementTrace>,
     unexpected_commands: AtomicUsize,
     published: AtomicUsize,
+}
+
+impl Events {
+    fn queued_trace(&self, sequence: SequenceNumber) -> Option<&Mutex<SettlementTrace>> {
+        match sequence.as_u64() {
+            1 => Some(&self.leader),
+            2 => Some(&self.follower),
+            _ => {
+                self.unexpected_commands.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +106,7 @@ impl sw_protocol::Broker for InstrumentedBroker {
         entity: EntityPath,
         command: CommandKind,
     ) -> Result<CommandOutcome, BrokerRejection> {
-        let mut follower_attempt = None;
+        let mut completion = None;
         if matches!(self.fault, Fault::RefuseQueuedRenewal) {
             match &command {
                 CommandKind::RenewLock { sequence, .. } if sequence.as_u64() == 2 => {
@@ -99,15 +140,13 @@ impl sw_protocol::Broker for InstrumentedBroker {
                 CommandKind::Complete {
                     sequence,
                     lock_token,
-                } if sequence.as_u64() == 2 => {
-                    let mut attempts = self
-                        .events
-                        .follower_completions
-                        .lock()
-                        .expect("follower completions");
-                    // Keep even a cancelled submission visible to the final assertion.
-                    follower_attempt = Some(attempts.len());
-                    attempts.push((*lock_token, None));
+                } => {
+                    completion = self.events.queued_trace(*sequence).map(|trace| {
+                        let mut record = trace.lock().expect("completion attempts");
+                        // Keep cancelled submissions visible to the final assertion.
+                        record.attempts.push((*lock_token, None));
+                        (trace, record.attempts.len() - 1)
+                    });
                 }
                 _ => {}
             }
@@ -132,12 +171,8 @@ impl sw_protocol::Broker for InstrumentedBroker {
                 .fetch_add(1, Ordering::Relaxed);
         }
         let outcome = sw_protocol::Broker::submit(&self.broker, namespace, entity, command).await;
-        if let Some(index) = follower_attempt {
-            self.events
-                .follower_completions
-                .lock()
-                .expect("follower completions")[index]
-                .1 = Some(outcome.clone());
+        if let Some((trace, index)) = completion {
+            trace.lock().expect("completion attempts").attempts[index].1 = Some(outcome.clone());
         }
         if matches!(
             outcome,
@@ -148,12 +183,12 @@ impl sw_protocol::Broker for InstrumentedBroker {
         let outcome = outcome?;
         if matches!(self.fault, Fault::RefuseQueuedRenewal)
             && let CommandOutcome::Received(Some(delivery)) = &outcome
-            && delivery.sequence.as_u64() == 2
+            && let Some(trace) = self.events.queued_trace(delivery.sequence)
         {
-            self.events
-                .follower_locks
+            trace
                 .lock()
-                .expect("follower locks")
+                .expect("delivery locks")
+                .locks
                 .push(delivery.lock.expect("peek-lock delivery").token);
         }
         if let (Some(sequence), CommandOutcome::LockRenewed { .. }) = (renewal, &outcome) {
@@ -509,14 +544,19 @@ async fn refused_queued_renewal_drops_only_the_follower_without_republish() -> T
         assert_eq!(batch.receipts[0].outcome, AckOutcome::Completed);
         assert_eq!(batch.receipts[1].id, Some(originals[1].id()));
         assert_eq!(batch.receipts[1].outcome, AckOutcome::RenewalUnconfirmed);
-        assert_eq!(events.completions_for_first.load(Ordering::Relaxed), 1);
-        let completions = || {
-            events
-                .follower_completions
-                .lock()
-                .expect("follower completions")
+        let leader = || events.leader.lock().expect("leader settlements");
+        let follower = || events.follower.lock().expect("follower settlements");
+        let head = {
+            let trace = leader();
+            assert_eq!(trace.locks.len(), 1);
+            let token = trace.locks[0];
+            assert_eq!(
+                trace.attempts.first(),
+                Some(&(token, Some(Ok(CommandOutcome::Completed))))
+            );
+            token
         };
-        assert!(completions().is_empty());
+        assert!(follower().attempts.is_empty());
         assert_eq!(events.unexpected_commands.load(Ordering::Relaxed), 0);
         receiver.close().await?;
         tokio::time::sleep(LEASE).await;
@@ -549,36 +589,18 @@ async fn refused_queued_renewal_drops_only_the_follower_without_republish() -> T
         let recovered = &mut received[0];
         assert_eq!(recovered.decode()?.id(), originals[1].id());
         assert_eq!(recovered.data_body()?, originals[1].to_vec()?.as_slice());
-        let locks = events
-            .follower_locks
-            .lock()
-            .expect("follower locks")
-            .clone();
+        let locks = follower().locks.clone();
         assert_eq!(locks.len(), 2);
         assert_ne!(locks[0], locks[1]);
-        assert!(completions().is_empty());
+        assert!(follower().attempts.is_empty());
         reader.complete(recovered).await?;
         reader.close().await?;
         assert_ready(&connection, &[]).await?;
         connection.close().await?;
-        let attempts = completions();
-        let (confirmed, cleanup) = attempts.split_first().expect("fresh follower completion");
-        assert_eq!(*confirmed, (locks[1], Some(Ok(CommandOutcome::Completed))));
-        // After management confirms deletion, the vendor may also accept the
-        // link delivery for credit. Only the deleted sequence can be missing.
-        if !cleanup.is_empty() {
-            assert_eq!(
-                cleanup,
-                [(
-                    locks[1],
-                    Some(Err(BrokerRejection::Refused(
-                        BrokerError::MessageNotFound {
-                            sequence: SequenceNumber::new(2)
-                        },
-                    )))
-                )]
-            );
-        }
+        assert_eq!(leader().locks, [head]);
+        assert_eq!(follower().locks, locks);
+        leader().assert_settled(1, head);
+        follower().assert_settled(2, locks[1]);
         assert_eq!(events.unexpected_commands.load(Ordering::Relaxed), 0);
         assert_eq!(events.published.load(Ordering::Relaxed), 2);
         Ok(())
