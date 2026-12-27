@@ -48,5 +48,56 @@ async fn scoped_idle_queue_wire_contract() -> Result<(), Box<dyn std::error::Err
             matches!(result, Err(TopologyError::SystemQueueStatus { name: queue, status }) if queue == name && status == expected)
         );
     }
+    for topic in [false, true] {
+        let kind = if topic { "topic" } else { "queue" };
+        let entity = |case: &str| {
+            let name = format!("{kind}-{case}");
+            let duplicate_history_seconds = Some(60);
+            match (topic, case.starts_with("plain")) {
+                (true, true) => Definition::Topic {
+                    name,
+                    duplicate_history_seconds,
+                },
+                (true, false) => Definition::PartitionedTopic {
+                    name,
+                    duplicate_history_seconds,
+                },
+                (false, true) => Definition::Queue {
+                    name,
+                    duplicate_history_seconds,
+                },
+                (false, false) => Definition::PartitionedQueue {
+                    name,
+                    duplicate_history_seconds,
+                },
+            }
+        };
+        for case in ["plain", "plain-conflict", "enabled", "conflict"] {
+            ensure(entity(case)).await?;
+            ensure(entity(case)).await?;
+        }
+        assert!(matches!(
+            ensure(entity("plain-invalid")).await,
+            Err(TopologyError::DefinitionMismatch)
+        ));
+        assert!(matches!(
+            ensure(entity("plain-denied")).await,
+            Err(TopologyError::Status(403))
+        ));
+        for case in ["drift", "raced", "reused", "missing", "malformed"] {
+            assert!(matches!(
+                ensure(entity(case)).await,
+                Err(TopologyError::PartitioningMismatch { name, expected: true })
+                    if name == format!("{kind}-{case}")
+            ));
+        }
+        for (case, expected) in [("unsupported", 400), ("denied", 403)] {
+            assert!(matches!(
+                ensure(entity(case)).await,
+                Err(TopologyError::PartitioningStatus { name, status })
+                    if name == format!("{kind}-{case}") && status == expected
+            ));
+        }
+    }
     Ok(())
 }

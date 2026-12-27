@@ -60,6 +60,13 @@ pub enum Definition {
         /// Enables duplicate detection for this history window when set.
         duplicate_history_seconds: Option<u32>,
     },
+    /// An owned queue requiring immutable native partitioning.
+    PartitionedQueue {
+        /// The queue name.
+        name: String,
+        /// The same duplicate history window as an ordinary queue.
+        duplicate_history_seconds: Option<u32>,
+    },
     /// A node's response queue. Requires five-minute broker idle deletion.
     ResponseQueue {
         /// Application-selected physical name, including any scope.
@@ -75,6 +82,13 @@ pub enum Definition {
         /// The topic name.
         name: String,
         /// Enables duplicate detection for this history window when set.
+        duplicate_history_seconds: Option<u32>,
+    },
+    /// An owned topic requiring immutable native partitioning.
+    PartitionedTopic {
+        /// The topic name.
+        name: String,
+        /// The same duplicate history window as an ordinary topic.
         duplicate_history_seconds: Option<u32>,
     },
     /// A topic provisioned by its owner. Startup checks its existence and kind.
@@ -115,6 +129,8 @@ impl Definition {
     fn name(&self) -> &str {
         match self {
             Self::Queue { name, .. }
+            | Self::PartitionedQueue { name, .. }
+            | Self::PartitionedTopic { name, .. }
             | Self::ResponseQueue { name }
             | Self::ControlQueue { name }
             | Self::Topic { name, .. }
@@ -127,6 +143,13 @@ impl Definition {
 
     fn requires_idle_deletion(&self) -> bool {
         matches!(self, Self::ResponseQueue { .. } | Self::ControlQueue { .. })
+    }
+
+    fn partitioned(&self) -> bool {
+        matches!(
+            self,
+            Self::PartitionedQueue { .. } | Self::PartitionedTopic { .. }
+        )
     }
 
     fn topic(&self) -> Option<&str> {
@@ -152,6 +175,14 @@ impl Definition {
                 duplicate_history_seconds,
                 ..
             }
+            | Self::PartitionedQueue {
+                duplicate_history_seconds,
+                ..
+            }
+            | Self::PartitionedTopic {
+                duplicate_history_seconds,
+                ..
+            }
             | Self::Topic {
                 duplicate_history_seconds,
                 ..
@@ -167,10 +198,13 @@ impl Definition {
 
     fn description(&self) -> &'static str {
         match self {
-            Self::Queue { .. } | Self::ResponseQueue { .. } | Self::ControlQueue { .. } => {
-                "QueueDescription"
+            Self::Queue { .. }
+            | Self::PartitionedQueue { .. }
+            | Self::ResponseQueue { .. }
+            | Self::ControlQueue { .. } => "QueueDescription",
+            Self::Topic { .. } | Self::PartitionedTopic { .. } | Self::ExternalTopic { .. } => {
+                "TopicDescription"
             }
-            Self::Topic { .. } | Self::ExternalTopic { .. } => "TopicDescription",
             Self::Subscription { .. }
             | Self::SubscriptionWithSqlRule { .. }
             | Self::OwnedSubscriptionWithSqlRule { .. } => "SubscriptionDescription",
@@ -180,17 +214,7 @@ impl Definition {
     fn create_body(&self) -> String {
         let description = self.description();
         let mut fields = String::new();
-        if self.requires_idle_deletion() {
-            // Keep the element order of the Service Bus administration SDK.
-            fields.push_str(
-                "<LockDuration>PT1M</LockDuration>\
-                 <RequiresDuplicateDetection>false</RequiresDuplicateDetection>\
-                 <RequiresSession>false</RequiresSession>\
-                 <DeadLetteringOnMessageExpiration>false</DeadLetteringOnMessageExpiration>\
-                 <MaxDeliveryCount>10</MaxDeliveryCount>\
-                 <AutoDeleteOnIdle>PT5M</AutoDeleteOnIdle>",
-            );
-        } else if !matches!(self, Self::Topic { .. }) {
+        if matches!(self, Self::Queue { .. }) || self.topic().is_some() {
             fields.push_str(
                 "<LockDuration>PT1M</LockDuration><RequiresSession>false</RequiresSession>\
                  <MaxDeliveryCount>10</MaxDeliveryCount>\
@@ -207,13 +231,38 @@ impl Definition {
                 push_sql_rule_fields(&mut fields, expression);
                 fields.push_str("</DefaultRuleDescription>");
             }
-        } else if let Some(seconds) = self.history() {
-            fields.push_str(&format!(
-                "<RequiresDuplicateDetection>true</RequiresDuplicateDetection>\
-                 <DuplicateDetectionHistoryTimeWindow>PT{seconds}S</DuplicateDetectionHistoryTimeWindow>",
-            ));
-        } else if !self.requires_idle_deletion() {
-            fields.push_str("<RequiresDuplicateDetection>false</RequiresDuplicateDetection>");
+        } else {
+            // Only system and partitioned queues use SDK order.
+            let sdk_queue =
+                self.requires_idle_deletion() || matches!(self, Self::PartitionedQueue { .. });
+            if sdk_queue {
+                fields.push_str("<LockDuration>PT1M</LockDuration>");
+            }
+            fields.push_str(if self.history().is_some() {
+                "<RequiresDuplicateDetection>true</RequiresDuplicateDetection>"
+            } else {
+                "<RequiresDuplicateDetection>false</RequiresDuplicateDetection>"
+            });
+            if sdk_queue {
+                fields.push_str(
+                    "<RequiresSession>false</RequiresSession>\
+                     <DeadLetteringOnMessageExpiration>false</DeadLetteringOnMessageExpiration>",
+                );
+            }
+            if let Some(seconds) = self.history() {
+                fields.push_str(&format!(
+                    "<DuplicateDetectionHistoryTimeWindow>PT{seconds}S</DuplicateDetectionHistoryTimeWindow>"
+                ));
+            }
+            if sdk_queue {
+                fields.push_str("<MaxDeliveryCount>10</MaxDeliveryCount>");
+            }
+            if self.requires_idle_deletion() {
+                fields.push_str("<AutoDeleteOnIdle>PT5M</AutoDeleteOnIdle>");
+            }
+            if self.partitioned() {
+                fields.push_str("<EnablePartitioning>true</EnablePartitioning>");
+            }
         }
         format!(
             "<entry xmlns=\"{ATOM}\"><content type=\"application/xml\">\
@@ -267,7 +316,9 @@ impl Topology {
                 }
                 if matches!(
                     entity,
-                    Definition::Topic { .. } | Definition::ExternalTopic { .. }
+                    Definition::Topic { .. }
+                        | Definition::PartitionedTopic { .. }
+                        | Definition::ExternalTopic { .. }
                 ) {
                     topics.insert(entity.name());
                 }
@@ -284,6 +335,8 @@ impl Topology {
         definitions.sort_by_key(|entity| match entity {
             Definition::ExternalTopic { .. } => 0,
             Definition::Topic { .. }
+            | Definition::PartitionedTopic { .. }
+            | Definition::PartitionedQueue { .. }
             | Definition::Queue { .. }
             | Definition::ResponseQueue { .. }
             | Definition::ControlQueue { .. } => 1,
@@ -354,6 +407,26 @@ pub enum TopologyError {
     /// The endpoint rejected the request.
     #[error("Service Bus definition endpoint returned HTTP {0}")]
     Status(u16),
+    /// The management endpoint refused an explicitly partitioned definition.
+    #[error(
+        "Service Bus entity '{name}' returned HTTP {status}; check Manage permission and support for EnablePartitioning=true"
+    )]
+    PartitioningStatus {
+        /// Configured physical entity.
+        name: String,
+        /// Management HTTP status.
+        status: u16,
+    },
+    /// The stored immutable partition setting is incompatible or ambiguous.
+    #[error(
+        "Service Bus entity '{name}' must report EnablePartitioning={expected}; select a matching entity instead of changing it in place"
+    )]
+    PartitioningMismatch {
+        /// Configured physical entity.
+        name: String,
+        /// Required partition mode.
+        expected: bool,
+    },
     /// The management endpoint refused a scoped system queue operation.
     #[error(
         "Service Bus queue '{name}' returned HTTP {status}; check Manage permission and support for AutoDeleteOnIdle=PT5M"
@@ -442,6 +515,12 @@ impl AtomAdministration {
         }
         for entity in &topology.0 {
             match self.ensure_definition(entity, bearer).await {
+                Err(TopologyError::Status(status)) if entity.partitioned() => {
+                    return Err(TopologyError::PartitioningStatus {
+                        name: entity.name().to_owned(),
+                        status,
+                    });
+                }
                 Err(TopologyError::Status(status)) if entity.requires_idle_deletion() => {
                     return Err(TopologyError::SystemQueueStatus {
                         name: entity.name().to_owned(),
@@ -504,13 +583,12 @@ impl AtomAdministration {
             .await
             .map_err(|_| TopologyError::Request)?;
         match created.status() {
-            StatusCode::CREATED if !entity.requires_idle_deletion() => {
+            StatusCode::CREATED if !entity.requires_idle_deletion() && !entity.partitioned() => {
                 self.check_definition(created, entity, url, bearer, false)
                     .await
             }
             StatusCode::CREATED | StatusCode::CONFLICT => {
-                // A competing creator can win. For idle queues also verify the
-                // stored definition after our own create, not just a PUT echo.
+                // Read after a race, or to verify stored idle and partition settings.
                 drop(created);
                 let existing = read().send().await.map_err(|_| TopologyError::Request)?;
                 if existing.status() != StatusCode::OK {
@@ -668,6 +746,25 @@ fn check_document(body: &[u8], entity: &Definition) -> Result<(), TopologyError>
     if matches!(entity, Definition::ExternalTopic { .. }) {
         return Ok(());
     }
+    if entity.partitioned() {
+        let mut fields = description
+            .descendants()
+            .filter(|node| node.is_element() && node.tag_name().name() == "EnablePartitioning");
+        let valid = fields.next().is_some_and(|field| {
+            fields.next().is_none()
+                && field.parent() == Some(description)
+                && field.has_tag_name((CONNECT, "EnablePartitioning"))
+                && field.attributes().len() == 0
+                && field.children().count() == 1
+                && field.text() == Some("true")
+        });
+        if !valid {
+            return Err(TopologyError::PartitioningMismatch {
+                name: entity.name().to_owned(),
+                expected: true,
+            });
+        }
+    }
     if entity.requires_idle_deletion() {
         let lifetime = child(description, CONNECT, "AutoDeleteOnIdle")
             .ok()
@@ -684,8 +781,10 @@ fn check_document(body: &[u8], entity: &Definition) -> Result<(), TopologyError>
             });
         }
     }
-    if !matches!(entity, Definition::Topic { .. })
-        && child(description, CONNECT, "RequiresSession")?.text() != Some("false")
+    if !matches!(
+        entity,
+        Definition::Topic { .. } | Definition::PartitionedTopic { .. }
+    ) && child(description, CONNECT, "RequiresSession")?.text() != Some("false")
     {
         return Err(TopologyError::DefinitionMismatch);
     }
@@ -733,6 +832,131 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owned_partition_mode_and_duplicate_history_are_independent() -> Result<(), TopologyError> {
+        let name = "orders".to_owned();
+        let flag = "<EnablePartitioning>true</EnablePartitioning>";
+        for duplicate_history_seconds in [None, Some(60)] {
+            let (detection, history) = if duplicate_history_seconds.is_some() {
+                (
+                    "<RequiresDuplicateDetection>true</RequiresDuplicateDetection>",
+                    "<DuplicateDetectionHistoryTimeWindow>PT60S</DuplicateDetectionHistoryTimeWindow>",
+                )
+            } else {
+                (
+                    "<RequiresDuplicateDetection>false</RequiresDuplicateDetection>",
+                    "",
+                )
+            };
+            for (kind, ordinary, partitioned) in [
+                (
+                    "QueueDescription",
+                    Definition::Queue {
+                        name: name.clone(),
+                        duplicate_history_seconds,
+                    },
+                    Definition::PartitionedQueue {
+                        name: name.clone(),
+                        duplicate_history_seconds,
+                    },
+                ),
+                (
+                    "TopicDescription",
+                    Definition::Topic {
+                        name: name.clone(),
+                        duplicate_history_seconds,
+                    },
+                    Definition::PartitionedTopic {
+                        name: name.clone(),
+                        duplicate_history_seconds,
+                    },
+                ),
+            ] {
+                assert!(Topology::new([ordinary.clone(), partitioned.clone()]).is_err());
+                let body = |fields: String| {
+                    format!(
+                        "<entry xmlns=\"{ATOM}\"><content type=\"application/xml\">\
+                         <{kind} xmlns=\"{CONNECT}\">{fields}</{kind}></content></entry>"
+                    )
+                };
+                let (plain, enabled) = if kind == "QueueDescription" {
+                    (
+                        format!(
+                            "<LockDuration>PT1M</LockDuration><RequiresSession>false</RequiresSession>\
+                             <MaxDeliveryCount>10</MaxDeliveryCount>\
+                             <DeadLetteringOnMessageExpiration>false</DeadLetteringOnMessageExpiration>\
+                             {detection}{history}"
+                        ),
+                        format!(
+                            "<LockDuration>PT1M</LockDuration>{detection}\
+                             <RequiresSession>false</RequiresSession>\
+                             <DeadLetteringOnMessageExpiration>false</DeadLetteringOnMessageExpiration>\
+                             {history}<MaxDeliveryCount>10</MaxDeliveryCount>{flag}"
+                        ),
+                    )
+                } else {
+                    (
+                        format!("{detection}{history}"),
+                        format!("{detection}{history}{flag}"),
+                    )
+                };
+                assert_eq!(ordinary.create_body(), body(plain));
+                let expected = body(enabled);
+                assert_eq!(partitioned.create_body(), expected);
+                let entry = expected.replace("<content ", "<title>orders</title><content ");
+                check_document(entry.as_bytes(), &ordinary)?;
+                check_document(entry.as_bytes(), &partitioned)?;
+                if duplicate_history_seconds.is_some() {
+                    assert!(
+                        check_document(entry.replace("PT60S", "PT61S").as_bytes(), &partitioned)
+                            .is_err()
+                    );
+                }
+                for value in [String::new(), flag.replace("true", "false")] {
+                    let xml = entry.replace(flag, &value);
+                    check_document(xml.as_bytes(), &ordinary)?;
+                    assert!(matches!(
+                        check_document(xml.as_bytes(), &partitioned),
+                        Err(TopologyError::PartitioningMismatch { .. })
+                    ));
+                }
+                for bad in [
+                    flag.repeat(2),
+                    flag.replace("true", "1"),
+                    flag.replace("true", "true<x/>"),
+                    flag.replacen('>', " extra=\"1\">", 1),
+                    format!("{flag}<nested>{flag}</nested>"),
+                    flag.replace(
+                        "<EnablePartitioning>",
+                        "<EnablePartitioning xmlns=\"urn:wrong\">",
+                    ),
+                    format!("<nested>{flag}</nested>"),
+                ] {
+                    let xml = entry.replace(flag, &bad);
+                    check_document(xml.as_bytes(), &ordinary)?;
+                    assert!(matches!(
+                        check_document(xml.as_bytes(), &partitioned),
+                        Err(TopologyError::PartitioningMismatch { .. })
+                    ));
+                }
+                if matches!(partitioned, Definition::PartitionedTopic { .. }) {
+                    check_document(
+                        entry.as_bytes(),
+                        &Definition::ExternalTopic { name: name.clone() },
+                    )?;
+                    Topology::new([
+                        partitioned,
+                        Definition::Subscription {
+                            topic: name.clone(),
+                            name: "events".into(),
+                        },
+                    ])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn idle_deletion_is_explicit_and_verified_in_the_queue_namespace() -> Result<(), TopologyError>
     {
         let name = "acct.response.node".to_owned();
@@ -752,6 +976,11 @@ mod tests {
             let entry = request.replace("<content ", &format!("<title>{name}</title><content "));
             check_document(entry.as_bytes(), &entity)?;
             check_document(entry.replace("PT5M", "PT300S").as_bytes(), &entity)?;
+            let entry = entry.replace(
+                idle,
+                &format!("{idle}<EnablePartitioning>true</EnablePartitioning>"),
+            );
+            check_document(entry.as_bytes(), &entity)?;
             for invalid in [
                 String::new(),
                 idle.repeat(2),
