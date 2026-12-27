@@ -76,10 +76,25 @@ impl MessageBus {
             };
             let mut jitter = DefaultHasher::new();
             (envelope.id(), attempt).hash(&mut jitter);
-            let delay = policies
-                .apply_inline_recovery(M::NAME, &error, attempt, jitter.finish(), *replay)
-                .await
-                .map_err(BusError::Policy)?;
+            let delay = {
+                // timeout_at polls execution first, including when a failed
+                // handler or a pending repair becomes ready at the deadline.
+                let mut recovery = std::pin::pin!(policies.apply_inline_recovery(
+                    M::NAME,
+                    &error,
+                    attempt,
+                    jitter.finish(),
+                    *replay,
+                ));
+                std::future::poll_fn(|cx| {
+                    if tokio::time::Instant::now() >= deadline {
+                        return std::task::Poll::Ready(Err(InvokeError::<M::Error>::TimedOut));
+                    }
+                    recovery.as_mut().poll(cx).map(Ok)
+                })
+                .await?
+                .map_err(BusError::Policy)?
+            };
             let Some(delay) = delay else {
                 return Err(InvokeError::Local(ExecutionError::Handler(error)));
             };
