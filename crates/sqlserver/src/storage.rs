@@ -6,6 +6,7 @@ use futures_util::io::{AsyncRead, AsyncWrite};
 use tiberius::{Client, Row, ToSql};
 
 mod custody;
+pub mod external_tables;
 mod migrations;
 mod projection;
 mod records;

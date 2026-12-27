@@ -4584,14 +4584,17 @@ name = "raddle-host"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures-util",
  "lapin",
  "raddle",
  "raddle-mysql",
  "raddle-postgres",
  "raddle-rabbitmq",
+ "raddle-sqlserver",
  "serde",
  "sqlx",
  "thiserror 2.0.21",
+ "tiberius",
  "tokio",
  "tracing",
  "url",
