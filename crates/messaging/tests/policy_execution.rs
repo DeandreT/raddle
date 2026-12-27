@@ -50,6 +50,71 @@ fn rule(steps: Vec<Step>, tail: Action) -> Rule {
         plan: Plan::new(steps, Tail::Terminal(tail), Jitter::None).unwrap(),
     }
 }
+#[tokio::test]
+async fn plan_description_keeps_declarative_json_and_opaque_callback_identity() {
+    let builtin = Plan::new(
+        vec![Step::new(Action::Immediate)],
+        Tail::Terminal(Action::DeadLetter),
+        Jitter::None,
+    )
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let make_plan = || {
+        let calls = calls.clone();
+        let captured = String::from("private-recovery-capture");
+        builtin
+            .clone()
+            .with_recovery(
+                1,
+                move |_| {
+                    assert!(!captured.is_empty());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(()) })
+                },
+                None,
+            )
+            .unwrap()
+    };
+    let callback = make_plan();
+    assert_eq!(callback, callback.clone());
+    assert_ne!(callback, make_plan());
+    assert_ne!(callback, builtin);
+    assert!(!format!("{callback:?}").contains("private-recovery-capture"));
+    let expected = serde_json::json!({
+        "steps": [{"action": "immediate", "pause": null}],
+        "tail": {"terminal": "dead_letter"},
+        "jitter": "none"
+    });
+    assert_eq!(serde_json::to_value(&builtin).unwrap(), expected);
+
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<TypedFailure>(),
+        plan: callback,
+    });
+    let mut queue = PolicyQueueBuilder::new(
+        "orders",
+        4,
+        Duration::from_secs(1),
+        EndpointPolicies::new(policies),
+    )
+    .unwrap();
+    queue
+        .handle::<Work, TypedFailure, _, _>(|_, _| async { Ok(()) }, ReplaySafety::Idempotent)
+        .unwrap();
+    let (queue, _runner) = queue.build().unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.policy_queue(queue).unwrap();
+    let description = builder.build().describe();
+    assert!(!format!("{description:?}").contains("private-recovery-capture"));
+    let json = serde_json::to_value(description).unwrap();
+    assert_eq!(
+        json["endpoints"][0]["policy"]["handlers"][0]["rules"][0]["plan"],
+        expected
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 async fn wait(
     queue: &PolicyQueue,
     condition: impl Fn(&[MemoryDelivery]) -> bool,
