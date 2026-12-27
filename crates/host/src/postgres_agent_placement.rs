@@ -195,7 +195,7 @@ impl PostgresAgentPlacement {
         Self::register_store(&self.cluster, &mut self.projection_stores, agent, store)
     }
 
-    /// Prefers the owner of the most live projections for this store.
+    /// Prefers the owner of the most projections for this store (live by default).
     /// Ties use registration time and then incarnation UUID. If the preferred
     /// owner is ineligible, the usual load order applies.
     pub fn prefer_projection_store(&mut self, agent: &str, store: &str) -> Result<(), HostError> {
@@ -207,7 +207,7 @@ impl PostgresAgentPlacement {
         Self::register_store(&self.cluster, &mut self.durability_stores, agent, store)
     }
 
-    /// Allows this durability agent to move to strictly stronger live store
+    /// Allows this durability agent to move to strictly stronger store
     /// affinity, waiting at most the supplied duration for its source to join.
     pub fn relocate_for_projection_store(
         &mut self,
@@ -351,6 +351,27 @@ impl PostgresAgentPlacement {
     /// The destination rechecks the leadership lease and its own eligibility
     /// in the existing START transaction before a factory is queued.
     pub async fn tick(&mut self) -> Result<PostgresAgentPlacementPass, ClusterError> {
+        self.evaluate(None).await
+    }
+
+    /// Uses the projection planner's desired assignments for store affinity
+    /// in this pass only. Supply one `(registered projection, serving node)`
+    /// per assigned projection. Omitted projections cast no vote, even if live.
+    ///
+    /// The plan is a preference, not a lease or a request to move projections.
+    /// Actual leases still determine load and ownership. Moving live durability
+    /// work still requires [`Self::relocate_for_projection_store`] and a joined stop.
+    pub async fn tick_with_projection_plan(
+        &mut self,
+        plan: &[(&str, &Node)],
+    ) -> Result<PostgresAgentPlacementPass, ClusterError> {
+        self.evaluate(Some(plan)).await
+    }
+
+    async fn evaluate(
+        &mut self,
+        plan: Option<&[(&str, &Node)]>,
+    ) -> Result<PostgresAgentPlacementPass, ClusterError> {
         self.cluster.heartbeat(&self.member).await?;
         if self.member.mode() == MemberMode::Warmup {
             return Ok(PostgresAgentPlacementPass::default());
@@ -419,13 +440,42 @@ impl PostgresAgentPlacement {
         {
             if let Some(owner) = row.owner {
                 *load.entry(owner).or_default() += size_of(&row.agent);
-                if let Some(store) = self.projection_stores.get(&row.agent) {
+                if plan.is_none()
+                    && let Some(store) = self.projection_stores.get(&row.agent)
+                {
                     *projection_counts
                         .entry(store)
                         .or_default()
                         .entry(owner)
                         .or_default() += 1;
                 }
+            }
+        }
+        if let Some(plan) = plan {
+            let mut seen = BTreeSet::new();
+            for &(agent, node) in plan {
+                let Some(store) = self.projection_stores.get(agent) else {
+                    return Err(ClusterError::Invalid("unknown planned projection"));
+                };
+                let owner = node.instance();
+                if !seen.insert(agent)
+                    || node.namespace() != self.member.namespace()
+                    || !assignments.iter().any(|(row, pin)| {
+                        row.agent == agent
+                            && pin.is_none_or(|pin| pin.instance == Some(owner))
+                            && members
+                                .get(&owner)
+                                .is_some_and(|member| member.roles.contains(&row.required_role))
+                    })
+                    || self.cluster.is_agent_paused(agent).await?
+                {
+                    return Err(ClusterError::Invalid("invalid planned projection"));
+                }
+                *projection_counts
+                    .entry(store)
+                    .or_default()
+                    .entry(owner)
+                    .or_default() += 1;
             }
         }
         let mut pass = PostgresAgentPlacementPass {
