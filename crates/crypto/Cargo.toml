@@ -36,7 +36,7 @@ chrono = { workspace = true, optional = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "net", "io-util"] }
 uuid.workspace = true
-raddle-testkit.workspace = true
+raddle-testkit = { path = "../testkit" }
 raddle-policies = { path = "../policies" }
 
 [lints]

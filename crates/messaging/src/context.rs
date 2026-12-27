@@ -1,8 +1,10 @@
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use raddle::KafkaRecordCoordinates;
 use raddle::wire::{Envelope, WireError};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -116,6 +118,71 @@ impl TrustedOrigin {
     }
 }
 
+/// Casing used to turn trusted selectors and configured defaults into store keys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TenantCase {
+    /// Preserve the authorized spelling.
+    Exact,
+    /// Use Unicode lowercase without changing whitespace or other characters.
+    Lowercase,
+}
+
+/// An ingress tenant policy. It never grants access or treats a wire header as
+/// authority. Configure registry bindings using the resulting canonical keys.
+#[derive(Clone, Debug)]
+pub struct TenantPolicy {
+    casing: TenantCase,
+    default: Option<String>,
+}
+
+impl TenantPolicy {
+    /// Configures casing and an optional, already authorized, default tenant.
+    /// Without a default, an absent authenticated selector is rejected.
+    pub fn new(casing: TenantCase, default: Option<&str>) -> Result<Self, WireError> {
+        Ok(Self {
+            casing,
+            default: default.map(|id| canonical_tenant(id, casing)).transpose()?,
+        })
+    }
+
+    /// Creates a context for `MessageBus::execute_tenant` using an independently
+    /// authorized selector. The original wire `tenant` header is replaced with
+    /// the diagnostic copy of the canonical key; it never selects the store.
+    pub fn context(
+        &self,
+        tenant: Option<&str>,
+        source: impl Into<String>,
+        username: Option<String>,
+        envelope: Envelope,
+        now: DateTime<Utc>,
+    ) -> Result<MessageContext, WireError> {
+        let tenant = match tenant {
+            Some(id) => canonical_tenant(id, self.casing)?,
+            None => self
+                .default
+                .clone()
+                .ok_or(WireError::Invalid("tenant is required"))?,
+        };
+        let origin = TrustedOrigin::authenticated(tenant.clone(), source, username)?;
+        let envelope = envelope.with_header("tenant".into(), tenant)?;
+        Ok(MessageContext::new(origin, envelope, now))
+    }
+}
+
+fn canonical_tenant(id: &str, casing: TenantCase) -> Result<String, WireError> {
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+        return Err(WireError::Invalid("invalid tenant selector"));
+    }
+    let key = match casing {
+        TenantCase::Exact => id.to_owned(),
+        TenantCase::Lowercase => id.to_lowercase(),
+    };
+    if key.len() > 128 {
+        return Err(WireError::Invalid("invalid tenant selector"));
+    }
+    Ok(key)
+}
+
 /// Header binding failure, without disclosing the value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum HeaderError {
@@ -131,11 +198,16 @@ pub enum HeaderError {
 /// No conversion exists from diagnostic `ExecutionContext` to authenticated origin.
 #[derive(Clone, Debug)]
 pub struct MessageContext {
+    pub(crate) delivery_options: Option<Arc<crate::DeliveryOptions>>,
     origin: TrustedOrigin,
     envelope: Envelope,
+    kafka_coordinates: Option<KafkaRecordCoordinates>,
     now: DateTime<Utc>,
     cancellation: Cancellation,
     bus: Option<crate::MessageBus>,
+    local_data: Option<Arc<dyn Any + Send + Sync>>,
+    return_data: Option<Arc<dyn Any + Send + Sync>>,
+    trace_durable_attempt: bool,
 }
 
 impl MessageContext {
@@ -143,11 +215,16 @@ impl MessageContext {
     /// `now` is explicit so the application can provide a deterministic clock.
     pub fn new(origin: TrustedOrigin, envelope: Envelope, now: DateTime<Utc>) -> Self {
         Self {
+            delivery_options: None,
             origin,
             envelope,
+            kafka_coordinates: None,
             now,
             cancellation: Cancellation::new(),
             bus: None,
+            local_data: None,
+            return_data: None,
+            trace_durable_attempt: false,
         }
     }
     /// Authenticated custody identity.
@@ -157,6 +234,11 @@ impl MessageContext {
     /// Original message, including untrusted application headers.
     pub fn envelope(&self) -> &Envelope {
         &self.envelope
+    }
+    /// Position supplied by Kafka ingress, never inferred from message headers.
+    /// It is diagnostic and does not authorize a tenant or destination.
+    pub fn kafka_coordinates(&self) -> Option<&KafkaRecordCoordinates> {
+        self.kafka_coordinates.as_ref()
     }
     /// Time sampled by the ingress for this execution.
     pub fn now(&self) -> DateTime<Utc> {
@@ -174,6 +256,36 @@ impl MessageContext {
     pub fn with_cancellation(mut self, cancellation: Cancellation) -> Self {
         self.cancellation = cancellation;
         self
+    }
+    /// Attaches process-local ingress data to this execution, replacing any
+    /// prior attachment. It travels with clones of this context, never in the
+    /// envelope or in a child created with [`Self::outgoing`].
+    pub fn with_local_data<T: Send + Sync + 'static>(mut self, data: T) -> Self {
+        self.local_data = Some(Arc::new(data));
+        self
+    }
+    /// Gets the typed local attachment supplied by ingress, if present.
+    pub fn local_data<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.local_data.as_ref()?.downcast_ref()
+    }
+
+    /// Attaches application- or adapter-supplied routing data for this dispatch
+    /// and its ordinary local typed returns. It never enters the envelope.
+    /// Use this for routing metadata, not delivery acknowledgments or leases.
+    pub fn with_return_data<T: Send + Sync + 'static>(mut self, data: T) -> Self {
+        self.return_data = Some(Arc::new(data));
+        self
+    }
+
+    /// Retrieves the explicitly attached, process-local return routing data.
+    pub fn return_data<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.return_data.as_ref()?.downcast_ref()
+    }
+
+    pub(crate) fn for_return(&self, envelope: Envelope) -> Self {
+        let mut child = Self::new(self.origin.clone(), envelope, self.now);
+        child.return_data = self.return_data.clone();
+        child
     }
     /// Actual contextual application bus, when executing through a bound bus or
     /// durable endpoint. This is an explicit typed dependency, not a service locator.
@@ -195,6 +307,20 @@ impl MessageContext {
             .intent(message, self, required)
     }
 
+    /// Returns a child to an explicitly configured remote alias, such as an
+    /// alias bound to a broker topic. The child's destination is fixed before
+    /// commit while the executing transaction retains ownership of the outbox.
+    pub fn returned_to<M: raddle::wire::WireMessage>(
+        &self,
+        destination: &raddle::routing::EndpointAlias,
+        message: &M,
+    ) -> Result<crate::effects::Outgoing, crate::BusError> {
+        self.bus
+            .as_ref()
+            .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
+            .returned_remote_intent(destination, message, self)
+    }
+
     /// Resolves every payload branch of returned work without sending before
     /// commit. Wrap each intent in `Effect::Outgoing` in the normal effect budget.
     pub fn returned_many<M: raddle::wire::WireMessage>(
@@ -208,14 +334,56 @@ impl MessageContext {
             .intents(message, self, required)
     }
 
+    /// Resolves returned branches with explicit metadata overrides applied
+    /// after propagation and configured outgoing header rules.
+    pub fn returned_many_with_options<M: raddle::wire::WireMessage>(
+        &self,
+        message: &M,
+        required: bool,
+        options: &crate::DeliveryOptions,
+    ) -> Result<Vec<crate::effects::Outgoing>, crate::BusError> {
+        self.bus
+            .as_ref()
+            .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
+            .intents_with_options(message, self, required, options)
+    }
+
+    /// Prepares typed children for return from a grouped PostgreSQL handler.
+    /// Wrap each branch in `Effect::prepared` to stage it with the parent.
+    pub fn returned_grouped<M: raddle::wire::WireMessage>(
+        &self,
+        message: &M,
+        options: raddle::grouping::DispatchOptions,
+        required: bool,
+    ) -> Result<Vec<crate::effects::PreparedOutgoing>, crate::BusError> {
+        self.bus
+            .as_ref()
+            .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
+            .grouped_intents(message, self, options, required)
+    }
+
     pub(crate) fn with_envelope(mut self, envelope: Envelope) -> Self {
         self.envelope = envelope;
+        self
+    }
+
+    pub(crate) fn with_kafka_coordinates(
+        mut self,
+        coordinates: Option<KafkaRecordCoordinates>,
+    ) -> Self {
+        self.kafka_coordinates = coordinates;
         self
     }
 
     pub(crate) fn with_bus(mut self, bus: crate::MessageBus) -> Self {
         self.bus = Some(bus);
         self
+    }
+    pub(crate) fn enable_durable_attempt_trace(&mut self) {
+        self.trace_durable_attempt = true;
+    }
+    pub(crate) fn trace_durable_attempt(&self) -> bool {
+        self.trace_durable_attempt
     }
     /// Binds one explicitly requested application header; never upgrades its trust.
     pub fn header<T: FromStr>(&self, name: &str) -> Result<T, HeaderError> {
