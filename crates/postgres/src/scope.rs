@@ -146,6 +146,31 @@ impl<'connection> Scope<'connection> {
         self.claim.as_ref().map(Claim::envelope).transpose()
     }
 
+    /// Returns an enriched envelope only when this exact ordinary inbox attempt
+    /// has recorded activity. An original application header is not evidence of
+    /// activity. [`Scope::envelope`] always retains the original headers.
+    pub async fn attempt_envelope(&mut self) -> Result<Option<Envelope>, Error> {
+        let Some(claim) = self.claim.as_ref().filter(|c| c.ordinary_inbox) else {
+            return Ok(None);
+        };
+        let activity: Option<String> = sqlx::query_scalar(
+            "SELECT previous_attempt_activity_id FROM raddle_jobs
+             WHERE id=$1 AND activity_generation=$2 AND generation=$2 AND owner=$3 AND status='active'",
+        )
+        .bind(claim.id)
+        .bind(claim.generation)
+        .bind(claim.owner)
+        .fetch_optional(&mut *self.transaction)
+        .await?;
+        let Some(value) = activity else {
+            return Ok(None);
+        };
+        Ok(Some(claim.envelope()?.with_header(
+            crate::PREVIOUS_ATTEMPT_ACTIVITY_ID.into(),
+            value,
+        )?))
+    }
+
     #[cfg(feature = "store-metrics")]
     pub(crate) fn with_store_metrics(
         mut self,

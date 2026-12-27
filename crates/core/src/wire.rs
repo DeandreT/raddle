@@ -383,6 +383,14 @@ impl Envelope {
         &self.headers
     }
 
+    /// Replaces application headers and validates the resulting envelope.
+    /// It cannot change the payload or any identity field.
+    pub fn with_headers(mut self, headers: BTreeMap<String, String>) -> Result<Self, WireError> {
+        self.headers = headers;
+        self.validate(EnvelopeLimits::default())?;
+        Ok(self)
+    }
+
     /// Borrows the canonical JSON body for adapters that only carry plaintext.
     /// Protected framing must be decoded explicitly before using this view.
     pub fn plaintext_payload(&self) -> Result<&Value, WireError> {

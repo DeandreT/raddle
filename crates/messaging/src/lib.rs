@@ -42,9 +42,10 @@ pub use bus::RabbitNativeAck;
 pub use bus::RabbitShardListener;
 pub use bus::ScopedRegistration;
 pub use bus::{
-    BusBuilder, BusError, EndpointUriError, InlineIngress, InvokeError, InvokeOptions,
-    LocalBroadcast, MessageBus, MissingResponse, OutboxTransport, ReceiveAdmission,
-    ReceivingEndpoint, RemoteInvoker, ReturnedMessages, TopicDeliveryOptions,
+    BusBuilder, BusError, DeliveryExpiration, DeliveryOptions, EndpointUriError, HeaderChanges,
+    InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus, MissingResponse,
+    OutboxTransport, ReceiveAdmission, ReceivingEndpoint, RemoteInvoker, ReturnedMessages,
+    TopicDeliveryOptions,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
 #[cfg(feature = "rabbitmq-hosted-system")]
@@ -69,7 +70,7 @@ pub use queue::{
 #[cfg(feature = "rabbitmq-postgres-recovery")]
 pub use rabbit_recovery::attach_rabbit_dead_letter_recovery;
 pub use raddle::transport::ReceiveIdempotency;
-pub use request_reply::{RemoteResponder, ReplyHubInvoker};
+pub use request_reply::{CommandCompleted, RemoteResponder, ReplyHubInvoker};
 pub use shared_rate_limits::SharedRateLimits;
 pub use start_audit::MessageStartAudit;
 pub use wiretap::{EndpointObservation, ObservedOperation};

@@ -17,6 +17,8 @@ mod remote;
 mod responses;
 #[path = "outbox/saga.rs"]
 mod saga;
+#[path = "outbox/tenancy.rs"]
+mod tenancy;
 #[cfg(feature = "wolverine-interop")]
 #[path = "outbox/wolverine_ingress.rs"]
 mod wolverine_ingress;

@@ -1,6 +1,9 @@
 //! Broker-backed key affinity, individual settlement and native redelivery.
 #![allow(clippy::unwrap_used)]
 
+#[path = "key_shared_retry/inline_effects.rs"]
+mod inline_effects;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

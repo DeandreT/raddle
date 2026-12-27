@@ -198,6 +198,7 @@ pub enum HeaderError {
 /// No conversion exists from diagnostic `ExecutionContext` to authenticated origin.
 #[derive(Clone, Debug)]
 pub struct MessageContext {
+    pub(crate) delivery_options: Option<Arc<crate::DeliveryOptions>>,
     origin: TrustedOrigin,
     envelope: Envelope,
     kafka_coordinates: Option<KafkaRecordCoordinates>,
@@ -214,6 +215,7 @@ impl MessageContext {
     /// `now` is explicit so the application can provide a deterministic clock.
     pub fn new(origin: TrustedOrigin, envelope: Envelope, now: DateTime<Utc>) -> Self {
         Self {
+            delivery_options: None,
             origin,
             envelope,
             kafka_coordinates: None,
@@ -330,6 +332,20 @@ impl MessageContext {
             .as_ref()
             .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
             .intents(message, self, required)
+    }
+
+    /// Resolves returned branches with explicit metadata overrides applied
+    /// after propagation and configured outgoing header rules.
+    pub fn returned_many_with_options<M: raddle::wire::WireMessage>(
+        &self,
+        message: &M,
+        required: bool,
+        options: &crate::DeliveryOptions,
+    ) -> Result<Vec<crate::effects::Outgoing>, crate::BusError> {
+        self.bus
+            .as_ref()
+            .ok_or(crate::BusError::Invalid("contextual bus is not bound"))?
+            .intents_with_options(message, self, required, options)
     }
 
     /// Prepares typed children for return from a grouped PostgreSQL handler.

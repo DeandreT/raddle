@@ -8,6 +8,8 @@ pub mod operations;
 pub mod outbox;
 mod queue_rebuild;
 pub mod responses;
+pub mod session_lock;
+pub mod tenancy;
 #[cfg(feature = "wolverine-interop")]
 pub mod wolverine_interop;
 

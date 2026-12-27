@@ -5,7 +5,7 @@ use sqlx::PgPool;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn poisoned_connection_rollback_failure_stays_uncertain_in_both_owners_and_completion_paths(
     pool: PgPool,

@@ -17,6 +17,16 @@ const REPLY_TO: &str = "raddle-reply-to";
 const TOKEN: &str = "raddle-request-token";
 const MODE: &str = "raddle-reply-mode";
 
+/// Successful command completion without a business result. A native success
+/// carries this named envelope with a JSON null payload, not an absent body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommandCompleted;
+
+impl WireMessage for CommandCompleted {
+    const NAME: &'static str = "raddle.command-completed";
+    const VERSION: u32 = 1;
+}
+
 /// Native raddle protocol frame, NOT a claim of Wolverine/.NET wire compatibility.
 #[derive(Serialize, Deserialize)]
 struct ReplyFrame {
@@ -31,6 +41,7 @@ impl WireMessage for ReplyFrame {
 struct ExpectedReply {
     tenant: String,
     contract: String,
+    request_id: Uuid,
     #[cfg(feature = "serialization-rpc")]
     selected: Option<SelectedExpected>,
 }
@@ -39,7 +50,6 @@ struct ExpectedReply {
 #[derive(Clone)]
 struct SelectedExpected {
     source: String,
-    request_id: Uuid,
     reply: ReplyContract,
 }
 
@@ -118,9 +128,9 @@ impl<T: Transport> ReplyHubInvoker<T> {
         Ok(self)
     }
 
-    /// Receives an independently authenticated reply. False means late, wrong
-    /// tenant/source/token/contract, duplicate or unrequested; acknowledge/drop
-    /// those according to the application's receive policy, never upgrade trust.
+    /// Receives an independently authenticated reply. Its causation ID must be
+    /// the original request ID. False means late, mismatched, duplicate or
+    /// unrequested; acknowledge/drop according to the application's receive policy.
     pub fn accept_reply(&self, origin: &TrustedOrigin, reply: Envelope) -> Result<bool, BusError> {
         reply.require_legacy_dispatch()?;
         #[cfg(feature = "serialization-rpc")]
@@ -140,7 +150,9 @@ impl<T: Transport> ReplyHubInvoker<T> {
         let Some(expected_reply) = expected.get(&token) else {
             return Ok(false);
         };
-        if expected_reply.tenant != origin.tenant() {
+        if expected_reply.tenant != origin.tenant()
+            || reply.causation_id() != Some(expected_reply.request_id)
+        {
             return Ok(false);
         }
         // Do not let an authenticated but invalid inner response consume the
@@ -189,7 +201,7 @@ impl<T: Transport> ReplyHubInvoker<T> {
         };
         if expected.tenant != origin.tenant()
             || details.source != origin.source()
-            || reply.causation_id() != Some(details.request_id)
+            || reply.causation_id() != Some(expected.request_id)
             || reply.validate(Default::default()).is_err()
         {
             return Ok(false);
@@ -285,10 +297,10 @@ impl<T: Transport + 'static> RemoteInvoker for ReplyHubInvoker<T> {
                     ExpectedReply {
                         tenant: context.origin().tenant().to_owned(),
                         contract: reply_contract.to_owned(),
+                        request_id: context.envelope().id(),
                         #[cfg(feature = "serialization-rpc")]
                         selected: selected_reply.map(|reply| SelectedExpected {
                             source: responder.clone(),
-                            request_id: context.envelope().id(),
                             reply,
                         }),
                     },

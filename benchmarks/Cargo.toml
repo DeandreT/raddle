@@ -1,0 +1,18 @@
+[package]
+name = "raddle-benchmarks"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+criterion = { version = "=0.8.2", default-features = false }
+raddle = { path = "../crates/core" }
+serde = { version = "1", features = ["derive"] }
+
+[[bench]]
+name = "envelope_decode"
+harness = false

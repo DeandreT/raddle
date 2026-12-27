@@ -257,16 +257,8 @@ async fn warmup_starts_only_new_view_version_and_resumes_its_own_checkpoint(pool
 }
 
 async fn upgrade_with_existing_cluster_authority(pool: &PgPool) {
-    const VERSION: i64 = 20261207100000;
-    let migrations = sqlx::migrate!("../postgres/migrations");
-    let mut predecessor = sqlx::migrate!("../postgres/migrations");
-    predecessor.migrations = std::borrow::Cow::Owned(
-        migrations
-            .iter()
-            .filter(|migration| migration.version < VERSION)
-            .cloned()
-            .collect(),
-    );
+    const VERSION: i64 = super::PROJECTION_WARMUP;
+    let predecessor = super::migrations_before(VERSION);
     predecessor.run(pool).await.unwrap();
     let applied = "SELECT version, checksum FROM _sqlx_migrations ORDER BY version";
     let previous: Vec<(i64, Vec<u8>)> = sqlx::query_as(applied).fetch_all(pool).await.unwrap();
@@ -310,13 +302,22 @@ async fn upgrade_with_existing_cluster_authority(pool: &PgPool) {
         )::text
         "#;
     let before: String = sqlx::query_scalar(snapshot).fetch_one(pool).await.unwrap();
-    migrations.run(pool).await.unwrap();
+    super::migrations_before(VERSION + 1)
+        .run(pool)
+        .await
+        .unwrap();
     let after: String = sqlx::query_scalar(snapshot).fetch_one(pool).await.unwrap();
     assert_eq!(before, after);
-    let current: Vec<(i64, Vec<u8>)> = sqlx::query_as(applied).fetch_all(pool).await.unwrap();
-    let (added, retained) = current.split_last().unwrap();
+    let upgraded: Vec<(i64, Vec<u8>)> = sqlx::query_as(applied).fetch_all(pool).await.unwrap();
+    let (added, retained): (Vec<_>, Vec<_>) = upgraded
+        .into_iter()
+        .partition(|(version, _)| *version == VERSION);
     assert_eq!(retained, previous);
-    assert_eq!(added.0, VERSION);
+    assert_eq!(added.len(), 1);
+    // Reconnect uses the authority table introduced after the projection upgrade.
+    super::migrate_to_current(pool).await;
+    let current: String = sqlx::query_scalar(snapshot).fetch_one(pool).await.unwrap();
+    assert_eq!(before, current);
     let reopened = Cluster::connect(pool.clone(), options).await.unwrap();
     reopened.renew(&leadership).await.unwrap();
     reopened.renew(&ordinary).await.unwrap();

@@ -133,8 +133,10 @@ impl Store {
         rows.push(format!(
             "json_extract({ENVELOPE}, '$.contract') AS contract,COALESCE(failed_at,{SENT_AT}) AS failure_time,"
         ));
-        rows.push("archived_at IS NULL AND (expires_at IS NULL OR expires_at>")
+        rows.push("(archived_at IS NULL AND (expires_at IS NULL OR expires_at>")
             .push_bind(now.timestamp_millis())
+            .push(")")
+            .push(crate::grouping::REPLAY_COMPATIBLE)
             .push(") AS replayable FROM raddle_jobs");
         restrict(&mut rows, tenant, filter, collection);
         if let Some(after) = after {
@@ -345,7 +347,9 @@ fn restrict<'a>(
         query
             .push(" AND (archived_at IS NULL AND (expires_at IS NULL OR expires_at>")
             .push_bind(now.timestamp_millis())
-            .push("))=")
+            .push(")")
+            .push(crate::grouping::REPLAY_COMPATIBLE)
+            .push(")=")
             .push_bind(replayable);
     }
     if let Some(fingerprint) = filter.fingerprint {

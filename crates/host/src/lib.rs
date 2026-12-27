@@ -17,6 +17,7 @@ mod recurring_timer;
 mod service;
 #[cfg(feature = "signals")]
 mod signals;
+mod storage_flush;
 
 pub use application::{
     Application, ApplicationBuilder, ApplicationConfig, ApplicationError, ApplicationModule,
@@ -44,3 +45,4 @@ pub use recurring_timer::{LocalCronControl, LocalCronTriggerError};
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,
 };
+pub use storage_flush::{FlushReport, StorageFlush, StorageFlushUsage};

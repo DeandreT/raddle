@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use raddle::transport::{ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveSettlement};
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Event, KafkaRecordCoordinates, PublishReport};
@@ -11,7 +12,10 @@ use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{BusBuilder, BusError, BusMode, CancelOnDrop, Endpoint, MessageBus, key};
+use super::{
+    BusBuilder, BusError, BusMode, CancelOnDrop, DeliveryExpiration, DeliveryOptions, Endpoint,
+    HeaderChanges, MessageBus, delivery_delta, key,
+};
 use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{
@@ -697,6 +701,8 @@ impl MessageBus {
             }
             skip.push((path, skip_branch));
         }
+        let defaults = DeliveryOptions::default();
+        let options = context.delivery_options.as_deref().unwrap_or(&defaults);
         for (route, (path, skip_branch)) in routes.iter().zip(skip) {
             if skip_branch {
                 continue;
@@ -711,7 +717,11 @@ impl MessageBus {
                         .resolver
                         .prepare_group(&envelope, context.origin(), grouped)
                 })
-                .clone();
+                .clone()
+                .map_err(BusError::Routing)
+                .and_then(|envelope| {
+                    self.outgoing_headers(&route.destination, envelope, &options.headers)
+                });
             if let Ok(envelope) = &envelope {
                 self.check_dispatch_destination(&route.destination, envelope, remote_dispatch)?;
             }
@@ -735,7 +745,7 @@ impl MessageBus {
                     )
                     .await
                 }
-                Err(error) => Err(BusError::Routing(error)),
+                Err(error) => Err(error),
             };
             if let Err(error) = result {
                 if matches!(
@@ -749,6 +759,52 @@ impl MessageBus {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    fn outgoing_headers(
+        &self,
+        destination: &str,
+        mut envelope: Envelope,
+        overrides: &HeaderChanges,
+    ) -> Result<Envelope, BusError> {
+        let key = (envelope.contract().to_owned(), envelope.version());
+        let subscriber = self
+            .0
+            .subscriber_header_rules
+            .get(destination)
+            .into_iter()
+            .flatten();
+        let message = self.0.message_header_rules.get(&key).into_iter().flatten();
+        for rule in subscriber.chain(message) {
+            let changes = catch_unwind(AssertUnwindSafe(|| rule(&envelope)))
+                .map_err(|_| BusError::Invalid("outgoing header rule panicked"))??;
+            envelope = apply_header_changes(envelope, &changes)?;
+        }
+        apply_header_changes(envelope, overrides)
+    }
+    fn expires_at(
+        &self,
+        destination: &str,
+        key: &super::Key,
+        created: DateTime<Utc>,
+        expiration: Option<DeliveryExpiration>,
+    ) -> Result<Option<DateTime<Utc>>, BusError> {
+        let ttl = match expiration {
+            Some(DeliveryExpiration::At(at)) => return Ok(Some(at)),
+            Some(DeliveryExpiration::Within(ttl)) => Some(delivery_delta(ttl)?),
+            None => self
+                .0
+                .message_expirations
+                .get(key)
+                .or_else(|| self.0.subscriber_expirations.get(destination))
+                .copied(),
+        };
+        ttl.map(|ttl| {
+            created
+                .checked_add_signed(ttl)
+                .ok_or(BusError::Invalid("delivery expiration date overflow"))
+        })
+        .transpose()
     }
 
     fn preflight_routes(&self, routes: &[Route], tenant: &str) -> Result<(), BusError> {
@@ -838,7 +894,7 @@ impl MessageBus {
     async fn dispatch_endpoint(
         &self,
         destination: &str,
-        context: MessageContext,
+        mut context: MessageContext,
         buffered_parent: Option<&LocalQueue>,
         original: Option<&Envelope>,
         path: &[(String, u32)],
@@ -848,6 +904,28 @@ impl MessageBus {
             context.envelope().contract().to_owned(),
             context.envelope().version(),
         );
+        let expires_at = self.expires_at(
+            destination,
+            &key,
+            context.envelope().created_at(),
+            context
+                .delivery_options
+                .take()
+                .and_then(|options| options.expiration),
+        )?;
+        if expires_at.is_some_and(|at| at <= Utc::now()) {
+            return Ok(());
+        }
+        if expires_at.is_some()
+            && matches!(
+                &self.0.endpoints[destination],
+                Endpoint::Remote(_) | Endpoint::Policy(_)
+            )
+        {
+            return Err(BusError::Invalid(
+                "destination does not support delivery expiration",
+            ));
+        }
         match &self.0.endpoints[destination] {
             Endpoint::Policy(queue) => queue.submit(context).await?,
             Endpoint::Local(queue) => {
@@ -873,9 +951,16 @@ impl MessageBus {
                     let exempt = self.0.resolver.exempt(&envelope);
                     queue
                         .submit_envelope(&envelope, &tenant, exempt, async move {
-                            let outcome =
-                                execute(context, tokio::time::Instant::now() + timeout, pending)
-                                    .await?;
+                            if expires_at.is_some_and(|at| at <= Utc::now()) {
+                                return Ok(());
+                            }
+                            let outcome = execute(
+                                context,
+                                tokio::time::Instant::now() + timeout,
+                                expires_at,
+                                pending,
+                            )
+                            .await?;
                             if let Some(pending) = outcome.pending {
                                 pending.finished(true);
                             }
@@ -889,7 +974,11 @@ impl MessageBus {
                     let bus = self.clone();
                     let worker = queue.clone();
                     let job = async move {
-                        let outcome = execute(context.clone(), deadline, pending).await?;
+                        if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            return Ok(());
+                        }
+                        let outcome =
+                            execute(context.clone(), deadline, expires_at, pending).await?;
                         let result = context
                             .complete_returns(&bus, outcome.returned, None, deadline, Some(&worker))
                             .await
@@ -911,9 +1000,19 @@ impl MessageBus {
                     return Ok(());
                 }
                 let required = context.required_response(self)?;
-                let outcome = queue
-                    .submit_inline(execute(context.clone(), deadline, pending))
-                    .await?;
+                let Some(outcome) = queue
+                    .submit_inline(async {
+                        if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            return Ok(None);
+                        }
+                        execute(context.clone(), deadline, expires_at, pending)
+                            .await
+                            .map(Some)
+                    })
+                    .await?
+                else {
+                    return Ok(());
+                };
                 // The inline permit is released before admitting any child.
                 let result = context
                     .complete_returns(self, outcome.returned, required, deadline, buffered_parent)
@@ -924,7 +1023,8 @@ impl MessageBus {
                 result?;
             }
             Endpoint::Durable(store) => {
-                let delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
+                let mut delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
+                delivery.expires_at = expires_at;
                 if let Some((grouping, contracts)) = self.0.grouped_durable.get(destination) {
                     let original =
                         original.ok_or(BusError::Invalid("grouped route root missing"))?;
@@ -1025,9 +1125,20 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
+        self.intents_with_options(message, context, required, &DeliveryOptions::default())
+    }
+
+    /// Resolves returned effects with per-publication outgoing metadata.
+    pub fn intents_with_options<M: WireMessage>(
+        &self,
+        message: &M,
+        context: &MessageContext,
+        required: bool,
+        options: &DeliveryOptions,
+    ) -> Result<Vec<Outgoing>, BusError> {
         self.0.require_managed_durability()?;
         let envelope = context.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
-        self.envelope_intents(envelope, context, required)
+        self.envelope_intents_with_options(envelope, context, required, options)
     }
 
     pub(crate) fn returned_remote_intent<M: WireMessage>(
@@ -1100,16 +1211,26 @@ impl MessageBus {
                         .prepare_group(&envelope, context.origin(), true)
                 })
                 .clone()?;
+            let envelope =
+                self.outgoing_headers(&route.destination, envelope, &HeaderChanges::new())?;
             if !contracts.contains(&(envelope.contract().to_owned(), envelope.version())) {
                 return Err(BusError::Invalid(
                     "grouped durable target has no matching receiver",
                 ));
             }
             let exempt = self.0.resolver.exempt(&envelope);
+            let mut delivery =
+                Delivery::new(DeliveryKind::Local, &route.destination, context.now());
+            delivery.expires_at = self.expires_at(
+                &route.destination,
+                &(envelope.contract().to_owned(), envelope.version()),
+                envelope.created_at(),
+                None,
+            )?;
             intents.push(PreparedOutgoing {
                 store: store.clone(),
                 grouping: grouping.clone(),
-                delivery: Delivery::new(DeliveryKind::Local, &route.destination, context.now()),
+                delivery,
                 original: Arc::clone(&original),
                 final_envelope: envelope,
                 path,
@@ -1125,9 +1246,19 @@ impl MessageBus {
         context: &MessageContext,
         required: bool,
     ) -> Result<Vec<Outgoing>, BusError> {
+        self.envelope_intents_with_options(envelope, context, required, &DeliveryOptions::default())
+    }
+
+    fn envelope_intents_with_options(
+        &self,
+        envelope: Envelope,
+        context: &MessageContext,
+        required: bool,
+        options: &DeliveryOptions,
+    ) -> Result<Vec<Outgoing>, BusError> {
         let key = (envelope.contract().to_owned(), envelope.version());
         let routes = self.0.resolver.routes(&key);
-        self.prepare_intents(&envelope, context, routes, required)
+        self.prepare_intents_with_options(&envelope, context, routes, required, options)
     }
 
     pub(super) fn prepare_intents(
@@ -1136,6 +1267,26 @@ impl MessageBus {
         context: &MessageContext,
         routes: &[Route],
         required: bool,
+    ) -> Result<Vec<Outgoing>, BusError> {
+        self.prepare_intents_with_options(
+            envelope,
+            context,
+            routes,
+            required,
+            context
+                .delivery_options
+                .as_deref()
+                .unwrap_or(&DeliveryOptions::default()),
+        )
+    }
+
+    fn prepare_intents_with_options(
+        &self,
+        envelope: &Envelope,
+        context: &MessageContext,
+        routes: &[Route],
+        required: bool,
+        options: &DeliveryOptions,
     ) -> Result<Vec<Outgoing>, BusError> {
         envelope.require_legacy_dispatch()?;
         context.envelope().require_legacy_dispatch()?;
@@ -1157,6 +1308,7 @@ impl MessageBus {
         self.preflight_routes(routes, context.origin().tenant())?;
         let mut outputs: Vec<Outgoing> = Vec::new();
         let mut prepared = BTreeMap::new();
+        let mut grouped = BTreeMap::new();
         for route in routes {
             let kind = match &self.0.endpoints[&route.destination] {
                 Endpoint::Local(_) | Endpoint::Policy(_) => return Err(BusError::NonAtomicRoute),
@@ -1165,29 +1317,63 @@ impl MessageBus {
                 Endpoint::Remote(_) => return Err(BusError::NonAtomicRoute),
             };
             let path = route.path_key();
-            let index = if let Some(index) = prepared.get(&path) {
-                *index
-            } else {
-                let output = route.prepare(envelope, context.origin(), &self.0.propagated)?;
-                let output = self
-                    .0
-                    .resolver
-                    .prepare_group(&output, context.origin(), false)?;
-                output.require_legacy_dispatch()?;
-                let index = outputs.len();
-                outputs.push(Outgoing {
-                    envelope: output,
-                    deliveries: Vec::new(),
+            let projected = prepared
+                .entry(path.clone())
+                .or_insert_with(|| {
+                    let output = route.prepare(envelope, context.origin(), &self.0.propagated)?;
+                    self.0
+                        .resolver
+                        .prepare_group(&output, context.origin(), false)
+                })
+                .clone()?;
+            projected.require_legacy_dispatch()?;
+            let outgoing =
+                self.outgoing_headers(&route.destination, projected, &options.headers)?;
+            let output_key = (outgoing.contract().to_owned(), outgoing.version());
+            let mut delivery = Delivery::new(kind, &route.destination, context.now());
+            delivery.expires_at = self.expires_at(
+                &route.destination,
+                &output_key,
+                outgoing.created_at(),
+                options.expiration,
+            )?;
+            // Project each path once. Share its payload across destinations only
+            // when their final outgoing headers also match.
+            let index = *grouped
+                .entry((path, outgoing.headers().clone()))
+                .or_insert_with(|| {
+                    let index = outputs.len();
+                    outputs.push(Outgoing {
+                        envelope: outgoing,
+                        deliveries: Vec::new(),
+                    });
+                    index
                 });
-                prepared.insert(path, index);
-                index
-            };
-            outputs[index]
-                .deliveries
-                .push(Delivery::new(kind, &route.destination, context.now()));
+            outputs[index].deliveries.push(delivery);
         }
         Ok(outputs)
     }
+}
+
+fn apply_header_changes(envelope: Envelope, changes: &HeaderChanges) -> Result<Envelope, BusError> {
+    if changes.is_empty() {
+        return Ok(envelope);
+    }
+    let mut headers = envelope.headers().clone();
+    for (name, value) in changes {
+        if matches!(
+            name.as_str(),
+            super::response::REQUIRED_RESPONSE | super::response::RESPONSE_TO
+        ) {
+            return Err(BusError::Invalid("reserved response header"));
+        }
+        if let Some(value) = value {
+            headers.insert(name.clone(), value.clone());
+        } else {
+            headers.remove(name);
+        }
+    }
+    Ok(envelope.with_headers(headers)?)
 }
 
 fn route_plan(routes: &[Route]) -> Result<[u8; 32], raddle::wire::WireError> {

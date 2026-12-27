@@ -16,7 +16,7 @@ fn notice(context: &MessageContext, value: i32) -> Result<Effect<()>, EffectErro
         .map_err(|_| EffectError::Failed("routing exception notice"))
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn matching_hooks_merge_effects_once_and_unmatched_failures_keep_retrying(pool: PgPool) {
     schema(&pool).await;

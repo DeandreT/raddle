@@ -1,4 +1,4 @@
-//! One owner-addressed joined STOP over the public authenticated gRPC service.
+//! Retry an unconfirmed owner-addressed STOP over the authenticated gRPC service.
 #![cfg(feature = "postgres-agent")]
 #![allow(clippy::unwrap_used)]
 
@@ -12,8 +12,8 @@ use raddle_postgres::cluster::{AgentSpec, Assignment, Cluster, ClusterOptions};
 use sqlx::PgPool;
 use tokio::{
     net::TcpListener,
-    sync::{Notify, oneshot},
-    time::timeout,
+    sync::{Notify, mpsc, oneshot},
+    time::{Instant, timeout},
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
@@ -37,6 +37,21 @@ async fn assignment(cluster: &Cluster) -> Assignment {
         .unwrap()
 }
 
+// The authenticated owner commits an UPDATE even when reasserting the same hold.
+// In this isolated fixture only the retry can write the held row again.
+async fn hold_transaction(pool: &PgPool, epoch: i64) -> String {
+    sqlx::query_scalar(
+        "SELECT xmin::text FROM raddle_cluster_agents
+         WHERE namespace=$1 AND name=$2 AND paused AND epoch=$3 AND owner IS NULL",
+    )
+    .bind(NAMESPACE)
+    .bind(AGENT)
+    .bind(epoch)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 #[sqlx::test(migrations = "../postgres/migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL and loopback gRPC"]
 async fn remote_pause_waits_for_the_registered_owner_and_rejects_a_stale_stop(pool: PgPool) {
@@ -53,7 +68,7 @@ async fn remote_pause_waits_for_the_registered_owner_and_rejects_a_stale_stop(po
         .with_timing(Duration::from_secs(120), Duration::from_secs(90), WAIT)
         .unwrap();
         let cluster = Cluster::connect(pool.clone(), options.clone()).await.unwrap();
-        let peer = Cluster::connect(pool, options).await.unwrap();
+        let peer = Cluster::connect(pool.clone(), options).await.unwrap();
         let former = peer.register("former", &["leader"]).await.unwrap();
         let current = peer.register("current", &["leader"]).await.unwrap();
         let owner = cluster.register("owner", &["worker"]).await.unwrap();
@@ -64,23 +79,20 @@ async fn remote_pause_waits_for_the_registered_owner_and_rejects_a_stale_stop(po
         let observed_epoch = observed.epoch;
 
         let mut host = Host::new(WAIT).unwrap();
-        let (ready, cancelling, exit) = (
-            Arc::new(Notify::new()),
-            Arc::new(Notify::new()),
-            Arc::new(Notify::new()),
-        );
+        let ready = Arc::new(Notify::new());
+        let (cancelling, mut cancelled) = mpsc::channel(1);
         let handle = host
             .postgres_agent(cluster.clone(), owner_lease, {
-                let (ready, cancelling, exit) = (ready.clone(), cancelling.clone(), exit.clone());
+                let ready = ready.clone();
                 move |mut context, _| {
-                    let (ready, cancelling, exit) =
-                        (ready.clone(), cancelling.clone(), exit.clone());
+                    let (ready, cancelling) = (ready.clone(), cancelling.clone());
                     async move {
                         context.set_ready(true);
                         ready.notify_one();
                         context.cancelled().await;
-                        cancelling.notify_one();
-                        exit.notified().await;
+                        let (exit, released) = oneshot::channel();
+                        cancelling.send(exit).await.unwrap();
+                        released.await.unwrap();
                         Ok(())
                     }
                 }
@@ -145,26 +157,48 @@ async fn remote_pause_waits_for_the_registered_owner_and_rejects_a_stale_stop(po
         }
         assert!(!cluster.is_agent_paused(AGENT).await.unwrap());
 
-        let stopping = tokio::spawn(async move {
-            let result = remote
-                .pause(
-                    NAMESPACE,
-                    &leadership,
-                    &observed,
-                    &current_token.to_string(),
-                    WAIT,
-                )
-                .await;
-            (remote, leadership, observed, result)
-        });
-        timeout(WAIT, cancelling.notified()).await.unwrap();
+        let bearer = current_token.to_string();
+        let budget = Duration::from_secs(2);
+        let started = Instant::now();
+        let (exit, error) = {
+            let first = remote.pause(NAMESPACE, &leadership, &observed, &bearer, budget);
+            tokio::pin!(first);
+            let exit = tokio::select! {
+                result = &mut first => panic!("STOP finished before owner cancellation: {result:?}"),
+                gate = cancelled.recv() => gate.unwrap(),
+            };
+            (exit, timeout(WAIT, first).await.unwrap().unwrap_err())
+        };
+        // The RPC deadline can win at the client, server, or tonic transport.
+        // An endpoint refusal (FailedPrecondition) is not a deadline.
+        assert!(matches!(
+            &error, ClientError::Rpc(status) if matches!(
+                (status.code(), status.message()),
+                (Code::DeadlineExceeded, "RPC deadline exceeded")
+                    | (Code::Cancelled, "Timeout expired")
+            )
+        ), "unexpected STOP failure: {error:?}");
+        assert!(started.elapsed() >= budget);
+        assert!(!exit.is_closed(), "owner exited during the first STOP");
         assert_eq!(cluster.paused_agent_epoch(AGENT).await.unwrap(), Some(observed_epoch));
-        assert!(!stopping.is_finished());
         assert!(peer.acquire(&successor, AGENT).await.unwrap().is_none());
 
-        exit.notify_one();
-        let (mut remote, leadership, observed, result) = stopping.await.unwrap();
-        result.unwrap();
+        let first_hold = hold_transaction(&pool, observed_epoch).await;
+        {
+            let retry = remote.pause(NAMESPACE, &leadership, &observed, &bearer, WAIT);
+            tokio::pin!(retry);
+            tokio::select! {
+                result = &mut retry => panic!("STOP finished before retry hold: {result:?}"),
+                () = async {
+                    while hold_transaction(&pool, observed_epoch).await == first_hold {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            assert!(timeout(Duration::from_millis(150), &mut retry).await.is_err());
+            exit.send(()).unwrap();
+            retry.await.unwrap();
+        }
         assert_eq!(host_stop.snapshot().services[0].state, ServiceState::Stopped);
         assert_eq!(peer.paused_agent_epoch(AGENT).await.unwrap(), Some(observed.epoch));
         println!("owner-addressed STOP stayed pending until the registered host joined");
