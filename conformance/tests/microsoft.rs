@@ -4,11 +4,11 @@ mod common;
 #[path = "support/microsoft.rs"]
 mod fixture;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use raddle::transport::Transport;
 use raddle::wire::Envelope;
-use raddle_servicebus::{Connection, Source};
+use raddle_servicebus::{Connection, DeadLetterDiagnostics, SessionRenewal, Source};
 
 use common::{Order, TestResult};
 use fixture::{connection_string, endpoint};
@@ -21,6 +21,191 @@ async fn official_emulator_satisfies_the_shared_adapter_contract() -> TestResult
     let connection = Connection::emulator(&connection_string(endpoint)?, endpoint).await?;
     let result =
         tokio::time::timeout(Duration::from_secs(120), common::exercise(&connection)).await;
+    let closed = connection.close().await;
+    result??;
+    closed?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated official emulator and RADDLE_MICROSOFT_TEST_ENDPOINT"]
+async fn official_emulator_preserves_native_dead_letter_diagnostics() -> TestResult {
+    let endpoint = endpoint()?;
+    let connection = Connection::emulator(&connection_string(endpoint)?, endpoint).await?;
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        let publisher = connection
+            .publisher([("send".into(), "events".into())])
+            .await?;
+        let mut receiver = connection
+            .receiver(
+                Source::Subscription {
+                    topic: "events".into(),
+                    subscription: "audit".into(),
+                },
+                None,
+                0,
+            )
+            .await?;
+        let envelope = Envelope::encode(&Order { number: 101 })?;
+        publisher.publish("send", &envelope).await?;
+        let wait = Duration::from_secs(10);
+        let mut batch = receiver.receive(1, wait).await?;
+        let held = batch.first_mut().ok_or("missing delivery to dead-letter")?;
+        assert_eq!(held.decode()?.id(), envelope.id());
+        receiver
+            .dead_letter_with_diagnostics(
+                held,
+                DeadLetterDiagnostics {
+                    exception_type: "synthetic-rejection",
+                    exception_message: "synthetic processing failure",
+                    exception_stack: Some("test fixture"),
+                    original_destination: "events/audit",
+                },
+            )
+            .await?;
+        assert!(held.is_settled());
+        receiver.close().await?;
+
+        let mut dead = connection
+            .receiver(
+                Source::SubscriptionDeadLetters {
+                    topic: "events".into(),
+                    subscription: "audit".into(),
+                },
+                None,
+                0,
+            )
+            .await?;
+        let mut batch = dead.receive(1, wait).await?;
+        let held = batch.first_mut().ok_or("missing dead-lettered delivery")?;
+        assert_eq!(held.decode()?.id(), envelope.id());
+        let metadata = held.dead_letter_metadata();
+        assert_eq!(metadata.reason, Some("synthetic-rejection"));
+        assert_eq!(metadata.description, Some("synthetic processing failure"));
+        assert_eq!(metadata.exception_type, metadata.reason);
+        assert_eq!(metadata.exception_message, metadata.description);
+        assert_eq!(metadata.exception_stack, Some("test fixture"));
+        assert_eq!(metadata.original_destination, Some("events/audit"));
+        chrono::DateTime::parse_from_rfc3339(metadata.failed_at.ok_or("missing failure time")?)?;
+        dead.complete(held).await?;
+        dead.close().await?;
+        publisher.close().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await;
+    let closed = connection.close().await;
+    result??;
+    closed?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated official emulator and RADDLE_MICROSOFT_TEST_ENDPOINT"]
+async fn official_emulator_schedules_and_cancels_native_deliveries() -> TestResult {
+    let endpoint = endpoint()?;
+    let connection_string = connection_string(endpoint)?;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let connection = Connection::emulator(&connection_string, endpoint).await?;
+        let publisher = connection
+            .publisher([
+                ("queue".into(), "orders".into()),
+                ("topic".into(), "events".into()),
+            ])
+            .await?;
+        let queue_message = Envelope::encode(&Order { number: 92 })?;
+        let topic_message = Envelope::encode(&Order { number: 93 })?;
+        let cancelled_message = Envelope::encode(&Order { number: 94 })?;
+        let enqueue_at = SystemTime::now() + Duration::from_secs(10);
+        let cancelled = publisher
+            .schedule_at("queue", &cancelled_message, enqueue_at)
+            .await?;
+        publisher.cancel_scheduled(&cancelled).await?;
+        publisher
+            .schedule_at("queue", &queue_message, enqueue_at)
+            .await?;
+        publisher
+            .schedule_at("topic", &topic_message, enqueue_at)
+            .await?;
+        publisher.close().await?;
+        connection.close().await?;
+
+        let connection = Connection::emulator(&connection_string, endpoint).await?;
+        let mut queue = connection
+            .receiver(Source::Queue("orders".into()), None, 0)
+            .await?;
+        let mut subscription = connection
+            .receiver(
+                Source::Subscription {
+                    topic: "events".into(),
+                    subscription: "audit".into(),
+                },
+                None,
+                0,
+            )
+            .await?;
+        let early_wait = Duration::from_millis(150);
+        assert!(SystemTime::now() + early_wait < enqueue_at);
+        let (queue_early, topic_early) = tokio::join!(
+            queue.receive(1, early_wait),
+            subscription.receive(1, early_wait)
+        );
+        assert!(queue_early?.is_empty());
+        assert!(topic_early?.is_empty());
+        for (receiver, expected) in [
+            (&mut queue, queue_message),
+            (&mut subscription, topic_message),
+        ] {
+            let mut batch = receiver.receive(1, Duration::from_secs(20)).await?;
+            let held = batch.first_mut().ok_or("missing scheduled delivery")?;
+            assert!(SystemTime::now() >= enqueue_at);
+            assert_eq!(held.decode()?.id(), expected.id());
+            receiver.complete(held).await?;
+        }
+        assert!(queue.receive(1, Duration::from_secs(1)).await?.is_empty());
+        queue.close().await?;
+        subscription.close().await?;
+        connection.close().await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the official emulator fixture with its five-second session-lease-probe queue"]
+async fn official_emulator_renews_session_custody_for_an_inflight_delivery() -> TestResult {
+    let endpoint = endpoint()?;
+    let connection = Connection::emulator(&connection_string(endpoint)?, endpoint).await?;
+    let result = tokio::time::timeout(Duration::from_secs(45), async {
+        let queue = "session-lease-probe";
+        let envelope = Envelope::encode(&Order { number: 102 })?
+            .with_header("session-id".into(), "session-lease-test".into())?;
+        let publisher = connection
+            .publisher([("send".into(), queue.into())])
+            .await?;
+        publisher.publish("send", &envelope).await?;
+        let mut receiver = connection
+            .next_session_receiver(Source::Queue(queue.into()), 0)
+            .await?;
+        assert_eq!(receiver.session_id(), Some("session-lease-test"));
+        let mut batch = receiver.receive(1, Duration::from_secs(10)).await?;
+        let held = batch.first_mut().ok_or("missing session delivery")?;
+        assert_eq!(held.decode()?.id(), envelope.id());
+        receiver
+            .with_session_renewal(
+                SessionRenewal {
+                    interval: Duration::from_millis(750),
+                    maximum_duration: Duration::from_secs(15),
+                },
+                tokio::time::sleep(Duration::from_secs(7)),
+            )
+            .await?;
+        receiver.complete(held).await?;
+        assert!(held.is_settled());
+        receiver.close().await?;
+        publisher.close().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })
+    .await;
     let closed = connection.close().await;
     result??;
     closed?;

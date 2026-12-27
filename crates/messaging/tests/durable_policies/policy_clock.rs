@@ -225,11 +225,12 @@ async fn case(pool: &PgPool, shift: i64, op: Operation, wait: Wait, deadline: De
     single.close().await;
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn supplied_future_and_historical_clocks_advance_through_actual_pool_and_row_waits(
     pool: PgPool,
 ) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     for shift in [-5, 5] {
         for op in [Operation::BeginAttempt, Operation::Execution] {
             for wait in [Wait::Pool, Wait::Row] {
@@ -241,11 +242,12 @@ async fn supplied_future_and_historical_clocks_advance_through_actual_pool_and_r
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn message_expiry_after_attempt_entry_is_rechecked_after_pool_and_row_waits_with_live_lease(
     pool: PgPool,
 ) {
+    Store::new(pool.clone()).migrate().await.unwrap();
     for wait in [Wait::Pool, Wait::Row] {
         case(&pool, 0, Operation::Execution, wait, Deadline::Message).await;
     }

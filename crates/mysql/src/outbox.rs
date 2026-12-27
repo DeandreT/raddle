@@ -2,9 +2,11 @@
 
 mod queue;
 mod transaction;
+mod worker;
 
 pub use queue::NativeQueue;
 pub use transaction::{BusinessFuture, Scope};
+pub use worker::{Outcome, Worker};
 
 use raddle::{SubscriptionName, wire::WireError};
 
@@ -35,7 +37,7 @@ pub enum Error {
     Database(#[from] sqlx::Error),
 }
 
-fn validate_tenant(tenant: &str) -> Result<(), Error> {
+pub(crate) fn validate_tenant(tenant: &str) -> Result<(), Error> {
     if tenant.len() > 128 || tenant.trim().is_empty() || tenant.chars().any(char::is_control) {
         return Err(Error::Invalid("tenant"));
     }

@@ -1,28 +1,19 @@
-use std::borrow::Cow;
-
 use raddle::wire::WireMessage;
 use raddle_mysql::outbox::NativeQueue;
-use sqlx::migrate::Migrator;
 
 use super::{
-    Envelope, MySqlPool, Order, Outcome, State, Store, Uuid, create_effects, database, misleading,
-    quantity, send, worker,
+    Envelope, MySqlPool, Order, Outcome, State, Store, Uuid, create_effects, database,
+    install_predecessor, installed_migrations, misleading, quantity, send, terminal_before_upgrade,
+    worker,
 };
 
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn archived_native_episode_survives_reopen_and_restores_without_replay() {
-    static MIGRATIONS: Migrator = sqlx::migrate!();
+    const ARCHIVE: i64 = 202612030014;
     let pool = database().await;
-    let (previous, _) = MIGRATIONS.migrations.split_last().unwrap();
-    assert_eq!(previous.version, 202612030014);
-    Migrator {
-        migrations: Cow::Borrowed(&MIGRATIONS.migrations[..MIGRATIONS.migrations.len() - 1]),
-        ..Migrator::DEFAULT
-    }
-    .run(&pool)
-    .await
-    .unwrap();
+    // The retention index also needs the archive columns.
+    let expected = install_predecessor(&pool, &[ARCHIVE, 202612060020]).await;
     create_effects(&pool).await;
     let store = Store::new(pool.clone());
     let selected = store.native_queue("north", "orders").unwrap();
@@ -42,12 +33,14 @@ async fn archived_native_episode_survives_reopen_and_restores_without_replay() {
             id
         );
         assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-        let refusing = worker(queue, tenant, destination, original.clone(), true);
-        assert!(
-            matches!(refusing.run_once().await.unwrap(), Outcome::DeadLettered(found) if found == id)
-        );
+        terminal_before_upgrade(&pool, tenant, destination, id, "handler-rejected").await;
     }
     store.migrate().await.unwrap();
+    assert_eq!(installed_migrations(&pool).await, expected);
+    println!(
+        "preserved {} installed SQLx checksums; added archive and retention",
+        expected.len() - 2
+    );
     let before = selected.dead_letter(id).await.unwrap().unwrap();
     let episode = before.episode();
     let failed_at = before.failed_at();

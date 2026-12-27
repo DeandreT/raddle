@@ -52,7 +52,66 @@ outgoing row share one InnoDB commit. Rollback retains the pending row. An
 identical existing copy confirms custody without duplicating it; a conflicting
 copy leaves both rows in place. `NativeQueue::received` reads the committed
 envelope by identity. Handoff does not establish handler execution. This
-sender does not publish remote rows or infer routing from envelope headers.
+sender leaves remote rows for the remote publisher and does not infer routing
+from envelope headers.
+
+If native queue tables are missing in a migrated database, pause native
+activity and call `Store::rebuild_native_queue_storage` with the exact
+database name on an authorized maintenance connection. It recreates missing
+tables empty, preserves surviving tables and staged outbox work, and can be
+retried if a DDL statement fails. Re-provision trusted bindings if the
+registration table was lost.
+
+### One-time native scheduling
+
+Inside `Store::outbox_transaction`, call
+`Scope::stage_native_at(destination, &envelope, not_before)` to persist a
+UTC deadline and the original envelope with your business writes. Deadlines
+are rounded up to database microseconds; an already reached deadline can
+be handed off on the next poll. This uses the existing indexed outbox
+`ready_at` column and leaves the envelope bytes and UUID unchanged.
+
+The configured queue's `NativeQueue::handoff_once` compares the deadline
+with database UTC. Until then, the message remains in outgoing custody
+and cannot be admitted or handled. Once due, the same handoff, admission,
+and registered worker path handles it as an ordinary native delivery.
+Applications can explicitly register these polls with `raddle_host::Host`
+and choose their cadence. See the [hosted MariaDB case](tests/outbox/scheduled.rs).
+
+## Remote transactional outbox
+
+Use `Scope::stage` inside `Store::outbox_transaction` to commit the original
+envelope with business writes for an application-configured remote alias.
+Remote and native rows use the same outbox schema and separate delivery
+modes. A failed business transaction publishes nothing.
+
+Run `outbox::Worker::run_once_for` on an authorized tenant and destination
+with a confirmed `Transport`. The worker locks one due remote row, passes the
+trusted tenant and alias through `Transport::publish_scoped`, and commits
+removal only after the transport confirms acceptance. Refusal or uncertainty
+defers the original row using database UTC and preserves its UUID and bytes.
+Acceptance is not consumer completion. If the peer accepts and local
+settlement fails or is uncertain, the same envelope can be sent again.
+
+## Tenant custody maintenance
+
+Stop admission and drain workers for the selected tenant before maintenance.
+`Store::clear_envelope_storage` removes staged delivery and external inbox
+custody. `Store::clear_all_custody` also removes native queue rows and their
+replay audit records in the same transaction. Both require the exact
+database name and preserve routing definitions and application tables.
+
+## Stored request responses
+
+After `Store::migrate`, bind `Store::request_handler` to an authorized tenant
+and a stable operation name. Call `execute(key, request)` with a printable
+ASCII idempotency key and the exact request bytes. The handler's InnoDB
+business writes and response bytes commit together.
+
+The same tenant, operation, key, and request replay the committed response
+without running the handler. A different request under the same key is
+rejected. A refused handler rolls back the claim and effects. If commit is
+uncertain, retry with the same key and request.
 
 ## Native queue recipient
 
@@ -70,6 +129,18 @@ regardless of producer headers. The same `durable::Worker` can also poll the
 durable inbox of an external-table listener. Authorize each binding before
 operating on it; handler transactions do not make external network effects
 atomic.
+
+### Wolverine SQL transport intake
+
+With `wolverine-interop` enabled, migrate the Raddle store and provision the
+native queue for the Wolverine adapter's configured tenant and destination.
+`WolverineMySqlQueue::poll_into_raddle_inbox` uses that store's connection to
+decode Wolverine binary frames, commit ready inbox custody, and settle their
+transport rows in the same transaction. The transport and Raddle databases
+must be on the same MariaDB server. `durable::Worker::for_native_queue` then
+runs registered handlers independently; no `admit_once` call is needed for
+this ingress. Identical redeliveries retain existing completion or failure
+state; a different envelope under the same scoped UUID rolls back the poll.
 
 ## Exact native dead-letter replay
 
@@ -140,6 +211,10 @@ and writes the replay audit using the stored operator details in a single
 transaction. The registered worker can then process the unchanged envelope.
 Immediate replay remains available; if it reopens a marked episode first, that
 request is cleared by the same commit and recovery will not reopen it again.
+`NativeQueue::pending_replays` lists only marked, active failures in the
+configured queue, without reading their envelope bodies. A Host can register
+recovery and recipient polls as supervised application services.
+
 ### Native archive and restore
 
 After `Store::migrate`, use the authorized `NativeQueue::dead_letter(id)` to
@@ -165,3 +240,38 @@ failure code, independently of preview paging. One transaction changes the
 group and returns the number of transitions. Already archived rows are
 excluded from archive; active rows are excluded from restore. Raddle's
 failure code is a native classification, not a Wolverine exception fingerprint.
+
+## Native saga handlers
+
+After `Store::migrate`, register a typed handler with `Worker::handle_saga`.
+Supply a stable `SagaState::NAME` and a correlation UUID from each decoded
+message. The trusted worker tenant, saga kind, and UUID identify the state.
+
+`SagaTransition::Save` persists the returned state; `Complete` removes it.
+The application decides whether a missing correlation starts a saga. Saga
+state and handler SQL commit with inbox settlement; a refusal rolls them
+back and leaves the message in terminal custody.
+
+A saga handler can call `durable::Scope::stage_native(destination, &envelope)`
+to stage a follow-up for a provisioned destination in its configured tenant.
+The worker commits the saga mutation, handler SQL, outgoing rows, and input
+settlement together. If staging or settlement fails before commit, the
+transaction rolls back and the input stays ready to retry. An error or
+timeout during commit does not establish its outcome. A handler rejection
+still takes the normal terminal path with its effects and outgoing rows
+rolled back.
+
+Provide the output UUID, body, and any correlation or causation metadata on
+the envelope. Staging keeps it unchanged for `Worker::handle_saga`. If you
+register with `Worker::handle_saga_with_identity`, staging fills a missing or
+empty `saga-id` header with the resolved saga ID. A separate native handoff
+transfers the committed output; admission and recipient execution follow
+separately.
+
+## Logical deduplication
+
+Provision the hash or collation-aware string claim table explicitly through
+`Store::logical_claims`. `Scope::claim_logical` commits an allowed claim
+with business writes and delivery completion. A rolled-back handler does
+not reserve the ID. The comparison modes use separate tables. Reap expired
+claims after the application's retry and replay window.

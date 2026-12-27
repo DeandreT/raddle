@@ -1,4 +1,4 @@
-use std::{borrow::Cow, future, sync::Arc};
+use std::{future, sync::Arc};
 
 use chrono::Utc;
 use raddle::wire::{Codecs, WireMessage};
@@ -6,12 +6,15 @@ use raddle_mysql::{
     durable::{Error, HandlerFailure, NativeDeliveryState as State, Outcome, Scope, Worker},
     outbox::NativeQueue,
 };
-use sqlx::migrate::Migrator;
 
 use super::{Envelope, MySqlPool, Notify, Order, Store, Uuid, WAIT, database};
 
 #[path = "recipient/archive.rs"]
 mod archive;
+#[path = "recipient/history.rs"]
+mod history;
+#[path = "recipient/query.rs"]
+mod query;
 
 async fn send(store: &Store, tenant: &str, destination: &'static str, envelope: Envelope) -> Uuid {
     let id = envelope.id();
@@ -38,6 +41,42 @@ async fn create_effects(pool: &MySqlPool) {
     .unwrap();
 }
 
+pub(super) type Journal = Vec<(i64, bool, Vec<u8>)>;
+
+pub(super) async fn installed_migrations(pool: &MySqlPool) -> Journal {
+    sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+pub(super) async fn install_predecessor(pool: &MySqlPool, incoming: &[i64]) -> Journal {
+    let mut predecessor = sqlx::migrate!();
+    let expected: Journal = predecessor
+        .iter()
+        .map(|migration| (migration.version, true, migration.checksum.to_vec()))
+        .collect();
+    assert!(
+        incoming
+            .iter()
+            .all(|id| expected.iter().any(|(version, _, _)| version == id))
+    );
+    predecessor
+        .migrations
+        .to_mut()
+        .retain(|migration| !incoming.contains(&migration.version));
+    predecessor.run(pool).await.unwrap();
+    assert_eq!(
+        installed_migrations(pool).await,
+        expected
+            .iter()
+            .filter(|(version, _, _)| !incoming.contains(version))
+            .cloned()
+            .collect::<Journal>()
+    );
+    expected
+}
+
 async fn write_effect(scope: &mut Scope<'_>, order: Order) -> Result<(), HandlerFailure> {
     let query = sqlx::query("INSERT INTO native_effects VALUES (?, ?, ?, ?)")
         .bind(scope.tenant().as_bytes().to_vec())
@@ -58,6 +97,29 @@ async fn quantity(pool: &MySqlPool, tenant: &str, destination: &str, id: Uuid) -
     .fetch_optional(pool)
     .await
     .unwrap()
+}
+
+async fn terminal_before_upgrade(
+    pool: &MySqlPool,
+    tenant: &str,
+    destination: &str,
+    id: Uuid,
+    code: &str,
+) {
+    // Seed the exact terminal state written by the previous worker schema.
+    let result = sqlx::query(
+        "UPDATE raddle_mysql_native_queue_items
+         SET work_state='dead', failed_at=UTC_TIMESTAMP(6), failure_code=?, failure_episode=1
+         WHERE tenant=? AND destination=? AND envelope_id=? AND work_state='ready'",
+    )
+    .bind(code.as_bytes())
+    .bind(tenant.as_bytes())
+    .bind(destination.as_bytes())
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(result.rows_affected(), 1);
 }
 
 fn worker(
@@ -99,29 +161,29 @@ fn misleading(id: Uuid, quantity: u32) -> Envelope {
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn existing_queue_custody_admits_before_success_or_terminal_refusal() {
-    static MIGRATIONS: Migrator = sqlx::migrate!();
     let pool = database().await;
-    // Upgrade from the exact native sender migration set, including a row
-    // that entered queue custody before durable recipient support existed.
-    Migrator {
-        migrations: Cow::Owned(
-            MIGRATIONS
-                .iter()
-                .filter(|m| matches!(m.version, 202612030001 | 202612030003 | 202612030004))
-                .cloned()
-                .collect(),
-        ),
-        ..Migrator::DEFAULT
-    }
-    .run(&pool)
-    .await
-    .unwrap();
+    // Keep unrelated migrations installed. These named native migrations
+    // introduce the recipient schema or depend on its columns.
+    let expected = install_predecessor(
+        &pool,
+        &[
+            202612030005,
+            202612030006,
+            202612030007,
+            202612030008,
+            202612030014,
+            202612060020,
+            202612060021,
+        ],
+    )
+    .await;
     let store = Store::new(pool.clone());
     let primary = store.native_queue("tenant-a", "orders").unwrap();
     primary.provision().await.unwrap();
     let envelope = misleading(Uuid::new_v4(), 19);
     let id = send(&store, "tenant-a", "orders", envelope.clone()).await;
     store.migrate().await.unwrap();
+    assert_eq!(installed_migrations(&pool).await, expected);
     create_effects(&pool).await;
     let rejected = worker(&primary, "tenant-a", "orders", envelope.clone(), true);
     assert_eq!(
@@ -272,6 +334,22 @@ async fn interrupted_native_handler_retries_same_inbox_identity_without_blocking
     assert_eq!(quantity(&fresh, "tenant-a", "orders", id).await, None);
     assert_eq!(queue.delivery_state(id).await.unwrap(), Some(State::Ready));
     assert_eq!(queue.admit_once().await.unwrap(), None);
+    // Closing the client socket does not wait for the server's rollback.
+    let mut barrier = fresh.begin().await.unwrap();
+    let lock_released = sqlx::query_scalar::<_, Uuid>(
+        "SELECT envelope_id FROM raddle_mysql_native_queue_items
+         WHERE tenant='tenant-a' AND destination='orders' AND envelope_id=? FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(&mut *barrier);
+    assert_eq!(
+        tokio::time::timeout(WAIT, lock_released)
+            .await
+            .unwrap()
+            .unwrap(),
+        id
+    );
+    barrier.rollback().await.unwrap();
     let restarted = worker(&queue, "tenant-a", "orders", interrupted, false);
     assert_eq!(restarted.run_once().await.unwrap(), Outcome::Completed(id));
     assert_eq!(
@@ -287,12 +365,8 @@ async fn interrupted_native_handler_retries_same_inbox_identity_without_blocking
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn an_existing_terminal_recipient_row_is_replayable_after_upgrade() {
     let pool = database().await;
-    let mut legacy = sqlx::migrate!();
-    legacy
-        .migrations
-        .to_mut()
-        .retain(|migration| migration.version < 202612030006);
-    legacy.run(&pool).await.unwrap();
+    // Retention needs the replay audit table created by the incoming migration.
+    let expected = install_predecessor(&pool, &[202612030006, 202612060020]).await;
     let store = Store::new(pool.clone());
     let queue = store.native_queue("tenant-a", "orders").unwrap();
     queue.provision().await.unwrap();
@@ -312,6 +386,7 @@ async fn an_existing_terminal_recipient_row_is_replayable_after_upgrade() {
     assert_eq!(changed.rows_affected(), 1);
 
     store.migrate().await.unwrap();
+    assert_eq!(installed_migrations(&pool).await, expected);
     let selected = queue.dead_letter(id).await.unwrap().unwrap();
     assert_eq!((selected.id(), selected.episode()), (id, 1));
     assert!(
@@ -344,12 +419,7 @@ async fn a_filtered_native_page_replays_only_its_previewed_episodes() {
     }
 
     let pool = database().await;
-    let mut legacy = sqlx::migrate!();
-    legacy
-        .migrations
-        .to_mut()
-        .retain(|migration| migration.version < 202612030007);
-    legacy.run(&pool).await.unwrap();
+    let expected = install_predecessor(&pool, &[202612030007]).await;
     let store = Store::new(pool.clone());
     create_effects(&pool).await;
     let queue = store.native_queue("tenant-a", "orders").unwrap();
@@ -370,18 +440,14 @@ async fn a_filtered_native_page_replays_only_its_previewed_episodes() {
         recipient.provision().await.unwrap();
         let id = send(&store, tenant, destination, envelope.clone()).await;
         assert_eq!(recipient.admit_once().await.unwrap(), Some(id));
-        let reject = worker(&recipient, tenant, destination, envelope.clone(), true);
-        assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+        terminal_before_upgrade(&pool, tenant, destination, id, "handler-rejected").await;
         assert_eq!(quantity(&pool, tenant, destination, id).await, None);
     }
     let id = send(&store, "tenant-a", "orders", different_code.clone()).await;
     assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-    let rejecting = worker(&queue, "tenant-a", "orders", first.clone(), true);
-    assert_eq!(
-        rejecting.run_once().await.unwrap(),
-        Outcome::DeadLettered(id)
-    );
+    terminal_before_upgrade(&pool, "tenant-a", "orders", id, "unregistered-contract").await;
     store.migrate().await.unwrap();
+    assert_eq!(installed_migrations(&pool).await, expected);
     assert_eq!(
         queue.dead_letter(id).await.unwrap().unwrap().code(),
         "unregistered-contract"
@@ -477,6 +543,7 @@ async fn a_filtered_native_page_replays_only_its_previewed_episodes() {
             Some(expected)
         );
     }
+    let rejecting = worker(&queue, "tenant-a", "orders", first.clone(), true);
     assert_eq!(rejecting.run_once().await.unwrap(), Outcome::Idle);
 
     for (tenant, destination, envelope) in [
@@ -693,6 +760,8 @@ async fn replay_all_by_contract_reopens_every_match_in_the_bound_queue() {
 #[tokio::test]
 #[ignore = "requires a task-owned MariaDB 13.1.2 Unix socket"]
 async fn replay_requests_survive_reopen_without_dispatch_until_recovered() {
+    const REPLAY_REQUESTS: i64 = 202612030008;
+
     #[derive(serde::Serialize, serde::Deserialize)]
     struct OtherContract;
 
@@ -702,12 +771,7 @@ async fn replay_requests_survive_reopen_without_dispatch_until_recovered() {
     }
 
     let pool = database().await;
-    let mut legacy = sqlx::migrate!();
-    legacy
-        .migrations
-        .to_mut()
-        .retain(|migration| migration.version < 202612030008);
-    legacy.run(&pool).await.unwrap();
+    let expected = install_predecessor(&pool, &[REPLAY_REQUESTS]).await;
     let store = Store::new(pool.clone());
     create_effects(&pool).await;
     let queue = store.native_queue("tenant-a", "orders").unwrap();
@@ -724,25 +788,23 @@ async fn replay_requests_survive_reopen_without_dispatch_until_recovered() {
     ] {
         let id = send(&store, tenant, "orders", envelope.clone()).await;
         assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-        let reject = worker(queue, tenant, "orders", envelope.clone(), true);
-        assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+        terminal_before_upgrade(&pool, tenant, "orders", id, "handler-rejected").await;
         assert_eq!(quantity(&pool, tenant, "orders", id).await, None);
     }
     let id = send(&store, "tenant-a", "orders", other.clone()).await;
     assert_eq!(queue.admit_once().await.unwrap(), Some(id));
-    let mut reject = Worker::for_native_queue(&queue, WAIT).unwrap();
-    reject
-        .handle::<OtherContract, _>(Codecs::default(), |_, _| {
-            Box::pin(async { Err(HandlerFailure::Reject) })
-        })
-        .unwrap();
-    assert_eq!(reject.run_once().await.unwrap(), Outcome::DeadLettered(id));
+    terminal_before_upgrade(&pool, "tenant-a", "orders", id, "handler-rejected").await;
     store.migrate().await.unwrap();
     assert_eq!(
         queue.dead_letter(id).await.unwrap().unwrap().code(),
         "handler-rejected"
     );
 
+    assert_eq!(installed_migrations(&pool).await, expected);
+    println!(
+        "preserved {} installed SQLx checksums; added only {REPLAY_REQUESTS}",
+        expected.len() - 1
+    );
     let first_id = first.id();
     let second_id = second.id();
     assert_eq!(queue.replay_requested_at(first_id).await.unwrap(), None);
@@ -783,6 +845,7 @@ async fn replay_requests_survive_reopen_without_dispatch_until_recovered() {
     }
     assert_eq!(queue.replay_requested_at(other.id()).await.unwrap(), None);
     assert_eq!(neighbor.replay_requested_at(first_id).await.unwrap(), None);
+    let reject = worker(&queue, "tenant-a", "orders", first.clone(), true);
     assert_eq!(reject.run_once().await.unwrap(), Outcome::Idle);
     let count = "SELECT COUNT(*) FROM raddle_mysql_native_replay_audit";
     assert_eq!(

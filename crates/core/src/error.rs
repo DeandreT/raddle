@@ -30,6 +30,12 @@ pub enum RegistrationError {
         /// The conflicting stable name.
         name: SubscriptionName,
     },
+    /// Policy names must be unique across global, family and handler enrollment.
+    #[error("handler policy {name} is already registered")]
+    DuplicatePolicy {
+        /// The conflicting stable policy name.
+        name: SubscriptionName,
+    },
 }
 
 /// Admission or handler failure, retaining the concrete domain error.

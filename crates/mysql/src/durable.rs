@@ -2,10 +2,15 @@
 
 mod dead_letters;
 mod native;
+mod saga;
 mod worker;
 
-pub use dead_letters::{DeadLetter, NativeDeadLetterPage};
+pub use dead_letters::{
+    ArchiveFilter, DeadLetter, DeadLetterFilter, DeadLetterPage, DeadLetterSummary, Diagnostic,
+    DiagnosticText, FailureGroup, NativeDeadLetterPage, ReplayRecord,
+};
 pub use native::NativeDeliveryState;
+pub use saga::{SagaFuture, SagaState, SagaTransition};
 pub use worker::{HandlerFailure, HandlerFuture, Outcome, Scope, Worker};
 
 use sqlx::MySqlConnection;
@@ -20,6 +25,9 @@ pub enum Error {
     /// SQL failed. The underlying source is private diagnostic data.
     #[error("durable inbox database operation failed")]
     Database(#[from] sqlx::Error),
+    /// An outgoing envelope could not be staged in the handler transaction.
+    #[error("durable handler outbox staging failed")]
+    Outbox(#[from] crate::outbox::Error),
     /// A locked row or its required audit unexpectedly failed to transition.
     #[error("durable inbox state changed unexpectedly")]
     Conflict,
