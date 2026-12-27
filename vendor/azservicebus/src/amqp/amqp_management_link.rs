@@ -45,9 +45,13 @@ impl AmqpManagementLink {
             })
             .await?
             .accepted_or_else(Error::NotAccepted)?;
-        correlated_response(&id, async || {
-            self.client.recv_response::<RawResponse>().await
-        })
+        // Pass the client as the callback argument so its borrow is explicit
+        // and the management future retains Send for supervised receivers.
+        correlated_response(
+            &id,
+            &mut self.client,
+            MgmtClient::recv_response::<RawResponse>,
+        )
         .await
     }
 
@@ -103,16 +107,17 @@ impl Response for RawResponse {
     }
 }
 
-async fn correlated_response<Res>(
+async fn correlated_response<Res, Client>(
     id: &MessageId,
-    mut receive: impl AsyncFnMut() -> Result<RawResponse, Error>,
+    client: &mut Client,
+    mut receive: impl AsyncFnMut(&mut Client) -> Result<RawResponse, Error>,
 ) -> Result<Res, Error>
 where
     Res: Response,
     Res::Error: Into<Error>,
 {
     loop {
-        let RawResponse(message) = receive().await?;
+        let RawResponse(message) = receive(client).await?;
         if message
             .properties
             .as_ref()
@@ -160,7 +165,7 @@ mod tests {
         let old = MessageId::String("cancelled".into());
         let cancelled = tokio::time::timeout(
             Duration::from_millis(1),
-            correlated_response::<UpdateDispositionResponse>(&old, async || {
+            correlated_response::<UpdateDispositionResponse, _>(&old, &mut (), async |_| {
                 std::future::pending::<Result<RawResponse, Error>>().await
             }),
         )
@@ -171,9 +176,10 @@ mod tests {
             response(None, 200),
             response(Some("current"), 410),
         ]);
-        let result = correlated_response::<UpdateDispositionResponse>(
+        let result = correlated_response::<UpdateDispositionResponse, _>(
             &MessageId::String("current".into()),
-            async || Ok(responses.pop_front().unwrap()),
+            &mut responses,
+            async |responses| Ok(responses.pop_front().unwrap()),
         )
         .await;
         assert!(matches!(result, Err(Error::Status(_))));
@@ -187,9 +193,10 @@ mod tests {
             "not a disposition response".into(),
         )));
         let mut responses = VecDeque::from([old, response(Some("current"), 200)]);
-        assert!(correlated_response::<UpdateDispositionResponse>(
+        assert!(correlated_response::<UpdateDispositionResponse, _>(
             &MessageId::String("current".into()),
-            async || Ok(responses.pop_front().unwrap()),
+            &mut responses,
+            async |responses| Ok(responses.pop_front().unwrap()),
         )
         .await
         .is_ok());
@@ -209,9 +216,10 @@ mod tests {
         let mut raw = response(Some("current"), 200);
         raw.0.body = Body::Value(AmqpValue(Value::Map(fields)));
         let mut responses = VecDeque::from([raw]);
-        let result = correlated_response::<RenewLockResponse>(
+        let result = correlated_response::<RenewLockResponse, _>(
             &MessageId::String("current".into()),
-            async || Ok(responses.pop_front().unwrap()),
+            &mut responses,
+            async |responses| Ok(responses.pop_front().unwrap()),
         )
         .await
         .unwrap();

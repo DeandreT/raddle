@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use raddle_postgres::Scope;
+use raddle_postgres::grouping::Grouping;
 
 use super::{BatchClaim, BatchStore, Error, SettlementReport};
 use crate::{BatchView, ExecutionQueue, Resolution};
@@ -39,6 +40,11 @@ pub struct RunReport {
     pub probes: usize,
 }
 
+enum Target<'a> {
+    Independent(&'a ExecutionQueue),
+    Grouped(&'a str, &'a Grouping),
+}
+
 impl BatchStore {
     /// Executes one already assembled batch. Assembly is separately driven for
     /// explicit tenant/group lanes. No polling loop or task is installed.
@@ -51,6 +57,68 @@ impl BatchStore {
     pub async fn run_once<E, H, P>(
         &self,
         queue: &ExecutionQueue,
+        now: DateTime<Utc>,
+        lease: Duration,
+        timeout: Duration,
+        retry_at: DateTime<Utc>,
+        isolation: Isolation,
+        handler: H,
+        matches_isolation: P,
+    ) -> Result<RunReport, Error>
+    where
+        H: for<'a> FnMut(BatchView<'a, Envelope>, &'a mut Scope<'static>) -> HandlerFuture<'a, E>,
+        P: Fn(&E) -> bool,
+    {
+        self.run_target(
+            Target::Independent(queue),
+            now,
+            lease,
+            timeout,
+            retry_at,
+            isolation,
+            handler,
+            matches_isolation,
+        )
+        .await
+    }
+
+    /// Executes one already assembled grouped batch using the same reservation
+    /// as individual durable subscriptions in its domain. A busy slot does not
+    /// alter original attempts; the reservation spans rollback and probes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_grouped_once<E, H, P>(
+        &self,
+        destination: &str,
+        grouping: &Grouping,
+        now: DateTime<Utc>,
+        lease: Duration,
+        timeout: Duration,
+        retry_at: DateTime<Utc>,
+        isolation: Isolation,
+        handler: H,
+        matches_isolation: P,
+    ) -> Result<RunReport, Error>
+    where
+        H: for<'a> FnMut(BatchView<'a, Envelope>, &'a mut Scope<'static>) -> HandlerFuture<'a, E>,
+        P: Fn(&E) -> bool,
+    {
+        self.run_target(
+            Target::Grouped(destination, grouping),
+            now,
+            lease,
+            timeout,
+            retry_at,
+            isolation,
+            handler,
+            matches_isolation,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_target<E, H, P>(
+        &self,
+        target: Target<'_>,
         now: DateTime<Utc>,
         lease: Duration,
         timeout: Duration,
@@ -70,7 +138,14 @@ impl BatchStore {
             return Err(Error::Invalid("probe threshold"));
         }
         let started = std::time::Instant::now();
-        let Some(claim) = self.claim(queue, now, lease).await? else {
+        let claim = match target {
+            Target::Independent(queue) => self.claim(queue, now, lease).await?,
+            Target::Grouped(destination, grouping) => {
+                self.claim_grouped(destination, grouping, now, lease)
+                    .await?
+            }
+        };
+        let Some(claim) = claim else {
             return Ok(RunReport::default());
         };
         let mut report = RunReport {

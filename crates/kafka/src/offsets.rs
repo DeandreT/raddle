@@ -83,6 +83,14 @@ impl<T> Ledger<T> {
         self.stored
     }
 
+    pub(crate) fn is_pending(&self, token: Token) -> bool {
+        token.owner == self.owner
+            && self
+                .records
+                .get(&token.offset)
+                .is_some_and(|record| !record.completed)
+    }
+
     pub(crate) fn observe(&mut self, offset: i64, retained: T) -> Result<Token, Error> {
         if offset < 0 || offset == i64::MAX || self.observed.is_some_and(|last| offset <= last) {
             return Err(Error::Offset);

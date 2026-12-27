@@ -563,14 +563,14 @@ async fn ownership_lost_during_handler_failure_is_not_a_host_error(pool: PgPool)
     let failure_pool = pool.clone();
     endpoint.handlers.insert(
         (Work::NAME.to_owned(), Work::VERSION),
-        Box::new(move |scope, _| {
+        Box::new(move |scope, _, _| {
             let pool = failure_pool.clone();
             Box::pin(async move {
                 scope.rollback().await.unwrap();
                 // Lose ownership between rollback and failure settlement,
                 // without depending on a timed lease race.
                 expire(&pool, job.0).await;
-                Err(FailureDisposition::Reject)
+                Err(super::LegacyFailure::Classified(FailureDisposition::Reject))
             })
         }),
     );
@@ -608,12 +608,12 @@ async fn shutdown_retains_recoverable_claim_without_fabricating_completion_or_fa
     let signal = shutdown.clone();
     endpoint.handlers.insert(
         (Work::NAME.to_owned(), Work::VERSION),
-        Box::new(move |scope, _| {
+        Box::new(move |scope, _, _| {
             let shutdown = signal.clone();
             Box::pin(async move {
                 scope.rollback().await.unwrap();
                 shutdown.cancel();
-                Err(FailureDisposition::Retry)
+                Err(super::LegacyFailure::Classified(FailureDisposition::Retry))
             })
         }),
     );

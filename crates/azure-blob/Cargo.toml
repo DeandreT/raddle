@@ -1,0 +1,27 @@
+[package]
+name = "raddle-azure-blob"
+description = "Explicit tenant-scoped Azure Blob document and saga storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+httpdate = "1"
+raddle.workspace = true
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

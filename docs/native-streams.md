@@ -108,6 +108,15 @@ double-acknowledges **after** the application commits inbox custody or handling.
 A crash between copy and TERM can duplicate the copy; its deterministic native
 dedup key only protects the broker's configured deduplication window.
 
+Pull receive releases the SDK payload reference when the body exceeds
+`Bounds::envelope.max_bytes` (configurable from 1 byte to 1 MiB). The receipt still
+reports the size error and retains its broker position and settlement authority.
+`async-nats` has already buffered and parsed the native frame at that point.
+Its read-buffer capacity is an initial allocation, not a receive cap. Configure
+server `max_payload` or stream `max_message_size` separately to restrict what can
+be published; a pull request's byte budget limits the broker's batch, not the
+client parser or an individual envelope.
+
 Each pull uses a fresh SDK inbox and collects for at most half AckWait. Its
 receipt deadlines start conservatively before that request, not when an SDK
 buffer happens to be read. Empty pulls repeat within the caller's total wait;
@@ -131,9 +140,11 @@ automatic lease worker, partition-owner service or push-consumer service is star
 by this adapter.
 
 Native scheduling requires a 2.12+ server, an enabled Limits-retention stream and
-capture of both target and per-envelope scheduling subjects. Otherwise `schedule`
-returns `RequiresDurableScheduler` **without publishing anything**; the caller
-must persist a fallback schedule. Native receipt means the broker stored a
+capture of both target and per-envelope scheduling subjects. When the adapter
+determines that a requirement is absent, `schedule` returns
+`RequiresDurableScheduler` **without publishing anything**. Application code
+can handle that decision or opt into the [PostgreSQL fallback][nats-pg-fallback].
+A native receipt means the broker stored a
 scheduling entry, not that it fired. Wildcard pulls skip schedule controls instead
 of dispatching them as application messages. NATS 2.14.7 is the recommended
 qualification target for the scheduler/purge fixes.
@@ -143,6 +154,8 @@ key, so unrelated equal UUIDs cannot replace each other's schedules; retries can
 then create extra controls. `ScheduleOptions` selects the validated subject suffix
 (default `.scheduled`). DLQ keys use the held receipt's trusted source and native
 stream/consumer/position, not an unscoped Envelope UUID.
+
+[nats-pg-fallback]: ../crates/nats/README.md#postgresql-scheduled-send-fallback
 
 ## Redis Streams
 

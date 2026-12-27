@@ -61,10 +61,10 @@ destination. Stage that fan-out in one canonical ingress transaction; each
 destination retains its own attempts and successful state. Destination names are
 explicit (a `-batch` suffix is a useful convention, not an implicit queue).
 
-Every executable batch queue is currently `ExecutionQueue::Independent`.
-This is an explicit opt-out from sequencing against unbatched destinations.
-`assert_sequenced` rejects it at startup. Batch grouping is preserved for custom
-shapes but does not secretly route unbatched messages into the same partition.
+`ExecutionQueue::Independent` explicitly opts out of sequencing against
+unbatched destinations. `RoutePlan`'s `assert_sequenced` option rejects this independent
+configuration at startup. For shared PostgreSQL sequencing, register a grouped
+batch subscription as described below.
 Do not register ordinary workers against a dedicated batch destination. The
 ordinary workers in a mixed application must use endpoint-scoped claims, not an
 unfiltered global job claimer that can take not-yet-assembled batch arrivals.
@@ -84,6 +84,33 @@ Decrypt, validate, deserialize/upcast and resolve trusted routing **before**
 `Scope::stage_received`; encryption nonces must never become inbox identity.
 Continue using canonical admission and the tenant budget configured by
 `Store::set_capacity`. `Options::capacity` applies only to the volatile assembler.
+
+### Shared PostgreSQL execution
+
+Use `Grouping::new(domain, slots, Mode::Batch)` and
+`BusBuilder::partitioned_batch::<M>(name, store, grouping.clone())`. Route the
+element contract to this named subscription, and use the same database, schema,
+domain and slot count as the related [individual receivers](native-grouping.md).
+Drive `BatchStore::assemble_grouped` and `BatchStore::run_grouped_once` for that
+subscription, or keep the independent APIs below for a dedicated queue.
+
+Grouping uses the original trusted tenant and exact resolved group bytes.
+Absent, empty and nonempty groups stay distinct; a batch with no group or an
+explicit exemption can use the dedicated unsequenced lane. Assembly retains
+original ordinals and coalescing outcomes without consuming attempts or an
+execution slot. Grouped coalescing runs outside the membership writer and is
+revalidated before assembly commits. At execution, a shared slot must be reserved
+before any original's attempt starts. Two eligible batches with different group
+IDs can share a hash slot without mixing their originals.
+
+Cancellation before settlement rolls back the handler's SQL and leaves the same
+original identities available for lease recovery. A commit with an uncertain
+outcome leaves a durable guard: the affected batch is skipped, while other
+work can continue. Reconcile the originals and business effects before using
+`BatchStore::reconcile_grouped_commit`, which audits retry authorization without
+resetting attempts or reintroducing completed originals.
+
+### Independent execution
 
 1. Stage originals as local jobs addressed to dedicated batch destinations.
    For group batching, put the trusted group in `Delivery::partition_key`.
@@ -212,9 +239,8 @@ cargo test -p raddle-batching --features postgres
 cargo test -p raddle-batching --features postgres -- --ignored --test-threads=1
 ```
 
-Remaining contracts are explicit: no automatic batch registration in application
-routing, no shared partition sequencing with unbatched destinations, no
-broker-specific acknowledgement bridge, and no durable
-assembly adapter for SQLite or other stores. PostgreSQL pending views are scoped
+Grouped PostgreSQL batching requires explicit subscription registration and polling.
+Broker-specific acknowledgement and durable assembly for SQLite and other stores
+are separate integrations. PostgreSQL pending views are scoped
 by tenant/destination, not a payload-type metric. These APIs do not claim that
 the full upstream batch-handler family or transport end-to-end parity is closed.

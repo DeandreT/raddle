@@ -5,7 +5,14 @@ mod config;
 mod core;
 mod delivery;
 mod jetstream;
+#[cfg(feature = "host-native-ack")]
+mod native_ack;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod push;
+mod routed_subject;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 pub use async_nats::jetstream::consumer::pull::Config as ConsumerConfig;
 pub use async_nats::jetstream::consumer::push::Config as PushConfig;
@@ -19,4 +26,9 @@ pub use delivery::{HeldMessage, Position};
 pub use jetstream::{
     JetStream, Provision, PublishOptions, Receipt, Receiver, ScheduleOptions, ScheduleResult,
 };
+#[cfg(feature = "host-native-ack")]
+pub use native_ack::{NativeAck, NativeAckSettings, NativeDisposition, NativeMessage};
+#[cfg(feature = "postgres")]
+pub use postgres::{PostgresRoute, PostgresScheduleError, PostgresScheduler, ScheduledSend};
 pub use push::{PushDelivery, PushReceiver};
+pub use routed_subject::SubjectPublisher;

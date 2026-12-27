@@ -13,6 +13,76 @@ fn options() -> DeliveryOptions {
     }
 }
 
+#[tokio::test]
+async fn inline_delivery_applies_rules_without_overriding_expiry_or_response_routing() {
+    let (queue, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("inline", queue).unwrap();
+    builder.route::<Event>("inline").unwrap();
+    builder
+        .subscriber_header_rule("inline", |_| {
+            Ok(BTreeMap::from([
+                ("priority".into(), Some("subscriber".into())),
+                ("omit".into(), Some("inherited".into())),
+            ]))
+        })
+        .unwrap();
+    builder
+        .message_header_rule::<Event>(|env| {
+            if env.headers().get("priority").map(String::as_str) != Some("subscriber") {
+                return Err(WireError::Invalid("subscriber header missing"));
+            }
+            Ok(BTreeMap::from([(
+                "priority".into(),
+                Some("message".into()),
+            )]))
+        })
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    builder
+        .handle("inline", move |Event(id): Event, ctx| {
+            tx.send((id, ctx.envelope().headers().clone())).unwrap();
+            async { Ok(()) }
+        })
+        .unwrap();
+    let bus = builder.build();
+    bus.send_with_options(&Event(1), origin(), Default::default())
+        .await
+        .unwrap();
+    let (id, headers) = rx.try_recv().unwrap();
+    assert_eq!(id, 1);
+    assert_eq!(headers["priority"], "message");
+    let mut changes = options();
+    changes.expiration = Some(DeliveryExpiration::Within(Duration::ZERO));
+    bus.send_with_delivery_options(&Event(2), origin(), &changes)
+        .await
+        .unwrap();
+    bus.publish_with_delivery_options(&Event(3), origin(), &options())
+        .await
+        .unwrap();
+    let (id, headers) = rx.try_recv().unwrap();
+    assert_eq!(id, 3);
+    assert_eq!(headers["priority"], "explicit");
+    assert!(!headers.contains_key("omit"));
+    for name in ["raddle-required-response", "raddle-response-to"] {
+        let mut changes = options();
+        changes.headers.insert(name.into(), Some("other".into()));
+        assert!(matches!(
+            bus.send_with_delivery_options(&Event(4), origin(), &changes)
+                .await,
+            Err(raddle_messaging::BusError::Invalid(
+                "reserved response header"
+            ))
+        ));
+    }
+    assert!(rx.try_recv().is_err());
+}
+
 struct HeaderRoot;
 
 impl ScopedHandler<Root> for HeaderRoot {
@@ -130,7 +200,7 @@ async fn outgoing_rules_keep_subscriber_overrides_and_untrusted_headers_separate
     let stop = host.handle();
     let task = tokio::spawn(host.run());
 
-    bus.publish_with_options(&Event(1), origin(), &options())
+    bus.publish_with_delivery_options(&Event(1), origin(), &options())
         .await
         .unwrap();
     let root = Envelope::encode(&Root(2))

@@ -1,8 +1,7 @@
 //! Real transaction/claim/outbox integration against an isolated SQLx test DB.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -15,6 +14,7 @@ use raddle_postgres::{
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 struct Probe;
@@ -23,33 +23,37 @@ impl WireMessage for Probe {
     const VERSION: u32 = 1;
 }
 
-struct Confirmed(Arc<AtomicUsize>);
-impl Transport for Confirmed {
-    async fn publish(
-        &self,
-        _destination: &str,
-        _envelope: &Envelope,
-    ) -> Result<(), TransportError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+#[derive(Clone, Default)]
+struct ConfirmOnce(Arc<Mutex<Option<(Uuid, String)>>>);
+
+impl Transport for ConfirmOnce {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let mut receipt = self.0.lock().unwrap();
+        if receipt.is_some() {
+            return Err(TransportError::Rejected);
+        }
+        *receipt = Some((envelope.id(), destination.to_owned()));
         Ok(())
     }
 }
 
-#[sqlx::test(migrations = "../postgres/migrations")]
+#[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
     sqlx::query("CREATE TABLE host_effect (id integer PRIMARY KEY)")
         .execute(&pool)
         .await
         .unwrap();
-    let store = Store::new(pool.clone());
     let now = Utc::now();
+    let envelope = Envelope::encode(&Probe).unwrap();
     let mut scope = store.begin().await.unwrap();
     let jobs = scope
         .stage(
             "test",
             "tenant",
-            &Envelope::encode(&Probe).unwrap(),
+            &envelope,
             &[
                 Delivery::new(DeliveryKind::Local, "local", now),
                 Delivery::new(DeliveryKind::Remote, "remote", now),
@@ -79,10 +83,10 @@ async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(
         })
         .unwrap();
     let local = Arc::new(local);
-    let publications = Arc::new(AtomicUsize::new(0));
+    let transport = ConfirmOnce::default();
     let outbox = Arc::new(OutboxWorker::new(
         store.clone(),
-        Confirmed(Arc::clone(&publications)),
+        transport.clone(),
         RetryPolicy::default(),
     ));
     let settings = PollSettings::new(16, Duration::from_millis(5)).unwrap();
@@ -117,7 +121,10 @@ async fn hosted_workers_execute_transactions_and_confirm_outbox_before_shutdown(
         "an uncommitted first batch is not ready"
     );
     ready.unwrap();
-    assert_eq!(publications.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *transport.0.lock().unwrap(),
+        Some((envelope.id(), "remote".to_owned()))
+    );
     let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM host_effect")
         .fetch_one(&pool)
         .await
