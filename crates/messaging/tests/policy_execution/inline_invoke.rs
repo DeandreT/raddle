@@ -475,3 +475,208 @@ async fn custom_actions_require_inline_opt_in_and_do_then_retry_is_bounded_on_bo
         }
     }
 }
+
+#[tokio::test]
+async fn host_stop_during_recovery_keeps_the_original_without_another_attempt() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = entered.clone();
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<TypedFailure>(),
+        plan: Plan::do_then_retry(3, move |_| {
+            let signal = signal.clone();
+            Box::pin(async move {
+                signal.notify_one();
+                std::future::pending().await
+            })
+        })
+        .unwrap(),
+    });
+    let mut builder = PolicyQueueBuilder::new(
+        "recovery",
+        4,
+        Duration::from_secs(1),
+        EndpointPolicies::new(policies),
+    )
+    .unwrap();
+    builder
+        .handle::<Work, TypedFailure, _, _>(
+            |_, _| async { Err(TypedFailure) },
+            ReplaySafety::Idempotent,
+        )
+        .unwrap();
+    let (queue, runner) = builder.build().unwrap();
+    let original = Envelope::encode(&Work(42)).unwrap();
+    let id = original.id();
+    queue
+        .submit(MessageContext::new(origin(), original, Utc::now()))
+        .await
+        .unwrap();
+    let grace = Duration::from_secs(5);
+    let mut host = Host::new(grace).unwrap();
+    runner.attach(&mut host, "recovery").unwrap();
+    let stop = host.handle();
+    let task = tokio::spawn(host.run());
+    let started = tokio::time::timeout(grace, entered.notified()).await;
+    stop.shutdown();
+    tokio::time::timeout(grace + grace, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    started.unwrap();
+    let rows = queue.deliveries().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].envelope.id(), id);
+    assert_eq!(rows[0].attempts.handling, 1);
+    assert_eq!(rows[0].status, MemoryStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn failed_and_pending_repairs_interrupt_only_their_own_originals() {
+    use raddle_policies::DriverError;
+    let repairs = Arc::new(AtomicUsize::new(0));
+    let seen = repairs.clone();
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<FailedWork>(),
+        plan: Plan::do_then_retry(3, move |error| {
+            let work = error.downcast_ref::<FailedWork>().unwrap().0;
+            seen.fetch_add(1, Ordering::SeqCst);
+            #[cfg(panic = "unwind")]
+            if work == 44 {
+                panic!("construct repair");
+            }
+            Box::pin(async move {
+                #[cfg(panic = "unwind")]
+                if work == 45 {
+                    tokio::task::yield_now().await;
+                    panic!("poll repair");
+                }
+                if work == 42 {
+                    return Err(DriverError::RecoveryFailed);
+                }
+                std::future::pending().await
+            })
+        })
+        .unwrap(),
+    });
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(|work: Work| async move { Err(FailedWork(work.0)) })
+        .unwrap();
+    let mut bus = BusBuilder::new(runtime.build());
+    bus.local_invoke_policy::<Work>(policies.clone(), ReplaySafety::Idempotent)
+        .unwrap();
+    assert!(matches!(
+        bus.build().invoke(Work(42), origin()).await,
+        Err(InvokeError::Local(ExecutionError::Handler(FailedWork(42))))
+    ));
+    assert_eq!(repairs.load(Ordering::SeqCst), 1);
+
+    let mut builder = PolicyQueueBuilder::new(
+        "repair",
+        5,
+        Duration::from_millis(250),
+        EndpointPolicies::new(policies),
+    )
+    .unwrap();
+    builder
+        .handle(
+            |work: Work, _| async move {
+                if work.0 == 7 {
+                    Ok(())
+                } else {
+                    Err(FailedWork(work.0))
+                }
+            },
+            ReplaySafety::Idempotent,
+        )
+        .unwrap();
+    let (queue, runner) = builder.build().unwrap();
+    let mut ids = Vec::new();
+    #[cfg(panic = "unwind")]
+    let originals = [42, 43, 44, 45, 7];
+    #[cfg(not(panic = "unwind"))]
+    let originals = [42, 43, 7];
+    for value in originals {
+        let original = Envelope::encode(&Work(value)).unwrap();
+        ids.push(original.id());
+        queue
+            .submit(MessageContext::new(origin(), original, Utc::now()))
+            .await
+            .unwrap();
+    }
+    let grace = Duration::from_secs(5);
+    let mut host = Host::new(grace).unwrap();
+    runner.attach(&mut host, "repair").unwrap();
+    let stop = host.handle();
+    let task = tokio::spawn(host.run());
+    let healthy = *ids.last().unwrap();
+    let rows = wait(&queue, |rows| {
+        rows.iter()
+            .any(|r| r.envelope.id() == healthy && r.status == MemoryStatus::Completed)
+    })
+    .await;
+    stop.shutdown();
+    tokio::time::timeout(grace, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // One inline failure plus a single repair for each failed queued original.
+    assert_eq!(repairs.load(Ordering::SeqCst), originals.len());
+    for id in ids {
+        let status = if id == healthy {
+            MemoryStatus::Completed
+        } else {
+            MemoryStatus::Interrupted
+        };
+        let row = rows.iter().find(|r| r.envelope.id() == id).unwrap();
+        assert_eq!((row.status, row.attempts.handling), (status, 1));
+    }
+}
+
+#[tokio::test]
+async fn recovery_infrastructure_error_still_fails_the_host_and_retains_the_original() {
+    use raddle_policies::DriverError;
+    let mut policies = PolicySet::default();
+    policies.global(Rule {
+        filter: ErrorFilter::typed::<TypedFailure>(),
+        plan: Plan::do_then_retry(3, |_| Box::pin(async { Err(DriverError::Custody) })).unwrap(),
+    });
+    let mut builder = PolicyQueueBuilder::new(
+        "infra",
+        2,
+        Duration::from_secs(1),
+        EndpointPolicies::new(policies),
+    )
+    .unwrap();
+    builder
+        .handle::<Work, TypedFailure, _, _>(
+            |_, _| async { Err(TypedFailure) },
+            ReplaySafety::Idempotent,
+        )
+        .unwrap();
+    let (queue, runner) = builder.build().unwrap();
+    let original = Envelope::encode(&Work(42)).unwrap();
+    let id = original.id();
+    queue
+        .submit(MessageContext::new(origin(), original, Utc::now()))
+        .await
+        .unwrap();
+    let grace = Duration::from_secs(5);
+    let mut host = Host::new(grace).unwrap();
+    runner.attach(&mut host, "infra").unwrap();
+    assert!(
+        tokio::time::timeout(grace, host.run())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    let rows = queue.deliveries().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].envelope.id(), id);
+    assert_eq!(rows[0].attempts.handling, 1);
+    assert_eq!(rows[0].status, MemoryStatus::Interrupted);
+}
