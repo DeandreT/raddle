@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use raddle::transport::{ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveSettlement};
 use raddle::wire::{Envelope, WireMessage};
 use raddle::{Event, KafkaRecordCoordinates, PublishReport};
@@ -11,7 +11,10 @@ use raddle_postgres::{Delivery, DeliveryKind};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{BusBuilder, BusError, BusMode, CancelOnDrop, Endpoint, MessageBus, key};
+use super::{
+    BusBuilder, BusError, BusMode, CancelOnDrop, DeliveryExpiration, Endpoint, MessageBus,
+    delivery_delta, key,
+};
 use crate::effects::{Outgoing, PreparedOutgoing};
 use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
 use crate::{
@@ -750,6 +753,30 @@ impl MessageBus {
         }
         failure.map_or(Ok(()), Err)
     }
+    fn expires_at(
+        &self,
+        destination: &str,
+        key: &super::Key,
+        created: DateTime<Utc>,
+        expiration: Option<DeliveryExpiration>,
+    ) -> Result<Option<DateTime<Utc>>, BusError> {
+        let ttl = match expiration {
+            Some(DeliveryExpiration::At(at)) => return Ok(Some(at)),
+            Some(DeliveryExpiration::Within(ttl)) => Some(delivery_delta(ttl)?),
+            None => self
+                .0
+                .message_expirations
+                .get(key)
+                .or_else(|| self.0.subscriber_expirations.get(destination))
+                .copied(),
+        };
+        ttl.map(|ttl| {
+            created
+                .checked_add_signed(ttl)
+                .ok_or(BusError::Invalid("delivery expiration date overflow"))
+        })
+        .transpose()
+    }
 
     fn preflight_routes(&self, routes: &[Route], tenant: &str) -> Result<(), BusError> {
         // Check authority for the full plan before any sibling accepts custody.
@@ -838,7 +865,7 @@ impl MessageBus {
     async fn dispatch_endpoint(
         &self,
         destination: &str,
-        context: MessageContext,
+        mut context: MessageContext,
         buffered_parent: Option<&LocalQueue>,
         original: Option<&Envelope>,
         path: &[(String, u32)],
@@ -848,6 +875,25 @@ impl MessageBus {
             context.envelope().contract().to_owned(),
             context.envelope().version(),
         );
+        let expires_at = self.expires_at(
+            destination,
+            &key,
+            context.envelope().created_at(),
+            context.delivery_expiration.take(),
+        )?;
+        if expires_at.is_some_and(|at| at <= Utc::now()) {
+            return Ok(());
+        }
+        if expires_at.is_some()
+            && matches!(
+                &self.0.endpoints[destination],
+                Endpoint::Remote(_) | Endpoint::Policy(_)
+            )
+        {
+            return Err(BusError::Invalid(
+                "destination does not support delivery expiration",
+            ));
+        }
         match &self.0.endpoints[destination] {
             Endpoint::Policy(queue) => queue.submit(context).await?,
             Endpoint::Local(queue) => {
@@ -873,9 +919,16 @@ impl MessageBus {
                     let exempt = self.0.resolver.exempt(&envelope);
                     queue
                         .submit_envelope(&envelope, &tenant, exempt, async move {
-                            let outcome =
-                                execute(context, tokio::time::Instant::now() + timeout, pending)
-                                    .await?;
+                            if expires_at.is_some_and(|at| at <= Utc::now()) {
+                                return Ok(());
+                            }
+                            let outcome = execute(
+                                context,
+                                tokio::time::Instant::now() + timeout,
+                                expires_at,
+                                pending,
+                            )
+                            .await?;
                             if let Some(pending) = outcome.pending {
                                 pending.finished(true);
                             }
@@ -889,7 +942,11 @@ impl MessageBus {
                     let bus = self.clone();
                     let worker = queue.clone();
                     let job = async move {
-                        let outcome = execute(context.clone(), deadline, pending).await?;
+                        if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            return Ok(());
+                        }
+                        let outcome =
+                            execute(context.clone(), deadline, expires_at, pending).await?;
                         let result = context
                             .complete_returns(&bus, outcome.returned, None, deadline, Some(&worker))
                             .await
@@ -911,9 +968,19 @@ impl MessageBus {
                     return Ok(());
                 }
                 let required = context.required_response(self)?;
-                let outcome = queue
-                    .submit_inline(execute(context.clone(), deadline, pending))
-                    .await?;
+                let Some(outcome) = queue
+                    .submit_inline(async {
+                        if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            return Ok(None);
+                        }
+                        execute(context.clone(), deadline, expires_at, pending)
+                            .await
+                            .map(Some)
+                    })
+                    .await?
+                else {
+                    return Ok(());
+                };
                 // The inline permit is released before admitting any child.
                 let result = context
                     .complete_returns(self, outcome.returned, required, deadline, buffered_parent)
@@ -924,7 +991,8 @@ impl MessageBus {
                 result?;
             }
             Endpoint::Durable(store) => {
-                let delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
+                let mut delivery = Delivery::new(DeliveryKind::Local, destination, Utc::now());
+                delivery.expires_at = expires_at;
                 if let Some((grouping, contracts)) = self.0.grouped_durable.get(destination) {
                     let original =
                         original.ok_or(BusError::Invalid("grouped route root missing"))?;
@@ -1106,10 +1174,18 @@ impl MessageBus {
                 ));
             }
             let exempt = self.0.resolver.exempt(&envelope);
+            let mut delivery =
+                Delivery::new(DeliveryKind::Local, &route.destination, context.now());
+            delivery.expires_at = self.expires_at(
+                &route.destination,
+                &(envelope.contract().to_owned(), envelope.version()),
+                envelope.created_at(),
+                None,
+            )?;
             intents.push(PreparedOutgoing {
                 store: store.clone(),
                 grouping: grouping.clone(),
-                delivery: Delivery::new(DeliveryKind::Local, &route.destination, context.now()),
+                delivery,
                 original: Arc::clone(&original),
                 final_envelope: envelope,
                 path,
@@ -1182,9 +1258,19 @@ impl MessageBus {
                 prepared.insert(path, index);
                 index
             };
-            outputs[index]
-                .deliveries
-                .push(Delivery::new(kind, &route.destination, context.now()));
+            let pending = &mut outputs[index];
+            let output_key = (
+                pending.envelope.contract().to_owned(),
+                pending.envelope.version(),
+            );
+            let mut delivery = Delivery::new(kind, &route.destination, context.now());
+            delivery.expires_at = self.expires_at(
+                &route.destination,
+                &output_key,
+                pending.envelope.created_at(),
+                context.delivery_expiration,
+            )?;
+            pending.deliveries.push(delivery);
         }
         Ok(outputs)
     }

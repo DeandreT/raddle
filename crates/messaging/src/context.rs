@@ -198,6 +198,7 @@ pub enum HeaderError {
 /// No conversion exists from diagnostic `ExecutionContext` to authenticated origin.
 #[derive(Clone, Debug)]
 pub struct MessageContext {
+    pub(crate) delivery_expiration: Option<crate::DeliveryExpiration>,
     origin: TrustedOrigin,
     envelope: Envelope,
     kafka_coordinates: Option<KafkaRecordCoordinates>,
@@ -214,6 +215,7 @@ impl MessageContext {
     /// `now` is explicit so the application can provide a deterministic clock.
     pub fn new(origin: TrustedOrigin, envelope: Envelope, now: DateTime<Utc>) -> Self {
         Self {
+            delivery_expiration: None,
             origin,
             envelope,
             kafka_coordinates: None,

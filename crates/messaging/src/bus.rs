@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use raddle::transport::{
     ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError, Topic,
     TopicError, Transport, TransportError,
@@ -157,6 +157,15 @@ impl Default for InvokeOptions {
             allow_remote: true,
         }
     }
+}
+
+/// Explicit expiry for one Send or Publish, overriding configured defaults.
+#[derive(Clone, Copy, Debug)]
+pub enum DeliveryExpiration {
+    /// An absolute UTC deadline.
+    At(DateTime<Utc>),
+    /// Time measured from the canonical envelope's creation.
+    Within(Duration),
 }
 
 /// Public request/reply transport adapter. Implementations correlate and clean up
@@ -338,6 +347,7 @@ type HandlerFn = Arc<
     dyn Fn(
             MessageContext,
             tokio::time::Instant,
+            Option<DateTime<Utc>>,
             Option<PendingDelivery>,
         ) -> BoxFuture<'static, Result<HandlerOutcome, QueueError>>
         + Send
@@ -394,6 +404,8 @@ pub struct BusBuilder {
     grouped_durable: BTreeMap<String, (raddle_postgres::grouping::Grouping, BTreeSet<Key>)>,
     propagate_group_key: bool,
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
+    message_expirations: BTreeMap<Key, TimeDelta>,
+    subscriber_expirations: BTreeMap<String, TimeDelta>,
     endpoint_taps: BTreeMap<String, WireTap>,
     tracking_ignores: Vec<crate::tracking::ActivityFilter>,
 }
@@ -438,6 +450,8 @@ impl BusBuilder {
             grouped_durable: BTreeMap::new(),
             propagate_group_key: false,
             endpoint_timeouts: BTreeMap::new(),
+            message_expirations: BTreeMap::new(),
+            subscriber_expirations: BTreeMap::new(),
             endpoint_taps: BTreeMap::new(),
             tracking_ignores: Vec::new(),
         }
@@ -727,6 +741,32 @@ impl BusBuilder {
         self.timeouts.insert(key::<M>()?, timeout);
         Ok(())
     }
+
+    /// Sets a delivery TTL for this exact contract and version. It overrides
+    /// subscriber defaults and is independent of the handler execution budget.
+    pub fn message_deliver_within<M: WireMessage>(
+        &mut self,
+        ttl: Duration,
+    ) -> Result<(), BusError> {
+        self.message_expirations
+            .insert(key::<M>()?, delivery_delta(ttl)?);
+        Ok(())
+    }
+
+    /// Sets a fallback delivery TTL for one configured local subscriber.
+    pub fn subscriber_deliver_within(&mut self, name: &str, ttl: Duration) -> Result<(), BusError> {
+        if !matches!(
+            self.endpoints.get(name),
+            Some(Endpoint::Local(_) | Endpoint::Durable(_))
+        ) {
+            return Err(BusError::Invalid(
+                "subscriber does not support delivery expiration",
+            ));
+        }
+        self.subscriber_expirations
+            .insert(name.to_owned(), delivery_delta(ttl)?);
+        Ok(())
+    }
     /// Allowlists one application header for outgoing correlation propagation.
     pub fn propagate_header(&mut self, name: &str) -> Result<(), BusError> {
         if matches!(name, response::RESPONSE_TO | response::REQUIRED_RESPONSE) {
@@ -885,7 +925,7 @@ impl BusBuilder {
         }
         let handler = Arc::new(handler);
         let endpoint: Arc<str> = Arc::from(endpoint);
-        let execute: HandlerFn = Arc::new(move |context, deadline, pending| {
+        let execute: HandlerFn = Arc::new(move |context, deadline, _expires_at, pending| {
             let handler = Arc::clone(&handler);
             let endpoint = Arc::clone(&endpoint);
             Box::pin(async move {
@@ -1007,12 +1047,28 @@ impl BusBuilder {
             key,
             Handler {
                 trackable: false,
-                execute: Arc::new(move |context, deadline, pending| {
+                execute: Arc::new(move |context, deadline, expires_at, pending| {
                     let handler = Arc::clone(&handler);
                     let store = store.clone();
                     let flush = Arc::clone(&flush);
                     Box::pin(async move {
                         let scope = store.begin().await.map_err(|_| QueueError::Handler)?;
+                        // Acquiring the transaction can outlast delivery eligibility.
+                        // Check before scoped::run decodes or constructs user resources.
+                        if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            scope.rollback().await.map_err(|_| QueueError::Handler)?;
+                            if context.cancellation().is_cancelled() {
+                                return Err(QueueError::Cancelled);
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                context.cancellation().cancel();
+                                return Err(QueueError::Handler);
+                            }
+                            return Ok(HandlerOutcome {
+                                returned: Vec::new(),
+                                pending,
+                            });
+                        }
                         scoped::run::<M, H>(handler, scope, context, deadline, flush, |_| ())
                             .await
                             .map(|_| HandlerOutcome {
@@ -1258,6 +1314,19 @@ impl MessageBus {
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         self.dispatch(context, true).await
     }
+    /// Sends with an explicit expiry. Expired work does not enter a handler.
+    /// This supports buffered/inline local queues and PostgreSQL durable inboxes.
+    pub async fn send_expiring<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        expiration: DeliveryExpiration,
+    ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
+        let mut context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
+        context.delivery_expiration = Some(expiration);
+        self.dispatch(context, true).await
+    }
     /// Same application routing as Send; no subscriber is a successful no-op.
     pub async fn publish<M: WireMessage>(
         &self,
@@ -1266,6 +1335,18 @@ impl MessageBus {
     ) -> Result<(), BusError> {
         self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
+        self.dispatch(context, false).await
+    }
+    /// Publishes with the same explicit deadline for each subscriber.
+    pub async fn publish_expiring<M: WireMessage>(
+        &self,
+        message: &M,
+        origin: TrustedOrigin,
+        expiration: DeliveryExpiration,
+    ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
+        let mut context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
+        context.delivery_expiration = Some(expiration);
         self.dispatch(context, false).await
     }
 
@@ -1416,6 +1497,10 @@ impl MessageBus {
         guard.0 = None;
         result
     }
+}
+
+fn delivery_delta(ttl: Duration) -> Result<TimeDelta, BusError> {
+    TimeDelta::from_std(ttl).map_err(|_| BusError::Invalid("delivery expiration duration overflow"))
 }
 
 impl MessageBus {

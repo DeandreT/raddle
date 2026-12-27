@@ -42,8 +42,8 @@ pub use bus::RabbitNativeAck;
 pub use bus::RabbitShardListener;
 pub use bus::ScopedRegistration;
 pub use bus::{
-    BusBuilder, BusError, EndpointUriError, InlineIngress, InvokeError, InvokeOptions,
-    LocalBroadcast, MessageBus, MissingResponse, OutboxTransport, ReceiveAdmission,
+    BusBuilder, BusError, DeliveryExpiration, EndpointUriError, InlineIngress, InvokeError,
+    InvokeOptions, LocalBroadcast, MessageBus, MissingResponse, OutboxTransport, ReceiveAdmission,
     ReceivingEndpoint, RemoteInvoker, ReturnedMessages, TopicDeliveryOptions,
 };
 pub use bus::{InputStream, LocalStream, StreamError, StreamOptions};
