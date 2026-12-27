@@ -70,6 +70,51 @@ pub struct ConsumerSettings {
     pub(crate) tail_service: Option<String>,
 }
 
+impl ClientSettings {
+    /// Builds an endpoint-local settings pair for `Receiver::connect`. An omitted
+    /// group or membership inherits the transport's native options. The endpoint
+    /// can override either without modifying the transport or sibling listeners.
+    /// Static identity and assignor conflicts are still checked by `ConsumerSettings::resolve`.
+    /// No client is created and no instance identifier is discovered.
+    pub fn consumer_endpoint(
+        &self,
+        group: Option<&str>,
+        topics: Vec<Topic>,
+        membership: Option<Membership>,
+        instance: Option<String>,
+        strategy: CommitStrategy,
+    ) -> Result<(Self, ConsumerSettings), Error> {
+        let group = group
+            .or_else(|| self.native.get("group.id"))
+            .ok_or(Error::Configuration)?;
+        let membership = match membership {
+            Some(explicit) => explicit,
+            None => match self.native.get("group.protocol") {
+                Some("consumer") => Membership::Consumer,
+                None | Some("classic") => match self.native.get("partition.assignment.strategy") {
+                    Some("cooperative-sticky") => Membership::Cooperative,
+                    _ => Membership::Classic,
+                },
+                _ => return Err(Error::Configuration),
+            },
+        };
+        let subscription =
+            ConsumerSettings::try_new(group, topics, membership, instance, strategy)?;
+        // Only these two transport defaults are superseded. The ordinary resolver
+        // installs their final values and validates the remaining native settings.
+        let mut native = self.native.clone();
+        native.remove("group.id");
+        native.remove("group.protocol");
+        Ok((
+            Self {
+                native,
+                limits: self.limits,
+            },
+            subscription,
+        ))
+    }
+}
+
 impl ConsumerSettings {
     /// Declares one group with explicit subscription and custody behavior.
     pub fn try_new(
