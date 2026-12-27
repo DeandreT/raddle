@@ -67,7 +67,7 @@ raddle-sqlite = { path = "../sqlite", version = "0.1.0" }
 raddle-tcp = { path = "../tcp", version = "0.1.0" }
 tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "time", "process", "io-util", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = "0.29"
 tokio-util = "0.7"
