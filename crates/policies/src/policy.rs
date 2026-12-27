@@ -174,6 +174,18 @@ impl Plan {
             jitter,
         })
     }
+
+    fn inline_delay(
+        &self,
+        attempt: u64,
+        jitter_sample: u64,
+    ) -> Result<Option<Duration>, PolicyErrorCode> {
+        Ok(match self.step(attempt, jitter_sample)?.action {
+            Action::Immediate => Some(Duration::ZERO),
+            Action::Cooldown(delay) => Some(delay),
+            _ => None,
+        })
+    }
     /// Returns the slot for a 1-based actual attempt; zero is invalid. The same
     /// sample independently scales each original action/pause delay once. A
     /// composite step never jitters an already-jittered duration or their sum.
@@ -304,10 +316,44 @@ impl PolicySet {
         let message = (direction == Direction::Handling)
             .then(|| self.messages.get(contract))
             .flatten();
+        self.first_match(
+            message.map(Vec::as_slice),
+            self.endpoints.get(endpoint).map(Vec::as_slice),
+            error,
+        )
+    }
+
+    /// Selects the delay for a caller-owned invocation. Message rules precede
+    /// globals; an invocation has no receiving endpoint. A matched queue-only
+    /// action returns no retry and ends selection.
+    ///
+    /// The caller must authorize replay and supply the failed attempt number,
+    /// including the original call.
+    pub fn inline_retry_delay(
+        &self,
+        contract: &str,
+        error: &(dyn Error + 'static),
+        attempt: u64,
+        jitter_sample: u64,
+    ) -> Result<Option<Duration>, PolicyErrorCode> {
+        let Some(plan) =
+            self.first_match(self.messages.get(contract).map(Vec::as_slice), None, error)
+        else {
+            return Ok(None);
+        };
+        plan.inline_delay(attempt, jitter_sample)
+    }
+
+    fn first_match<'a>(
+        &'a self,
+        message: Option<&'a [Rule]>,
+        endpoint: Option<&'a [Rule]>,
+        error: &(dyn Error + 'static),
+    ) -> Option<&'a Plan> {
         message
             .into_iter()
             .flatten()
-            .chain(self.endpoints.get(endpoint).into_iter().flatten())
+            .chain(endpoint.into_iter().flatten())
             .chain(&self.global)
             .find(|rule| rule.filter.matches(error))
             .map(|rule| &rule.plan)

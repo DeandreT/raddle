@@ -20,6 +20,9 @@ use raddle_policies::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc};
 
+#[path = "policy_execution/inline_invoke.rs"]
+mod inline_invoke;
+
 #[derive(Serialize, Deserialize)]
 struct Work(u32);
 impl WireMessage for Work {

@@ -358,7 +358,11 @@ independently supplied `TrustedOrigin`, never envelope headers. Unknown tracking
 at this canonical application boundary retains canonical envelope bytes, not the
 original encrypted/framing bytes.
 
-These registrations do not apply policies to ordinary Invoke, remote sends,
+For local requests, register `BusBuilder::local_invoke_policy` with explicit
+replay authorization. Immediate and cooldown retries share the original
+invocation deadline. Queue-only actions return the typed handler error.
+
+These queue registrations do not apply policies to remote sends,
 the legacy `LocalQueue` or the legacy SQL worker. They do not add broker-native
 custody, distributed quotas/circuit observations, automatic terminal fault
 publication, resumable AfterCommit callbacks or arbitrary custom recovery actions.
