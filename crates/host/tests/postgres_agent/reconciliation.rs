@@ -133,7 +133,7 @@ async fn joined_task_can_be_registered_again_only_while_its_assignment_is_live(p
     first
         .postgres_agent(cluster.clone(), lease.clone(), {
             let ready = ready.clone();
-            move |mut context, actual| {
+            move |context, actual| {
                 let ready = ready.clone();
                 async move {
                     context.set_ready(true);
