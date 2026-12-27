@@ -68,6 +68,7 @@ impl Registration {
 pub struct Worker {
     store: Store,
     handlers: HashMap<(String, String), Registration>,
+    grouping: Option<crate::grouping::Grouping>,
     timeout: Duration,
 }
 impl Worker {
@@ -81,9 +82,17 @@ impl Worker {
         Ok(Self {
             store,
             handlers: HashMap::new(),
+            grouping: None,
             timeout,
         })
     }
+    /// Binds this ordinary worker's subscriptions to one immutable grouping domain.
+    /// Use a separate worker for ungrouped subscriptions.
+    pub fn with_grouping(mut self, grouping: crate::grouping::Grouping) -> Self {
+        self.grouping = Some(grouping);
+        self
+    }
+
     /// Registers a typed local handler and explicit upcasters.
     pub fn handle<M, F>(
         &mut self,
@@ -197,6 +206,7 @@ impl Worker {
             .store
             .claim_registered(
                 &destinations,
+                self.grouping.as_ref(),
                 self.timeout + Duration::from_secs(5),
                 Utc::now(),
             )
