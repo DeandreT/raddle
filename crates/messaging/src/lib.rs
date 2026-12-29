@@ -43,6 +43,7 @@ pub use bus::RabbitNativeAck;
 #[cfg(feature = "rabbitmq-native-ack")]
 pub use bus::RabbitShardListener;
 pub use bus::ScopedRegistration;
+pub use bus::{AssignedNativeAck, NativeAckIngress, NativeAckProvider};
 pub use bus::{
     BusBuilder, BusError, DeliveryExpiration, DeliveryOptions, EndpointUriError, HeaderChanges,
     InlineIngress, InvokeError, InvokeOptions, LocalBroadcast, MessageBus, MissingResponse,

@@ -1,4 +1,7 @@
-use crate::{EndpointDirection, EndpointHealth, EndpointStatus, TransportHealth};
+use crate::{
+    EndpointDirection, EndpointHealth, EndpointStatus, ReceiverHealth, ReceiverState,
+    TransportHealth,
+};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -341,6 +344,11 @@ impl Connection {
                 tag,
                 queue: Arc::from(queue_name),
                 _connection: Arc::clone(&self.inner),
+                prefetch,
+                expiry_ms: None,
+                deliveries: 0,
+                last_queue_activity_at: SystemTime::now(),
+                ended: false,
             },
         })
     }
@@ -399,6 +407,11 @@ impl Connection {
             tag,
             queue: Arc::from(queue),
             _connection: Arc::clone(&self.inner),
+            prefetch,
+            expiry_ms,
+            deliveries: 0,
+            last_queue_activity_at: SystemTime::now(),
+            ended: false,
         })
     }
     /// Closes the shared socket after application-owned work has drained.
@@ -830,8 +843,38 @@ pub struct Receiver {
     tag: String,
     queue: Arc<str>,
     _connection: Arc<lapin::Connection>,
+    prefetch: u16,
+    expiry_ms: Option<u32>,
+    deliveries: u64,
+    last_queue_activity_at: SystemTime,
+    ended: bool,
 }
 impl Receiver {
+    /// Samples intake without I/O. Consumer cancellation becomes visible when
+    /// `receive` observes the stream ending. This does not test queue existence
+    /// or single-active-consumer selection.
+    pub fn health(&self) -> ReceiverHealth<'_> {
+        let channel = self.channel.status();
+        let accepting = !self.ended
+            && channel.connected()
+            && TransportHealth::sample(&self._connection) != TransportHealth::Disconnected;
+        ReceiverHealth {
+            name: &self.queue,
+            state: if accepting {
+                ReceiverState::Accepting
+            } else {
+                ReceiverState::Unavailable
+            },
+            in_flight_limit: if accepting {
+                channel.qos().prefetch_count
+            } else {
+                None
+            },
+            deliveries: self.deliveries,
+            last_queue_activity_at: self.last_queue_activity_at,
+        }
+    }
+
     /// Receives one delivery or returns `None` when the caller's wait expires.
     pub async fn receive(&mut self, wait: Duration) -> Result<Option<HeldMessage>, Error> {
         use futures_util::stream::StreamExt;
@@ -840,25 +883,104 @@ impl Receiver {
         }
         match tokio::time::timeout(wait, self.consumer.next()).await {
             Err(_) => Ok(None),
-            Ok(Some(Ok(delivery))) => Ok(Some(HeldMessage {
-                delivery,
-                settled: false,
-                connection: Arc::clone(&self._connection),
-                source_queue: Arc::clone(&self.queue),
-                failure_route: None,
-            })),
-            Ok(Some(Err(_))) => Err(Error::Broker),
-            Ok(None) => Err(Error::Closed),
+            Ok(Some(Ok(delivery))) => {
+                self.last_queue_activity_at = SystemTime::now();
+                self.deliveries = self.deliveries.saturating_add(1);
+                Ok(Some(HeldMessage {
+                    delivery,
+                    settled: false,
+                    connection: Arc::clone(&self._connection),
+                    source_queue: Arc::clone(&self.queue),
+                    failure_route: None,
+                }))
+            }
+            Ok(Some(Err(_))) => {
+                self.ended = true;
+                Err(Error::Broker)
+            }
+            Ok(None) => {
+                self.ended = true;
+                Err(Error::Closed)
+            }
         }
     }
+    /// Cancels intake for explicit application backpressure. This closes the
+    /// consumer channel; unsettled deliveries may return to a retained queue.
+    pub async fn pause_too_busy(self) -> Result<StoppedReceiver, Error> {
+        self.halt(ReceiverState::TooBusy).await
+    }
+
+    /// Stops this consumer, retaining its registration for an explicit restart.
+    /// Drain application work first if redelivery is not desired.
+    pub async fn stop(self) -> Result<StoppedReceiver, Error> {
+        self.halt(ReceiverState::Stopped).await
+    }
+
+    async fn halt(self, state: ReceiverState) -> Result<StoppedReceiver, Error> {
+        self.shutdown().await?;
+        Ok(StoppedReceiver {
+            connection: Connection {
+                inner: self._connection,
+                prefix: None,
+            },
+            queue: self.queue,
+            prefetch: self.prefetch,
+            expiry_ms: self.expiry_ms,
+            deliveries: self.deliveries,
+            last_queue_activity_at: self.last_queue_activity_at,
+            state,
+        })
+    }
+
     /// Cancels consumption and closes the channel, requeuing outstanding deliveries.
     pub async fn close(self) -> Result<(), Error> {
+        self.shutdown().await
+    }
+
+    async fn shutdown(&self) -> Result<(), Error> {
         let cancel = self
             .channel
-            .basic_cancel(self.tag.into(), BasicCancelOptions::default())
+            .basic_cancel(self.tag.as_str().into(), BasicCancelOptions::default())
             .await;
         let close = self.channel.close(200, "shutdown".into()).await;
         cancel.and(close).map_err(|_| Error::Broker)
+    }
+}
+
+/// A deliberately inactive consumer. No automatic restart or queue polling.
+#[must_use = "call start to resume intake"]
+pub struct StoppedReceiver {
+    connection: Connection,
+    queue: Arc<str>,
+    prefetch: u16,
+    expiry_ms: Option<u32>,
+    deliveries: u64,
+    last_queue_activity_at: SystemTime,
+    state: ReceiverState,
+}
+
+impl StoppedReceiver {
+    /// Reports why the consumer stopped, independent of connection health.
+    pub fn health(&self) -> ReceiverHealth<'_> {
+        ReceiverHealth {
+            name: &self.queue,
+            state: self.state,
+            in_flight_limit: None,
+            deliveries: self.deliveries,
+            last_queue_activity_at: self.last_queue_activity_at,
+        }
+    }
+
+    /// Opens a fresh channel on the same physical queue with the original
+    /// prefetch. Auto-deleting system queues retain their declaration options.
+    pub async fn start(self) -> Result<Receiver, Error> {
+        let mut receiver = self
+            .connection
+            .open_receiver(&self.queue, self.prefetch, self.expiry_ms)
+            .await?;
+        receiver.deliveries = self.deliveries;
+        receiver.last_queue_activity_at = self.last_queue_activity_at;
+        Ok(receiver)
     }
 }
 

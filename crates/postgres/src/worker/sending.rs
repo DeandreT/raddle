@@ -2,8 +2,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use futures_util::FutureExt;
 use raddle::transport::{Transport, TransportError};
-use raddle_policies::{Action, CircuitAdmission, CircuitBreaker, Direction, PolicySet};
+use raddle_policies::{
+    Action, CircuitAdmission, CircuitBreaker, Direction, DriverError, PolicySet,
+};
 use tokio::{
     sync::{Mutex, watch},
     time::Instant,
@@ -78,6 +81,45 @@ fn due_at(now: DateTime<Utc>, delay: Duration) -> Result<DateTime<Utc>, Error> {
 }
 
 impl<T: Transport> OutboxWorker<T> {
+    // Never autocommit a blocked guard: cancellation before COMMIT must
+    // roll back even if PostgreSQL only gets the row lock after shutdown.
+    async fn guard_send_repair(
+        &self,
+        claim: &Claim,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Error> {
+        let mut tx = self.store.pool.begin().await?;
+        sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+            .bind(format!("{}ms", self.policy.timeout().as_millis() + 1000))
+            .execute(&mut *tx)
+            .await?;
+        let changed = sqlx::query(
+            "WITH owned AS MATERIALIZED (
+                SELECT id,lease_until,expires_at FROM raddle_jobs
+                WHERE id=$1 AND owner=$2 AND generation=$3 AND kind='remote'
+                  AND status='active' AND attempts=$4 FOR UPDATE
+             ), guarded AS (
+                UPDATE raddle_jobs j SET last_error='send-repair-uncertain',
+                    lease_until=clock_timestamp()+$5::bigint * interval '1 millisecond'
+                FROM owned WHERE j.id=owned.id AND owned.lease_until>clock_timestamp()
+                  AND (owned.expires_at IS NULL OR owned.expires_at>clock_timestamp())
+                RETURNING j.id
+             )
+             INSERT INTO raddle_policy_attempts(job_id,uncertain) SELECT id,true FROM guarded
+             ON CONFLICT(job_id) DO UPDATE SET uncertain=true",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .bind(claim.attempts)
+        .bind(self.policy.timeout().as_millis() as i64 + 5000)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::StaleClaim);
+        }
+        Ok(tx)
+    }
+
     pub(super) async fn publish_with_policy(
         &self,
         policies: &SendingPolicies,
@@ -161,6 +203,67 @@ impl<T: Transport> OutboxWorker<T> {
             let step = plan
                 .step(claim.attempts as u64, sample)
                 .map_err(|_| Error::Invalid("invalid sending attempt"))?;
+            let exhausted = claim.attempts >= claim.max_attempts
+                && !matches!(step.action, Action::Discard | Action::DeadLetter);
+            let mut repaired = false;
+            if !exhausted && let Some(repair) = plan.sending_recovery(claim.attempts as u64, error)
+            {
+                let deadline = Instant::now() + self.policy.timeout();
+                let mut signal = shutdown.clone();
+                let stop = async {
+                    if let Some(stop) = &mut signal {
+                        let _ = stop.wait_for(|stopping| *stopping).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::pin!(stop);
+                let guard_tx = tokio::select! {
+                    biased;
+                    () = &mut stop => return Ok(()),
+                    () = tokio::time::sleep_until(deadline) => return Ok(()),
+                    result = self.guard_send_repair(claim) => result?,
+                };
+                // Once COMMIT is in flight, its outcome may be unknown. Do
+                // not undo the guard or release the claim on a lost reply.
+                tokio::select! {
+                    biased;
+                    () = &mut stop => return Ok(()),
+                    () = tokio::time::sleep_until(deadline) => return Ok(()),
+                    result = guard_tx.commit(), if Instant::now() < deadline => result?,
+                }
+                let outcome = tokio::select! {
+                    biased;
+                    () = stop => return Ok(()),
+                    () = tokio::time::sleep_until(deadline) => None,
+                    result = std::panic::AssertUnwindSafe(repair).catch_unwind(),
+                        if Instant::now() < deadline => result.ok(),
+                };
+                match outcome {
+                    Some(Ok(())) if Instant::now() < deadline => {
+                        if shutdown
+                            .as_ref()
+                            .is_some_and(|stop| *stop.borrow() || stop.has_changed().is_err())
+                        {
+                            return Ok(());
+                        }
+                        repaired = true;
+                    }
+                    Some(Err(e)) if e != DriverError::RecoveryFailed => {
+                        return Err(Error::Invalid("sending recovery infrastructure failure"));
+                    }
+                    _ => {
+                        tracing::error!(job_id = %claim.id, "send repair interrupted; reconciliation required");
+                        return Ok(());
+                    }
+                }
+            }
+            let now = if repaired {
+                self.outbox_clock(database_clock).await?
+            } else {
+                now
+            };
+            let elapsed = policies.clock.elapsed();
             if let Some(pause) = step.pause {
                 // Validate before changing local state or durable custody.
                 due_at(now, pause)?;
@@ -176,15 +279,24 @@ impl<T: Transport> OutboxWorker<T> {
                 Action::Cooldown(delay) | Action::Schedule(delay) => ("ready", due_at(now, delay)?),
                 _ => return Err(Error::Invalid("unsupported sending policy action")),
             };
-            let changed = sqlx::query(
-                "UPDATE raddle_jobs SET status=$4,available_at=$5,last_error=$6,owner=NULL,lease_until=NULL
-                 WHERE id=$1 AND owner=$2 AND generation=$3 AND kind='remote'
-                   AND status='active' AND lease_until>$7",
+            let changed: bool = sqlx::query_scalar(
+                "WITH owned AS MATERIALIZED (
+                    SELECT id,lease_until FROM raddle_jobs
+                    WHERE id=$1 AND owner=$2 AND generation=$3 AND kind='remote'
+                      AND status='active' FOR UPDATE
+                 ), settled AS (
+                    UPDATE raddle_jobs j SET status=$4,available_at=$5,last_error=$6,owner=NULL,lease_until=NULL
+                    FROM owned WHERE j.id=owned.id AND owned.lease_until>GREATEST($7,clock_timestamp())
+                    RETURNING j.id
+                 ), cleared AS (
+                    UPDATE raddle_policy_attempts SET uncertain=false
+                    WHERE $8 AND job_id IN (SELECT id FROM settled)
+                 ) SELECT EXISTS (SELECT 1 FROM settled)",
             )
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(status)
-            .bind(due).bind(failure_code(error)).bind(now)
-            .execute(&self.store.pool).await?;
-            return if changed.rows_affected() == 1 {
+            .bind(due).bind(failure_code(error)).bind(now).bind(repaired)
+            .fetch_one(&self.store.pool).await?;
+            return if changed {
                 Ok(())
             } else {
                 Err(Error::StaleClaim)

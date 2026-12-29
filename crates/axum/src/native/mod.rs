@@ -8,6 +8,7 @@ mod authentication;
 mod binding;
 mod cache;
 mod contract;
+mod deduplication;
 mod diagnostics;
 mod endpoint;
 #[cfg(feature = "sqlite-replay")]
@@ -32,6 +33,7 @@ pub use authentication::AuthenticationFailure;
 pub use binding::{BindingPolicy, Parameter, ParameterSource, Parameters, RouteParseFailure};
 pub use cache::{CacheEligibility, OutputCache, OutputCachePolicy, ResponseCache};
 pub use contract::{BodyMode, EndpointContract, HttpMethod, MultipartLimits, RoutePrefixes};
+pub use deduplication::{DeduplicationKey, DeduplicationPolicy};
 pub use diagnostics::{
     HttpEndpointDescriptor, HttpForwarding, HttpForwardingMode, HttpForwardingPhase,
     HttpReplayCapability,

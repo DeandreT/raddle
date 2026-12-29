@@ -16,6 +16,8 @@ const OUTBOX_KINDS: &[&str] = &[
     DeliveryKind::SameStoreQueue.as_str(),
 ];
 const CLAIM_SCOPE: &str = "j.kind=ANY($1) AND j.grouping_domain IS NULL
+    AND (j.kind<>'remote' OR NOT EXISTS (
+        SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id AND p.uncertain))
     AND ($3::text[] IS NULL OR j.destination=ANY($3))
     AND ($5::text IS NULL OR j.tenant=$5) AND ($6::uuid[] IS NULL OR j.id=ANY($6))";
 const READY_OR_STALE: &str = "(j.status='ready' OR (j.status='active' AND j.lease_until <= $2))";

@@ -38,8 +38,48 @@ Applications supply bearer authentication, tenant/subject identity, and explicit
 permissions. Operational inspection, metrics, and audited replay are opt-in.
 No listener is started automatically, and payloads are not logged by default.
 
+`ReplayMode::LateTransaction` is an explicit PostgreSQL option for required-key
+JSON endpoints without alternate writers, caching or forwarding. Invalid
+registrations fail rather than silently falling back. Use `context.scope()` for
+business writes and outbox staging. Do not commit directly, call other services,
+or return inline effects: concurrent handlers can both execute, and rollback
+cannot undo external work. After authorization a committed answer wins before
+validation. Otherwise the unique insert at the end of business work arbitrates
+with a five-second wait. A loser rolls back before reading the winner afresh;
+a different fingerprint returns 422 and an unanswered claim returns 409.
+
+Only a JSON serialization error on a successful result commits the business
+writes and outbox with an unanswered claim, returning 500. Oversize responses
+and ordinary precommit failures roll back. A failed commit can have an unknown
+outcome; retry with the same key. Claims remain authoritative until explicitly
+pruned with `Store::prune_http_responses`.
+
 Durable acceptance requires an idempotency key scoped to the authenticated tenant
 and route. A 202 response means custody committed, not handler completion.
+
+## Inline broker push
+
+`push::PushReceiver` mounts an opt-in POST at `/_raddle/push`. Choose
+`require_authorization` or `allow_anonymous` with a fixed application identity.
+The mapper gets at most 1 MiB. Return the original per-item JSON bytes, contract,
+version, stable UUID and positive attempt; never take routing or identity from
+the wrapper. Map malformed input to an empty batch (400); mapper errors return
+500. Oversized bodies return 413; interrupted body reads return 500 for retry.
+All members (up to 128) must decode against registered handlers before
+work. Within a batch the first instance of an original wins; conflicting
+versions, contracts or payloads for the same UUID reject the batch with 422.
+
+Use the handler's PostgreSQL scope for writes. Each member commits separately
+before 200; redelivery skips completed members by endpoint, tenant, subject
+and UUID. A stored fingerprint mismatch returns 422 at that member. An active
+duplicate, handler error, retry or failed success-path send returns 500 and
+stops the batch. Return `HandledError` for a settled error policy. Await a
+dead-letter copy before reporting `DeadLettered`; a later failed fault
+notification cannot undo that decision. The whole request has 15 seconds
+and the mount admits 32 concurrently. Use `Store::prune_http_responses`
+explicitly after the retention period measured from receipt recording, not
+claim acquisition. Remote sends and the
+database commit are not atomic: use stable outgoing identities on retry.
 
 ## Buffered HTTP queue sends
 

@@ -4406,6 +4406,7 @@ dependencies = [
  "raddle-messaging",
  "raddle-mysql",
  "raddle-postgres",
+ "raddle-rabbitmq",
  "raddle-serialization",
  "raddle-sqlite",
  "raddle-tcp",

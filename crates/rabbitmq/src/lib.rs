@@ -19,10 +19,15 @@ mod topology;
 #[cfg(feature = "wolverine-interop")]
 pub mod wolverine;
 
-pub use connection::{Connection, Publisher, Receiver, Route, SystemQueue, SystemReceiver};
+pub use connection::{
+    Connection, Publisher, Receiver, Route, StoppedReceiver, SystemQueue, SystemReceiver,
+};
 pub use delivery::{DeadLetterFailure, DeadLetterReport, HeldMessage, Requeue};
 pub use error::Error;
-pub use health::{EndpointDirection, EndpointHealth, EndpointStatus, TransportHealth};
+pub use health::{
+    EndpointDirection, EndpointHealth, EndpointStatus, ReceiverHealth, ReceiverState,
+    TransportHealth,
+};
 pub use lapin::BasicProperties as NativeProperties;
 pub use named_health::{NamedTransportHealth, TransportChecks};
 #[cfg(feature = "postgres-recovery")]
