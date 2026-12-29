@@ -29,6 +29,8 @@ use tokio::sync::{Semaphore, mpsc};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
+#[path = "durable_grouping/broker.rs"]
+mod broker;
 #[path = "durable_grouping/crash.rs"]
 mod crash;
 #[path = "durable_grouping/tenant_batches.rs"]
@@ -146,6 +148,20 @@ async fn ingress(bus: &MessageBus, envelope: &Envelope) {
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: PgPool) {
+    mixed(pool, None).await;
+}
+
+async fn individual(bus: &MessageBus, broker: &mut Option<broker::Input>, message: Individual) {
+    if let Some(input) = broker {
+        input
+            .deliver(bus, &Envelope::encode(&message).unwrap(), "individual")
+            .await;
+    } else {
+        bus.send(&message, origin()).await.unwrap();
+    }
+}
+
+async fn mixed(pool: PgPool, mut broker: Option<broker::Input>) {
     Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query("CREATE TABLE business(id integer PRIMARY KEY)")
         .execute(&pool)
@@ -200,15 +216,15 @@ async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: P
         .map(|id| format!("cold-{id}"))
         .find(|group| slot(group) != slot(&hot))
         .unwrap();
-    bus.send(
-        &Individual {
+    individual(
+        &bus,
+        &mut broker,
+        Individual {
             id: 1,
             group: hot.clone(),
         },
-        origin(),
     )
-    .await
-    .unwrap();
+    .await;
     let mut host = Host::new(TIMEOUT).unwrap();
     direct.attach(&mut host, Duration::from_millis(10)).unwrap();
     let shutdown = host.handle();
@@ -221,15 +237,15 @@ async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: P
     );
     // A later arrival on the same host must not wait for the hot slot's
     // committed-but-not-yet-joined cleanup to finish.
-    bus.send(
-        &Individual {
+    individual(
+        &bus,
+        &mut broker,
+        Individual {
             id: 7,
             group: cold.clone(),
         },
-        origin(),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
         tokio::time::timeout(TIMEOUT, direct_results.recv())
             .await
@@ -245,8 +261,13 @@ async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: P
             coalesce: coalesce.into(),
         })
         .unwrap();
-        ingress(&bus, &root).await;
-        ingress(&bus, &root).await;
+        for _ in 0..2 {
+            if let Some(input) = &mut broker {
+                input.deliver(&bus, &root, "batch").await;
+            } else {
+                ingress(&bus, &root).await;
+            }
+        }
     }
     let batch_id = batch
         .assemble_grouped("batch", &groups, options, Utc::now(), |envelope| {
@@ -377,12 +398,8 @@ async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: P
         .await
         .unwrap()
         .unwrap();
-    bus.send(&Individual { id: 5, group: hot }, origin())
-        .await
-        .unwrap();
-    bus.send(&Individual { id: 6, group: cold }, origin())
-        .await
-        .unwrap();
+    individual(&bus, &mut broker, Individual { id: 5, group: hot }).await;
+    individual(&bus, &mut broker, Individual { id: 6, group: cold }).await;
     assert_eq!(
         tokio::time::timeout(TIMEOUT, direct_results.recv())
             .await
@@ -443,6 +460,9 @@ async fn hosted_individuals_and_original_batches_share_one_postgres_slot(pool: P
     );
     shutdown.shutdown();
     host.await.unwrap().unwrap();
+    if let Some(input) = broker {
+        input.finish().await;
+    }
 }
 
 #[sqlx::test(migrations = false)]
