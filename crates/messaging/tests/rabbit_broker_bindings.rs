@@ -45,14 +45,12 @@ fn route() -> Route {
     }
 }
 
-fn address(uri: &str) -> (std::net::Ipv4Addr, u16) {
+fn loopback_port(uri: &str) -> u16 {
     let parsed = url::Url::parse(uri).unwrap();
     assert_eq!(parsed.scheme(), "amqp");
-    let Some(url::Host::Ipv4(ip)) = parsed.host() else {
-        panic!("numeric IPv4 required")
-    };
+    let ip: std::net::Ipv4Addr = parsed.host_str().unwrap().parse().unwrap();
     assert!(ip.is_loopback());
-    (ip, parsed.port().unwrap_or(5672))
+    parsed.port().unwrap_or(5672)
 }
 
 #[derive(Debug, PartialEq)]
@@ -150,7 +148,7 @@ impl Peer {
 async fn named_brokers_join_dynamic_publication_with_local_handling() {
     let first = std::env::var("RADDLE_RABBITMQ_TEST_URI").unwrap();
     let second = std::env::var("RADDLE_RABBITMQ_TEST_URI_B").unwrap();
-    assert_ne!(address(&first), address(&second));
+    assert_ne!(loopback_port(&first), loopback_port(&second));
     let east = Connection::connect(&first).await.unwrap();
     let west = Connection::connect(&second).await.unwrap();
     let topology = Topology::new(
