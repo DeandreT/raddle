@@ -1,8 +1,9 @@
 use std::{ops::ControlFlow, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
+use raddle::wire::Envelope;
 use raddle_postgres::{
-    CronSchedule, HandlerFuture, Scope, Store,
+    CronSchedule, Error, HandlerFuture, RecurringTimer, ScheduleKey, Scope, Store,
     cluster::{Cluster, ClusterError, Lease, Node},
 };
 use tracing::Instrument;
@@ -50,6 +51,60 @@ impl Host {
             async move { run_timer(context, &schedule, &cluster, &lease, &store, &*invoke).await }
         })
     }
+
+    /// Registers a Balanced START route that adopts a persisted prescheduled
+    /// cron under its assignment fence before becoming ready. Use a dedicated
+    /// agent for this key. The application owns placement and lease renewal.
+    ///
+    /// The callback receives the canonical occurrence envelope and an SQL
+    /// scope. Its effects and the timer cursor commit together on success.
+    /// A rejection rolls back; the timer continues at the next future tick.
+    /// External effects are outside this fence. Manual requests remain on
+    /// their registered routes, independent of this callback.
+    pub fn postgres_startable_recurring_timer<F>(
+        &mut self,
+        cluster: Cluster,
+        member: Node,
+        agent: &str,
+        key: ScheduleKey,
+        store: Store,
+        invoke: F,
+    ) -> Result<PostgresAgentStart, HostError>
+    where
+        F: for<'a> Fn(Envelope, &'a mut Scope<'static>) -> HandlerFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if !cluster.shares_store_pool(&store) {
+            return Err(HostError::Invalid(
+                "cron timer requires its coordinator's store pool",
+            ));
+        }
+        let invoke = Arc::new(invoke);
+        self.postgres_startable_agent(cluster.clone(), member, agent, move |context, lease| {
+            let (cluster, key, store, invoke) =
+                (cluster.clone(), key.clone(), store.clone(), invoke.clone());
+            async move {
+                if *context.shutdown().borrow() {
+                    return Ok(());
+                }
+                // Once adoption starts, observe its COMMIT result during Host drain.
+                let timer = match store.adopt_recurring_timer(&key, &cluster, &lease).await {
+                    Ok(timer) => timer,
+                    Err(Error::Cluster(ClusterError::StaleLease) | Error::ScheduleCancelled) => {
+                        return Ok(());
+                    }
+                    Err(
+                        Error::Database(_)
+                        | Error::Cluster(ClusterError::Database(_) | ClusterError::Timeout),
+                    ) => return Err(ServiceFailure::Transient),
+                    Err(_) => return Err(ServiceFailure::Permanent),
+                };
+                run_registered(context, &timer, key.name(), &*invoke).await
+            }
+        })
+    }
 }
 
 async fn run_timer<F>(
@@ -92,6 +147,55 @@ where
             return Ok(());
         }
         after = Utc::now().max(due);
+    }
+    Ok(())
+}
+
+async fn run_registered<F>(
+    mut context: ServiceContext,
+    timer: &RecurringTimer,
+    name: &str,
+    invoke: &F,
+) -> Result<(), ServiceFailure>
+where
+    F: for<'a> Fn(Envelope, &'a mut Scope<'static>) -> HandlerFuture<'a>,
+{
+    let mut next = Some(timer.first_due());
+    context.set_ready(true);
+    while let Some(due) = next {
+        let admitted = tokio::select! {
+            biased;
+            () = context.cancelled() => return Ok(()),
+            result = timer.begin_occurrence(due) => result,
+        };
+        match admitted {
+            Ok(Some((envelope, mut scope))) => {
+                let span = tracing::info_span!(
+                    parent: None, "raddle.recurring.occurrence",
+                    schedule.name = name, schedule.occurrence = %due,
+                );
+                let result = if invoke(envelope, &mut scope).instrument(span).await.is_ok() {
+                    scope.commit(Utc::now()).await
+                } else {
+                    scope.rollback().await
+                };
+                result.map_err(|_| ServiceFailure::Transient)?;
+            }
+            Ok(None) => {}
+            Err(Error::Cluster(ClusterError::StaleLease) | Error::ScheduleCancelled) => {
+                return Ok(());
+            }
+            Err(
+                Error::Database(_)
+                | Error::Cluster(ClusterError::Database(_) | ClusterError::Timeout),
+            ) => return Err(ServiceFailure::Transient),
+            Err(_) => return Err(ServiceFailure::Permanent),
+        }
+        next = tokio::select! {
+            biased;
+            () = context.cancelled() => return Ok(()),
+            result = timer.next_after_tick(due) => result.map_err(|_| ServiceFailure::Transient)?,
+        };
     }
     Ok(())
 }

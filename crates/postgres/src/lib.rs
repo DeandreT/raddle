@@ -62,8 +62,8 @@ pub use logical_deduplication::{LogicalDeduplicationMode, LogicalDeduplicationSc
 pub use outgoing_maintenance::OutgoingMaintenance;
 pub use recurring::{
     CronExecutionOptions, CronExecutionPath, CronSchedule, MissedTickPolicy, RecurringOccurrence,
-    RecurringSchedule, RecurringScheduler, ScheduleFailure, ScheduleKey, SchedulePage,
-    ScheduleState,
+    RecurringSchedule, RecurringScheduler, RecurringTimer, ScheduleFailure, ScheduleKey,
+    SchedulePage, ScheduleState,
 };
 pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};

@@ -14,8 +14,10 @@ use crate::{Delivery, DeliveryKind, Error, Scope, Store};
 
 mod control;
 mod cron;
+mod timer;
 pub use control::ScheduleState;
 pub use cron::{CronExecutionOptions, CronExecutionPath, CronSchedule};
+pub use timer::RecurringTimer;
 
 const SCHEDULE_HEADER: &str = "raddle-recurring-schedule";
 
@@ -515,6 +517,7 @@ impl RecurringScheduler {
                 ) inventory
                 CROSS JOIN LATERAL (
                     SELECT CASE
+                        WHEN timer_after IS NOT NULL THEN NULL
                         WHEN preschedule AND (cardinality(pending_jobs)=0 OR pending_needs_repair OR inventory.missing)
                             THEN LEAST(next_due,pending_work_at,$1)
                         WHEN next_due <= $1 THEN next_due
