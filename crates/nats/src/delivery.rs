@@ -104,6 +104,15 @@ impl HeldMessage {
     pub fn subject(&self) -> &str {
         self.message.subject.as_str()
     }
+    /// Sequence for this delivery on its consumer, distinct from the retained
+    /// stream sequence and the application's envelope identity.
+    #[cfg(feature = "wolverine-interop")]
+    pub fn consumer_sequence(&self) -> Result<u64, Error> {
+        self.message
+            .info()
+            .map(|info| info.consumer_sequence)
+            .map_err(|_| Error::Invalid("JetStream metadata"))
+    }
     /// Optional wire reply subject on this JetStream message (untrusted until allowlisted).
     #[cfg(feature = "wolverine-interop")]
     pub fn reply(&self) -> Option<&str> {
