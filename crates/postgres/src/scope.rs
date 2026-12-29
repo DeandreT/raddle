@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgConnectOptions};
 use uuid::Uuid;
 
+use crate::cluster::{Cluster, ClusterError, Lease, exclusive_inbox_agent};
 use crate::grouping::{self, Prepared};
 use crate::{Claim, Delivery, DeliveryKind, Error};
 
@@ -19,7 +20,29 @@ enum Admission<'a> {
     Standard,
     Scheduled,
     Received(Option<&'a KafkaRecordCoordinates>),
+    Exclusive(Option<&'a KafkaRecordCoordinates>),
     Grouped(GroupedStage<'a>),
+}
+
+fn validate_exclusive(envelope: &Envelope, delivery: &Delivery, agent: &str) -> Result<(), Error> {
+    if delivery.kind != DeliveryKind::ExclusiveInbox
+        || delivery.partition_key.as_deref() != Some(delivery.destination.as_str())
+    {
+        return Err(Error::Invalid("invalid exclusive inbox binding"));
+    }
+    if agent != exclusive_inbox_agent(&delivery.destination)? {
+        return Err(ClusterError::StaleLease.into());
+    }
+    envelope.require_plaintext()?;
+    if !envelope
+        .dispatch()
+        .is_some_and(|d| d.is_resolved() && d.group().is_some())
+    {
+        return Err(Error::Invalid(
+            "exclusive ingress requires a resolved group",
+        ));
+    }
+    Ok(())
 }
 
 /// An owned SQLx transaction whose durable effects share the application's connection.
@@ -325,6 +348,62 @@ impl<'connection> Scope<'connection> {
             .await
     }
 
+    /// Admit one resolved business group to an assigned exclusive inbox.
+    ///
+    /// Supply the source, tenant and numbered destination from trusted routing
+    /// configuration, never from message headers. Use the destination itself as
+    /// the SQL predecessor key. The transport key remains part of the envelope.
+    /// Both the owner-local shortcut and broker ingress must use the same custody
+    /// identity. Equivalent redelivery keeps the first coordinates, including None.
+    ///
+    /// Give independent topologies disjoint destinations when they share a jobs
+    /// table and tenant, even across brokers or projects. Source distinguishes
+    /// custody identities, but claim and recovery select by tenant, kind and
+    /// destination. Separate cluster namespaces do not isolate those jobs.
+    ///
+    /// Call on a fresh scope before other writes. This checks the destination's
+    /// exact agent and holds [`Self::enforce_exclusive_admission`]'s fence until
+    /// commit or rollback. Same-slot dispatch contention fails with `55P03`;
+    /// retry outside the handler. Acknowledge only after successful commit.
+    pub async fn stage_received_exclusive(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        delivery: &Delivery,
+        (cluster, lease): (&Cluster, &Lease),
+        coordinates: Option<&KafkaRecordCoordinates>,
+    ) -> Result<Uuid, Error> {
+        if self.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        let operation = StagingOperation::new(self);
+        let result = async {
+            if tenant.contains('\0') || source.contains('\0') {
+                return Err(Error::Invalid("invalid exclusive inbox origin"));
+            }
+            validate_exclusive(envelope, delivery, lease.agent())?;
+            operation
+                .scope
+                .enforce_exclusive_admission(cluster, lease, &delivery.destination)
+                .await?;
+            operation
+                .scope
+                .stage_inner(
+                    source,
+                    tenant,
+                    envelope,
+                    std::slice::from_ref(delivery),
+                    Admission::Exclusive(coordinates),
+                )
+                .await?
+                .pop()
+                .ok_or(Error::Invalid("exclusive custody missing"))
+        }
+        .await;
+        operation.finish(result)
+    }
+
     async fn stage_ingress(
         &mut self,
         source: &str,
@@ -412,14 +491,16 @@ impl<'connection> Scope<'connection> {
     ) -> Result<Vec<Uuid>, Error> {
         let scheduled_contract =
             matches!(admission, Admission::Scheduled).then(|| envelope.contract());
-        let (received, coordinates, grouped) = match admission {
-            Admission::Standard | Admission::Scheduled => (false, None, None),
-            Admission::Received(coordinates) => (true, coordinates, None),
-            Admission::Grouped(grouped) => (true, None, Some(grouped)),
-        };
-        if grouped.is_none() {
+        if !matches!(admission, Admission::Grouped(_) | Admission::Exclusive(_)) {
             envelope.require_legacy_dispatch()?;
         }
+        let (received, coordinates, grouped) = match admission {
+            Admission::Standard | Admission::Scheduled => (false, None, None),
+            Admission::Received(coordinates) | Admission::Exclusive(coordinates) => {
+                (true, coordinates, None)
+            }
+            Admission::Grouped(grouped) => (true, None, Some(grouped)),
+        };
         if source.is_empty()
             || source.len() > 128
             || tenant.is_empty()
@@ -692,3 +773,54 @@ impl<'connection> Scope<'connection> {
 }
 use std::borrow::Cow;
 use std::sync::Arc;
+
+#[cfg(test)]
+#[test]
+fn exclusive_binding_requires_resolved_plaintext_and_the_named_predecessor() -> Result<(), Error> {
+    use raddle::grouping::{Dispatch, DispatchOptions, GroupId};
+    use raddle::wire::WireMessage;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Work {
+        format: String,
+    }
+    impl WireMessage for Work {
+        const NAME: &'static str = "exclusive.validation";
+        const VERSION: u32 = 1;
+    }
+    let mut delivery = Delivery::new(DeliveryKind::ExclusiveInbox, "global-orders1", Utc::now());
+    let agent = exclusive_inbox_agent(&delivery.destination)?;
+    let raw = Envelope::encode(&Work {
+        format: "plain".into(),
+    })?;
+    let resolved = Dispatch::resolved(Some(GroupId::new("")), Some("key".into()));
+    let valid = raw.clone().with_dispatch(resolved.clone())?;
+    assert!(validate_exclusive(&valid, &delivery, &agent).is_err());
+    delivery.partition_key = Some(delivery.destination.clone());
+    validate_exclusive(&valid, &delivery, &agent)?;
+    for denied in [
+        raw.clone(),
+        raw.clone()
+            .with_dispatch(Dispatch::explicit(DispatchOptions {
+                group: Some(GroupId::new("explicit")),
+                partition_key: None,
+            }))?,
+        raw.with_dispatch(Dispatch::resolved(None, None))?,
+        Envelope::encode(&Work {
+            format: "raddle-aes-v1".into(),
+        })?
+        .with_dispatch(resolved)?,
+    ] {
+        assert!(validate_exclusive(&denied, &delivery, &agent).is_err());
+    }
+    assert!(matches!(
+        validate_exclusive(&valid, &delivery, "listener.pg-inbox.global-orders2"),
+        Err(Error::Cluster(ClusterError::StaleLease))
+    ));
+    delivery.partition_key = Some("key".into());
+    assert!(validate_exclusive(&valid, &delivery, &agent).is_err());
+    delivery.partition_key = Some(delivery.destination.clone());
+    delivery.kind = DeliveryKind::Local;
+    assert!(validate_exclusive(&valid, &delivery, &agent).is_err());
+    Ok(())
+}

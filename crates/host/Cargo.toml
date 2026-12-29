@@ -10,6 +10,7 @@ readme = "README.md"
 
 [features]
 mysql-external-tables = ["dep:raddle-mysql"]
+mysql-response-cleanup = ["dep:raddle-mysql"]
 postgres-agent-remote = ["dep:uuid"]
 signals = ["tokio/signal"]
 sqlserver-external-tables = ["dep:raddle-sqlserver"]

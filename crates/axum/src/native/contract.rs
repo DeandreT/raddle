@@ -181,6 +181,8 @@ pub struct EndpointContract {
     /// Separately committed SQLite claims for authenticated POSTs.
     #[cfg(feature = "sqlite-replay")]
     pub sqlite_replay: Option<super::SqliteReplayPolicy>,
+    /// Refuse a repeated synchronous intent without storing its response.
+    pub deduplication: Option<super::DeduplicationPolicy>,
 }
 
 impl EndpointContract {
@@ -263,6 +265,7 @@ impl EndpointContract {
             replay: None,
             #[cfg(feature = "sqlite-replay")]
             sqlite_replay: None,
+            deduplication: None,
         }
     }
 
@@ -327,7 +330,7 @@ impl EndpointContract {
         Ok(vec![path])
     }
 
-    pub(crate) fn validate(&self) -> Result<(), Problem> {
+    pub(crate) fn validate(&self, replay_enabled: bool) -> Result<(), Problem> {
         self.paths()?;
         if self.name.is_empty()
             || self.name.len() > 128
@@ -450,7 +453,7 @@ impl EndpointContract {
             && (self.method != HttpMethod::Get
                 || self.output_cache.is_some()
                 || self.response_cache.is_some()
-                || self.replay_required().is_some()
+                || replay_enabled
                 || !(self.responses.contains(&ResponseKind::Json)
                     || (self.responses.contains(&ResponseKind::Started)
                         && self.response_metadata.get("200").is_some_and(|response| {
@@ -462,6 +465,9 @@ impl EndpointContract {
         if let Some(cache) = &self.response_cache {
             cache.validate()?;
         }
+        if let Some(policy) = &self.deduplication {
+            policy.validate(self)?;
+        }
         if let Some(replay) = &self.replay {
             replay.validate()?;
         }
@@ -469,7 +475,7 @@ impl EndpointContract {
         if let Some(policy) = &self.sqlite_replay {
             policy.validate(self)?;
         }
-        if self.replay_required().is_some() {
+        if replay_enabled {
             if self.output_cache.is_some() {
                 return Err(Problem::invalid(
                     "output cache and response replay cannot share an endpoint",

@@ -130,6 +130,8 @@ pub enum HttpReplayCapability {
     SeparateClaim,
     /// Claim, business work and response use the same transaction.
     SameTransaction,
+    /// Business writes precede unique-key arbitration in the same transaction.
+    LateTransaction,
 }
 
 impl HttpEndpointDescriptor {
@@ -140,6 +142,7 @@ impl HttpEndpointDescriptor {
         version: Option<&str>,
         resource: Option<&str>,
         forwarding: &[HttpForwarding],
+        replay_mode: Option<ReplayMode>,
     ) -> Self {
         Self {
             name: contract.name.clone(),
@@ -160,12 +163,12 @@ impl HttpEndpointDescriptor {
             session_csrf: matches!(contract.csrf, CsrfPolicy::Session(_)),
             rate_policy: contract.rate.as_ref().map(|policy| policy.name.clone()),
             output_cache: contract.output_cache.is_some(),
-            replay: contract.replay_required().map(|_| {
-                match contract.replay.as_ref().map(|p| p.mode) {
-                    Some(ReplayMode::SameTransaction) => HttpReplayCapability::SameTransaction,
-                    _ => HttpReplayCapability::SeparateClaim,
-                }
-            }),
+            replay: match replay_mode {
+                Some(ReplayMode::SameTransaction) => Some(HttpReplayCapability::SameTransaction),
+                Some(ReplayMode::LateTransaction) => Some(HttpReplayCapability::LateTransaction),
+                Some(ReplayMode::SeparateClaim) => Some(HttpReplayCapability::SeparateClaim),
+                None => None,
+            },
             forwarding: forwarding.to_vec(),
         }
     }

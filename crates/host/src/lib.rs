@@ -7,6 +7,8 @@ mod application;
 mod external_tables;
 mod host;
 mod mode;
+#[cfg(feature = "mysql-response-cleanup")]
+mod mysql_response_cleanup;
 mod postgres;
 mod postgres_agent;
 mod postgres_agent_family;
@@ -30,6 +32,8 @@ pub use external_tables::postgres_external_table;
 pub use external_tables::sqlserver_external_table;
 pub use host::{Host, HostError, HostHandle, Snapshot};
 pub use mode::RuntimeMode;
+#[cfg(feature = "mysql-response-cleanup")]
+pub use mysql_response_cleanup::MySqlResponseCleanup;
 pub use postgres::{
     HostDurabilityError, PollSettings, PostgresExclusiveStoreProvider,
     PostgresExclusiveStoreReport, postgres_discovered_exclusive_store_sweep,

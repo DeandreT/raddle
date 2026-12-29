@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -22,6 +23,9 @@ use crate::{
     Cancellation, EndpointObservation, LocalQueue, MessageContext, ObservedOperation, QueueError,
     QueueMode, TrustedOrigin,
 };
+
+mod native_ack;
+pub use native_ack::{AssignedNativeAck, NativeAckIngress, NativeAckProvider};
 
 #[derive(Clone, Copy)]
 pub(super) enum RemoteDispatch {
@@ -614,6 +618,14 @@ impl MessageBus {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
+        if routes.len() > 1
+            && context
+                .envelope()
+                .headers()
+                .contains_key(super::response::RESPONSE_TO)
+        {
+            return Err(BusError::Ambiguous);
+        }
         if context
             .envelope()
             .headers()
@@ -722,6 +734,24 @@ impl MessageBus {
                 .and_then(|envelope| {
                     self.outgoing_headers(&route.destination, envelope, &options.headers)
                 });
+            // Finalize each remote branch once, before any sibling takes custody.
+            let envelope = match (
+                envelope,
+                &self.0.sender_service,
+                &self.0.endpoints[&route.destination],
+            ) {
+                (Ok(envelope), Some(name), Endpoint::Remote(transport))
+                    if !transport.discards() =>
+                {
+                    let grouped = envelope.dispatch().is_some();
+                    match envelope.with_header("raddle-sender-service".into(), name.clone()) {
+                        Err(error) if grouped => return Err(error.into()),
+                        // Ordinary fanout reports this branch's error after trying siblings.
+                        result => result.map_err(BusError::Wire),
+                    }
+                }
+                (other, _, _) => other,
+            };
             if let Ok(envelope) = &envelope {
                 self.check_dispatch_destination(&route.destination, envelope, remote_dispatch)?;
             }
@@ -873,6 +903,7 @@ impl MessageBus {
             original,
             path,
             route_plan,
+            None,
         );
         self.with_endpoint_deadline(destination, admission).await
     }
@@ -891,6 +922,7 @@ impl MessageBus {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_endpoint(
         &self,
         destination: &str,
@@ -899,6 +931,7 @@ impl MessageBus {
         original: Option<&Envelope>,
         path: &[(String, u32)],
         route_plan: Option<&[u8; 32]>,
+        native_slot: Option<&raddle_postgres::cluster::NativeSlotGrant>,
     ) -> Result<(), BusError> {
         let key = (
             context.envelope().contract().to_owned(),
@@ -914,6 +947,9 @@ impl MessageBus {
                 .and_then(|options| options.expiration),
         )?;
         if expires_at.is_some_and(|at| at <= Utc::now()) {
+            if native_slot.is_some() {
+                return Err(BusError::Invalid("expired native delivery"));
+            }
             return Ok(());
         }
         if expires_at.is_some()
@@ -1002,10 +1038,27 @@ impl MessageBus {
                 let required = context.required_response(self)?;
                 let Some(outcome) = queue
                     .submit_inline(async {
+                        // A local admission permit can arrive long after receive.
+                        if let Some(grant) = native_slot {
+                            grant.check().await.map_err(|_| QueueError::Cancelled)?;
+                        }
                         if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            if native_slot.is_some() {
+                                return Err(QueueError::Cancelled);
+                            }
                             return Ok(None);
                         }
-                        execute(context.clone(), deadline, expires_at, pending)
+                        // Retained contexts cannot keep the handler's reply permission alive.
+                        let mut execution = context.clone();
+                        let scope = context
+                            .envelope()
+                            .headers()
+                            .contains_key(super::response::RESPONSE_TO)
+                            .then(|| tokio::sync::watch::channel(AtomicBool::new(false)));
+                        if let Some((_, permission)) = &scope {
+                            execution = execution.with_inline_reply(permission.clone());
+                        }
+                        execute(execution, deadline, expires_at, pending)
                             .await
                             .map(Some)
                     })
@@ -1089,19 +1142,16 @@ impl MessageBus {
                     }
                     return Ok(());
                 }
+                let envelope = context.envelope();
                 let acknowledgement = self.1.observe_tracked_publication(
                     destination,
-                    context.envelope(),
+                    envelope,
                     crate::tracking::ActivityKind::Acknowledged,
                 );
                 let result = transport
-                    .publish(
-                        destination,
-                        Some(context.origin().tenant()),
-                        context.envelope(),
-                    )
+                    .publish(destination, Some(context.origin().tenant()), envelope)
                     .await;
-                self.observe_publication(destination, context.envelope(), result.is_ok());
+                self.observe_publication(destination, envelope, result.is_ok());
                 result?;
                 if let Some(acknowledge) = acknowledgement {
                     acknowledge();

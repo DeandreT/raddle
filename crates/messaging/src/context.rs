@@ -205,6 +205,7 @@ pub struct MessageContext {
     now: DateTime<Utc>,
     cancellation: Cancellation,
     bus: Option<crate::MessageBus>,
+    inline_reply: Option<watch::Receiver<std::sync::atomic::AtomicBool>>,
     local_data: Option<Arc<dyn Any + Send + Sync>>,
     return_data: Option<Arc<dyn Any + Send + Sync>>,
     trace_durable_attempt: bool,
@@ -222,6 +223,7 @@ impl MessageContext {
             now,
             cancellation: Cancellation::new(),
             bus: None,
+            inline_reply: None,
             local_data: None,
             return_data: None,
             trace_durable_attempt: false,
@@ -230,6 +232,14 @@ impl MessageContext {
     /// Authenticated custody identity.
     pub fn origin(&self) -> &TrustedOrigin {
         &self.origin
+    }
+    /// Self-reported sender service, if present. Never use this for authentication,
+    /// tenant selection or reply routing; those rely on [`Self::origin`].
+    pub fn sender_service(&self) -> Option<&str> {
+        self.envelope
+            .headers()
+            .get("raddle-sender-service")
+            .map(String::as_str)
     }
     /// Original message, including untrusted application headers.
     pub fn envelope(&self) -> &Envelope {
@@ -377,7 +387,18 @@ impl MessageContext {
 
     pub(crate) fn with_bus(mut self, bus: crate::MessageBus) -> Self {
         self.bus = Some(bus);
+        self.inline_reply = None;
         self
+    }
+    pub(crate) fn with_inline_reply(
+        mut self,
+        scope: watch::Receiver<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.inline_reply = Some(scope);
+        self
+    }
+    pub(crate) fn inline_reply(&self) -> Option<watch::Receiver<std::sync::atomic::AtomicBool>> {
+        self.inline_reply.clone()
     }
     pub(crate) fn enable_durable_attempt_trace(&mut self) {
         self.trace_durable_attempt = true;
@@ -395,13 +416,25 @@ impl MessageContext {
             .map_err(|_| HeaderError::Invalid)
     }
     /// Correlates a child and copies only allowlisted headers, preserving explicit overrides.
+    /// Response and native RPC controls are never inherited, even with a custom allowlist.
     /// Identity fields remain separate, even if `tenant` or `authorization` is allowlisted.
+    /// Returns a wire error if the resulting envelope exceeds its limits.
     pub fn outgoing(
         &self,
         mut envelope: Envelope,
         headers: &BTreeSet<String>,
     ) -> Result<Envelope, WireError> {
         for name in headers {
+            if matches!(
+                name.as_str(),
+                "raddle-response-to"
+                    | "raddle-required-response"
+                    | "raddle-reply-to"
+                    | "raddle-request-token"
+                    | "raddle-reply-mode"
+            ) {
+                continue;
+            }
             if !envelope.headers().contains_key(name)
                 && let Some(value) = self.envelope.headers().get(name)
             {

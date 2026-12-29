@@ -35,6 +35,22 @@ and unmanaged. Use the unprefixed connection to address external endpoints
 directly. Choose nonoverlapping prefixes per virtual host; prefixes are naming
 conventions and do not replace broker permissions.
 
+`Receiver::health()` samples local intake state, physical queue, live prefetch
+and deliveries returned by `receive` (including redeliveries, not settlements).
+`last_queue_activity_at` starts at consumer registration (zero deliveries) and
+records the last delivery returned to the caller. Health reads, timeouts and
+pause/restart leave that timestamp alone. Broker cancellation becomes visible
+when the stream ends. Prefetch is finite (1–256); zero is not accepted as
+unlimited. Inactive consumers report no live limit (`None`, JSON `null` on
+mounted readiness), not zero. Sample the connection
+and sender separately with `Connection::health()` and `Publisher::health(alias)`.
+
+Use `pause_too_busy()` for explicit backpressure or `stop()` for a deliberate
+shutdown. Both cancel this consumer and close its channel. Drain handlers first:
+unsettled work may be redelivered on retained queues, and auto-deleting queues
+can lose their contents. Call `start()` on the returned registration to resume
+on a fresh channel. No automatic threshold or restart is implied.
+
 Call `system_receiver(SystemQueue::Reply, prefetch)` to open a unique reply
 queue, or `system_receiver(SystemQueue::Control(node), prefetch)` for an
 explicit node's control queue. These opt-in classic queues are durable and

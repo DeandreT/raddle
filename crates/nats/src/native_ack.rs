@@ -1,7 +1,6 @@
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
+use async_nats::HeaderMap;
 use async_nats::jetstream::consumer::AckPolicy;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use raddle::sequencing::SlotSet;
@@ -9,7 +8,10 @@ use raddle::wire::Envelope;
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
-use crate::{ConsumerConfig, Error, HeldMessage, JetStream, Position, Provision, Receiver, Source};
+use crate::{
+    ConsumerConfig, Error, HeldMessage, JetStream, Position, Provision, Receiver, Source,
+    StreamConfig,
+};
 
 const READ_WAIT: Duration = Duration::from_millis(100);
 const DEAD_LETTER_RETRY: Duration = Duration::from_secs(5);
@@ -64,6 +66,12 @@ pub struct NativeAck {
     settings: NativeAckSettings,
     slots: Arc<SlotSet>,
     window: usize,
+    tenants: Option<TenantAssignment>,
+}
+
+struct TenantAssignment {
+    claims: BTreeMap<String, String>,
+    dead_stream: String,
 }
 
 impl JetStream {
@@ -106,6 +114,7 @@ impl JetStream {
             settings,
             slots,
             window,
+            tenants: None,
         })
     }
 }
@@ -122,6 +131,53 @@ impl NativeAck {
         F: Fn(NativeMessage) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = NativeDisposition> + Send + 'static,
     {
+        self.register(host, name, move |input, _| handler(input))
+    }
+
+    /// Trust this endpoint's producers to select among explicit application tenants.
+    /// Each pair maps an exact native `tenant-id` value to a handler tenant.
+    /// Absence uses the configured source tenant. Unknown or repeated values
+    /// (including case variants of the header name) go to the required DLQ.
+    /// `dead_stream` must name a different, directly writable stream in the same
+    /// account. The worker stream cannot use sources or a mirror, and the DLQ
+    /// stream cannot republish. This topology must stay in place while attached.
+    /// The second handler argument is the application tenant; `input.source`
+    /// remains the configured origin. Envelope headers never select either.
+    pub fn attach_with_tenants<F, Fut>(
+        mut self,
+        host: &mut Host,
+        name: &str,
+        tenants: &[(&str, &str)],
+        dead_stream: &str,
+        handler: F,
+    ) -> Result<(), HostError>
+    where
+        F: Fn(NativeMessage, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = NativeDisposition> + Send + 'static,
+    {
+        if self.settings.dead_letter.is_none()
+            || self.settings.stream == dead_stream
+            || crate::jetstream::stream_name(dead_stream).is_err()
+        {
+            return Err(HostError::Invalid(
+                "tenant mapping requires a separate DLQ stream",
+            ));
+        }
+        self.tenants = Some(TenantAssignment {
+            claims: tenant_mapping(tenants)?,
+            dead_stream: dead_stream.to_owned(),
+        });
+        self.register(host, name, move |input, tenant| {
+            let tenant = tenant.unwrap_or_else(|| input.source.tenant.clone());
+            handler(input, tenant)
+        })
+    }
+
+    fn register<F, Fut>(self, host: &mut Host, name: &str, handler: F) -> Result<(), HostError>
+    where
+        F: Fn(NativeMessage, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = NativeDisposition> + Send + 'static,
+    {
         let listener = Arc::new(self);
         let handler = Arc::new(handler);
         host.external_service(name, RestartPolicy::NEVER, move |context| {
@@ -129,6 +185,12 @@ impl NativeAck {
             let handler = Arc::clone(&handler);
             async move {
                 let config = &listener.settings;
+                if let Some(tenants) = &listener.tenants {
+                    listener
+                        .verify_tenant_topology(&tenants.dead_stream)
+                        .await
+                        .map_err(|_| ServiceFailure::Permanent)?;
+                }
                 let receiver = listener
                     .jetstream
                     .receiver(
@@ -148,6 +210,26 @@ impl NativeAck {
         })
     }
 
+    async fn verify_tenant_topology(&self, dead_stream: &str) -> Result<(), Error> {
+        let context = &self.jetstream.context;
+        tokio::time::timeout(self.jetstream.core.bounds.operation_timeout, async {
+            let source = context
+                .get_stream(&self.settings.stream)
+                .await
+                .map_err(|_| Error::Uncertain)?;
+            let dead = context
+                .get_stream(dead_stream)
+                .await
+                .map_err(|_| Error::Uncertain)?;
+            if !isolated_tenant_dlq(&source.cached_info().config, &dead.cached_info().config) {
+                return Err(Error::Invalid("tenant DLQ topology"));
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::Uncertain)?
+    }
+
     async fn run<F, Fut>(
         &self,
         mut receiver: Receiver,
@@ -155,7 +237,7 @@ impl NativeAck {
         handler: &F,
     ) -> Result<(), Error>
     where
-        F: Fn(NativeMessage) -> Fut + Sync,
+        F: Fn(NativeMessage, Option<String>) -> Fut + Sync,
         Fut: Future<Output = NativeDisposition> + Send,
     {
         let mut reading = true;
@@ -212,9 +294,22 @@ impl NativeAck {
 
     async fn process<F, Fut>(&self, mut delivery: HeldMessage, handler: &F) -> Result<(), Error>
     where
-        F: Fn(NativeMessage) -> Fut,
+        F: Fn(NativeMessage, Option<String>) -> Fut,
         Fut: Future<Output = NativeDisposition>,
     {
+        let tenant = if let Some(tenants) = &self.tenants {
+            match claimed_tenant(&tenants.claims, delivery.headers()) {
+                Ok(tenant) => tenant.map(str::to_owned),
+                Err(()) => {
+                    delivery.progress().await?;
+                    return self
+                        .settle(&mut delivery, NativeDisposition::DeadLetter)
+                        .await;
+                }
+            }
+        } else {
+            None
+        };
         let Ok(envelope) = delivery.decode() else {
             return Ok(());
         };
@@ -247,13 +342,26 @@ impl NativeAck {
             source,
             position: delivery.position().clone(),
         };
-        match progress_while(&mut delivery, &mut timer, async { handler(input).await }).await? {
+        let disposition = progress_while(&mut delivery, &mut timer, async {
+            handler(input, tenant).await
+        })
+        .await?;
+        self.settle(&mut delivery, disposition).await
+    }
+
+    async fn settle(
+        &self,
+        delivery: &mut HeldMessage,
+        disposition: NativeDisposition,
+    ) -> Result<(), Error> {
+        match disposition {
             NativeDisposition::Complete => delivery.complete().await,
             NativeDisposition::Retry(delay) => delivery.retry(delay).await,
             NativeDisposition::Discard => delivery.terminate_without_retention().await,
             NativeDisposition::DeadLetter => {
                 if let Some(alias) = &self.settings.dead_letter {
-                    match delivery.dead_letter(alias).await {
+                    let expected_stream = self.tenants.as_ref().map(|t| t.dead_stream.as_str());
+                    match delivery.dead_letter_to(alias, expected_stream).await {
                         Ok(_) => Ok(()),
                         Err(error) => {
                             // A failed copy can be retried. Once termination was
@@ -276,6 +384,55 @@ impl NativeAck {
     }
 }
 
+fn tenant_mapping(entries: &[(&str, &str)]) -> Result<BTreeMap<String, String>, HostError> {
+    if entries.is_empty() {
+        return Err(HostError::Invalid("tenant mapping requires entries"));
+    }
+    let mut tenants = BTreeMap::new();
+    for &(claim, tenant) in entries {
+        if crate::config::name(claim).is_err()
+            || crate::config::name(tenant).is_err()
+            || tenants.insert(claim.into(), tenant.into()).is_some()
+        {
+            return Err(HostError::Invalid("invalid or duplicate tenant mapping"));
+        }
+    }
+    Ok(tenants)
+}
+
+fn isolated_tenant_dlq(source: &StreamConfig, dead: &StreamConfig) -> bool {
+    // The publish expectation protects direct delivery after subject rewrites.
+    // Block server-side forwarding paths that could bypass that expectation.
+    source.name != dead.name
+        && source.mirror.is_none()
+        && source.sources.as_ref().is_none_or(Vec::is_empty)
+        && dead.mirror.is_none()
+        && dead.republish.is_none()
+}
+
+fn claimed_tenant<'a>(
+    tenants: &'a BTreeMap<String, String>,
+    headers: Option<&HeaderMap>,
+) -> Result<Option<&'a str>, ()> {
+    let Some(headers) = headers else {
+        return Ok(None);
+    };
+    let mut claims = headers.iter().filter(|(name, _)| {
+        let name: &str = name.as_ref();
+        name.eq_ignore_ascii_case("tenant-id")
+    });
+    let Some((_, values)) = claims.next() else {
+        return Ok(None);
+    };
+    if claims.next().is_some() || values.len() != 1 {
+        return Err(());
+    }
+    tenants
+        .get(values[0].as_str())
+        .map(|s| Some(s.as_str()))
+        .ok_or(())
+}
+
 async fn progress_while<T>(
     delivery: &mut HeldMessage,
     timer: &mut Interval,
@@ -288,5 +445,75 @@ async fn progress_while<T>(
             _ = timer.tick() => delivery.progress().await?,
             result = &mut work => return Ok(result),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenant_claims_are_exact_or_absent_and_ambiguous_claims_are_rejected() {
+        let tenants = BTreeMap::from([("blue".into(), "north-app".into())]);
+        assert_eq!(claimed_tenant(&tenants, None), Ok(None));
+        let mut headers = HeaderMap::new();
+        headers.insert("tenant", "blue");
+        assert_eq!(claimed_tenant(&tenants, Some(&headers)), Ok(None));
+        headers.insert("Tenant-Id", "blue");
+        assert_eq!(
+            claimed_tenant(&tenants, Some(&headers)),
+            Ok(Some("north-app"))
+        );
+        headers.append("Tenant-Id", "blue");
+        assert_eq!(claimed_tenant(&tenants, Some(&headers)), Err(()));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("tenant-id", "blue");
+        headers.append("TENANT-ID", "blue");
+        assert_eq!(claimed_tenant(&tenants, Some(&headers)), Err(()));
+        for value in ["", "Blue", "south"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("tenant-id", value);
+            assert_eq!(claimed_tenant(&tenants, Some(&headers)), Err(()));
+        }
+    }
+
+    #[test]
+    fn tenant_mapping_rejects_a_dlq_the_listener_can_consume() {
+        use async_nats::jetstream::stream::Source as StreamSource;
+
+        let mut worker = StreamConfig {
+            name: "orders".into(),
+            ..Default::default()
+        };
+        let mut dead = StreamConfig {
+            name: "orders-dead".into(),
+            ..Default::default()
+        };
+        assert!(isolated_tenant_dlq(&worker, &dead));
+        assert!(!isolated_tenant_dlq(&worker, &worker));
+        let source = StreamSource {
+            name: dead.name.clone(),
+            ..Default::default()
+        };
+        worker.sources = Some(vec![source.clone()]);
+        assert!(!isolated_tenant_dlq(&worker, &dead));
+        worker.sources = None;
+        worker.mirror = Some(source);
+        assert!(!isolated_tenant_dlq(&worker, &dead));
+        worker.mirror = None;
+        dead.republish = Some(
+            serde_json::from_value(serde_json::json!({
+                "src": "orders.dead", "dest": "orders.live", "headers_only": false
+            }))
+            .unwrap_or_else(|error| panic!("invalid fixture: {error}")),
+        );
+        assert!(!isolated_tenant_dlq(&worker, &dead));
+
+        assert!(tenant_mapping(&[("blue", "north-app")]).is_ok());
+        assert!(tenant_mapping(&[]).is_err());
+        assert!(tenant_mapping(&[("blue", "north"), ("blue", "south")]).is_err());
+        assert!(tenant_mapping(&[("", "north")]).is_err());
+        assert!(tenant_mapping(&[("blue", "")]).is_err());
     }
 }

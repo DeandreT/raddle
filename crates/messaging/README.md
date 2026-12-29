@@ -14,6 +14,64 @@ Opt-in [buffered native grouping](../../docs/native-grouping.md) adds logical
 group resolution and finite process-local slots over the same publication
 resolver. Unsupported custody and codec profiles are explicitly refused.
 
+## Assigned native acknowledgements
+
+`MessageBus::bind_native_ack` binds a registered inline handler endpoint to
+one trusted origin and physical broker slot. Use a dedicated handler endpoint
+without a local publication route. Every send goes through the broker, including
+from the owner. There is no companion queue, inbox, shortcut or deduplication.
+Handlers must tolerate redelivery. Normal inline ingress still rejects dispatch.
+
+Use the same PostgreSQL database, cluster namespace, provider, `SlotSet` base,
+count and tenant configuration on every participant. The zero-based slot
+maps to `<base>1`, `<base>2`, etc. The first successful grant pins the slot
+count for the namespace and provider/base, including while idle. A different
+count requires a drained cutover to a new base or namespace. The adapter
+must check the actual queue or topic and subscription, authenticate the sender
+and verify its authority to supply the canonical envelope. Only plaintext
+resolved groups without an explicit partition key are accepted. Bind only
+single-active RabbitMQ, exclusive durable Pulsar or standard SQS receivers.
+These are adapter requirements; selecting a provider does not configure it.
+
+Use `ingress.agent()` for `AgentSpec::new` and the Balanced Host's
+`postgres_startable_listener`. In its attach factory, call
+`ingress.activate(cluster, lease)` before opening the receiver. A busy grant
+prevents attachment even after SQL reassignment. Check the grant before each
+pull; `dispatch` checks it again after inline admission. Keep visibility
+renewal active while waiting, running and settling. Check again before positive
+settlement, which requires successful handler completion. On error leave the
+original for recovery. Call `settled()` only after settlement or relinquishment
+has joined. Finish one delivery before dispatching another on this slot.
+
+On graceful stop, halt intake, join admitted work, close the receiver and
+convert the assignment with `into_retirement()` in the listener's withdrawal
+method. Retain the resulting release-only capability until its `withdraw()`
+succeeds. A timeout or lost reply is safe to retry against the same token,
+even after another grant is issued. For failed startup,
+withdraw only if no active receiver or work remains. Never detach callback
+work. A failed or uncertain close, dropped grant, broker disconnect, loss of
+SQL connectivity or expired lease leaves the durable slot guarded.
+
+On Linux a supervisor can call `NativeSlotChild::observe` with the direct,
+live `std::process::Child` after activation. It must share the worker's boot
+and PID namespace. Call `observe_slot(agent)` for each additional grant while
+the child is alive. After the OS confirms exit, `release_after_exit` removes
+only observed tokens. A replacement still needs a current assignment and
+fresh provider attachment. Without a supervised exit or confirmed withdrawal
+the slot stays unavailable. No SQL transaction spans handler or broker I/O.
+
+## Sending from a handler
+
+Use `bus.send_from(&context, &command)` or `bus.publish_from(&context, &event)`
+to carry the conversation ID and trusted origin into a new message. Each child
+gets a fresh ID and records the parent as its cause. `propagate_header` selects
+application headers; reply addresses, request tokens and response requirements
+stay with the parent.
+
+Set `BusBuilder::sender_service` to label ordinary remote sends and publications.
+`context.sender_service()` reads that diagnostic label. Use `context.origin()`
+for the identity authenticated by the receiving application.
+
 ## Starting a PostgreSQL agent over RabbitMQ
 
 Enable `rabbitmq-agent-control` and register `RabbitAgentStart::attach` on a
@@ -70,6 +128,20 @@ Dropping the wait releases its native reply registration. None of these
 undoes remote work. Completion does not imply final broker settlement.
 Plain `send` waits only for admission or transport confirmation, and
 `handle_returning` with `Ok(())` still produces zero messages.
+
+## Explicit replies
+
+`bus.send_with_reply_to(&query, "replies").await` advertises an alias and
+returns the sent ID. On the receiver, register a remote endpoint with that
+alias and bind it to the authenticated tenant and source using `response_route`.
+An inline handler can then call `context.respond_to_sender(&answer).await`.
+Only the configured caller receives that reply. Ordinary returned values
+still follow their publication routes.
+
+Await each reply before sending the next. A failed or cancelled publication
+can leave delivery uncertain, so the handler and its clones cannot send again.
+The permission expires when the handler ends. For a required response, use
+`send_requiring_response` and return the requested type from the handler.
 
 ## Opt-in message start logging
 

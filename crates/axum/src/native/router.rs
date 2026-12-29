@@ -32,6 +32,7 @@ struct Entry {
     action: Action,
     resource: Option<Arc<str>>,
     forwarding: Arc<[super::HttpForwarding]>,
+    replay_mode: Option<super::ReplayMode>,
 }
 
 /// Native registration router and OpenAPI producer; never creates another runtime.
@@ -47,6 +48,7 @@ pub struct NativeApiBuilder {
     schemas: Map<String, Value>,
     cookie_auth: bool,
     missing_response_default: MissingResponse,
+    duplicate_status: StatusCode,
     response_cache: Option<ResponseCache>,
 }
 
@@ -88,6 +90,7 @@ impl NativeApiBuilder {
             schemas,
             cookie_auth: false,
             missing_response_default: MissingResponse::NotFound,
+            duplicate_status: StatusCode::CONFLICT,
             response_cache: None,
         }
     }
@@ -98,6 +101,18 @@ impl NativeApiBuilder {
         let mut builder = Self::new(runtime, sessions);
         builder.cookie_auth = true;
         builder
+    }
+
+    /// Default for opted-in logical duplicates. Explicit endpoint codes win.
+    pub fn default_duplicate_status(&mut self, status: StatusCode) -> Result<&mut Self, Problem> {
+        if !self.routes.is_empty() {
+            return Err(Problem::invalid(
+                "set duplicate status before mounting endpoints",
+            ));
+        }
+        super::deduplication::validate_status(status)?;
+        self.duplicate_status = status;
+        Ok(self)
     }
 
     /// Sets the application default for a missing GET/QUERY response before
@@ -149,13 +164,38 @@ impl NativeApiBuilder {
         &mut self,
         registration: EndpointRegistration<E>,
     ) -> Result<&mut Self, Problem> {
+        let replay_required = registration.replay_required();
+        let replay_mode = registration.contract.replay_required().map(|_| {
+            registration
+                .contract
+                .replay
+                .as_ref()
+                .map_or(super::ReplayMode::SeparateClaim, |p| p.mode)
+        });
+        #[cfg(feature = "mysql-replay")]
+        let replay_mode = replay_mode.or_else(|| {
+            registration.mysql_replay.as_ref().map(|p| {
+                if p.retention.is_some() {
+                    super::ReplayMode::SeparateClaim
+                } else {
+                    super::ReplayMode::SameTransaction
+                }
+            })
+        });
         let EndpointRegistration {
             endpoint,
             mut contract,
             writers,
+            #[cfg(feature = "mysql-replay")]
+            mysql_replay,
             forwarding,
             required_entity,
         } = registration;
+        if contract.deduplication.is_some()
+            && let Some(policy) = &mut Arc::make_mut(&mut contract).deduplication
+        {
+            policy.duplicate_status.get_or_insert(self.duplicate_status);
+        }
         if contract.missing == MissingResponse::Inherit {
             let missing = if contract.method.supports_empty_missing()
                 && self.missing_response_default == MissingResponse::NoContent
@@ -170,8 +210,19 @@ impl NativeApiBuilder {
             && contract.response_cache.is_none()
             && !contract.conditional_json
         {
+            if contract
+                .replay
+                .as_ref()
+                .is_some_and(|policy| policy.mode == super::ReplayMode::LateTransaction)
+            {
+                return Err(Problem::invalid(
+                    "late replay cannot inherit response caching",
+                ));
+            }
             Arc::make_mut(&mut contract).response_cache = Some(cache.clone());
         }
+        #[cfg(feature = "mysql-replay")]
+        let mysql_replay = mysql_replay.map(Arc::new);
         let paths = contract.paths()?;
         let url_reader = contract.versioning.as_ref().is_some_and(|config| {
             !config.neutral
@@ -275,6 +326,7 @@ impl NativeApiBuilder {
             endpoint.as_ref(),
             &contract,
             self.cookie_auth,
+            replay_required,
             &mut schemas,
             writers.as_slice(),
             required_entity.as_ref().map(|required| required.on_missing),
@@ -284,6 +336,8 @@ impl NativeApiBuilder {
         let action_contract = Arc::clone(&contract);
         let cookie_auth = self.cookie_auth;
         let action: Action = Arc::new(move |request, url_version| {
+            #[cfg(feature = "mysql-replay")]
+            let mysql_replay = mysql_replay.clone();
             let (runtime, auth, contract, endpoint, writers, required_entity) = (
                 runtime.clone(),
                 Arc::clone(&auth),
@@ -302,6 +356,8 @@ impl NativeApiBuilder {
                         url_version,
                         writers,
                         required_entity,
+                        #[cfg(feature = "mysql-replay")]
+                        mysql_replay,
                     })
                     .await
                     .map_err(|error| match error {
@@ -375,6 +431,7 @@ impl NativeApiBuilder {
                 action: Arc::clone(&action),
                 resource: resource.clone(),
                 forwarding: Arc::clone(&forwarding),
+                replay_mode,
             });
         }
         self.names.insert(contract.name.clone(), contract);
@@ -395,6 +452,7 @@ impl NativeApiBuilder {
                     entry.version.as_deref(),
                     entry.resource.as_deref(),
                     &entry.forwarding,
+                    entry.replay_mode,
                 )
             })
         })
@@ -682,6 +740,7 @@ fn operation<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
     cookie_auth: bool,
+    replay_required: Option<bool>,
     schemas: &mut Map<String, Value>,
     writers: &[super::ResourceWriter<E::Resource>],
     missing_entity: Option<MissingEntity>,
@@ -813,7 +872,10 @@ fn operation<E: Endpoint>(
     {
         parameters.push(json!({"name":"If-None-Match","in":"header","required":false,"schema":{"type":"string"}}));
     }
-    if let Some(required) = contract.replay_required() {
+    if let Some(policy) = &contract.deduplication {
+        policy.describe(&mut parameters, &mut responses);
+    }
+    if let Some(required) = replay_required {
         parameters.push(json!({"name":"Idempotency-Key","in":"header","required":required,"schema":{"type":"string","minLength":1,"maxLength":128}}));
     }
     if matches!(contract.csrf, super::CsrfPolicy::Session(_)) {
@@ -953,6 +1015,9 @@ fn merge_operation(existing: &mut Value, other: Value) {
                 existing["responses"][status] = response.clone();
             } else {
                 merge_representation(&mut existing["responses"][status], response);
+                if response["x-duplicate-request"] == true {
+                    existing["responses"][status]["x-duplicate-request"] = json!(true);
+                }
             }
         }
     }

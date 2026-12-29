@@ -35,7 +35,10 @@ mod rabbit_shard;
 mod rabbit_system;
 mod response;
 mod routed;
-pub use routed::{InlineIngress, LocalBroadcast, ReceiveAdmission, ReceivingEndpoint};
+pub use routed::{
+    AssignedNativeAck, InlineIngress, LocalBroadcast, NativeAckIngress, NativeAckProvider,
+    ReceiveAdmission, ReceivingEndpoint,
+};
 mod serverless;
 mod streaming;
 #[cfg(feature = "rabbitmq-receive")]
@@ -412,6 +415,7 @@ pub struct BusBuilder {
         BTreeMap<std::any::TypeId, (raddle_policies::PolicySet, raddle_policies::ReplaySafety)>,
     allow_remote: bool,
     propagated: BTreeSet<String>,
+    sender_service: Option<String>,
     execution: Option<LocalQueue>,
     pub(crate) combined: Vec<crate::handler_routing::CombinedHandlers>,
     pub(crate) selected_durable: BTreeMap<String, Key>,
@@ -460,6 +464,7 @@ impl BusBuilder {
             invocation_policies: BTreeMap::new(),
             allow_remote: true,
             propagated: BTreeSet::new(),
+            sender_service: None,
             execution: None,
             combined: Vec::new(),
             selected_durable: BTreeMap::new(),
@@ -815,6 +820,20 @@ impl BusBuilder {
             .push(Arc::new(rule));
         Ok(())
     }
+
+    /// Labels ordinary direct and routed remote publications from this bus.
+    /// This is diagnostic metadata only, never an authenticated identity.
+    /// Requires messaging mode and a nonblank name of at most 128 bytes with
+    /// no control characters. A later valid call replaces the previous label.
+    pub fn sender_service(&mut self, name: &str) -> Result<(), BusError> {
+        self.require_messaging()?;
+        if name.trim().is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            return Err(BusError::Invalid("invalid sender service name"));
+        }
+        self.sender_service = Some(name.to_owned());
+        Ok(())
+    }
+
     /// Allowlists one application header for outgoing correlation propagation.
     pub fn propagate_header(&mut self, name: &str) -> Result<(), BusError> {
         if matches!(name, response::RESPONSE_TO | response::REQUIRED_RESPONSE) {
@@ -1432,6 +1451,46 @@ impl MessageBus {
         let mut context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         context.delivery_options = Some(Arc::new(options.clone()));
         self.dispatch(context, false).await
+    }
+
+    /// Sends a fresh child of this execution through normal Send routing.
+    /// Inherits trusted origin, correlation and allowed application headers, not
+    /// reply authority. The child has its own cancellation signal, independent of
+    /// the parent. A missing route, encoding or dispatch failure returns an error.
+    /// Dropping this future stops waiting but cannot undo accepted deliveries.
+    pub async fn send_from<M: WireMessage>(
+        &self,
+        parent: &MessageContext,
+        message: &M,
+    ) -> Result<(), BusError> {
+        self.dispatch_child(parent, message, true).await
+    }
+
+    /// Publishes a fresh child; as with Publish, no subscribers is a successful no-op.
+    /// Inheritance and independent cancellation follow [`Self::send_from`].
+    /// Encoding and dispatch failures return errors. Failure or cancellation can
+    /// leave some subscribers with accepted deliveries; there is no rollback.
+    pub async fn publish_from<M: WireMessage>(
+        &self,
+        parent: &MessageContext,
+        message: &M,
+    ) -> Result<(), BusError> {
+        self.dispatch_child(parent, message, false).await
+    }
+
+    async fn dispatch_child<M: WireMessage>(
+        &self,
+        parent: &MessageContext,
+        message: &M,
+        required: bool,
+    ) -> Result<(), BusError> {
+        self.0.require_messaging()?;
+        let child = parent.outgoing(Envelope::encode(message)?, &self.0.propagated)?;
+        self.dispatch(
+            MessageContext::new(parent.origin().clone(), child, Utc::now()),
+            required,
+        )
+        .await
     }
 
     /// Dispatches an ingress/contextual envelope. Trusted identity remains separate.

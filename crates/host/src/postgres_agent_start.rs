@@ -3,6 +3,7 @@ use std::{future::Future, sync::Arc, time::Duration};
 use raddle_postgres::Store;
 use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
 use raddle_postgres::events::{AssignedProjectionView, ProjectionVersion};
+use tokio::sync::OwnedMutexGuard;
 use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::host::ServiceControl;
@@ -20,9 +21,36 @@ pub struct PostgresAgentStart {
     agent: String,
     start: Arc<Mutex<Option<oneshot::Sender<Lease>>>>,
     active: watch::Receiver<Option<PostgresAgentHandle>>,
+    pub(super) listener: bool,
+}
+
+pub(super) struct ReservedStart(OwnedMutexGuard<Option<oneshot::Sender<Lease>>>);
+
+impl ReservedStart {
+    pub(super) fn open(&self) -> bool {
+        self.0.as_ref().is_some_and(|send| !send.is_closed())
+    }
+
+    pub(super) async fn queue(
+        mut self,
+        cluster: &Cluster,
+        lease: Lease,
+    ) -> Result<bool, ClusterError> {
+        let send = self.0.take().ok_or(ClusterError::StaleLease)?;
+        if let Err(lease) = send.send(lease) {
+            cluster.release(&lease).await?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
 }
 
 impl PostgresAgentStart {
+    pub(super) fn reserve(&self) -> Option<ReservedStart> {
+        let slot = ReservedStart(self.start.clone().try_lock_owned().ok()?);
+        slot.open().then_some(slot)
+    }
+
     /// Registered cluster namespace for this factory.
     pub fn namespace(&self) -> &str {
         self.destination.namespace()
@@ -122,23 +150,13 @@ impl PostgresAgentStart {
         claim: impl Future<Output = Result<Option<Lease>, E>>,
     ) -> Result<bool, E> {
         // Reserve first so a full or closed route cannot claim a lease.
-        let Ok(mut start) = self.start.try_lock() else {
+        let Some(start) = self.reserve() else {
             return Ok(false);
         };
-        if start.as_ref().is_none_or(oneshot::Sender::is_closed) {
-            return Ok(false);
-        }
         let Some(lease) = claim.await? else {
             return Ok(false);
         };
-        let Some(send) = start.take() else {
-            return Ok(false);
-        };
-        if let Err(lease) = send.send(lease) {
-            self.cluster.release(&lease).await?;
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(start.queue(&self.cluster, lease).await?)
     }
 }
 
@@ -298,6 +316,7 @@ impl Host {
             control,
         )?;
         Ok(PostgresAgentStart {
+            listener: false,
             cluster,
             destination,
             agent: agent.into(),

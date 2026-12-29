@@ -45,6 +45,8 @@ impl Store {
             "WITH selected AS (
                 SELECT id FROM raddle_jobs
                 WHERE tenant=$1 AND destination=$2 AND kind='remote'
+                  AND (id=ANY($3) OR NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p
+                       WHERE p.job_id=raddle_jobs.id AND p.uncertain))
                   AND ((id=ANY($3) AND status='ready')
                     OR ((id=ANY($3) OR id=ANY($4)) AND status='active'
                         AND lease_until<=statement_timestamp()))
