@@ -1,9 +1,11 @@
 //! Confirmed RabbitMQ ingress with PostgreSQL custody before manual ACK.
 use super::*;
+use futures_util::FutureExt;
 use lapin::options::{QueueDeclareOptions, QueueDeleteOptions};
 use raddle::transport::Transport;
 use raddle_rabbitmq::{Connection, Publisher, Queue, Receiver, Route, Topology};
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use uuid::Uuid;
 
 pub(super) struct Input {
@@ -21,6 +23,26 @@ async fn confirmed_mixed_deliveries_share_one_postgres_slot(pool: PgPool) {
     let uri = loopback();
     let connection = Connection::connect(&uri).await.unwrap();
     let queue = format!("mixed-{}", Uuid::new_v4());
+    if let Err(failure) = AssertUnwindSafe(exercise(pool, connection, queue.clone()))
+        .catch_unwind()
+        .await
+    {
+        // The test can fail with an unacked delivery or a broken channel.
+        // Only this run's private queue may be removed unconditionally.
+        let cleanup = async {
+            let inspector = lapin::Connection::connect(&uri, Default::default()).await?;
+            let channel = inspector.create_channel().await?;
+            channel
+                .queue_delete(queue.as_str().into(), Default::default())
+                .await?;
+            inspector.close(200, "cleanup".into()).await
+        };
+        let _ = tokio::time::timeout(TIMEOUT, AssertUnwindSafe(cleanup).catch_unwind()).await;
+        resume_unwind(failure);
+    }
+}
+
+async fn exercise(pool: PgPool, connection: Connection, queue: String) {
     let topology = Topology::new(
         [],
         [Queue {
