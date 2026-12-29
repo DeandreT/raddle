@@ -888,7 +888,7 @@ async fn start_replay(
     let mut scope = policy.store.begin().await.map_err(store_error)?;
     let expires =
         Utc::now() + chrono::Duration::from_std(policy.ttl).map_err(|_| Problem::internal())?;
-    match http_responses::claim(
+    let duplicate = match http_responses::claim(
         &mut scope,
         &key,
         &fingerprint.ok_or_else(Problem::internal)?,
@@ -899,21 +899,25 @@ async fn start_replay(
     {
         ClaimResult::InFlight => Err(Problem::new(StatusCode::CONFLICT)),
         ClaimResult::Mismatch => Err(Problem::new(StatusCode::UNPROCESSABLE_ENTITY)),
-        ClaimResult::Replay(response) => Ok(ReplayStart::Return(replayed(response)?)),
+        ClaimResult::Replay(response) => replayed(response).map(ReplayStart::Return),
         ClaimResult::Claimed(claim) => {
             if policy.mode == ReplayMode::SeparateClaim {
                 scope.commit(Utc::now()).await.map_err(store_error)?;
                 scope = begin_claimed_work(&policy.store, &claim, policy.store.begin()).await?;
             }
             context.scope = Some(scope);
-            Ok(ReplayStart::Run(Some(ReplayState {
+            return Ok(ReplayStart::Run(Some(ReplayState {
                 policy: policy.clone(),
                 claim,
                 committed: false,
-            })))
+            })));
         }
         _ => Err(Problem::internal()),
-    }
+    };
+    // Drop only queues rollback. Release the transaction advisory lock before
+    // a sequential request on another connection can observe a false conflict.
+    scope.rollback().await.map_err(store_error)?;
+    duplicate
 }
 
 // Only this boundary knows a committed claim has not reached business work.
