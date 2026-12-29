@@ -219,6 +219,7 @@ pub struct MessageContext {
     local_data: Option<Arc<dyn Any + Send + Sync>>,
     return_data: Option<Arc<dyn Any + Send + Sync>>,
     trace_durable_attempt: bool,
+    pub(crate) failure_trace: crate::AttemptFailureTrace,
 }
 
 impl MessageContext {
@@ -238,6 +239,7 @@ impl MessageContext {
             local_data: None,
             return_data: None,
             trace_durable_attempt: false,
+            failure_trace: crate::AttemptFailureTrace::Off,
         }
     }
     /// Authenticated custody identity.

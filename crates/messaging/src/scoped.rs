@@ -293,6 +293,7 @@ where
     let decoded = context.envelope().decode::<M>();
     observe_phase(&context, "deserialization", decoded.is_ok());
     if decoded.is_err() {
+        context.failure_trace.decode_failed();
         observe_phase(&context, "attempt_finished", false);
     }
     let message = decoded?;
@@ -309,6 +310,7 @@ where
     {
         Ok(resources) => resources,
         Err(error) => {
+            context.failure_trace.failure("create", &error);
             let rollback = scope.rollback().await;
             observe_phase(&context, "rollback", rollback.is_ok());
             observe_phase(&context, "attempt_finished", false);
@@ -334,6 +336,9 @@ where
             // failure has an uncertain outcome and needs identity reconciliation.
             let commit = scope.commit(Utc::now()).await;
             observe_phase(&context, "commit", commit.is_ok());
+            if commit.is_err() {
+                context.failure_trace.commit_failed();
+            }
             match commit {
                 Ok(()) => {
                     let flushed = AssertUnwindSafe(async { flush.flush(&receipt).await })
@@ -371,6 +376,7 @@ where
             }
         }
         Err(error) => {
+            context.failure_trace.failure("execution", &error);
             // Keep the original failure if rollback also fails; the connection's
             // drop still prevents it being reused as a successful transaction.
             let rollback = scope.rollback().await;

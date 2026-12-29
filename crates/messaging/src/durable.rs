@@ -111,6 +111,7 @@ pub struct DurableEndpoint {
     pub(crate) capture_frozen: bool,
     pub(crate) grouping: Option<Grouping>,
     trace_attempts: bool,
+    failure_trace: crate::AttemptFailureTrace,
 }
 
 impl DurableEndpoint {
@@ -148,6 +149,7 @@ impl DurableEndpoint {
             grouping: None,
             capture_frozen: false,
             trace_attempts: false,
+            failure_trace: crate::AttemptFailureTrace::Off,
         })
     }
     /// Sets the global pre-commit budget before typed handlers are registered.
@@ -215,7 +217,16 @@ impl DurableEndpoint {
         self.trace_attempts = enabled;
     }
 
+    /// Emit parentless `raddle_messaging::attempt_failure` events for failed
+    /// registered attempts, including typed decoding and each inline retry.
+    /// Independent of [`Self::trace_attempts`]; enabling this alone creates no
+    /// identity-bearing span. Cancellation and failures after commit are excluded.
+    pub fn trace_attempt_failures(&mut self, mode: crate::AttemptFailureTrace) {
+        self.failure_trace = mode;
+    }
+
     pub(crate) fn attempt_span(&self, context: &mut MessageContext) -> Span {
+        context.failure_trace = self.failure_trace;
         if !self.trace_attempts {
             return Span::none();
         }
