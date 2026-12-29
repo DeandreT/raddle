@@ -1,4 +1,12 @@
-use super::*;
+use std::{future::Future, sync::Arc, time::Duration};
+
+use chrono::{DateTime, Utc};
+use raddle::ExecutionContext;
+use raddle_postgres::CronSchedule;
+use tokio::sync::watch;
+
+use super::LocalCronControl;
+use crate::{Host, HostError};
 
 /// Attribution for one immediately published local timer occurrence.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -10,14 +18,19 @@ pub struct LocalCronOccurrence {
     pub occurred_at: DateTime<Utc>,
     /// True for an independent request from the control handle.
     pub manual: bool,
+    manual_request: Option<ExecutionContext>,
 }
 
 impl LocalCronOccurrence {
     /// Stable across retries. A manual request never aliases an automatic
     /// firing at the same instant.
     pub fn deduplication_id(&self) -> String {
-        let kind = if self.manual { ":manual" } else { "" };
-        format!("{}{kind}:{}", self.schedule, self.occurred_at.to_rfc3339())
+        // The final UUID component cannot equal the UTC timestamp suffix,
+        // even when a schedule name itself ends in ":manual".
+        match self.manual_request {
+            Some(request) => format!("{}:manual:{}", self.schedule, request.execution_id()),
+            None => format!("{}:{}", self.schedule, self.occurred_at.to_rfc3339()),
+        }
     }
 }
 
@@ -70,6 +83,7 @@ impl Host {
                     schedule: automatic_name.clone(),
                     occurred_at: due,
                     manual: false,
+                    manual_request: None,
                 };
                 let publish = automatic.clone();
                 let shutdown = shutdown.clone();
@@ -89,6 +103,7 @@ impl Host {
                     schedule: name_ref.clone(),
                     occurred_at,
                     manual: true,
+                    manual_request: Some(ExecutionContext::new()),
                 })
             },
         })
@@ -148,9 +163,83 @@ async fn publish_automatic<F, Fut, E>(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::*;
-    use crate::LocalCronTriggerError;
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Duration};
+
+    use chrono::{DateTime, Utc};
+    use raddle_postgres::CronSchedule;
+    use tokio::sync::watch;
+
+    use super::{LocalCronOccurrence, LocalCronRetry};
+    use crate::{Host, LocalCronTriggerError};
+
+    #[tokio::test]
+    async fn simultaneous_manual_requests_have_distinct_clone_stable_ids() {
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let control = host
+            .cron_timer_occurrences(
+                "region.daily",
+                CronSchedule::new("0 0 * * *", None).unwrap(),
+                LocalCronRetry::Never,
+                move |tick| {
+                    sent.send(tick).unwrap();
+                    std::future::ready(Ok::<_, std::convert::Infallible>(()))
+                },
+            )
+            .unwrap();
+        // Use the real manual publisher with the same request instant twice.
+        let at = "2026-01-01T00:00:00Z".parse().unwrap();
+        (control.publish)(at).await.unwrap();
+        (control.publish)(at).await.unwrap();
+        let first = received.try_recv().unwrap();
+        let second = received.try_recv().unwrap();
+        assert_eq!(first.occurred_at, second.occurred_at);
+        assert_ne!(first.deduplication_id(), second.deduplication_id());
+        assert_eq!(first.deduplication_id(), first.clone().deduplication_id());
+        // Host names currently reject colons. Exercise the identifier format
+        // independently of that registration restriction.
+        let mut separated = first;
+        separated.schedule = "region:daily".into();
+        let automatic = LocalCronOccurrence {
+            schedule: "region:daily:manual".into(),
+            occurred_at: at,
+            manual: false,
+            manual_request: None,
+        };
+        assert_ne!(separated.deduplication_id(), automatic.deduplication_id());
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_pending_retry_without_another_attempt() {
+        let calendar = CronSchedule::new("0 0 1 JAN *", None).unwrap();
+        let due = LocalCronOccurrence {
+            schedule: "yearly".into(),
+            occurred_at: calendar.next_after(Utc::now()).unwrap().unwrap(),
+            manual: false,
+            manual_request: None,
+        };
+        let (_pause, paused) = watch::channel(false);
+        let (stop, shutdown) = watch::channel(false);
+        let attempts = Mutex::new(0);
+        let publish = |_| {
+            *attempts.lock().unwrap() += 1;
+            std::future::ready(Err("unavailable"))
+        };
+        let work = super::publish_automatic(
+            due,
+            &calendar,
+            LocalCronRetry::BeforeNext { retries: 2 },
+            paused,
+            shutdown,
+            &publish,
+        );
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        assert_eq!(*attempts.lock().unwrap(), 1);
+        stop.send_replace(true);
+        assert!(futures_util::poll!(&mut work).is_ready());
+        assert_eq!(*attempts.lock().unwrap(), 1);
+    }
 
     #[tokio::test]
     async fn control_reports_grid_and_manual_requests_do_not_retry_or_rearm() {
@@ -230,18 +319,16 @@ mod tests {
             .unwrap();
         assert_eq!(occurrence.occurred_at, due);
         assert!(!occurrence.manual);
-        let manual = LocalCronOccurrence {
-            manual: true,
-            ..occurrence.clone()
-        };
-        assert_ne!(occurrence.deduplication_id(), manual.deduplication_id());
         assert!(control.trigger().await.is_err());
-        assert!(received.try_recv().unwrap().manual);
+        let manual = received.try_recv().unwrap();
+        assert!(manual.manual);
+        assert_ne!(occurrence.deduplication_id(), manual.deduplication_id());
         let retry = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(retry, occurrence);
+        assert_eq!(retry.deduplication_id(), occurrence.deduplication_id());
         handle.shutdown();
         task.await.unwrap().unwrap();
         assert!(received.try_recv().is_err());
@@ -261,9 +348,10 @@ mod tests {
                 schedule: "yearly".into(),
                 occurred_at: calendar.next_after(after).unwrap().unwrap(),
                 manual: false,
+                manual_request: None,
             };
             let attempts = Mutex::new(0);
-            publish_automatic(
+            super::publish_automatic(
                 due,
                 &calendar,
                 LocalCronRetry::BeforeNext { retries: 2 },

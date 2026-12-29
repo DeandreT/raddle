@@ -43,7 +43,8 @@ next future tick.
 `Host::cron_timer_occurrences` passes a `LocalCronOccurrence` to the publisher.
 It carries the schedule name, UTC grid or request time, and a manual flag.
 Use `deduplication_id()` when forwarding the occurrence. Automatic attempts
-share the same ID; a manual trigger uses a separate `:manual:` marker.
+share the same ID. Each manual trigger gets a fresh UUID after `:manual:`,
+even when two requests have the same timestamp. Clones retain that ID.
 The callback owns mapping these values to outgoing application metadata.
 
 `LocalCronRetry::Never` advances after a failed publication, as the date-only
