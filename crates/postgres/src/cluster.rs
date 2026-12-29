@@ -27,6 +27,11 @@ mod pin;
 pub use identity::{NodeDiagnostic, NodeIdentity, NodeRecord};
 pub use pin::AgentPin;
 
+mod native_slot;
+#[cfg(target_os = "linux")]
+pub use native_slot::NativeSlotChild;
+pub use native_slot::NativeSlotGrant;
+
 /// The reserved singleton used for leadership, not a separate election protocol.
 pub const LEADER_AGENT: &str = "_leader";
 
