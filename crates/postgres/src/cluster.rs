@@ -986,7 +986,15 @@ impl Cluster {
             let mut tx = self.pool.begin().await?;
             self.deadlines(&mut tx).await?;
             self.lock(&mut tx, false).await?;
-            self.live_member(&mut tx, lease.owner).await.map_err(|error| match error { ClusterError::DeadMember => ClusterError::StaleLease, other => other })?;
+            if release {
+                self.live_member(&mut tx, lease.owner).await.map_err(|error| match error { ClusterError::DeadMember => ClusterError::StaleLease, other => other })?;
+            } else {
+                // Renewal must coexist with sibling handlers' member KEY SHARE
+                // locks. The agent row below still serializes this exact lease.
+                sqlx::query("SELECT 1 FROM raddle_cluster_members WHERE namespace=$1 AND instance=$2 AND expires_at>clock_timestamp() FOR NO KEY UPDATE")
+                    .bind(&lease.namespace).bind(lease.owner)
+                    .fetch_optional(&mut *tx).await?.ok_or(ClusterError::StaleLease)?;
+            }
             self.lock_agent_row(&mut tx, &lease.agent).await?;
             let changed = sqlx::query("UPDATE raddle_cluster_agents a SET owner=CASE WHEN $5 THEN NULL ELSE owner END,lease_until=CASE WHEN $5 THEN NULL ELSE clock_timestamp()+$6::bigint*interval '1 millisecond' END WHERE namespace=$1 AND name=$2 AND owner=$3 AND epoch=$4 AND lease_until>clock_timestamp() AND EXISTS(SELECT 1 FROM raddle_cluster_members m WHERE m.namespace=a.namespace AND m.instance=$3 AND m.expires_at>clock_timestamp())")
                 .bind(&lease.namespace).bind(&lease.agent).bind(lease.owner).bind(lease.epoch).bind(release).bind(milliseconds(self.options.lease_ttl, 7_200_000)?).execute(&mut *tx).await?;
