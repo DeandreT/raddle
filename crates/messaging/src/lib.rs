@@ -24,6 +24,8 @@ mod ingress;
 mod policy;
 mod policy_queue;
 mod queue;
+#[cfg(feature = "rabbitmq-agent-control")]
+mod rabbit_control;
 #[cfg(feature = "rabbitmq-postgres-recovery")]
 mod rabbit_recovery;
 #[cfg(feature = "rabbitmq-receive")]
@@ -67,6 +69,8 @@ pub use queue::{
     LocalQueue, PartitionWaitingDepth, QueueError, QueueMode, QueueRunner, QueueSettings,
     QueueSnapshot,
 };
+#[cfg(feature = "rabbitmq-agent-control")]
+pub use rabbit_control::{RabbitAgentStart, RabbitAgentStartRefused, RabbitAgentStarted};
 #[cfg(feature = "rabbitmq-postgres-recovery")]
 pub use rabbit_recovery::attach_rabbit_dead_letter_recovery;
 pub use raddle::transport::ReceiveIdempotency;

@@ -17,6 +17,14 @@ The `phase2_wolverine_nats_peer` example's `application` mode also
 dispatches the opposite original through a bound inline ingress before
 double-acknowledging its pull delivery.
 
+For direct `WolverineNatsPeer::send_jetstream` calls, the default broker key is
+the envelope UUID. To override it, set `Nats-Msg-Id` in trusted outbound
+`WolverineMetadata::foreign_headers` (1–256 bytes, no surrounding whitespace
+or ASCII controls). This raw key is not namespaced. Other `Nats-` controls
+and spelling variants are rejected. NATS decoding leaves the broker key on
+the original delivery, out of forwarded metadata. Scheduled publications
+use their own control subjects and do not accept this override.
+
 Configure trusted client/tenant namespaces separately from envelope headers.
 Broker deduplication is scoped and opt-in, with the broker's finite window.
 Consumers retain native receipts across decoding failures and require explicit

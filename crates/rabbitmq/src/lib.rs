@@ -9,6 +9,7 @@ mod connection;
 mod delivery;
 mod error;
 mod health;
+mod named_health;
 mod native;
 #[cfg(feature = "postgres-recovery")]
 mod postgres_recovery;
@@ -23,6 +24,7 @@ pub use delivery::{DeadLetterFailure, DeadLetterReport, HeldMessage, Requeue};
 pub use error::Error;
 pub use health::{EndpointDirection, EndpointHealth, EndpointStatus, TransportHealth};
 pub use lapin::BasicProperties as NativeProperties;
+pub use named_health::{NamedTransportHealth, TransportChecks};
 #[cfg(feature = "postgres-recovery")]
 pub use postgres_recovery::{
     PostgresDeadLetterRecovery, PostgresRecoveryBinding, PostgresRecoveryError,

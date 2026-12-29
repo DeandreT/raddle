@@ -34,8 +34,12 @@ mod completion_schema;
 mod custom_recovery;
 #[path = "durable_policies/exception_hooks.rs"]
 mod exception_hooks;
+#[path = "durable_policies/handler_outcomes.rs"]
+mod handler_outcomes;
 #[path = "durable_policies/policy_clock.rs"]
 mod policy_clock;
+#[path = "durable_policies/process_loss.rs"]
+mod process_loss;
 #[path = "durable_policies/recovery_fences.rs"]
 mod recovery_fences;
 #[path = "durable_policies/rollback_only.rs"]

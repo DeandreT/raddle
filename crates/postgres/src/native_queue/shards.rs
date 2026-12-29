@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use chrono::{DateTime, Utc};
 use raddle::grouping::GroupId;
@@ -8,6 +8,7 @@ use raddle::wire::Envelope;
 use sha2::{Digest, Sha256};
 use sqlx::Postgres;
 use sqlx::{Connection, PgPool, pool::PoolConnection};
+use tokio::sync::Mutex;
 
 use super::Queue;
 use crate::cluster::{
@@ -31,6 +32,8 @@ pub struct QueueShards {
 #[derive(Clone, Debug)]
 pub struct QueueShard {
     queue: Queue,
+    base: String,
+    count: usize,
     agent: String,
     source: String,
 }
@@ -41,6 +44,17 @@ pub struct ShardPublisher<F> {
     pool: PgPool,
     tenant: String,
     group: F,
+    local: Option<LocalSlot>,
+}
+
+type Session = Mutex<Option<PoolConnection<Postgres>>>;
+
+struct LocalSlot {
+    source: String,
+    admission: Arc<Mutex<()>>,
+    session: Weak<Session>,
+    cluster: Cluster,
+    lease: Lease,
 }
 
 /// A provider session that owns one slot under a supplied cluster assignment.
@@ -53,7 +67,8 @@ pub struct AssignedShard {
     tenant: String,
     cluster: Cluster,
     lease: Lease,
-    connection: PoolConnection<Postgres>,
+    admission: Arc<Mutex<()>>,
+    session: Arc<Session>,
 }
 
 /// Observation from a bounded slot poll.
@@ -80,6 +95,8 @@ impl QueueShards {
                 );
                 Ok(QueueShard {
                     queue,
+                    base: base.into(),
+                    count,
                     agent,
                     source,
                 })
@@ -124,8 +141,158 @@ impl QueueShards {
             pool,
             tenant: tenant.into(),
             group,
+            local: None,
         })
     }
+
+    /// Binds a publisher to one activated durable receiver. Other slots and
+    /// withdrawn assignments use the ordinary physical queue. A failed local
+    /// transaction is never retried through the queue: reconcile by message ID.
+    pub fn assigned_publisher<F>(
+        &self,
+        owner: &AssignedShard,
+        group: F,
+    ) -> Result<ShardPublisher<F>, Error>
+    where
+        F: Fn(&Envelope) -> Option<GroupId> + Send + Sync,
+    {
+        if owner.shard.base != self.slots.domain()
+            || owner.shard.count != self.shards.len()
+            || !self.shards.iter().any(|s| s.source == owner.shard.source)
+        {
+            return Err(Error::Invalid("different native shard topology"));
+        }
+        let mut publisher =
+            self.publisher(owner.inbox.store().pool.clone(), &owner.tenant, group)?;
+        publisher.local = Some(LocalSlot {
+            source: owner.shard.source.clone(),
+            admission: owner.admission.clone(),
+            session: Arc::downgrade(&owner.session),
+            cluster: owner.cluster.clone(),
+            lease: owner.lease.clone(),
+        });
+        Ok(publisher)
+    }
+}
+
+impl LocalSlot {
+    // Only a withdrawn session needs the ordinary pool-backed publisher.
+    async fn publish_on_session(
+        &self,
+        shard: &QueueShard,
+        tenant: &str,
+        envelope: &Envelope,
+    ) -> Result<bool, Error> {
+        // Wait without retaining the backend. Release the strong reference
+        // before waking another publisher, even on cancellation or error.
+        let _admission = self.admission.lock().await;
+        let Some(session) = self.session.upgrade() else {
+            return Ok(false);
+        };
+        // Poll takes the same admission gate. Only close can hold this lock.
+        let Ok(mut guard) = session.try_lock() else {
+            return Ok(false);
+        };
+        let Some(connection) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if self.source == shard.source
+            && self.try_inbox(connection, shard, tenant, envelope).await?
+        {
+            return Ok(true);
+        }
+        // The worker may hold the pool's only other connection while it
+        // awaits this send. Use the provider session for a distinct queue
+        // transaction, including when routing to a different slot.
+        let mut tx = connection.begin().await?;
+        shard.queue.insert(&mut tx, envelope, None).await?;
+        shard.queue.signal(&mut tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    // False is only possible before staging, after confirmed rollback.
+    async fn try_inbox(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        shard: &QueueShard,
+        tenant: &str,
+        envelope: &Envelope,
+    ) -> Result<bool, Error> {
+        let mut tx = connection.begin_with(SHARD_TRANSACTION_START).await?;
+        match self.cluster.fence_shard(&mut tx, &self.lease).await {
+            Err(ClusterError::StaleLease) => {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            result => result?,
+        }
+        // Polling uses this same session. Never bypass a committed queue
+        // predecessor, including one held by another transaction.
+        let pending: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM {} WHERE queue=$1)
+             OR EXISTS(SELECT 1 FROM {} WHERE queue=$1 AND due_at <= now())",
+            shard.queue.ready(),
+            shard.queue.scheduled()
+        ))
+        .bind(shard.name())
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending || !quota_available(&mut tx, tenant).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let now = Utc::now();
+        let mut scope = Scope::enroll(tx);
+        scope
+            .stage_received(&shard.source, tenant, envelope, &[shard.delivery(now)])
+            .await?;
+        scope.commit(now).await?;
+        Ok(true)
+    }
+}
+
+// A handler may be awaiting this publisher while its own transaction holds
+// the quota row. Reserve it before staging, never during a fallback attempt.
+async fn quota_available(tx: &mut sqlx::PgConnection, tenant: &str) -> Result<bool, Error> {
+    let existing = sqlx::query("SELECT 1 FROM raddle_quotas WHERE tenant=$1 FOR UPDATE NOWAIT")
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await;
+    match existing {
+        Ok(Some(_)) => return Ok(true),
+        Err(e) if lock_unavailable(&e) => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(None) => {}
+    }
+    // A concurrent first insert is invisible to SELECT. PostgreSQL has no
+    // INSERT NOWAIT; limit the unique-index wait to its minimum positive value.
+    let previous: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout = '1ms'")
+        .execute(&mut *tx)
+        .await?;
+    let inserted =
+        sqlx::query("INSERT INTO raddle_quotas(tenant) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await;
+    match inserted {
+        Err(e) if lock_unavailable(&e) => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(result) if result.rows_affected() == 0 => return Ok(false),
+        Ok(_) => {}
+    }
+    sqlx::query("SELECT set_config('lock_timeout',$1,true)")
+        .bind(previous)
+        .execute(tx)
+        .await?;
+    Ok(true)
+}
+
+fn lock_unavailable(error: &sqlx::Error) -> bool {
+    error.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03")
 }
 
 impl<F> Transport for ShardPublisher<F>
@@ -171,7 +338,19 @@ where
         self.preflight_dispatch(destination, envelope)?;
         let group = (self.group)(envelope);
         let slot = self.shards.slot_for(&self.tenant, group.as_ref(), envelope);
-        let queue = &self.shards.shards[slot].queue;
+        let shard = &self.shards.shards[slot];
+        if let Some(local) = &self.local
+            && local
+                .publish_on_session(shard, &self.tenant, envelope)
+                .await
+                .map_err(|error| match error {
+                    Error::Wire(_) => TransportError::Rejected,
+                    _ => TransportError::Transient,
+                })?
+        {
+            return Ok(());
+        }
+        let queue = &shard.queue;
         queue
             .publisher(self.pool.clone())
             .publish(&queue.name, envelope)
@@ -180,6 +359,13 @@ where
 }
 
 impl QueueShard {
+    fn delivery(&self, now: DateTime<Utc>) -> Delivery {
+        let mut delivery = Delivery::new(DeliveryKind::ExclusiveInbox, self.name(), now);
+        // Both intake paths must wait for unfinished earlier generations.
+        delivery.partition_key = Some(self.name().into());
+        delivery
+    }
+
     /// Logical queue and exclusive worker destination.
     pub fn name(&self) -> &str {
         &self.queue.name
@@ -235,7 +421,8 @@ impl QueueShard {
             tenant: tenant.into(),
             cluster,
             lease,
-            connection,
+            admission: Arc::new(Mutex::new(())),
+            session: Arc::new(Mutex::new(Some(connection))),
         }))
     }
 }
@@ -246,13 +433,15 @@ impl AssignedShard {
     /// transaction checks the assignment independently. Join an in-flight poll
     /// before cooperative shutdown; stop scheduling polls once shutdown begins.
     pub async fn poll(&mut self, now: DateTime<Utc>, limit: u32) -> Result<ShardPoll, Error> {
-        let mut tx = self.connection.begin_with(SHARD_TRANSACTION_START).await?;
+        let admission = self.admission.lock().await;
+        let mut guard = self.session.lock().await;
+        let connection = guard
+            .as_mut()
+            .ok_or(Error::Invalid("closed native shard"))?;
+        let mut tx = connection.begin_with(SHARD_TRANSACTION_START).await?;
         self.cluster.fence_shard(&mut tx, &self.lease).await?;
         let mut scope = Scope::enroll(tx);
-        let mut delivery = Delivery::new(DeliveryKind::ExclusiveInbox, self.shard.name(), now);
-        // A follower must not pass a previous Active generation after hard
-        // loss while that generation still awaits bounded recovery.
-        delivery.partition_key = Some(self.shard.name().into());
+        let delivery = self.shard.delivery(now);
         let admitted = self
             .shard
             .queue
@@ -265,6 +454,8 @@ impl AssignedShard {
             )
             .await?;
         scope.commit(now).await?;
+        drop(guard);
+        drop(admission);
         let assignment = Some(Assignment::Shard(&self.cluster, &self.lease));
         self.inbox
             .release_with_assignment(limit, assignment)
@@ -279,7 +470,9 @@ impl AssignedShard {
     /// Closes the provider session after polls have joined. It does not change
     /// the lease, which the shared placement path may now transfer.
     pub async fn close(self) -> Result<(), Error> {
-        self.connection.close().await?;
+        if let Some(connection) = self.session.lock().await.take() {
+            connection.close().await?;
+        }
         Ok(())
     }
 }

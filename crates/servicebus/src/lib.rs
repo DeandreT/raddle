@@ -15,6 +15,8 @@ mod native_ack;
 mod postgres_recovery;
 mod publisher;
 mod receiver;
+#[cfg(all(test, feature = "atom-topology", feature = "emulator"))]
+mod response_ownership;
 pub mod rules;
 #[cfg(feature = "atom-topology")]
 pub mod topology;
@@ -34,6 +36,7 @@ pub use native_ack::{
     AckBatch, AckDisposition, AckOutcome, AckReceipt, AckShutdown, NativeAckObserver,
     NativeAckOptions, NativeAckPhase, NativeAckReceiver, NativeAckSnapshot,
 };
+
 #[cfg(feature = "postgres-recovery")]
 pub use postgres_recovery::PostgresRecoveryBinding;
 #[cfg(feature = "wolverine-interop")]
@@ -42,3 +45,10 @@ pub use publisher::{Publisher, ScheduledMessage};
 pub use receiver::{
     DeadLetterDiagnostics, DeadLetterMetadata, HeldMessage, Receiver, SessionRenewal, Source,
 };
+
+#[cfg(all(test, feature = "atom-topology", feature = "emulator"))]
+#[tokio::test]
+#[ignore = "requires an empty private Switchyard and scoped Atom principal"]
+async fn scoped_management_denial_preserves_pending_response() -> response_ownership::TestResult {
+    response_ownership::check().await
+}
