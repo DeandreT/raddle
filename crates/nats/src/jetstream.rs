@@ -487,12 +487,7 @@ impl JetStream {
         if at <= chrono::Utc::now() {
             return Err(Error::Invalid("schedule must be in future"));
         }
-        let version = self.core.client.server_info().version;
-        let mut parts = version
-            .trim_start_matches('v')
-            .split('.')
-            .filter_map(|v| v.parse::<u32>().ok());
-        if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (2, 12) {
+        if !supports_scheduling(&self.core.client.server_info().version) {
             return Ok(ScheduleResult::RequiresDurableScheduler);
         }
         let info = tokio::time::timeout(
@@ -575,13 +570,16 @@ impl JetStream {
         }
         if headers.iter().any(|(name, _)| {
             let text: &str = name.as_ref();
-            text.starts_with("Nats-")
+            control_header(text)
         }) {
             return Err(Error::Invalid("native JetStream control header"));
         }
         config::interop_headers(&headers)?;
         if let Some(msg_id) = raw_msg_id {
-            if msg_id.is_empty() || msg_id.len() > 256 || msg_id.bytes().any(|b| b < 32 || b == 127)
+            if msg_id.trim() != msg_id
+                || msg_id.is_empty()
+                || msg_id.len() > 256
+                || msg_id.bytes().any(|b| b < 32 || b == 127)
             {
                 return Err(Error::Invalid("deduplication id"));
             }
@@ -626,18 +624,13 @@ impl JetStream {
         }
         if headers.iter().any(|(name, _)| {
             let text: &str = name.as_ref();
-            text.starts_with("Nats-")
+            control_header(text)
         }) {
             return Err(Error::Invalid("native JetStream control header"));
         }
         config::interop_headers(&headers)?;
 
-        let version = self.core.client.server_info().version;
-        let mut parts = version
-            .trim_start_matches('v')
-            .split('.')
-            .filter_map(|v| v.parse::<u32>().ok());
-        if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (2, 12) {
+        if !supports_scheduling(&self.core.client.server_info().version) {
             return Ok(ScheduleResult::RequiresDurableScheduler);
         }
         let info = tokio::time::timeout(
@@ -890,6 +883,21 @@ fn publish_error(error: async_nats::jetstream::context::PublishError) -> Error {
         _ => Error::Uncertain,
     }
 }
+#[cfg(feature = "wolverine-interop")]
+pub(crate) fn control_header(name: &str) -> bool {
+    name.as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"Nats-"))
+}
+
+fn supports_scheduling(version: &str) -> bool {
+    let mut parts = version.trim_start_matches('v').split('.');
+    matches!(
+        (parts.next().and_then(|s| s.parse::<u32>().ok()), parts.next().and_then(|s| s.parse::<u32>().ok())),
+        (Some(major), Some(minor)) if (major, minor) >= (2, 12)
+    )
+}
+
 fn captures(filter: &str, subject: &str) -> bool {
     let mut subjects = subject.split('.');
     for token in filter.split('.') {
@@ -910,6 +918,15 @@ fn captures(filter: &str, subject: &str) -> bool {
 mod tests {
     use super::{StreamConfig, stream_config, stream_matches};
     use async_nats::jetstream::stream::Compression;
+    #[test]
+    fn native_scheduling_starts_at_server_2_12() {
+        for version in ["2.11.99", "v2.9.12", "2.invalid.14", ""] {
+            assert!(!super::supports_scheduling(version));
+        }
+        for version in ["2.12.0", "v2.14.7", "3.0.0"] {
+            assert!(super::supports_scheduling(version));
+        }
+    }
     #[test]
     fn server_metadata_and_compression_defaults_are_not_application_drift() {
         let expected = StreamConfig {

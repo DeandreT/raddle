@@ -12,6 +12,8 @@ use std::time::Duration;
 
 #[path = "broker/routed_subject.rs"]
 mod routed_subject;
+#[path = "broker/schedule_dedup.rs"]
+mod schedule_dedup;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Order(u32);
