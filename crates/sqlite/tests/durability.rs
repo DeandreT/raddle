@@ -99,6 +99,70 @@ async fn atomic_application_writes_and_restart_recovery() {
 }
 
 #[tokio::test]
+async fn repeated_destinations_keep_exact_ids_after_reopen() {
+    async fn jobs(store: &Store) -> Vec<(String, String, String)> {
+        let mut scope = store.begin().await.unwrap();
+        let rows = sqlx::query_as(
+            "SELECT tenant,destination,id FROM raddle_jobs ORDER BY tenant,destination",
+        )
+        .fetch_all(scope.connection())
+        .await
+        .unwrap();
+        scope.rollback().await.unwrap();
+        rows
+    }
+
+    let (directory, store) = fixture().await;
+    let envelope = Envelope::encode(&Message { value: 42 }).unwrap();
+    let now = envelope.created_at();
+    let delivery = |name| Delivery::new(DeliveryKind::Local, name, now);
+    let mut scope = store.begin().await.unwrap();
+    let ids = scope
+        .stage(
+            "test",
+            "alpha",
+            &envelope,
+            &[delivery("a"), delivery("b"), delivery("a")],
+        )
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], ids[2]);
+    assert_ne!(ids[0], ids[1]);
+    let mut expected = vec![
+        ("alpha".to_owned(), "a".to_owned(), ids[0].to_string()),
+        ("alpha".to_owned(), "b".to_owned(), ids[1].to_string()),
+    ];
+    assert_eq!(jobs(&store).await, expected);
+
+    let mut scope = store.begin().await.unwrap();
+    let sibling = scope
+        .stage("test", "beta", &envelope, &[delivery("a")])
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    assert_eq!(sibling.len(), 1);
+    assert!(!ids.contains(&sibling[0]));
+    expected.push(("beta".to_owned(), "a".to_owned(), sibling[0].to_string()));
+    store.close().await;
+
+    let reopened = Store::open(directory.path().join("messages.sqlite"))
+        .await
+        .unwrap();
+    assert_eq!(jobs(&reopened).await, expected);
+    let mut scope = reopened.begin().await.unwrap();
+    let reversed = scope
+        .stage("test", "alpha", &envelope, &[delivery("b"), delivery("a")])
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    assert_eq!(reversed, [ids[1], ids[0]]);
+    assert_eq!(jobs(&reopened).await, expected);
+    reopened.close().await;
+}
+
+#[tokio::test]
 async fn duplicate_content_is_idempotent_but_conflicts_rollback_all_effects() {
     let (_directory, store) = fixture().await;
     let now = Utc::now();
