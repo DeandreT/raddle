@@ -1,4 +1,4 @@
-//! Migration compatibility with already persisted legacy job states.
+//! Dead-letter selection, migration compatibility and replay.
 #![allow(clippy::unwrap_used)]
 
 use std::{borrow::Cow, collections::BTreeMap};
@@ -6,7 +6,8 @@ use std::{borrow::Cow, collections::BTreeMap};
 use chrono::Utc;
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{
-    Delivery, DeliveryKind, Error, HandlerFailure, JobStatus, RetryPolicy, Store, Worker,
+    DeadLetterSelection, Delivery, DeliveryKind, Error, HandlerFailure, JobStatus, RetryPolicy,
+    Store, Worker,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -332,6 +333,83 @@ async fn edited_replay_preserves_ordinary_and_recovered_admission(pool: PgPool) 
     .await
     .unwrap();
     assert_eq!(audit, ["try original", "correct bad input"]);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn header_totals_follow_the_candidate_cursor_through_empty_pages(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    let diagnostics = BTreeMap::new();
+    let mut messages = Vec::new();
+    let mut jobs = Vec::new();
+    for value in ["red", "blue", "red", "Red", "red", "red"] {
+        let envelope = Envelope::encode(&Failed {
+            private: "bad".into(),
+        })
+        .unwrap()
+        .with_header("color".into(), value.into())
+        .unwrap();
+        let recover =
+            |tenant| store.recover_dead_letter("source", tenant, "orders", &envelope, &diagnostics);
+        messages.push(envelope.id());
+        jobs.push(recover("north").await.unwrap());
+        if jobs.len() == 1 {
+            recover("south").await.unwrap();
+        }
+    }
+    sqlx::query("UPDATE raddle_jobs SET envelope=$1 WHERE id=$2")
+        .bind(b"unreadable".as_slice())
+        .bind(jobs[2])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut selection = DeadLetterSelection {
+        limit: 2,
+        message_ids: &messages[..5],
+        failure_group: Some("native-dead-letter"),
+        header: Some(("color", "red")),
+        ..Default::default()
+    };
+    // Each page is a live read. Only a missing cursor ends the scan.
+    let mut pages = Vec::new();
+    let mut selected = Vec::new();
+    let mut total = 0_u64;
+    loop {
+        let page = store
+            .summarize_dead_letters("north", &selection)
+            .await
+            .unwrap();
+        pages.push((page.matched, page.unreadable));
+        selected.extend(page.job_ids());
+        total += u64::from(page.matched);
+        assert_eq!(page.groups.len(), page.matched as usize);
+        for group in page.groups {
+            assert_eq!(group.failure_group, "native-dead-letter");
+            assert_eq!(group.count, 1);
+        }
+        let Some(next) = page.next_after else { break };
+        assert!(next > selection.after);
+        selection.after = next;
+    }
+    assert_eq!(pages, [(1, 0), (0, 1), (1, 0)]);
+    assert_eq!(total, 2);
+    assert_eq!(selected, [jobs[0], jobs[4]]);
+    selection.after = 0;
+    selection.failure_group = Some("other");
+    assert_eq!(
+        store
+            .summarize_dead_letters("north", &selection)
+            .await
+            .unwrap()
+            .matched,
+        0
+    );
+    let custody: (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE status='dead'), (SELECT count(*) FROM raddle_replay_audit) FROM raddle_jobs",
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(custody, (7, 0));
 }
 
 async fn migration_checksums(pool: &PgPool) -> Vec<(i64, Vec<u8>)> {
