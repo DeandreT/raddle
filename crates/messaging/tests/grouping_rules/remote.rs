@@ -88,6 +88,30 @@ async fn grouped_publisher_resolves_typed_sends_without_forwarding_ingress() {
     assert!(rx.try_recv().is_err());
 }
 
+#[test]
+fn legacy_intents_reject_grouped_publishers_even_without_rules() {
+    let work = Work { id: 1, key: None };
+    let context = MessageContext::new(origin(), Envelope::encode(&work).unwrap(), Utc::now());
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut plain = BusBuilder::new(RuntimeBuilder::default().build());
+    plain.remote("peer", Publisher(tx.clone())).unwrap();
+    plain.route::<Work>("peer").unwrap();
+    let outgoing = plain.build().intent(&work, &context, true).unwrap();
+    assert_eq!(outgoing.deliveries.len(), 1);
+    assert_eq!(outgoing.deliveries[0].destination, "peer");
+
+    let mut grouped = BusBuilder::new(RuntimeBuilder::default().build());
+    grouped.grouped_remote("peer", Publisher(tx)).unwrap();
+    grouped.route::<Work>("peer").unwrap();
+    assert!(matches!(
+        grouped.build().intent(&work, &context, true),
+        Err(raddle_messaging::BusError::Invalid(
+            "native grouping returned intents require future prepared custody"
+        ))
+    ));
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn remote_grouping_requires_opt_in_and_checks_dispatch_before_buffering() {
     let (tx, mut rx) = mpsc::channel(2);

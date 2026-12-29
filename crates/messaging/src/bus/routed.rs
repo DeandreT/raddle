@@ -1402,9 +1402,10 @@ impl MessageBus {
             .0
             .resolver
             .grouping_active(&(envelope.contract().to_owned(), envelope.version()))
-            || routes
-                .iter()
-                .any(|route| self.0.is_partitioned(&route.destination))
+            || routes.iter().any(|route| {
+                self.0.is_partitioned(&route.destination)
+                    || self.0.grouped_remotes.contains(&route.destination)
+            })
         {
             return Err(BusError::Invalid(
                 "native grouping returned intents require future prepared custody",
