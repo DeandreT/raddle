@@ -20,6 +20,22 @@ Workers and migrations are explicit. Confirmed remote publication remains
 at-least-once: a crash after broker acceptance can cause republishing, so consumers
 must be idempotent. PostgreSQL 14 or later is the supported database baseline.
 
+### Outgoing sender circuits
+
+`OutboxWorker::with_sending_policies` applies matching sending rules before
+the fallback circuit. A fixed schedule uses its configured delay. Unmatched
+transient failures use `RetryPolicy` (doubling backoff with deterministic
+job-ID jitter, capped at the configured maximum).
+
+Each registered destination has its own gate within that worker. A paused
+destination returns unsent claims to PostgreSQL without charging an attempt.
+Other destinations can progress. When the pause expires, the next eligible
+send acts as the probe. A counted failure starts another pause; success
+resumes sending. Wolverine's sender watcher uses a separate connectivity
+ping. Raddle persists job deadlines, while circuit state stays local to
+the worker. Unpartitioned retries can change order; the original failed
+message need not be the probe.
+
 `DurabilityPass` is an explicit trigger for a store without ordinary pollers
 running against the same jobs. Register inbox handlers and run a bounded pass
 to recover outgoing and incoming work, including jobs that have become due.
