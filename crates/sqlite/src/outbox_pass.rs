@@ -118,7 +118,9 @@ impl<T: Transport> OutboxWorker<T> {
     /// sequence and time exclude new jobs, future bookings and later retries.
     ///
     /// `max_duration` (1 ms–1 hour) bounds admission. An admitted publication
-    /// retains its worker timeout and settlement. The file-wide lease excludes
+    /// retains its worker timeout and settlement even if renewal fails. A
+    /// renewal error stops further admission and is returned after that job.
+    /// The file-wide lease excludes
     /// other passes, not ordinary workers. Cancellation drops renewal; after
     /// 20 seconds without renewal a successor can acquire the file. A send
     /// interrupted before settlement may reach the transport more than once.
@@ -201,13 +203,21 @@ impl<T: Transport> OutboxWorker<T> {
             // single-connection pool as renewal. No detached renewer survives.
             let mut work = std::pin::pin!(self.process_outbox(job));
             let mut renew = std::pin::pin!(pass.heartbeat(&self.store));
+            let mut renewal_failure = None;
             poll_fn(|cx| {
-                if let Poll::Ready(result) = renew.as_mut().poll(cx) {
-                    return Poll::Ready(result);
+                // A failed pass lease revokes new admission, not the job's
+                // generation. Never poll the completed heartbeat again.
+                if renewal_failure.is_none()
+                    && let Poll::Ready(Err(error)) = renew.as_mut().poll(cx)
+                {
+                    renewal_failure = Some(error);
                 }
-                work.as_mut().poll(cx).map(|r| r.map(|_| ()))
+                work.as_mut().poll(cx)
             })
             .await?;
+            if let Some(error) = renewal_failure {
+                return Err(error);
+            }
             report.claimed += 1;
         }
         report.limit_reached = true;

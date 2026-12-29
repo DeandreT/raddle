@@ -119,6 +119,114 @@ async fn abandoned_owner_cannot_renew_claim_or_release_over_a_successor() {
 }
 
 #[tokio::test]
+async fn busy_heartbeat_finishes_the_admitted_send_before_returning_failure() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (dir, writer, peer) = stores().await;
+    let first = stage(&writer, 1).await;
+    let next = stage(&writer, 2).await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let renewing = Arc::new(Notify::new());
+    let db = Store::new(
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .before_acquire({
+                let armed = armed.clone();
+                let renewing = renewing.clone();
+                move |_, _| {
+                    if armed.swap(false, Ordering::SeqCst) {
+                        renewing.notify_one();
+                    }
+                    Box::pin(async { Ok(true) })
+                }
+            })
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(dir.path().join("pass.db"))
+                    .busy_timeout(Duration::from_millis(40)),
+            )
+            .await
+            .unwrap(),
+    );
+    let gate = Gate::default();
+    let worker = OutboxWorker::try_new(db.clone(), gate.clone(), WAIT).unwrap();
+    let run = worker.run_pass("orders", 3, Instant::now() + WAIT, Duration::from_secs(3));
+    let contend = async {
+        gate.entered.notified().await;
+        let conflict = writer.begin().await.unwrap();
+        armed.store(true, Ordering::SeqCst);
+        // No other operation uses the worker pool while the send is held.
+        // Reacquiring its sole connection proves the blocked BEGIN returned.
+        renewing.notified().await;
+        let returned = db.pool.acquire().await.unwrap();
+        conflict.commit(Utc::now()).await.unwrap();
+        drop(returned);
+        gate.resume.notify_one();
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(run, contend) })
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(Error::Database(sqlx::Error::Database(ref db)))
+        if db.code().as_deref() == Some("5"))
+    );
+    let job = peer.inspect("tenant", first).await.unwrap().unwrap();
+    assert_eq!((job.status.as_str(), job.attempts), ("completed", 1));
+    let pending = peer.inspect("tenant", next).await.unwrap().unwrap();
+    assert_eq!((pending.status.as_str(), pending.attempts), ("ready", 0));
+    let leases: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_outbox_pass")
+        .fetch_one(&peer.pool)
+        .await
+        .unwrap();
+    assert_eq!(leases, 0);
+    db.close().await;
+    writer.close().await;
+    peer.close().await;
+}
+
+#[tokio::test]
+async fn stale_job_generation_does_not_block_owned_pass_release() {
+    let (_dir, left, right) = stores().await;
+    let id = stage(&left, 1).await;
+    let gate = Gate::default();
+    let worker = OutboxWorker::try_new(left.clone(), gate.clone(), WAIT).unwrap();
+    let take_over = async {
+        gate.entered.notified().await;
+        // Advance the ordinary claim API's logical clock past the job lease.
+        // The independent pass lease still follows the real file clock.
+        let mut claims = right
+            .claim_for(
+                DeliveryKind::Remote,
+                "orders",
+                1,
+                WAIT,
+                Utc::now() + chrono::TimeDelta::seconds(30),
+            )
+            .await
+            .unwrap();
+        let replacement = claims.pop().unwrap();
+        assert_eq!(replacement.id().unwrap(), id);
+        gate.resume.notify_one();
+        replacement
+    };
+    let (result, replacement) = timeout(WAIT, async {
+        tokio::join!(worker.run_recovery_pass("orders", 1, WAIT), take_over)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().claimed, 1);
+    let job = right.inspect("tenant", id).await.unwrap().unwrap();
+    assert_eq!((job.status.as_str(), job.attempts), ("active", 2));
+    let successor = acquire(&right, TTL).await;
+    successor.release(&right).await.unwrap();
+    right
+        .complete(&replacement, Utc::now() + chrono::TimeDelta::seconds(31))
+        .await
+        .unwrap();
+    left.close().await;
+    right.close().await;
+}
+
+#[tokio::test]
 async fn exhausted_writer_wait_never_admits_a_job() {
     let (_dir, left, right) = stores().await;
     let id = stage(&left, 1).await;
