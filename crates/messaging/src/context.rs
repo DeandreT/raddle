@@ -231,6 +231,14 @@ impl MessageContext {
     pub fn origin(&self) -> &TrustedOrigin {
         &self.origin
     }
+    /// Self-reported sender service, if present. Never use this for authentication,
+    /// tenant selection or reply routing; those rely on [`Self::origin`].
+    pub fn sender_service(&self) -> Option<&str> {
+        self.envelope
+            .headers()
+            .get("raddle-sender-service")
+            .map(String::as_str)
+    }
     /// Original message, including untrusted application headers.
     pub fn envelope(&self) -> &Envelope {
         &self.envelope
@@ -395,13 +403,25 @@ impl MessageContext {
             .map_err(|_| HeaderError::Invalid)
     }
     /// Correlates a child and copies only allowlisted headers, preserving explicit overrides.
+    /// Response and native RPC controls are never inherited, even with a custom allowlist.
     /// Identity fields remain separate, even if `tenant` or `authorization` is allowlisted.
+    /// Returns a wire error if the resulting envelope exceeds its limits.
     pub fn outgoing(
         &self,
         mut envelope: Envelope,
         headers: &BTreeSet<String>,
     ) -> Result<Envelope, WireError> {
         for name in headers {
+            if matches!(
+                name.as_str(),
+                "raddle-response-to"
+                    | "raddle-required-response"
+                    | "raddle-reply-to"
+                    | "raddle-request-token"
+                    | "raddle-reply-mode"
+            ) {
+                continue;
+            }
             if !envelope.headers().contains_key(name)
                 && let Some(value) = self.envelope.headers().get(name)
             {

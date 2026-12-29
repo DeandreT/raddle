@@ -1089,19 +1089,25 @@ impl MessageBus {
                     }
                     return Ok(());
                 }
+                let stamped;
+                let envelope = if let Some(name) = &self.0.sender_service {
+                    stamped = context
+                        .envelope()
+                        .clone()
+                        .with_header("raddle-sender-service".into(), name.clone())?;
+                    &stamped
+                } else {
+                    context.envelope()
+                };
                 let acknowledgement = self.1.observe_tracked_publication(
                     destination,
-                    context.envelope(),
+                    envelope,
                     crate::tracking::ActivityKind::Acknowledged,
                 );
                 let result = transport
-                    .publish(
-                        destination,
-                        Some(context.origin().tenant()),
-                        context.envelope(),
-                    )
+                    .publish(destination, Some(context.origin().tenant()), envelope)
                     .await;
-                self.observe_publication(destination, context.envelope(), result.is_ok());
+                self.observe_publication(destination, envelope, result.is_ok());
                 result?;
                 if let Some(acknowledge) = acknowledgement {
                     acknowledge();
