@@ -103,6 +103,39 @@ struct Entry {
 }
 
 impl Publisher {
+    #[cfg(feature = "assigned-shards")]
+    fn prepare_shard(&self, alias: &str, envelope: &Envelope) -> Result<(&Route, Entry), Error> {
+        let route = self.routes.get(alias).ok_or(Error::Configuration)?;
+        if route.queue.name().is_fifo() {
+            return Err(Error::Configuration);
+        }
+        let message = Canonical.encode(envelope)?;
+        let size = message.size()?;
+        if size > MESSAGE_BYTES || message.body.len() > MESSAGE_BYTES - 4096 {
+            return Err(Error::Mapping);
+        }
+        let entry = Entry {
+            attributes: message.sqs_attributes()?,
+            body: message.body,
+            group: None,
+            dedup: None,
+            delay: None,
+            size,
+        };
+        Ok((route, entry))
+    }
+
+    #[cfg(feature = "assigned-shards")]
+    pub(crate) fn preflight_shard(&self, alias: &str, envelope: &Envelope) -> Result<(), Error> {
+        self.prepare_shard(alias, envelope).map(|_| ())
+    }
+
+    #[cfg(feature = "assigned-shards")]
+    pub(crate) async fn send_shard(&self, alias: &str, envelope: &Envelope) -> Result<(), Error> {
+        let (route, entry) = self.prepare_shard(alias, envelope)?;
+        self.send(route, entry).await.map(|_| ())
+    }
+
     /// Binds explicit aliases to queues on this client without creating resources.
     pub fn new(
         client: Client,

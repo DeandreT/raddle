@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "assigned-shards")]
+#[path = "standard_partial_batches/shards.rs"]
+mod shards;
+
 #[derive(Serialize, Deserialize)]
 struct Event(String);
 
@@ -35,6 +39,13 @@ struct Script {
 
 impl Script {
     fn new(replies: Vec<Value>) -> Self {
+        let mut replies = replies.into_iter();
+        Self::respond(move |_, _, _| Some(replies.next().unwrap()))
+    }
+
+    fn respond(
+        mut reply_to: impl FnMut(SocketAddr, &str, &Value) -> Option<Value> + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let endpoint = format!("http://{addr}");
@@ -49,7 +60,6 @@ impl Script {
         );
         let (tx, calls) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let mut replies = replies.into_iter();
             for socket in listener.incoming() {
                 let mut socket = socket.unwrap();
                 let timeout = Some(Duration::from_secs(5));
@@ -78,9 +88,12 @@ impl Script {
                 }
                 let mut body = vec![0; length.unwrap()];
                 reader.read_exact(&mut body).unwrap();
-                tx.send((target.unwrap(), serde_json::from_slice(&body).unwrap()))
-                    .unwrap();
-                let reply = replies.next().unwrap().to_string();
+                let target = target.unwrap();
+                let body = serde_json::from_slice(&body).unwrap();
+                let reply = reply_to(addr, &target, &body);
+                tx.send((target, body)).unwrap();
+                let Some(reply) = reply else { continue };
+                let reply = reply.to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             }
         });

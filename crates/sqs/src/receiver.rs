@@ -230,6 +230,8 @@ pub struct Receiver {
     settings: ReceiveSettings,
     mapper: Option<Arc<dyn EnvelopeMapper>>,
     dispatch_verifier: Option<Box<DispatchVerifier>>,
+    #[cfg(feature = "assigned-shards")]
+    assigned_standard: bool,
     owner: Uuid,
     identity: Uuid,
     permits: Arc<Semaphore>,
@@ -269,6 +271,8 @@ impl Receiver {
             queue,
             mapper: None,
             dispatch_verifier: None,
+            #[cfg(feature = "assigned-shards")]
+            assigned_standard: false,
             owner: Uuid::new_v4(),
             identity,
             permits: Arc::new(Semaphore::new(if fifo {
@@ -300,6 +304,19 @@ impl Receiver {
         }
         self.dispatch_verifier = Some(Box::new(verify));
         Ok(self)
+    }
+
+    #[cfg(feature = "assigned-shards")]
+    pub(crate) fn assigned_standard(
+        self,
+        verify: impl Fn(&Envelope) -> Result<(), Error> + Send + Sync + 'static,
+    ) -> Result<Self, Error> {
+        if self.queue.name().is_fifo() {
+            return Err(Error::Configuration);
+        }
+        let mut receiver = self.verify_dispatch(verify)?;
+        receiver.assigned_standard = true;
+        Ok(receiver)
     }
 
     /// Bounded poll; expired incomplete fragments are released locally without deletion.
@@ -440,6 +457,12 @@ impl Receiver {
                 return Err(Error::Rejected);
             }
             let verify = self.dispatch_verifier.as_deref().ok_or(Error::Rejected)?;
+            #[cfg(feature = "assigned-shards")]
+            if self.assigned_standard {
+                // The numbered queue carries the group; no FIFO key is required.
+                verify(&envelope)?;
+                return Ok(envelope);
+            }
             let group = project_broker_group(&envelope, None)?;
             DeliveryOptions {
                 group,
