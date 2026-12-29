@@ -52,8 +52,8 @@ For each `Shard::destination()` (for example `global-shop.orders1`), register
 `AgentSpec::exclusive_inbox` and a matching worker handler. Pass the same
 application database, cluster and issued Host agent lease to `Shards::listen`.
 Alternate bounded `Listener::intake` and `Listener::dispatch` calls per slot.
-Never await same-slot admission from an active handler: the admission
-transaction would wait on that handler's assignment lock. Dispatch can
+Retry admission contention outside the handler: a same-slot handler holds
+the assignment lock and the admission probe fails fast. Dispatch can
 continue between pulls even if the broker is unavailable.
 Intake commits the exclusive inbox job before confirming the broker ACK.
 After a lost ACK, redelivery can repeat admission under the same identity.

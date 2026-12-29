@@ -265,7 +265,7 @@ impl Shards {
             return Err(Error::Invalid("wrong shard assignment").into());
         }
         let inbox = worker.into_exclusive_inbox(&self.source.tenant, &shard.destination)?;
-        check_assignment(&store, &cluster, &lease).await?;
+        check_assignment(&store, &cluster, &lease, &shard.destination).await?;
         broker.provision_stream(shard.config(), mode).await?;
         let config = shard.consumer();
         let wait = config.ack_wait;
@@ -288,9 +288,12 @@ async fn check_assignment(
     store: &Store,
     cluster: &Cluster,
     lease: &Lease,
+    destination: &str,
 ) -> Result<(), raddle_postgres::Error> {
     let mut scope = store.begin().await?;
-    scope.enforce_agent(cluster, lease).await?;
+    scope
+        .enforce_exclusive_admission(cluster, lease, destination)
+        .await?;
     scope.rollback().await
 }
 
@@ -298,11 +301,11 @@ impl Listener {
     /// Pulls at most one message. A stale pull cannot admit work: the second
     /// check holds the assignment only through the durable custody commit.
     pub async fn intake(&mut self, wait: Duration) -> Result<Option<crate::Position>, ShardError> {
-        check_assignment(&self.store, &self.cluster, &self.lease).await?;
+        let shard = &self.shards.bindings[self.index];
+        check_assignment(&self.store, &self.cluster, &self.lease, &shard.destination).await?;
         let Some(mut message) = self.receiver.pull_shard(wait).await? else {
             return Ok(None);
         };
-        let shard = &self.shards.bindings[self.index];
         let position = message.position().clone();
         if message.subject() != shard.subject
             || position.stream != shard.stream
@@ -360,7 +363,7 @@ impl Listener {
             }
             Routing::Typed(_) => {
                 scope
-                    .enforce_agent(&self.cluster, &self.lease)
+                    .enforce_exclusive_admission(&self.cluster, &self.lease, &shard.destination)
                     .await
                     .map_err(raddle_postgres::Error::from)?;
                 if message.is_some_and(|m| !m.is_owned()) {
