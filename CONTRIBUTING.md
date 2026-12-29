@@ -30,14 +30,18 @@ Use focused issues and conventional commit subjects. Pull request descriptions
 summarize implemented changes and link their issues. Keep qualification results
 in issue updates rather than pull request descriptions.
 
-Run the local checks in the README on the exact commit being merged. Ordinary
-branches and pull requests rely on local verification and merge with an
-exact-head guard once relevant checks pass; do not wait for hosted CI on
-ordinary pull requests. Release branches (`release/v*`) and release tags (`v*`)
-run `.github/workflows/release.yml`, and milestone releases wait for that
-workflow to pass before cutting or publishing release assets. Do not add
-unrelated PR or push-to-`main` CI workflows. An unqualified feature must not be
-described as production ready.
+Qualify ordinary pull requests locally with the relevant README checks. Merge
+only with an exact-head guard against the commit that passed local verification.
+Do not wait for hosted CI to merge ordinary pull requests.
+
+GitHub Actions checks formatting, Clippy, workspace tests, doctests and docs on
+pull requests and pushes to `main`. The test job uses disposable PostgreSQL 18.
+For local runs, follow the [database setup](docs/qualification.md).
+
+Release branches (`release/v*`) and release tags (`v*`) run the separate
+`.github/workflows/release.yml`. Milestone releases wait for that workflow
+to pass before cutting or publishing release assets. An unqualified feature
+must not be described as production ready.
 
 Test Service Bus and Switchyard independently. Search for an existing upstream
 issue before reporting a Switchyard defect. Include a minimal sanitized

@@ -53,7 +53,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential \
             cmake \
+            libcurl4-openssl-dev \
             pkg-config \
+            protobuf-compiler \
             libssl-dev \
             zlib1g-dev
 
