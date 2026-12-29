@@ -19,6 +19,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep, timeout};
 use uuid::Uuid;
 
+#[path = "host_native_ack/dead_letter_warning.rs"]
+mod dead_letter_warning;
 #[path = "host_native_ack/socket_loss.rs"]
 mod socket_loss;
 
