@@ -722,6 +722,19 @@ impl MessageBus {
                 .and_then(|envelope| {
                     self.outgoing_headers(&route.destination, envelope, &options.headers)
                 });
+            // Finalize each remote branch once, before any sibling takes custody.
+            let envelope = match (
+                envelope,
+                &self.0.sender_service,
+                &self.0.endpoints[&route.destination],
+            ) {
+                (Ok(envelope), Some(name), Endpoint::Remote(transport))
+                    if !transport.discards() =>
+                {
+                    Ok(envelope.with_header("raddle-sender-service".into(), name.clone())?)
+                }
+                (other, _, _) => other,
+            };
             if let Ok(envelope) = &envelope {
                 self.check_dispatch_destination(&route.destination, envelope, remote_dispatch)?;
             }
@@ -1089,16 +1102,7 @@ impl MessageBus {
                     }
                     return Ok(());
                 }
-                let stamped;
-                let envelope = if let Some(name) = &self.0.sender_service {
-                    stamped = context
-                        .envelope()
-                        .clone()
-                        .with_header("raddle-sender-service".into(), name.clone())?;
-                    &stamped
-                } else {
-                    context.envelope()
-                };
+                let envelope = context.envelope();
                 let acknowledgement = self.1.observe_tracked_publication(
                     destination,
                     envelope,
