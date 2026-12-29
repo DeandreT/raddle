@@ -31,6 +31,56 @@ Consumers retain native receipts across decoding failures and require explicit
 settlement after handling or inbox commit. For caller-polled consumers, the
 application owns lease renewal and the receiving lifecycle.
 
+### Assigned durable JetStream shards (`postgres`)
+
+`shards::Shards::new` binds one typed contract, a trusted `Source`, a count
+and a deterministic group accessor. The source endpoint doubles as the
+publisher alias. For `shop.orders` and two slots, provision `shop.orders1`
+and `shop.orders2` on separate `SHOP_ORDERS1` and `SHOP_ORDERS2` WorkQueue
+streams. Each stream has one exact-filter, deliver-all durable named after
+the stream. Use disjoint subject and stream names between topologies and
+tenants. Give independent topologies disjoint companion destinations even
+across accounts or namespaces when they share a tenant and jobs table.
+All nodes must agree on the group rule; drain before changing it
+or the count. The scoped publisher checks the configured tenant and expected
+stream. Every publisher send goes through JetStream. The typed accessor
+path rejects native dispatch metadata. Both profiles require plaintext.
+
+Use `Shards::resolved::<M>` on **all** participants for canonical envelopes
+with a resolved group (including an empty group). The original transport
+partition key is preserved independently of group routing. The stream
+metadata rejects mixed profiles. Only this profile supports direct
+`Listener::admit_local` on the assigned slot. It checks the live lease and
+uses the same durable identity as broker intake. It never republishes on
+failure. Retry the original envelope after an uncertain outcome. The slot
+orders admitted jobs; direct admission can precede messages still in the
+broker. Use only the publisher when broker backlog must take precedence.
+
+For each `Shard::destination()` (for example `global-shop.orders1`), register
+`AgentSpec::exclusive_inbox` and a matching worker handler. Pass the same
+application database, cluster and issued Host agent lease to `Shards::listen`.
+Alternate bounded `Listener::intake` and `Listener::dispatch` calls per slot.
+Retry admission contention outside the handler: a same-slot handler holds
+the assignment lock and the admission probe fails fast. Dispatch can
+continue between pulls even if the broker is unavailable.
+Intake commits the exclusive inbox job before confirming the broker ACK.
+After a lost ACK, redelivery can repeat admission under the same identity.
+Dispatch recovers expired claims and fences handler transactions under that
+same assignment. An unfinished predecessor delays the whole slot. A false
+dispatch result does not establish ownership. Malformed or misrouted work
+stays unsettled and can block its durable until an operator intervenes.
+
+The caller maintains membership and renews the lease. On withdrawal, stop
+starting calls and join admitted work before releasing the assignment.
+After process death, allow the assignment and abandoned claims to expire;
+reattach to the existing durable and resume dispatch. A broker disconnect
+alone does not transfer the assignment. Keep effects in the handler's SQL
+transaction. The fence cannot undo external effects or guarantee arbitrary
+code has stopped after losing its database connection. This is separate from
+the process-local `NativeAck` listener and does not support Core NATS.
+
+### Hosted NativeAck listeners
+
 `NativeAck::attach` always uses the configured `Source`. For a shared application
 endpoint whose publishers are authorized for **every** mapped tenant, opt into
 `attach_with_tenants` with explicit `(tenant-id value, application tenant)` pairs.
