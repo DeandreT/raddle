@@ -213,7 +213,11 @@ impl Transport for Publisher {
         if destination != self.streams.slots.domain() || self.streams.slot(envelope).is_err() {
             return Err(TransportError::Rejected);
         }
-        Ok(())
+        // Match Broker::send before any sibling takes custody. Validation
+        // measures the canonical encoding, including dispatch and headers.
+        envelope
+            .validate(self.broker.config.envelope)
+            .map_err(|_| TransportError::Rejected)
     }
 
     async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {

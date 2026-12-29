@@ -83,6 +83,64 @@ fn resolved_slots_use_the_original_group_and_preserve_transport_keys() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires disposable Redis"]
+async fn configured_envelope_limit_refuses_fanout_before_either_xadd() {
+    use raddle::grouping::DispatchOptions;
+    use raddle_messaging::{BusBuilder, TrustedOrigin};
+
+    let url = std::env::var("RADDLE_REDIS_TEST_URL").unwrap();
+    let mut observer = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let mut builder = BusBuilder::new(raddle::RuntimeBuilder::default().build());
+    for base in ["capable", "limited"] {
+        let slots = topology(base, 1);
+        let mut config = Config {
+            durability: Durability::FsyncAlways,
+            ..Default::default()
+        };
+        if base == "limited" {
+            config.envelope.max_bytes = 1024;
+        }
+        let client = Broker::connect(&url, config, slots.routes()).await.unwrap();
+        let publisher = slots.publisher(client).unwrap();
+        let large = order(1, &"x".repeat(2048))
+            .with_dispatch(Dispatch::resolved(Some(GroupId::new("same")), None))
+            .unwrap();
+        assert_eq!(
+            publisher.preflight_dispatch(base, &large).is_ok(),
+            base == "capable"
+        );
+        builder.remote(base, publisher).unwrap();
+        builder.route::<Order>(base).unwrap();
+    }
+    let bus = builder.build();
+    for (size, expected) in [(2048, 0_i64), (8, 1)] {
+        let result = bus
+            .publish_with_options(
+                &Order(1, "x".repeat(size)),
+                TrustedOrigin::authenticated(TENANT, "source", None).unwrap(),
+                DispatchOptions {
+                    group: Some(GroupId::new("same")),
+                    partition_key: None,
+                },
+            )
+            .await;
+        assert_eq!(result.is_ok(), expected == 1);
+        for key in ["capable1", "limited1"] {
+            let count: i64 = redis::cmd("XLEN")
+                .arg(key)
+                .query_async(&mut observer)
+                .await
+                .unwrap();
+            assert_eq!(count, expected);
+        }
+    }
+}
+
 async fn broker(slots: &Streams) -> Broker {
     Broker::connect(
         &std::env::var("RADDLE_REDIS_TEST_URL").unwrap(),
