@@ -727,6 +727,48 @@ impl Publisher {
             Confirmation::NotRequested => Err(TransportError::Rejected),
         }
     }
+    /// Checks a logical source queue and failure alias before starting intake.
+    /// Broker bindings and the actual delivery route are unknown until runtime.
+    pub fn validate_dead_letter_source(
+        &self,
+        destination: &str,
+        connection: &Connection,
+        queue: &str,
+    ) -> Result<(), Error> {
+        self.check_source(
+            destination,
+            &connection.inner,
+            &connection.resource_name(queue)?,
+        )
+    }
+
+    /// Checks the physical source of an already open receiver before intake.
+    pub fn validate_dead_letter_receiver(
+        &self,
+        destination: &str,
+        receiver: &Receiver,
+    ) -> Result<(), Error> {
+        self.check_source(destination, &receiver._connection, &receiver.queue)
+    }
+
+    fn check_source(
+        &self,
+        destination: &str,
+        connection: &Arc<lapin::Connection>,
+        queue: &str,
+    ) -> Result<(), Error> {
+        let route = self
+            .routes
+            .get(destination)
+            .ok_or(Error::Invalid("unknown failure alias"))?;
+        if !Arc::ptr_eq(&self._connection, connection)
+            || route.exchange.is_empty() && route.routing_key == queue
+        {
+            return Err(Error::Invalid("invalid dead-letter source"));
+        }
+        Ok(())
+    }
+
     /// Copies a failure to a configured alias on the same connection before
     /// acknowledging the original. Unroutable/uncertain copies keep the source
     /// unsettled. After confirmation, a repeat only attempts source settlement.
