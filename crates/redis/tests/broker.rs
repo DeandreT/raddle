@@ -54,6 +54,89 @@ async fn broker(routes: Vec<Route>) -> Broker {
 }
 
 #[tokio::test]
+#[ignore = "requires disposable real Redis 8.2+ fixture"]
+async fn stale_dead_letter_cannot_copy_or_release_a_reclaimed_entry() {
+    use redis::streams::StreamRangeReply;
+
+    let prefix = format!("{{t{}}}", uuid::Uuid::new_v4().simple());
+    let stream = format!("{prefix}:orders");
+    let dead = format!("{prefix}:dead");
+    let bus = broker(vec![route("orders", &stream), route("dead", &dead)]).await;
+    let mut first = bus
+        .receiver(
+            "orders",
+            "workers",
+            source(),
+            Ownership::Owned,
+            GroupStart::Beginning,
+        )
+        .await
+        .unwrap();
+    let mut second = bus
+        .receiver(
+            "orders",
+            "workers",
+            source(),
+            Ownership::External,
+            GroupStart::Beginning,
+        )
+        .await
+        .unwrap();
+    assert_ne!(first.consumer_id(), second.consumer_id());
+    let message = Envelope::encode(&Order(17)).unwrap();
+    let original = bus.send("orders", &message).await.unwrap();
+    let idle = Duration::from_millis(10);
+    let mut stale = first
+        .receive(1, Duration::from_secs(1), idle)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(stale.id(), original.id);
+    tokio::time::sleep(idle * 3).await;
+    let mut current = second
+        .receive(1, Duration::from_secs(1), idle)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(current.id(), original.id);
+    assert!(current.attempt() > stale.attempt());
+    assert!(matches!(
+        stale.dead_letter("dead", "stale-owner").await,
+        Err(Error::Lost)
+    ));
+    let mut raw = peer().await;
+    let mut range = redis::cmd("XRANGE");
+    range.arg(&dead).arg("-").arg("+");
+    let empty: StreamRangeReply = range.query_async(&mut raw).await.unwrap();
+    assert!(empty.ids.is_empty());
+    let pending = second.pending(2).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, original.id);
+    assert_eq!(pending[0].owner, second.consumer_id());
+    assert_eq!(pending[0].deliveries, current.attempt());
+
+    let copy = current.dead_letter("dead", "current-owner").await.unwrap();
+    let entries: StreamRangeReply = range.query_async(&mut raw).await.unwrap();
+    assert_eq!(entries.ids.len(), 1);
+    let entry = &entries.ids[0];
+    assert_eq!(entry.id, copy);
+    assert_eq!(entry.get::<String>("source-id"), Some(original.id));
+    assert_eq!(entry.get::<String>("source-stream"), Some(stream));
+    assert_eq!(entry.get::<usize>("attempt"), Some(current.attempt()));
+    assert_eq!(
+        entry.get::<String>("reason").as_deref(),
+        Some("current-owner")
+    );
+    assert_eq!(
+        entry.get::<Vec<u8>>("body"),
+        Some(message.to_vec().unwrap())
+    );
+    assert!(second.pending(2).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 #[ignore = "requires disposable real Redis 8.2+ with fixture-admin ACL access"]
 async fn dead_letter_does_not_copy_if_source_settlement_is_denied() {
     use redis::streams::StreamRangeReply;
