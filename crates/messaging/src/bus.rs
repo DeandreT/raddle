@@ -35,7 +35,10 @@ mod rabbit_shard;
 mod rabbit_system;
 mod response;
 mod routed;
-pub use routed::{InlineIngress, LocalBroadcast, ReceiveAdmission, ReceivingEndpoint};
+pub use routed::{
+    AssignedNativeAck, InlineIngress, LocalBroadcast, NativeAckIngress, NativeAckProvider,
+    ReceiveAdmission, ReceivingEndpoint,
+};
 mod serverless;
 mod streaming;
 #[cfg(feature = "rabbitmq-receive")]

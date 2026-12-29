@@ -24,6 +24,9 @@ use crate::{
     QueueMode, TrustedOrigin,
 };
 
+mod native_ack;
+pub use native_ack::{AssignedNativeAck, NativeAckIngress, NativeAckProvider};
+
 #[derive(Clone, Copy)]
 pub(super) enum RemoteDispatch {
     Refuse,
@@ -900,6 +903,7 @@ impl MessageBus {
             original,
             path,
             route_plan,
+            None,
         );
         self.with_endpoint_deadline(destination, admission).await
     }
@@ -918,6 +922,7 @@ impl MessageBus {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_endpoint(
         &self,
         destination: &str,
@@ -926,6 +931,7 @@ impl MessageBus {
         original: Option<&Envelope>,
         path: &[(String, u32)],
         route_plan: Option<&[u8; 32]>,
+        native_slot: Option<&raddle_postgres::cluster::NativeSlotGrant>,
     ) -> Result<(), BusError> {
         let key = (
             context.envelope().contract().to_owned(),
@@ -941,6 +947,9 @@ impl MessageBus {
                 .and_then(|options| options.expiration),
         )?;
         if expires_at.is_some_and(|at| at <= Utc::now()) {
+            if native_slot.is_some() {
+                return Err(BusError::Invalid("expired native delivery"));
+            }
             return Ok(());
         }
         if expires_at.is_some()
@@ -1029,7 +1038,14 @@ impl MessageBus {
                 let required = context.required_response(self)?;
                 let Some(outcome) = queue
                     .submit_inline(async {
+                        // A local admission permit can arrive long after receive.
+                        if let Some(grant) = native_slot {
+                            grant.check().await.map_err(|_| QueueError::Cancelled)?;
+                        }
                         if expires_at.is_some_and(|at| at <= Utc::now()) {
+                            if native_slot.is_some() {
+                                return Err(QueueError::Cancelled);
+                            }
                             return Ok(None);
                         }
                         // Retained contexts cannot keep the handler's reply permission alive.
