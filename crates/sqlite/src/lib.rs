@@ -14,6 +14,7 @@ pub mod grouping;
 mod logical_deduplication;
 mod model;
 pub mod native_queue;
+mod outbox_pass;
 mod outgoing_maintenance;
 mod response_claims;
 mod saga;
@@ -27,6 +28,7 @@ mod worker;
 
 pub use logical_deduplication::{LogicalDeduplication, LogicalDeduplicationMode};
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
+pub use outbox_pass::OutboxRecoveryReport;
 pub use outgoing_maintenance::OutgoingMaintenance;
 pub use response_claims::{ResponseClaims, StoredClaim, StoredResponse};
 pub use saga::{Saga, SagaState};

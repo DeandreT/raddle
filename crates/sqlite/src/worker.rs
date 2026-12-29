@@ -284,9 +284,9 @@ impl Worker {
 
 /// One-at-a-time confirmed publication avoids claiming work that can expire in a local queue.
 pub struct OutboxWorker<T> {
-    store: Store,
+    pub(crate) store: Store,
     transport: T,
-    timeout: Duration,
+    pub(crate) timeout: Duration,
 }
 impl<T: Transport> OutboxWorker<T> {
     /// Sets a positive bounded publication timeout.
@@ -324,6 +324,10 @@ impl<T: Transport> OutboxWorker<T> {
         else {
             return Ok(false);
         };
+        self.process_outbox(claim).await
+    }
+
+    pub(crate) async fn process_outbox(&self, claim: Claim) -> Result<bool, Error> {
         observed(self.process(claim).await)
     }
 

@@ -24,6 +24,11 @@ pub use state::{CustodyCounts, DeliveryStatus};
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 
+enum ClaimMode<'a> {
+    Ordinary(Option<&'a crate::grouping::Grouping>),
+    Pass(&'a crate::outbox_pass::Lease),
+}
+
 /// Single-node SQLite store. `open` uses WAL, full synchronization and one connection.
 #[derive(Clone)]
 pub struct Store {
@@ -165,7 +170,9 @@ impl Store {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Vec<Claim>, Error> {
-        self.claim_inner(kind, None, limit, lease, now, None).await
+        self.claim_inner(kind, None, limit, lease, now, ClaimMode::Ordinary(None))
+            .await
+            .map(|r| r.0)
     }
 
     /// Claims one configured destination, including its expiry/exhaustion sweep.
@@ -180,8 +187,16 @@ impl Store {
     ) -> Result<Vec<Claim>, Error> {
         raddle::SubscriptionName::try_new(destination)
             .map_err(|_| Error::Invalid("invalid destination"))?;
-        self.claim_inner(kind, Some(&[destination]), limit, lease, now, None)
-            .await
+        self.claim_inner(
+            kind,
+            Some(&[destination]),
+            limit,
+            lease,
+            now,
+            ClaimMode::Ordinary(None),
+        )
+        .await
+        .map(|r| r.0)
     }
 
     /// Claims one ordinary local delivery only after its file-wide slot is free.
@@ -212,7 +227,25 @@ impl Store {
             1,
             lease,
             now,
-            grouping,
+            ClaimMode::Ordinary(grouping),
+        )
+        .await
+        .map(|r| r.0)
+    }
+
+    pub(crate) async fn claim_pass(
+        &self,
+        destination: &str,
+        lease: Duration,
+        pass: &crate::outbox_pass::Lease,
+    ) -> Result<(Vec<Claim>, u64), Error> {
+        self.claim_inner(
+            DeliveryKind::Remote,
+            Some(&[destination]),
+            1,
+            lease,
+            Utc::now(),
+            ClaimMode::Pass(pass),
         )
         .await
     }
@@ -224,8 +257,8 @@ impl Store {
         limit: u32,
         lease: Duration,
         now: DateTime<Utc>,
-        grouping: Option<&crate::grouping::Grouping>,
-    ) -> Result<Vec<Claim>, Error> {
+        mode: ClaimMode<'_>,
+    ) -> Result<(Vec<Claim>, u64), Error> {
         let clock = Clock::new(now);
         if !(1..=256).contains(&limit)
             || !(Duration::from_millis(1)..=Duration::from_secs(7200)).contains(&lease)
@@ -233,9 +266,20 @@ impl Store {
             return Err(Error::Invalid("invalid claim limits"));
         }
         if destinations.is_some_and(<[&str]>::is_empty) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let begin = self.pool.begin_with("BEGIN IMMEDIATE");
+        let (mut transaction, grouping, pass) = match mode {
+            ClaimMode::Ordinary(grouping) => (begin.await?, grouping, None),
+            ClaimMode::Pass(pass) => {
+                let Ok(tx) = tokio::time::timeout_at(pass.deadline, begin).await else {
+                    return Ok((Vec::new(), 0));
+                };
+                let mut tx = tx?;
+                pass.renew(&mut tx).await?;
+                (tx, None, Some(pass))
+            }
+        };
         if let Some(grouping) = grouping {
             for destination in destinations.into_iter().flatten() {
                 grouping.enroll(&mut transaction, destination).await?;
@@ -248,18 +292,34 @@ impl Store {
         let mut expired = QueryBuilder::<Sqlite>::new(
             "UPDATE raddle_jobs SET status='dead',last_error='expired-or-exhausted',lease_until=NULL,failed_at=",
         );
-        expired
-            .push_bind(now)
-            .push(" WHERE kind=")
-            .push_bind(kind.as_str());
+        expired.push_bind(now);
+        if pass.is_some() {
+            expired.push(" WHERE sequence IN (SELECT sequence FROM raddle_jobs");
+        }
+        expired.push(" WHERE kind=").push_bind(kind.as_str());
         restrict_destinations(&mut expired, "destination", destinations);
         expired
             .push(" AND grouping_domain IS ")
             .push_bind(grouping.map(|value| value.domain()));
+        let cutoff = pass.map_or(now, |p| p.cutoff);
+        if let Some(pass) = pass {
+            expired
+                .push(" AND sequence<=")
+                .push_bind(pass.last)
+                .push(" AND available_at<=")
+                .push_bind(cutoff);
+        }
         expired.push(" AND (expires_at<=").push_bind(now)
             .push(" OR attempts>=max_attempts) AND (status='ready' OR (status='active' AND lease_until<=")
-            .push_bind(now).push("))");
-        expired.build().execute(&mut *transaction).await?;
+            .push_bind(cutoff).push("))");
+        if pass.is_some() {
+            expired.push(" ORDER BY sequence LIMIT 1)");
+        }
+        let terminal = expired
+            .build()
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
         let mut selection = QueryBuilder::<Sqlite>::new(
             "UPDATE raddle_jobs SET status='active',generation=generation+1,attempts=attempts+1,lease_until=",
         );
@@ -278,9 +338,17 @@ impl Store {
                 WHERE held.grouping_domain=j.grouping_domain AND held.grouping_slot=j.grouping_slot \
                 AND held.status='active' AND held.lease_until>").push_bind(now).push("))");
         }
-        selection.push(" AND j.available_at<=").push_bind(now)
+        if let Some(pass) = pass {
+            selection
+                .push(" AND j.sequence<=")
+                .push_bind(pass.last)
+                .push(" AND j.attempts<j.max_attempts AND (j.expires_at IS NULL OR j.expires_at>")
+                .push_bind(now)
+                .push(")");
+        }
+        selection.push(" AND j.available_at<=").push_bind(cutoff)
             .push(" AND (j.status='ready' OR (j.status='active' AND j.lease_until<=")
-            .push_bind(now)
+            .push_bind(cutoff)
             .push(")) AND NOT EXISTS(SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence<j.sequence AND previous.status NOT IN ('completed','dead')) ORDER BY j.sequence LIMIT ")
             .push_bind(i64::from(limit))
             .push(") RETURNING id,generation,envelope,destination,tenant,attempts,max_attempts, \
@@ -301,8 +369,17 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        if let Some(pass) = pass {
+            pass.renew(&mut transaction).await?;
+            // Do not race cancellation against COMMIT. Once admitted, the
+            // worker owns this one job through its normal settlement bound.
+            if tokio::time::Instant::now() >= pass.deadline {
+                transaction.rollback().await?;
+                return Ok((Vec::new(), 0));
+            }
+        }
         transaction.commit().await?;
-        Ok(claims)
+        Ok((claims, terminal))
     }
     /// Begins the write transaction that fences a local execution's generation.
     pub async fn execution(

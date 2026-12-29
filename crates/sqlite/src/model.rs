@@ -32,6 +32,9 @@ pub enum Error {
     /// Another worker took over this claim.
     #[error("claim is no longer owned")]
     StaleClaim,
+    /// An explicit outbox pass lost its file-wide lease.
+    #[error("outbox pass lease is no longer owned")]
+    StaleOutboxPass,
     /// The configured tenant budget is full.
     #[error("durable queue capacity reached")]
     Capacity,
