@@ -14,6 +14,18 @@ Opt-in [buffered native grouping](../../docs/native-grouping.md) adds logical
 group resolution and finite process-local slots over the same publication
 resolver. Unsupported custody and codec profiles are explicitly refused.
 
+## Sending from a handler
+
+Use `bus.send_from(&context, &command)` or `bus.publish_from(&context, &event)`
+to carry the conversation ID and trusted origin into a new message. Each child
+gets a fresh ID and records the parent as its cause. `propagate_header` selects
+application headers; reply addresses, request tokens and response requirements
+stay with the parent.
+
+Set `BusBuilder::sender_service` to label ordinary remote sends and publications.
+`context.sender_service()` reads that diagnostic label. Use `context.origin()`
+for the identity authenticated by the receiving application.
+
 ## Starting a PostgreSQL agent over RabbitMQ
 
 Enable `rabbitmq-agent-control` and register `RabbitAgentStart::attach` on a
