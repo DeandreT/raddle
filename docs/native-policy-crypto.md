@@ -380,6 +380,23 @@ These queue registrations do not apply policies to remote sends,
 the legacy `LocalQueue` or the legacy SQL worker. They do not add broker-native
 custody, distributed quotas/circuit observations, or resumable AfterCommit callbacks.
 
+`OutboxWorker::with_sending_policies` uses the first matching endpoint or
+global rule for a registered remote destination. A finite `with_recovery`
+slot receives the transport error for that send attempt. `do_then_retry`
+counts the original send. A delivery's own attempt limit can end retry
+earlier. Matched failures bypass the fallback circuit. Only successful
+repair permits the selected pause and transition.
+
+Before running a repair, the worker commits an uncertainty marker without
+incrementing handling attempts. The repair has its own `RetryPolicy` timeout
+and must yield and tolerate cancellation. Stop during an unconfirmed publish
+returns the unsent claim. Stop during repair, failed repair, timeout or lost
+settlement leaves the failed send guarded against automatic replay. After
+reconciling both publication and repair effects, use `recover_policy_uncertain`
+on the expired lease to authorize another eligible send, or explicitly audit
+a discard with `discard_and_release_outgoing`. Ordinary maintenance release
+cannot authorize replay. No transaction stays open across the callback.
+
 `DurableEndpoint::handle_policy_with_faults` opts a typed handler into one
 best-effort `Fault<M>` send after its application error reaches a committed
 dead letter (or an explicitly enabled discard). The configured transport gets

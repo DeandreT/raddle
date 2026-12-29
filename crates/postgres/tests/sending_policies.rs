@@ -45,12 +45,197 @@ impl Transport for Sender {
         };
         let Message(number) = Codecs::default().decode(envelope).unwrap();
         match (number, call) {
+            (7, _) => Err(TransportError::Transient),
             (1 | 5, 1) => Err(TransportError::Transient),
             (2 | 6, 1) => Err(TransportError::Rejected),
             (3, 1) => Err(TransportError::Oversized),
             (4, 1) => Err(TransportError::Unroutable),
             _ => Ok(()),
         }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn repair_runs_only_for_the_selected_send_slot_before_retry(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let sender = Sender::default();
+    let mut rules = PolicySet::default();
+    rules.global(rule(TransportError::Transient, vec![], Action::Discard));
+    let (tx, mut trace) = tokio::sync::mpsc::unbounded_channel();
+    let mut plan = Plan::new(
+        vec![Step::new(Action::Immediate); 2],
+        Tail::Terminal(Action::DeadLetter),
+        Jitter::None,
+    )
+    .unwrap();
+    for slot in 1..=2 {
+        let tx = tx.clone();
+        let pool = pool.clone();
+        plan = plan.with_recovery(slot, move |err| {
+            let tx = tx.clone();
+            let pool = pool.clone();
+            Box::pin(async move {
+                assert_eq!(err.downcast_ref(), Some(&TransportError::Transient));
+                let attempt: i32 = sqlx::query_scalar("SELECT j.attempts FROM raddle_jobs j JOIN raddle_policy_attempts p ON p.job_id=j.id WHERE j.status='active' AND p.uncertain AND p.handling=0")
+                    .fetch_one(&pool).await.unwrap();
+                tx.send((slot, attempt)).unwrap();
+                Ok(())
+            })
+        }, None).unwrap();
+    }
+    rules.endpoint(
+        "repair",
+        Rule {
+            filter: ErrorFilter::any(),
+            plan,
+        },
+    );
+    let mut policies = SendingPolicies::new(rules);
+    policies
+        .register(
+            "repair",
+            Some(
+                CircuitBreaker::new(CircuitOptions {
+                    minimum_samples: 1,
+                    failure_basis_points: 10000,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let worker = OutboxWorker::new(store.clone(), sender.clone(), RetryPolicy::default())
+        .with_sending_policies(policies);
+    for (number, count, status) in [(1, 2, JobStatus::Completed), (7, 3, JobStatus::Dead)] {
+        let (ids, message) = stage(&store, number, &[(DeliveryKind::Remote, "repair")]).await;
+        for attempt in 1..=count {
+            assert_eq!(worker.run_once_for("repair", 1).await.unwrap(), 1);
+            let state = state(&store, ids[0]).await;
+            assert_eq!(state.1, attempt);
+            if attempt < count {
+                assert_eq!(state.0, JobStatus::Ready);
+                assert_eq!(
+                    trace.try_recv().unwrap(),
+                    (attempt as usize, attempt as i32)
+                );
+            } else {
+                assert_eq!(state.0, status);
+            }
+            assert!(trace.try_recv().is_err());
+        }
+        assert_eq!(sender.0.lock().unwrap()[&message], count as usize);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn failed_stopped_and_timed_out_repairs_require_audited_reconciliation(pool: PgPool) {
+    use raddle_policies::DriverError;
+    use raddle_postgres::PolicyRecovery;
+    use tokio::sync::{mpsc, watch};
+    let store = Store::new(pool.clone());
+    let sender = Sender::default();
+    for alias in ["failed", "stopped", "timeout", "dropped"] {
+        let (tx, mut entered) = mpsc::unbounded_channel();
+        let plan = Plan::do_then_retry(2, move |_| {
+            tx.send(()).unwrap();
+            Box::pin(async move {
+                if alias == "failed" {
+                    Err(DriverError::RecoveryFailed)
+                } else {
+                    std::future::pending().await
+                }
+            })
+        })
+        .unwrap();
+        let mut rules = PolicySet::default();
+        rules.endpoint(
+            alias,
+            Rule {
+                filter: ErrorFilter::any(),
+                plan,
+            },
+        );
+        let mut policies = SendingPolicies::new(rules);
+        policies.register(alias, None).unwrap();
+        let delay = Duration::from_secs(1);
+        let retry =
+            RetryPolicy::try_new(delay, delay, if alias == "timeout" { delay } else { DELAY })
+                .unwrap();
+        let worker =
+            OutboxWorker::new(store.clone(), sender.clone(), retry).with_sending_policies(policies);
+        let (ids, message) = stage(&store, 1, &[(DeliveryKind::Remote, alias)]).await;
+        let (stop, rx) = watch::channel(false);
+        {
+            let mut run = std::pin::pin!(worker.run_once_until_shutdown(1, rx));
+            if matches!(alias, "stopped" | "dropped") {
+                tokio::select! {
+                    result = &mut run => panic!("unexpected repair outcome {result:?}"),
+                    entry = entered.recv() => assert_eq!(entry,Some(())),
+                }
+                stop.send_replace(true);
+            }
+            if alias != "dropped" {
+                assert_eq!(
+                    tokio::time::timeout(DELAY, &mut run)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    1
+                );
+            }
+        }
+        if matches!(alias, "failed" | "timeout") {
+            entered.try_recv().unwrap();
+        }
+        let id = ids[0];
+        assert_eq!(
+            state(&store, id).await,
+            (JobStatus::Active, 1, Some("send-repair-uncertain".into()))
+        );
+        sqlx::query(
+            "UPDATE raddle_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            store
+                .discard_and_release_outgoing("tenant", alias, &[], &ids, "operator", "expired")
+                .await
+                .unwrap()
+                .released,
+            0
+        );
+        assert_eq!(
+            worker
+                .run_once_for_receipt("tenant", alias, &ids)
+                .await
+                .unwrap(),
+            0
+        );
+        let (neighbor, _) = stage(&store, 0, &[(DeliveryKind::Remote, alias)]).await;
+        assert_eq!(worker.run_once(8).await.unwrap(), 1);
+        assert_eq!(state(&store, neighbor[0]).await.0, JobStatus::Completed);
+        assert_eq!(sender.0.lock().unwrap()[&message], 1);
+        assert!(
+            store
+                .recover_policy_uncertain(
+                    "tenant",
+                    id,
+                    PolicyRecovery::Idempotent,
+                    "operator",
+                    "verified fixture effects",
+                    Utc::now()
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(worker.run_once(1).await.unwrap(), 1);
+        assert_eq!(state(&store, id).await, (JobStatus::Completed, 2, None));
+        assert!(entered.try_recv().is_err());
     }
 }
 
