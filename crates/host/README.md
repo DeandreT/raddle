@@ -35,6 +35,23 @@ the assignment fence. Loss of that assignment ends the timer; the successor
 starts at its next future occurrence. The application supplies the
 coordination store and manages membership, renewals, and placement.
 
+To move an existing PostgreSQL `RecurringSchedule::cron(...).prescheduled()`
+to a timer, migrate the store and register
+`Host::postgres_startable_recurring_timer(cluster, member, agent, key, store, callback)`.
+Use a dedicated Balanced agent and the coordinator's pool. Its first successful
+START binds the schedule to that namespace and agent. The callback receives
+the original occurrence envelope and a fenced SQL scope. Commit happens on
+success; a rejected tick rolls back and the loop skips to the next future tick.
+External actions are outside the transaction.
+
+The transition withdraws a future booking only while its routes are untouched.
+Due or started deliveries remain in ordinary worker custody. Keep the ordinary
+scheduler running for manual triggers, or use `stage_manual_cron_occurrence`.
+Pauses, queued manual IDs and the schedule incarnation survive adoption.
+`Store::recurring_state` reports the execution path and next grid instant.
+To return to the scheduled path, explicitly replace the definition with
+`Scope::update_recurring`; this starts a new incarnation.
+
 See [application hosting](https://github.com/DeandreT/raddle/blob/main/docs/hosting.md) and the
 [PostgreSQL example](examples/postgres_host.rs). MIT licensed.
 

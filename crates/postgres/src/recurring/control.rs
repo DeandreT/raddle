@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
-use super::{Cadence, RecurringOperation, ScheduleKey};
+use super::{Cadence, CronExecutionPath, RecurringOperation, ScheduleKey};
 use crate::{Error, Scope, Store};
 
 /// Database state for one tenant's configured schedule; contains no payload.
@@ -19,13 +19,18 @@ pub struct ScheduleState {
     pub pending_jobs: Vec<Uuid>,
     /// A cancelled definition must be explicitly replaced to schedule work.
     pub cancelled: bool,
+    /// The selected delivery path, independent of pause and cancellation.
+    pub execution_path: CronExecutionPath,
+    /// Configured timer agent, independent of its current lease holder.
+    pub timer_agent: Option<String>,
 }
 
 impl Store {
     /// Read one recurring schedule's persisted state. None means unknown.
     pub async fn recurring_state(&self, key: &ScheduleKey) -> Result<Option<ScheduleState>, Error> {
         let row = sqlx::query(
-            "SELECT next_due,paused_at,trigger_requested_at,pending_jobs,cancelled \
+            "SELECT next_due,paused_at,trigger_requested_at,pending_jobs,cancelled, \
+                    timer_after,timer_agent,interval_us,cron_expression,cron_timezone,clock_timestamp() AS observed \
              FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3",
         )
         .bind(&key.tenant)
@@ -36,12 +41,22 @@ impl Store {
         row.map(|row| {
             let paused_at: Option<DateTime<Utc>> = row.try_get("paused_at")?;
             let cancelled: bool = row.try_get("cancelled")?;
+            let timer_after: Option<DateTime<Utc>> = row.try_get("timer_after")?;
             Ok(ScheduleState {
                 next_due: if cancelled || paused_at.is_some() {
                     None
+                } else if let Some(after) = timer_after {
+                    let observed: DateTime<Utc> = row.try_get("observed")?;
+                    Some(Cadence::from_row(&row)?.next_after(after, observed.max(after))?)
                 } else {
                     row.try_get("next_due")?
                 },
+                execution_path: if timer_after.is_some() {
+                    CronExecutionPath::Timer
+                } else {
+                    CronExecutionPath::ScheduledMessages
+                },
+                timer_agent: row.try_get("timer_agent")?,
                 paused_at,
                 trigger_requested_at: row.try_get("trigger_requested_at")?,
                 pending_jobs: row.try_get("pending_jobs")?,
@@ -113,6 +128,7 @@ impl Scope<'_> {
             let due = Cadence::from_row(&schedule)?.next_after(schedule.try_get("next_due")?, now)?;
             sqlx::query(
                 "UPDATE raddle_recurring SET paused_at=NULL,next_due=$4,retry_after=NULL,last_error=NULL, \
+                     timer_after=CASE WHEN timer_after IS NOT NULL THEN GREATEST(timer_after,$5) END, \
                      pending_work_at=CASE WHEN preschedule THEN $5 END \
                  WHERE tenant=$1 AND source=$2 AND name=$3",
             ).bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).bind(now)
