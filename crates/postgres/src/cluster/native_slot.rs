@@ -1,6 +1,41 @@
 use super::*;
 use sqlx::Connection;
 
+/// A physical assignment and its immutable provider/base routing domain.
+#[derive(Clone)]
+pub struct NativeSlot {
+    topology: String,
+    count: i32,
+    agent: String,
+}
+
+impl NativeSlot {
+    /// Build from trusted deployment settings. Count is validated separately
+    /// from the physical key so changing it cannot split a queue's custody.
+    pub fn new(
+        provider: &str,
+        slots: &raddle::sequencing::SlotSet,
+        slot: usize,
+    ) -> Result<Self, ClusterError> {
+        if !matches!(provider, "rabbitmq" | "pulsar" | "sqs") || slot >= slots.len() {
+            return Err(ClusterError::Invalid("invalid native slot"));
+        }
+        let topology = format!("{provider}:{}", slots.domain());
+        let key = format!("{topology}{}", slot + 1);
+        let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+        Ok(Self {
+            topology,
+            count: slots.len() as i32,
+            agent: format!("native.{}", &digest[..56]),
+        })
+    }
+
+    /// Stable physical input key for the cluster assignment.
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+}
+
 /// Exclusive execution custody for an external native-ack listener. Dropping
 /// this capability leaves custody in place, including on process or SQL loss.
 pub struct NativeSlotGrant {
@@ -26,9 +61,10 @@ impl Cluster {
     pub async fn claim_native_slot(
         &self,
         lease: &Lease,
+        slot: &NativeSlot,
     ) -> Result<Option<NativeSlotGrant>, ClusterError> {
-        if !lease.agent().starts_with("native.") || !self.has_application_agent(lease.agent()) {
-            return Err(ClusterError::Invalid("expected a native slot assignment"));
+        if lease.agent() != slot.agent() || !self.has_application_agent(lease.agent()) {
+            return Err(ClusterError::StaleLease);
         }
         #[cfg(target_os = "linux")]
         let domain = process_domain();
@@ -39,6 +75,28 @@ impl Cluster {
             let mut connection = self.pool.acquire().await?;
             let mut tx = connection.begin_with(SHARD_TRANSACTION_START).await?;
             self.fence_shard(&mut tx, lease).await?;
+            // Concurrent first claims serialize on this unique key. The next
+            // READ COMMITTED statement observes the winner even after a wait.
+            sqlx::query(
+                "INSERT INTO raddle_native_slot_topologies(namespace,topology,slot_count)
+                         VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+            )
+            .bind(self.namespace())
+            .bind(&slot.topology)
+            .bind(slot.count)
+            .execute(&mut *tx)
+            .await?;
+            let count: i32 = sqlx::query_scalar(
+                "SELECT slot_count FROM raddle_native_slot_topologies
+                WHERE namespace=$1 AND topology=$2",
+            )
+            .bind(self.namespace())
+            .bind(&slot.topology)
+            .fetch_one(&mut *tx)
+            .await?;
+            if count != slot.count {
+                return Err(ClusterError::ConfigurationConflict);
+            }
             let result = sqlx::query(
                 "INSERT INTO raddle_native_slot_grants
                 (namespace,agent,owner,epoch,token,process_id,process_domain)
@@ -92,15 +150,26 @@ impl NativeSlotGrant {
 
     /// Consume only after the receiver has closed and all admitted callbacks
     /// and settlements have joined. A stale worker can retire only its own token.
-    pub async fn withdraw(self) -> Result<(), ClusterError> {
-        release(&self.cluster, self.lease.agent(), self.token).await
+    pub fn into_retirement(self) -> NativeSlotRetirement {
+        NativeSlotRetirement(self)
+    }
+}
+
+/// Release-only capability. Retain on timeout, cancellation or database error.
+#[must_use]
+pub struct NativeSlotRetirement(NativeSlotGrant);
+
+impl NativeSlotRetirement {
+    /// Idempotent even if the previous DELETE committed but its reply was lost.
+    pub async fn withdraw(&self) -> Result<(), ClusterError> {
+        release(&self.0.cluster, self.0.lease.agent(), self.0.token).await
     }
 }
 
 async fn release(cluster: &Cluster, agent: &str, token: Uuid) -> Result<(), ClusterError> {
     cluster
         .bounded(async {
-            let removed = sqlx::query(
+            sqlx::query(
                 "DELETE FROM raddle_native_slot_grants
             WHERE namespace=$1 AND agent=$2 AND token=$3",
             )
@@ -109,21 +178,19 @@ async fn release(cluster: &Cluster, agent: &str, token: Uuid) -> Result<(), Clus
             .bind(token)
             .execute(&cluster.pool)
             .await?;
-            if removed.rows_affected() != 1 {
-                return Err(ClusterError::StaleLease);
-            }
+            // Zero rows also confirms the observed token is gone. A newer
+            // token for the same agent must remain untouched.
             Ok(())
         })
         .await
 }
 
-/// A directly supervised Linux child and its exact observed grant. The
+/// A directly supervised Linux child and its exact observed grants. The
 /// borrow prevents swapping the child between observation and reaping.
 #[cfg(target_os = "linux")]
 pub struct NativeSlotChild<'a> {
     cluster: Cluster,
-    agent: String,
-    token: Uuid,
+    tokens: BTreeMap<String, Uuid>,
     child: &'a mut std::process::Child,
 }
 
@@ -136,6 +203,19 @@ impl<'a> NativeSlotChild<'a> {
         agent: &str,
         child: &'a mut std::process::Child,
     ) -> Result<Self, ClusterError> {
+        let mut observed = Self {
+            cluster: cluster.clone(),
+            tokens: BTreeMap::new(),
+            child,
+        };
+        observed.observe_slot(agent).await?;
+        Ok(observed)
+    }
+
+    /// Include one additional grant while this exact child is still alive.
+    pub async fn observe_slot(&mut self, agent: &str) -> Result<(), ClusterError> {
+        let cluster = &self.cluster;
+        let child = &mut *self.child;
         let domain = process_domain().ok_or(ClusterError::Invalid("process domain unavailable"))?;
         let token: Uuid = cluster
             .bounded(async {
@@ -155,12 +235,8 @@ impl<'a> NativeSlotChild<'a> {
         if !matches!(child.try_wait(), Ok(None)) {
             return Err(ClusterError::Invalid("native slot child not live"));
         }
-        Ok(Self {
-            cluster: cluster.clone(),
-            agent: agent.into(),
-            token,
-            child,
-        })
+        self.tokens.insert(agent.into(), token);
+        Ok(())
     }
 
     /// Access the supervised child for signalling without replacing its identity.
@@ -178,11 +254,15 @@ impl<'a> NativeSlotChild<'a> {
         self.child.wait()
     }
 
-    /// Release only the observed token after the OS confirms this child's death.
+    /// Release only observed tokens after OS-confirmed death. If interrupted,
+    /// repeating this call safely completes the remaining releases.
     pub async fn release_after_exit(&mut self) -> Result<(), ClusterError> {
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             return Err(ClusterError::Invalid("native slot child exit unconfirmed"));
         }
-        release(&self.cluster, &self.agent, self.token).await
+        for (agent, token) in &self.tokens {
+            release(&self.cluster, agent, *token).await?;
+        }
+        Ok(())
     }
 }

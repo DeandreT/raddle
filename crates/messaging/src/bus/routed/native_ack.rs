@@ -1,6 +1,8 @@
 use super::*;
 use raddle::sequencing::SlotSet;
-use raddle_postgres::cluster::{Cluster, ClusterError, Lease, NativeSlotGrant};
+use raddle_postgres::cluster::{
+    Cluster, ClusterError, Lease, NativeSlot, NativeSlotGrant, NativeSlotRetirement,
+};
 
 /// Broker families supporting the assigned callback contract. Adapters must
 /// separately verify the actual queue/topic, subscription and sender authority.
@@ -21,7 +23,7 @@ pub struct NativeAckIngress {
     endpoint: ReceivingEndpoint,
     slots: Arc<SlotSet>,
     slot: usize,
-    agent: String,
+    physical: NativeSlot,
     verify: Arc<dyn Fn(&Envelope) -> bool + Send + Sync>,
 }
 
@@ -60,15 +62,13 @@ impl MessageBus {
             NativeAckProvider::Pulsar => "pulsar",
             NativeAckProvider::StandardSqs => "sqs",
         };
-        // Scope ownership to the physical input, independent of handler alias,
-        // lane count, tenant or process. Keep the bounded AgentSpec identifier.
-        let key = format!("{family}:{}{}", slots.domain(), slot + 1);
-        let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+        let physical = NativeSlot::new(family, &slots, slot)
+            .map_err(|_| BusError::Invalid("invalid native slot"))?;
         Ok(NativeAckIngress {
             endpoint,
             slots,
             slot,
-            agent: format!("native.{}", &digest[..56]),
+            physical,
             verify: Arc::new(verify),
         })
     }
@@ -77,7 +77,7 @@ impl MessageBus {
 impl NativeAckIngress {
     /// Use this exact name for AgentSpec and the Host startable listener.
     pub fn agent(&self) -> &str {
-        &self.agent
+        self.physical.agent()
     }
 
     /// Claim before opening the receiver. `None` means prior custody is
@@ -87,11 +87,8 @@ impl NativeAckIngress {
         cluster: Cluster,
         lease: Lease,
     ) -> Result<Option<AssignedNativeAck>, ClusterError> {
-        if self.agent != lease.agent() {
-            return Err(ClusterError::StaleLease);
-        }
         Ok(cluster
-            .claim_native_slot(&lease)
+            .claim_native_slot(&lease, &self.physical)
             .await?
             .map(|grant| AssignedNativeAck {
                 binding: self.clone(),
@@ -173,10 +170,10 @@ impl AssignedNativeAck {
 
     /// Consume after successful provider withdrawal and joined settlement.
     /// On uncertain close leave the grant in place instead.
-    pub async fn withdraw(self) -> Result<(), ClusterError> {
+    pub fn into_retirement(self) -> Result<NativeSlotRetirement, ClusterError> {
         if self.outstanding {
             return Err(ClusterError::Invalid("native delivery still outstanding"));
         }
-        self.grant.withdraw().await
+        Ok(self.grant.into_retirement())
     }
 }

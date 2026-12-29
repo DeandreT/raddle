@@ -73,11 +73,15 @@ fn bus(gates: Arc<Gates>) -> (MessageBus, mpsc::UnboundedReceiver<i32>) {
 }
 
 fn binding(bus: &MessageBus, slot: usize) -> NativeAckIngress {
+    topology(bus, "orders", 2, slot)
+}
+
+fn topology(bus: &MessageBus, base: &str, count: usize, slot: usize) -> NativeAckIngress {
     bus.bind_native_ack(
         "handler",
         origin(),
         NativeAckProvider::StandardSqs,
-        SlotSet::new("orders", 2).unwrap(),
+        SlotSet::new(base, count).unwrap(),
         slot,
         |e| e.decode::<Work>().is_ok_and(|w| w.0 >= 0),
     )
@@ -104,6 +108,8 @@ async fn connect(pool: &PgPool, bus: &MessageBus) -> Cluster {
             AgentSpec::leader("worker").unwrap(),
             AgentSpec::new(binding(bus, 0).agent(), "worker").unwrap(),
             AgentSpec::new(binding(bus, 1).agent(), "worker").unwrap(),
+            AgentSpec::new(topology(bus, "orders", 4, 2).agent(), "worker").unwrap(),
+            AgentSpec::new(topology(bus, "spare", 1, 0).agent(), "worker").unwrap(),
         ],
     )
     .unwrap()
@@ -135,7 +141,7 @@ impl PostgresAgentListener for Input {
     async fn withdraw(self) -> Result<(), ServiceFailure> {
         self.1.closing.notify_one();
         self.1.close.notified().await;
-        self.0.withdraw().await.unwrap();
+        self.0.into_retirement().unwrap().withdraw().await.unwrap();
         Ok(())
     }
 }
@@ -177,7 +183,7 @@ async fn slot_outlives_lease_until_joined_close(pool: PgPool) {
         independent.dispatch(work(1, 3), &Cancellation::new()).await.unwrap();
         assert_eq!(calls.recv().await, Some(3));
         independent.settled();
-        independent.withdraw().await.unwrap();
+        independent.into_retirement().unwrap().withdraw().await.unwrap();
         gates.finish.notify_one();
         gates.settled.notify_one();
         gates.closing.notified().await;
@@ -189,7 +195,7 @@ async fn slot_outlives_lease_until_joined_close(pool: PgPool) {
         resumed.dispatch(work(0, 2), &Cancellation::new()).await.unwrap();
         assert_eq!(calls.recv().await, Some(2));
         resumed.settled();
-        resumed.withdraw().await.unwrap();
+        resumed.into_retirement().unwrap().withdraw().await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM raddle_jobs").fetch_one(&pool).await.unwrap();
         assert_eq!(count, 0);
     }).await.unwrap();
@@ -269,6 +275,106 @@ async fn delayed_and_unsupported_deliveries_never_enter(pool: PgPool) {
     assert!(input.activate(cluster, fresh).await.unwrap().is_none());
 }
 
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL"]
+async fn incompatible_counts_cannot_split_custody(pool: PgPool) {
+    use raddle_postgres::cluster::ClusterError;
+    Store::new(pool.clone()).migrate().await.unwrap();
+    let (bus, _calls) = bus(Arc::default());
+    let cluster = connect(&pool, &bus).await;
+    let one = cluster.register("one", &["worker"]).await.unwrap();
+    let two = cluster.register("two", &["worker"]).await.unwrap();
+    let small = binding(&bus, 0);
+    let large = topology(&bus, "orders", 4, 2);
+    let same = topology(&bus, "orders", 4, 0);
+    assert_eq!(small.agent(), same.agent());
+    let first = cluster.acquire(&one, small.agent()).await.unwrap().unwrap();
+    let third = cluster.acquire(&two, large.agent()).await.unwrap().unwrap();
+    assert!(matches!(
+        large.activate(cluster.clone(), first.clone()).await,
+        Err(ClusterError::StaleLease)
+    ));
+    let held = small
+        .activate(cluster.clone(), first.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    for (binding, lease) in [(&same, first), (&large, third.clone())] {
+        assert!(matches!(
+            binding.activate(cluster.clone(), lease).await,
+            Err(ClusterError::ConfigurationConflict)
+        ));
+    }
+    let sibling = binding(&bus, 1);
+    let second = cluster
+        .acquire(&two, sibling.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let parallel = sibling
+        .activate(cluster.clone(), second)
+        .await
+        .unwrap()
+        .unwrap();
+    held.check().await.unwrap();
+    parallel
+        .into_retirement()
+        .unwrap()
+        .withdraw()
+        .await
+        .unwrap();
+    held.into_retirement().unwrap().withdraw().await.unwrap();
+    assert!(matches!(
+        large.activate(cluster, third).await,
+        Err(ClusterError::ConfigurationConflict)
+    ));
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL"]
+async fn failed_withdrawal_retains_only_exact_release(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
+    let (bus, _calls) = bus(Arc::default());
+    let cluster = connect(&pool, &bus).await;
+    let node = cluster.register("one", &["worker"]).await.unwrap();
+    let input = binding(&bus, 0);
+    let lease = cluster
+        .acquire(&node, input.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = || input.activate(cluster.clone(), lease.clone());
+    let retiring = claim().await.unwrap().unwrap().into_retirement().unwrap();
+    // Force a database-side failure only in this test's private database.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_release() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'release refused'; END; $$;
+        CREATE TRIGGER refuse BEFORE DELETE ON raddle_native_slot_grants
+        FOR EACH ROW EXECUTE FUNCTION refuse_release()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(retiring.withdraw().await.is_err());
+    assert!(claim().await.unwrap().is_none());
+    sqlx::query("DROP TRIGGER refuse ON raddle_native_slot_grants")
+        .execute(&pool)
+        .await
+        .unwrap();
+    retiring.withdraw().await.unwrap();
+    // The first DELETE may have committed without delivering its reply.
+    retiring.withdraw().await.unwrap();
+    let successor = claim().await.unwrap().unwrap();
+    retiring.withdraw().await.unwrap();
+    successor.check().await.unwrap();
+    successor
+        .into_retirement()
+        .unwrap()
+        .withdraw()
+        .await
+        .unwrap();
+}
+
 #[cfg(target_os = "linux")]
 mod loss {
     use super::*;
@@ -307,7 +413,26 @@ mod loss {
             .await
             .unwrap()
             .unwrap();
-        let mut grant = input.activate(cluster, lease).await.unwrap().unwrap();
+        let mut grant = input
+            .activate(cluster.clone(), lease)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut additional = Vec::new();
+        for extra in [binding(&bus, 1), topology(&bus, "spare", 1, 0)] {
+            let extra_lease = cluster
+                .acquire(&node, extra.agent())
+                .await
+                .unwrap()
+                .unwrap();
+            additional.push(
+                extra
+                    .activate(cluster.clone(), extra_lease)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
         let mut task =
             tokio::spawn(async move { grant.dispatch(original, &Cancellation::new()).await });
         assert_eq!(calls.recv().await, Some(1));
@@ -360,10 +485,13 @@ mod loss {
         let mut observed = NativeSlotChild::observe(&cluster, input.agent(), &mut child.0)
             .await
             .unwrap();
+        let sibling = binding(&bus, 1);
+        let spare = topology(&bus, "spare", 1, 0);
+        observed.observe_slot(sibling.agent()).await.unwrap();
         assert!(observed.release_after_exit().await.is_err());
         let node = cluster.register("next", &["worker"]).await.unwrap();
-        sqlx::query("UPDATE raddle_cluster_agents SET lease_until=clock_timestamp() WHERE namespace='native' AND name=$1")
-            .bind(input.agent()).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE raddle_cluster_agents SET lease_until=clock_timestamp() WHERE namespace='native' AND name LIKE 'native.%'")
+            .execute(&pool).await.unwrap();
         let lease = cluster
             .acquire(&node, input.agent())
             .await
@@ -378,6 +506,7 @@ mod loss {
         );
         observed.kill().unwrap();
         assert_eq!(observed.wait().unwrap().signal(), Some(9));
+        assert!(observed.observe_slot(spare.agent()).await.is_err());
         assert!(
             input
                 .activate(cluster.clone(), lease.clone())
@@ -386,8 +515,32 @@ mod loss {
                 .is_none()
         );
         observed.release_after_exit().await.unwrap();
+        let sibling_lease = cluster
+            .acquire(&node, sibling.agent())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = sibling
+            .activate(cluster.clone(), sibling_lease)
+            .await
+            .unwrap()
+            .unwrap();
+        let spare_lease = cluster
+            .acquire(&node, spare.agent())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            spare
+                .activate(cluster.clone(), spare_lease)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let mut recovered = input.activate(cluster, lease).await.unwrap().unwrap();
-        assert!(observed.release_after_exit().await.is_err());
+        observed.release_after_exit().await.unwrap();
+        second.check().await.unwrap();
+        second.into_retirement().unwrap().withdraw().await.unwrap();
         gates.finish.notify_one();
         recovered
             .dispatch(original, &Cancellation::new())
@@ -396,6 +549,11 @@ mod loss {
         assert_eq!(calls.recv().await, Some(1));
         recovered.check().await.unwrap();
         recovered.settled();
-        recovered.withdraw().await.unwrap();
+        recovered
+            .into_retirement()
+            .unwrap()
+            .withdraw()
+            .await
+            .unwrap();
     }
 }

@@ -24,7 +24,9 @@ Handlers must tolerate redelivery. Normal inline ingress still rejects dispatch.
 
 Use the same PostgreSQL database, cluster namespace, provider, `SlotSet` base,
 count and tenant configuration on every participant. The zero-based slot
-maps to `<base>1`, `<base>2`, etc. Drain before changing topology. The adapter
+maps to `<base>1`, `<base>2`, etc. The first successful grant pins the slot
+count for the namespace and provider/base, including while idle. A different
+count requires a drained cutover to a new base or namespace. The adapter
 must check the actual queue or topic and subscription, authenticate the sender
 and verify its authority to supply the canonical envelope. Only plaintext
 resolved groups without an explicit partition key are accepted. Bind only
@@ -42,15 +44,19 @@ original for recovery. Call `settled()` only after settlement or relinquishment
 has joined. Finish one delivery before dispatching another on this slot.
 
 On graceful stop, halt intake, join admitted work, close the receiver and
-consume `withdraw()` in the listener's withdrawal method. For failed startup,
+convert the assignment with `into_retirement()` in the listener's withdrawal
+method. Retain the resulting release-only capability until its `withdraw()`
+succeeds. A timeout or lost reply is safe to retry against the same token,
+even after another grant is issued. For failed startup,
 withdraw only if no active receiver or work remains. Never detach callback
 work. A failed or uncertain close, dropped grant, broker disconnect, loss of
 SQL connectivity or expired lease leaves the durable slot guarded.
 
 On Linux a supervisor can call `NativeSlotChild::observe` with the direct,
 live `std::process::Child` after activation. It must share the worker's boot
-and PID namespace. After the OS confirms exit, `release_after_exit` removes
-only the observed grant. A replacement still needs a current assignment and
+and PID namespace. Call `observe_slot(agent)` for each additional grant while
+the child is alive. After the OS confirms exit, `release_after_exit` removes
+only observed tokens. A replacement still needs a current assignment and
 fresh provider attachment. Without a supervised exit or confirmed withdrawal
 the slot stays unavailable. No SQL transaction spans handler or broker I/O.
 
