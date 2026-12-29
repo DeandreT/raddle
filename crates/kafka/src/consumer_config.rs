@@ -262,6 +262,9 @@ impl ConsumerSettings {
             }
             native.set("partition.assignment.strategy", assignor);
         }
+        // librdkafka accepts both names for one topic setting. Never let
+        // ClientConfig iteration order choose the subscription's start point.
+        native.remove("topic.auto.offset.reset");
         native
             .set("group.protocol", expected)
             .set("group.id", &self.group)
@@ -386,6 +389,7 @@ mod tests {
                 .set("group.id", "durable")
                 .set("group.instance.id", "static-member")
                 .set("auto.offset.reset", "earliest")
+                .set("topic.auto.offset.reset", "earliest")
                 .set("enable.auto.commit", "false")
                 .set("enable.auto.offset.store", "true");
         });
@@ -407,10 +411,33 @@ mod tests {
         );
         assert_ne!(first.get("group.id"), second.get("group.id"));
         assert_eq!(first.get("group.instance.id"), None);
+        assert_eq!(first.get("topic.auto.offset.reset"), None);
         assert_eq!(first.get("auto.offset.reset"), Some("latest"));
         assert_eq!(first.get("enable.auto.commit"), Some("true"));
         assert_eq!(first.get("enable.auto.offset.store"), Some("false"));
         assert!(tail().from_beginning().resolve(&settings).is_err());
+    }
+
+    #[test]
+    fn subscription_owns_both_spellings_of_the_missing_offset_policy() {
+        for (beginning, inherited, expected) in
+            [(false, "earliest", "latest"), (true, "latest", "earliest")]
+        {
+            let settings = client(|native| {
+                native.set("topic.auto.offset.reset", inherited);
+            });
+            let mut sub = subscription(Membership::Classic);
+            if beginning {
+                sub = sub.from_beginning();
+            }
+            let resolved = sub.native_config(&settings).unwrap();
+            assert_eq!(resolved.get("topic.auto.offset.reset"), None);
+            assert_eq!(resolved.get("auto.offset.reset"), Some(expected));
+            assert_eq!(
+                settings.native.get("topic.auto.offset.reset"),
+                Some(inherited)
+            );
+        }
     }
 
     #[test]

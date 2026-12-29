@@ -102,6 +102,7 @@ async fn tail(topic: &Topic, durable: &str) -> (Observer, String) {
     native
         .set("group.id", durable)
         .set("enable.partition.eof", "true")
+        .set("topic.auto.offset.reset", "earliest")
         .set("enable.auto.commit", "true")
         .set("enable.auto.offset.store", "true")
         .set("auto.commit.interval.ms", "100");

@@ -226,6 +226,7 @@ mod tests {
             ("enable.auto.commit", "true"),
             ("enable.auto.offset.store", "true"),
             ("auto.offset.reset", "earliest"),
+            ("topic.auto.offset.reset", "earliest"),
         ]);
         let tail = ObserverSettings::uncommitted_tail(
             "service",
@@ -242,6 +243,7 @@ mod tests {
                 .starts_with("service-hot-tail-")
         );
         assert_eq!(native.get("group.instance.id"), None);
+        assert_eq!(native.get("topic.auto.offset.reset"), None);
         assert_eq!(native.get("auto.offset.reset"), Some("latest"));
         assert_eq!(native.get("enable.auto.commit"), Some("false"));
         assert_eq!(native.get("enable.auto.offset.store"), Some("false"));
