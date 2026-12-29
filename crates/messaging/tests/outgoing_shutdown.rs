@@ -23,6 +23,9 @@ use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "outgoing_shutdown/sending_policy.rs"]
+mod sending_policy;
+
 const GRACE: Duration = Duration::from_secs(5);
 const LIMIT: Duration = Duration::from_secs(15);
 const TRANSPORT_BUDGET: Duration = Duration::from_secs(45);
