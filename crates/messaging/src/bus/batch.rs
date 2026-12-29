@@ -23,8 +23,9 @@ impl BusBuilder {
     /// returned grouping to the batch worker with `batch_alias`.
     ///
     /// Routes, assembly options and coalescing remain application choices.
-    /// Only matching resolved groups in the same tenant share a slot. Missing
-    /// groups and explicit exemptions retain their unsequenced batch behavior.
+    /// Matching present groups in the same tenant share a slot. Different
+    /// groups or tenants can also hash to the same slot and run serially.
+    /// Missing groups and explicit exemptions retain their unsequenced batch behavior.
     pub fn batch_for<M: WireMessage>(
         &mut self,
         batch_alias: &str,
