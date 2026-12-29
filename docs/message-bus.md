@@ -73,6 +73,10 @@ queues. Missing local handlers cannot fall back to a remote adapter.
 
 `BusBuilder::serverless(runtime)` keeps typed local invocation. External sends
 are inline, and configured local publication targets do not receive work.
+`publish` succeeds with only local targets. `send` and `send_to` return
+`BusError::ServerlessDurabilityDisabled` when all configured targets are local,
+including PostgreSQL aliases. A mixed send waits for the remote publishers
+only. An unrouted `send` still returns `BusError::NoRoute`.
 Managed execution queues and durable intents are refused. Remote invocation
 requires an adapter that declares `RemoteInvoker::replies_inline`; a separate
 reply listener cannot complete a request in this mode.
