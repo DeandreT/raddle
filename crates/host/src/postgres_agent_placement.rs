@@ -12,6 +12,10 @@ use crate::{HostError, PostgresAgentHandle, PostgresAgentStart, PostgresAgentSto
 
 mod handoff;
 
+fn improves_balance(source: usize, destination: usize) -> bool {
+    destination + 1 < source
+}
+
 /// One placement pass. Queued starts are not readiness reports.
 #[derive(Debug, Default)]
 pub struct PostgresAgentPlacementPass {
@@ -107,6 +111,10 @@ pub struct PostgresAgentPlacement {
 }
 
 impl PostgresAgentPlacement {
+    fn weight(&self, agent: &str) -> usize {
+        self.group_sizes.get(agent).copied().unwrap_or(1)
+    }
+
     /// Routes are in-process START handles; input order breaks equal-load ties.
     pub fn new(cluster: Cluster, member: Node, routes: Vec<PostgresAgentStart>) -> Self {
         let mut by_agent = BTreeMap::<String, Vec<_>>::new();
@@ -437,7 +445,7 @@ impl PostgresAgentPlacement {
         }
 
         let mut assignments = self.cluster.assignments_with_pins(256).await?;
-        let size_of = |agent: &str| self.group_sizes.get(agent).copied().unwrap_or(1);
+        let size_of = |agent: &str| self.weight(agent);
         assignments.sort_by_key(|(row, _)| Reverse(size_of(&row.agent)));
         let mut load = BTreeMap::<_, usize>::new();
         let mut projection_counts = BTreeMap::<&str, BTreeMap<_, usize>>::new();
@@ -609,7 +617,10 @@ impl PostgresAgentPlacement {
                 } else if let Some(confirm) = balance {
                     let source_load = load.get(&owner).copied().unwrap_or_default();
                     eligible.retain(|(instance, _)| {
-                        load.get(instance).copied().unwrap_or_default() + 1 < source_load
+                        improves_balance(
+                            source_load,
+                            load.get(instance).copied().unwrap_or_default(),
+                        )
                     });
                     eligible.sort_by_key(|(instance, _)| {
                         load.get(instance).copied().unwrap_or_default()

@@ -13,3 +13,16 @@ CREATE TABLE raddle_listener_moves (
     PRIMARY KEY (namespace, name),
     FOREIGN KEY (namespace, name) REFERENCES raddle_cluster_agents(namespace, name) ON DELETE CASCADE
 );
+
+-- A pin change revokes the reservation in the same transaction, including
+-- when an older coordinator sets the pin. Unpinning cannot revive it.
+CREATE FUNCTION raddle_revoke_pinned_listener_move() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM raddle_listener_moves WHERE namespace=NEW.namespace AND name=NEW.name;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER raddle_revoke_pinned_listener_move
+AFTER UPDATE OF pinned_node ON raddle_cluster_agents
+FOR EACH ROW WHEN (OLD.pinned_node IS DISTINCT FROM NEW.pinned_node)
+EXECUTE FUNCTION raddle_revoke_pinned_listener_move();

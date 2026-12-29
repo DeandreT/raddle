@@ -89,25 +89,72 @@ async fn live_upgrade_and_replaced_incarnations(pool: PgPool) {
         .reserve_listener_move(&current, &target)
         .await
         .unwrap();
-    // No listener task was started for this bare lease.
+    let alternate = cluster.register("alternate", &["worker"]).await.unwrap();
+    let redirect = cluster
+        .members(8)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.instance == alternate.instance())
+        .unwrap();
+    assert!(matches!(
+        cluster
+            .offer_listener_move(&next, &assignment, &redirect, ttl)
+            .await,
+        Err(ClusterError::StaleLease)
+    ));
+    cluster.leave(&target).await.unwrap();
     cluster
-        .confirm_listener_stop(&current, &original)
+        .offer_listener_move(&next, &assignment, &redirect, ttl)
         .await
         .unwrap();
-    cluster.leave(&target).await.unwrap();
-    let replacement = cluster.register("target", &["worker"]).await.unwrap();
-    for invalid in [&target, &replacement] {
+    let redirected = cluster
+        .listener_moves(&alternate)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(!current.same_plan(&redirected));
+    cluster
+        .reserve_listener_move(&redirected, &alternate)
+        .await
+        .unwrap();
+    assert!(matches!(
+        cluster.validate_listener_stop(&current, &original).await,
+        Err(ClusterError::StaleLease)
+    ));
+    // No listener task was started for this bare lease.
+    cluster
+        .confirm_listener_stop(&redirected, &original)
+        .await
+        .unwrap();
+    cluster.leave(&alternate).await.unwrap();
+    let replacement = cluster.register("alternate", &["worker"]).await.unwrap();
+    let new_member = cluster
+        .members(8)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.instance == replacement.instance())
+        .unwrap();
+    assert!(matches!(
+        cluster
+            .offer_listener_move(&next, &assignment, &new_member, ttl)
+            .await,
+        Err(ClusterError::StaleLease)
+    ));
+    for invalid in [&alternate, &replacement] {
         assert!(matches!(
-            cluster.accept_listener_move(&current, invalid).await,
+            cluster.accept_listener_move(&redirected, invalid).await,
             Err(ClusterError::StaleLease)
         ));
     }
     cluster.renew(&original).await.unwrap();
     cluster.release(&original).await.unwrap();
     let fresh = cluster.acquire(&source, "input").await.unwrap().unwrap();
-    assert!(!current.matches_source(&fresh));
+    assert!(!redirected.matches_source(&fresh));
     assert!(matches!(
-        cluster.confirm_listener_stop(&current, &fresh).await,
+        cluster.confirm_listener_stop(&redirected, &fresh).await,
         Err(ClusterError::StaleLease)
     ));
 }

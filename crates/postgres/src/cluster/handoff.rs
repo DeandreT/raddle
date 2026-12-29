@@ -80,7 +80,11 @@ impl Step<'_> {
                     source=excluded.source,source_epoch=excluded.source_epoch,destination=excluded.destination,
                     expires_at=excluded.expires_at,phase=excluded.phase
                  WHERE m.expires_at<=clock_timestamp() OR m.leader_epoch<>excluded.leader_epoch
-                    OR m.source_epoch<>excluded.source_epoch")
+                    OR m.source_epoch<>excluded.source_epoch
+                    OR (m.phase<>'joined' AND NOT EXISTS (
+                        SELECT 1 FROM raddle_cluster_members d
+                        WHERE d.namespace=m.namespace AND d.instance=m.destination
+                          AND d.expires_at>clock_timestamp()))")
                 .bind(source.namespace()).bind(source.agent()).bind(Uuid::new_v4())
                 .bind(leader.owner()).bind(leader.epoch()).bind(source.owner()).bind(source.epoch())
                 .bind(target.instance()).bind(ttl).execute(tx).await?,

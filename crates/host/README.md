@@ -182,7 +182,9 @@ on both members. Other evaluators need no configuration change.
 
 The elected evaluator can call `direct_listener(&assignment, &destination, ttl)`
 with current `Cluster::assignments` and `Cluster::members` observations.
-This is an explicit destination choice for an ordinary listener. A monitored
+The caller selects the destination. The evaluator offers only an unpinned
+ordinary listener whose owner has at least two more live units of work than
+the destination, using the same group weights as local balancing. A monitored
 leader requires a local route to measure that destination; missing readings
 block admission. A monitored destination also checks its own capacity.
 Allow time for multiple passes and the drain within the database-clock TTL.
@@ -196,7 +198,10 @@ destination's `relocated` count records a joined transfer and enqueue.
 Check service readiness separately: attachment needs an independent
 provider grant and a fresh lease check.
 
-Expired offers can be replaced. Ticks discard obsolete reservations. If a
+Changing a pin revokes the plan even if the pin is later removed. An offer
+or reservation for a departed destination can be redirected immediately;
+a joined result cannot be redirected this way. Expired plans can be replaced.
+Ticks discard obsolete reservations. If a
 participant exits, the leader changes, or withdrawal fails, never treat
 expiry as a join. A stop already requested cannot be undone. Stop renewing
 an exited task; use normal vacancy recovery and a fresh registration after

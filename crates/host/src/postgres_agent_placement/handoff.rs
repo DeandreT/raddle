@@ -41,8 +41,9 @@ impl PostgresAgentPlacement {
         Ok(())
     }
 
-    /// Direct a single move as the elected leader. The caller chooses a
-    /// live target; the database validates role, pins and both lease epochs.
+    /// Offer a single unpinned listener to a caller-selected destination
+    /// only if the live weighted load gap is at least two. The database
+    /// validates role, pins and both lease epochs.
     /// Success only offers a move. Continue ticking on both participants.
     pub async fn direct_listener(
         &mut self,
@@ -57,6 +58,30 @@ impl PostgresAgentPlacement {
             || self.durability_stores.contains_key(&source.agent)
         {
             return Err(ClusterError::Invalid("expected an ordinary listener"));
+        }
+        let assignments = self.cluster.assignments_with_pins(256).await?;
+        let owner = source.owner.ok_or(ClusterError::StaleLease)?;
+        if !assignments.iter().any(|(row, pin)| {
+            row.live
+                && row.agent == source.agent
+                && row.owner == Some(owner)
+                && row.epoch == source.epoch
+                && pin.is_none()
+        }) {
+            return Err(ClusterError::StaleLease);
+        }
+        let load = |instance| {
+            assignments
+                .iter()
+                .map(|(row, _)| row)
+                .filter(|row| row.live && row.agent != LEADER_AGENT && row.owner == Some(instance))
+                .map(|row| self.weight(&row.agent))
+                .sum::<usize>()
+        };
+        if !improves_balance(load(owner), load(destination.instance)) {
+            return Err(ClusterError::Invalid(
+                "listener move would not improve balance",
+            ));
         }
         if let Some(capacity) = &mut self.capacity {
             let reading = self
