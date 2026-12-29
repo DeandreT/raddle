@@ -129,6 +129,21 @@ fingerprints; dispatch-absent content fingerprints are byte-identical to legacy.
 Old readers reject new dispatch-bearing envelopes: upgrade readers before opt-in
 emission; do not assume transparent mixed-version operation.
 
+## Publishing to shards
+
+Use `BusBuilder::grouped_remote` to enroll a managed publisher in compiled
+grouping. Declare the message, configure the rules and routes, then call
+`build_routed`. Typed `send` and `publish` resolve the logical group before
+publication. An explicit group, including an empty string, wins over the rules.
+The transport must accept the authenticated tenant and the final dispatch
+metadata before any sibling accepts custody. An adapter can refuse a missing
+group. Once admission starts, a later broker failure cannot undo another
+destination's acceptance.
+
+This setting does not create or claim a shard. The adapter owns the physical
+mapping, listener assignment and settlement. Contextual ingress cannot forward
+received dispatch through this opt-in. Keep `remote` for ordinary publication.
+
 ## PostgreSQL durable grouping
 
 Register the actual `DurableEndpoint` handlers, select typed policies if used,

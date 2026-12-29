@@ -432,6 +432,7 @@ pub struct BusBuilder {
     pub(crate) combined: Vec<crate::handler_routing::CombinedHandlers>,
     pub(crate) selected_durable: BTreeMap<String, Key>,
     grouped_durable: BTreeMap<String, (raddle_postgres::grouping::Grouping, BTreeSet<Key>)>,
+    grouped_remotes: BTreeSet<String>,
     propagate_group_key: bool,
     endpoint_timeouts: BTreeMap<(String, Key), Duration>,
     message_expirations: BTreeMap<Key, TimeDelta>,
@@ -482,6 +483,7 @@ impl BusBuilder {
             combined: Vec::new(),
             selected_durable: BTreeMap::new(),
             grouped_durable: BTreeMap::new(),
+            grouped_remotes: BTreeSet::new(),
             propagate_group_key: false,
             endpoint_timeouts: BTreeMap::new(),
             message_expirations: BTreeMap::new(),
@@ -704,6 +706,25 @@ impl BusBuilder {
         transport: T,
     ) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Remote(Arc::new(TypedPublisher(transport))))
+    }
+
+    /// Register a managed publisher for compiled grouping on typed sends and
+    /// publications. The adapter must accept the exact resolved dispatch,
+    /// including a missing group, before any sibling takes custody.
+    /// This does not enroll a receiver or authorize forwarding received dispatch.
+    pub fn grouped_remote<T: Transport + 'static>(
+        &mut self,
+        name: &str,
+        transport: T,
+    ) -> Result<(), BusError> {
+        if !matches!(self.mode, BusMode::Managed) {
+            return Err(BusError::Invalid(
+                "grouped publisher requires a managed bus",
+            ));
+        }
+        self.remote(name, transport)?;
+        self.grouped_remotes.insert(name.to_owned());
+        Ok(())
     }
 
     /// Registers a test alias that deliberately discards direct publications.
@@ -1420,7 +1441,8 @@ impl MessageBus {
     ) -> Result<(), BusError> {
         self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        self.dispatch(context, true).await
+        self.dispatch_context(context, true, routed::RemoteDispatch::ConfiguredSend, None)
+            .await
     }
     /// Sends with an explicit expiry. Expired work does not enter a handler.
     /// This supports buffered/inline local queues and PostgreSQL durable inboxes.
@@ -1451,7 +1473,8 @@ impl MessageBus {
         self.0.require_messaging()?;
         let mut context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         context.delivery_options = Some(Arc::new(options.clone()));
-        self.dispatch(context, true).await
+        self.dispatch_context(context, true, routed::RemoteDispatch::ConfiguredSend, None)
+            .await
     }
     /// Same application routing as Send; no subscriber is a successful no-op.
     pub async fn publish<M: WireMessage>(
@@ -1461,7 +1484,8 @@ impl MessageBus {
     ) -> Result<(), BusError> {
         self.0.require_messaging()?;
         let context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
-        self.dispatch(context, false).await
+        self.dispatch_context(context, false, routed::RemoteDispatch::ConfiguredSend, None)
+            .await
     }
     /// Publishes with the same explicit deadline for each subscriber.
     pub async fn publish_expiring<M: WireMessage>(
@@ -1491,7 +1515,8 @@ impl MessageBus {
         self.0.require_messaging()?;
         let mut context = MessageContext::new(origin, Envelope::encode(message)?, Utc::now());
         context.delivery_options = Some(Arc::new(options.clone()));
-        self.dispatch(context, false).await
+        self.dispatch_context(context, false, routed::RemoteDispatch::ConfiguredSend, None)
+            .await
     }
 
     /// Sends a fresh child of this execution through normal Send routing.

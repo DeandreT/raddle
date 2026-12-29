@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
 
+#[path = "grouping_rules/remote.rs"]
+mod remote;
+
 #[derive(Serialize, Deserialize)]
 struct Work {
     id: usize,
