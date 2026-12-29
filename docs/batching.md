@@ -87,10 +87,20 @@ Continue using canonical admission and the tenant budget configured by
 
 ### Shared PostgreSQL execution
 
-Use `Grouping::new(domain, slots, Mode::Batch)` and
-`BusBuilder::partitioned_batch::<M>(name, store, grouping.clone())`. Route the
-element contract to this named subscription, and use the same database, schema,
-domain and slot count as the related [individual receivers](native-grouping.md).
+Register a [partitioned individual receiver](native-grouping.md) with
+`builder.partitioned_durable(&individual)?`. If its alias is `orders`, use
+`let grouping = builder.batch_for::<Item>("items", "orders")?` to inherit its
+store, domain and slot count. Route `Item` to `items` and pass `&grouping` to
+the batch worker. The application still chooses its coalescing function,
+assembly options and handler input shape.
+
+For explicit configuration, `builder.partitioned_batch::<Item>(name, store, grouping)`
+accepts a `Mode::Batch` grouping. A separate domain opts out of shared execution.
+Call `builder.assert_batch_execution_is_sequenced("orders", "items")?` before
+starting work to reject mismatched registrations. The check requires the same
+SQLx pool because identical connection URLs can select different schemas.
+Separate pools remain supported without this assertion when the application
+ensures both use the same database, schema, domain and slot count.
 Drive `BatchStore::assemble_grouped` and `BatchStore::run_grouped_once` for that
 subscription, or keep the independent APIs below for a dedicated queue.
 
