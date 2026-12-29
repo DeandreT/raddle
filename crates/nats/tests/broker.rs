@@ -10,6 +10,8 @@ use raddle_nats::{
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+#[path = "broker/core_fanout.rs"]
+mod core_fanout;
 #[path = "broker/routed_subject.rs"]
 mod routed_subject;
 #[path = "broker/schedule_dedup.rs"]
