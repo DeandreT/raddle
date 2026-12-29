@@ -1,5 +1,6 @@
 //! Kill the task-owned process holding broker deliveries through public Host registration.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus};
@@ -84,21 +85,49 @@ impl HostProcess {
         }
     }
 
-    async fn next(&mut self) -> Entry {
-        let line = timeout(WAIT, self.records.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(&line).unwrap()
+    async fn event(&mut self, outstanding: &BTreeSet<Uuid>) -> Entry {
+        let line = match self.records.next_line().await {
+            Ok(Some(line)) => line,
+            result => panic!("child event: {result:?}; outstanding={outstanding:?}"),
+        };
+        serde_json::from_str(&line)
+            .unwrap_or_else(|error| panic!("{error}; outstanding={outstanding:?}"))
     }
 
-    async fn finished(&mut self, expected: &[&Envelope], numbers: &[u32]) {
+    async fn next(&mut self, outstanding: &BTreeSet<Uuid>) -> Entry {
+        timeout(WAIT, self.event(outstanding))
+            .await
+            .unwrap_or_else(|_| panic!("outstanding={outstanding:?}"))
+    }
+
+    async fn finished(
+        &mut self,
+        expected: &[&Envelope],
+        numbers: &[u32],
+        outstanding: &mut BTreeSet<Uuid>,
+    ) {
         let mut matches = Vec::new();
         for _ in 0..numbers.len() * 2 {
-            let entry = self.next().await;
-            assert!(numbers.contains(&entry.number), "{entry:?}");
-            assert_eq!(entry.id, expected[(entry.number - 1) as usize].id());
+            let entry = self.next(outstanding).await;
+            assert!(
+                numbers.contains(&entry.number),
+                "{entry:?}; outstanding={outstanding:?}"
+            );
+            assert_eq!(
+                entry.id,
+                expected[(entry.number - 1) as usize].id(),
+                "outstanding={outstanding:?}"
+            );
+            if entry.finished {
+                assert!(
+                    matches.contains(&(entry.number, false)),
+                    "{entry:?}; outstanding={outstanding:?}"
+                );
+                assert!(
+                    outstanding.remove(&entry.id),
+                    "{entry:?}; outstanding={outstanding:?}"
+                );
+            }
             matches.push((entry.number, entry.finished));
         }
         matches.sort_unstable();
@@ -106,7 +135,28 @@ impl HostProcess {
             .iter()
             .flat_map(|number| [(*number, false), (*number, true)])
             .collect();
-        assert_eq!(matches, expected);
+        assert_eq!(matches, expected, "outstanding={outstanding:?}");
+    }
+
+    async fn wait_for_finish(
+        &mut self,
+        started: &Entry,
+        outstanding: &mut BTreeSet<Uuid>,
+        limit: Duration,
+    ) -> Result<(), BTreeSet<Uuid>> {
+        let Ok(entry) = timeout(limit, self.event(outstanding)).await else {
+            return Err(outstanding.clone());
+        };
+        assert_eq!(
+            entry,
+            Entry {
+                finished: true,
+                ..*started
+            },
+            "outstanding={outstanding:?}"
+        );
+        assert!(outstanding.remove(&entry.id), "outstanding={outstanding:?}");
+        Ok(())
     }
 
     async fn kill(self) -> ExitStatus {
@@ -270,14 +320,29 @@ async fn killed_host_releases_original_inventory_to_the_standby() {
             .unwrap()
     });
     let expected = messages.each_ref();
-    let publish = |index: usize| publisher.publish(TENANT, groups[index], expected[index]);
+    let mut outstanding = BTreeSet::new();
+    let publish = async |index: usize, outstanding: &mut BTreeSet<Uuid>| {
+        publisher
+            .publish(TENANT, groups[index], expected[index])
+            .await
+            .unwrap();
+        assert!(outstanding.insert(expected[index].id()));
+    };
+    assert_eq!(
+        expected
+            .map(Envelope::id)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .len(),
+        5
+    );
 
     let mut holder = HostProcess::launch(&base, "holder").await;
     broker_counts(&fixture, selected, [0, 0, 1]).await;
     broker_counts(&fixture, other_shard, [0, 0, 1]).await;
-    publish(0).await.unwrap();
+    publish(0, &mut outstanding).await;
     assert_eq!(
-        holder.next().await,
+        holder.next(&outstanding).await,
         Entry {
             number: 1,
             id: expected[0].id(),
@@ -290,24 +355,25 @@ async fn killed_host_releases_original_inventory_to_the_standby() {
     broker_counts(&fixture, selected, [0, 1, 2]).await;
     broker_counts(&fixture, other_shard, [0, 0, 2]).await;
     for index in 1..4 {
-        publish(index).await.unwrap();
+        publish(index, &mut outstanding).await;
     }
-    holder.finished(&expected, &[3, 4]).await;
+    holder.finished(&expected, &[3, 4], &mut outstanding).await;
     broker_counts(&fixture, selected, [0, 2, 2]).await;
     broker_counts(&fixture, other_shard, [0, 0, 2]).await;
     assert!(
-        timeout(Duration::from_millis(200), standby.next())
+        timeout(Duration::from_millis(200), standby.event(&outstanding))
             .await
             .is_err()
     );
     println!(
-        "before SIGKILL: finished=3,4 unsettled=1,2 held_original={}",
+        "before SIGKILL: outstanding={outstanding:?} held_original={}",
         expected[0].id()
     );
 
     let exit = holder.kill().await;
     assert_eq!(exit.signal(), Some(9));
-    standby.finished(&expected, &[1, 2]).await;
+    standby.finished(&expected, &[1, 2], &mut outstanding).await;
+    assert!(outstanding.is_empty(), "outstanding={outstanding:?}");
     broker_counts(&fixture, selected, [0, 0, 1]).await;
     broker_counts(&fixture, other_shard, [0, 0, 1]).await;
     println!(
@@ -316,9 +382,10 @@ async fn killed_host_releases_original_inventory_to_the_standby() {
         expected[1].id()
     );
 
-    publish(4).await.unwrap();
+    publish(4, &mut outstanding).await;
+    let held = standby.next(&outstanding).await;
     assert_eq!(
-        standby.next().await,
+        held,
         Entry {
             number: 5,
             id: expected[4].id(),
@@ -326,26 +393,25 @@ async fn killed_host_releases_original_inventory_to_the_standby() {
         }
     );
     broker_counts(&fixture, selected, [0, 1, 1]).await;
-    println!(
-        "bounded inventory: finished=1,2,3,4 outstanding=5 ({})",
-        expected[4].id()
-    );
+    // The child cannot finish until we release its semaphore. Timing out
+    // next_line is cancellation-safe, so the same stream can resume below.
+    let pending = standby
+        .wait_for_finish(&held, &mut outstanding, Duration::from_millis(200))
+        .await
+        .unwrap_err();
+    assert_eq!(pending, BTreeSet::from([held.id]));
+    println!("bounded inventory: outstanding={pending:?}");
     standby.commands.write_all(b"release\n").await.unwrap();
-    assert_eq!(
-        standby.next().await,
-        Entry {
-            number: 5,
-            id: expected[4].id(),
-            finished: true
-        }
-    );
+    standby
+        .wait_for_finish(&held, &mut outstanding, WAIT)
+        .await
+        .unwrap_or_else(|pending| panic!("outstanding={pending:?}"));
+    assert!(outstanding.is_empty(), "outstanding={outstanding:?}");
     broker_counts(&fixture, selected, [0, 0, 1]).await;
     standby.stop().await;
     broker_counts(&fixture, selected, [0, 0, 0]).await;
     broker_counts(&fixture, other_shard, [0, 0, 0]).await;
     publisher.close().await.unwrap();
     connection.close().await.unwrap();
-    println!(
-        "final inventory: five distinct published IDs finished, outstanding=0; both child processes joined"
-    );
+    println!("final inventory: outstanding={outstanding:?}; both child processes joined");
 }
