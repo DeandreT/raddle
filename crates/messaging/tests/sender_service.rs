@@ -68,7 +68,174 @@ impl WireMessage for Executed {
 
 struct Ingress(ReceivingEndpoint);
 
+#[tokio::test]
+async fn grouped_fanout_checks_the_final_sender_label_before_any_delivery() {
+    use raddle::grouping::{DispatchOptions, GroupId};
+    use raddle::wire::EnvelopeLimits;
+    use raddle_messaging::BusError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Limited {
+        max_headers: usize,
+        checked: mpsc::UnboundedSender<Envelope>,
+        sent: mpsc::UnboundedSender<Envelope>,
+    }
+    impl Limited {
+        fn validate(&self, envelope: &Envelope) -> Result<(), TransportError> {
+            envelope
+                .validate(EnvelopeLimits {
+                    max_headers: self.max_headers,
+                    ..Default::default()
+                })
+                .map_err(|_| TransportError::Rejected)
+        }
+    }
+    impl Transport for Limited {
+        fn preflight_dispatch(&self, _: &str, envelope: &Envelope) -> Result<(), TransportError> {
+            self.checked.send(envelope.clone()).unwrap();
+            self.validate(envelope)
+        }
+        async fn publish(&self, _: &str, envelope: &Envelope) -> Result<(), TransportError> {
+            self.sent.send(envelope.clone()).unwrap();
+            self.validate(envelope)
+        }
+    }
+
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.sender_service("orders").unwrap();
+    let mut records = Vec::new();
+    for (name, max_headers) in [("capable", 2), ("limited", 1)] {
+        let (checked, checks) = mpsc::unbounded_channel();
+        let (sent, sends) = mpsc::unbounded_channel();
+        builder
+            .remote(
+                name,
+                Limited {
+                    max_headers,
+                    checked,
+                    sent,
+                },
+            )
+            .unwrap();
+        builder.route::<Executed>(name).unwrap();
+        records.push((checks, sends));
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    builder
+        .subscriber_header_rule("limited", {
+            let calls = calls.clone();
+            move |_| {
+                Ok(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    BTreeMap::from([("trace".into(), Some("first".into()))])
+                } else {
+                    BTreeMap::new()
+                })
+            }
+        })
+        .unwrap();
+    let (local, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    builder.local("local", local).unwrap();
+    builder
+        .handle("local", |_: Executed, ctx| async move {
+            assert_eq!(ctx.origin().tenant(), "tenant");
+            assert_eq!(ctx.sender_service(), None);
+            Ok(())
+        })
+        .unwrap();
+    let bus = builder.build();
+    let origin = || TrustedOrigin::authenticated("tenant", "caller", None).unwrap();
+    let options = || DispatchOptions {
+        group: Some(GroupId::new("group")),
+        partition_key: None,
+    };
+    assert!(matches!(
+        bus.publish_with_options(&Executed(1), origin(), options())
+            .await,
+        Err(BusError::Invalid(
+            "native dispatch unsupported by destination"
+        ))
+    ));
+    for (checks, sends) in &mut records {
+        let checked = checks.try_recv().unwrap();
+        assert_eq!(checked.headers()["raddle-sender-service"], "orders");
+        assert!(sends.try_recv().is_err());
+    }
+    bus.publish_with_options(&Executed(2), origin(), options())
+        .await
+        .unwrap();
+    for (checks, sends) in &mut records {
+        let checked = checks.try_recv().unwrap();
+        let sent = sends.try_recv().unwrap();
+        assert_eq!(checked.to_vec().unwrap(), sent.to_vec().unwrap());
+        assert!(sent.dispatch().unwrap().is_resolved());
+        assert_eq!(sent.headers()["raddle-sender-service"], "orders");
+        assert!(checks.try_recv().is_err());
+        assert!(sends.try_recv().is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    bus.send_to("limited", &Executed(3), origin())
+        .await
+        .unwrap();
+    let (checks, sends) = &mut records[1];
+    assert!(checks.try_recv().is_err());
+    let direct = sends.try_recv().unwrap();
+    assert_eq!(direct.headers()["raddle-sender-service"], "orders");
+    assert!(direct.dispatch().is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    bus.send_to("local", &Executed(4), origin()).await.unwrap();
+}
+
 struct Capture(mpsc::UnboundedSender<Envelope>);
+
+#[tokio::test]
+async fn ordinary_label_overflow_still_delivers_to_the_local_sibling_once() {
+    use raddle::wire::{EnvelopeLimits, WireError};
+    use raddle_messaging::BusError;
+
+    let (remote, mut sent) = mpsc::unbounded_channel();
+    let (local, mut handled) = mpsc::unbounded_channel();
+    let (queue, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.sender_service("orders").unwrap();
+    builder.remote("full", Capture(remote)).unwrap();
+    builder
+        .subscriber_header_rule("full", |_| {
+            Ok((0..EnvelopeLimits::default().max_headers)
+                .map(|i| (format!("h-{i}"), Some("value".into())))
+                .collect())
+        })
+        .unwrap();
+    builder.local("local", queue).unwrap();
+    builder
+        .handle("local", move |Executed(value), ctx| {
+            assert_eq!(ctx.origin().tenant(), "tenant");
+            assert!(ctx.envelope().headers().is_empty());
+            local.send(value).unwrap();
+            async { Ok(()) }
+        })
+        .unwrap();
+    builder.route::<Executed>("full").unwrap();
+    builder.route::<Executed>("local").unwrap();
+    let bus = builder.build();
+    let origin = TrustedOrigin::authenticated("tenant", "caller", None).unwrap();
+    assert!(matches!(
+        bus.publish(&Executed(9), origin).await,
+        Err(BusError::Wire(WireError::Invalid("too many headers")))
+    ));
+    assert_eq!(handled.try_recv().unwrap(), 9);
+    assert!(handled.try_recv().is_err());
+    assert!(sent.try_recv().is_err());
+}
 
 impl Transport for Capture {
     async fn publish(&self, _: &str, envelope: &Envelope) -> Result<(), TransportError> {
