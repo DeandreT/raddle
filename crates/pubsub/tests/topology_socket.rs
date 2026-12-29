@@ -23,8 +23,12 @@ use protocol::publisher_server::{Publisher, PublisherServer};
 use protocol::subscriber_server::{Subscriber, SubscriberServer};
 use protocol::{GetSubscriptionRequest, GetTopicRequest, PushConfig, Subscription, Topic};
 
+#[path = "topology_socket/shards.rs"]
+mod shards;
+
 #[derive(Default)]
 struct State {
+    deliveries: shards::Deliveries,
     topics: HashSet<String>,
     subscriptions: HashMap<String, Subscription>,
     requests: Vec<(&'static str, String)>,
@@ -74,6 +78,14 @@ impl Fixture {
 
 #[tonic::async_trait]
 impl Publisher for Fixture {
+    async fn publish(
+        &self,
+        request: Request<protocol::PublishRequest>,
+    ) -> Result<Response<protocol::PublishResponse>, Status> {
+        self.record("publish", "topic", &request.get_ref().topic, &request)?;
+        self.route(request.into_inner())
+    }
+
     async fn create_topic(&self, request: Request<Topic>) -> Result<Response<Topic>, Status> {
         self.record("create-topic", "name", &request.get_ref().name, &request)?;
         let topic = request.into_inner();
@@ -98,6 +110,48 @@ impl Publisher for Fixture {
 
 #[tonic::async_trait]
 impl Subscriber for Fixture {
+    async fn pull(
+        &self,
+        request: Request<protocol::PullRequest>,
+    ) -> Result<Response<protocol::PullResponse>, Status> {
+        self.record(
+            "pull",
+            "subscription",
+            &request.get_ref().subscription,
+            &request,
+        )?;
+        self.receive(request.into_inner()).await
+    }
+
+    async fn acknowledge(
+        &self,
+        request: Request<protocol::AcknowledgeRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.record(
+            "ack",
+            "subscription",
+            &request.get_ref().subscription,
+            &request,
+        )?;
+        let body = request.into_inner();
+        self.settle(body.subscription, body.ack_ids, true).await
+    }
+
+    async fn modify_ack_deadline(
+        &self,
+        request: Request<protocol::ModifyAckDeadlineRequest>,
+    ) -> Result<Response<()>, Status> {
+        self.record(
+            "retry",
+            "subscription",
+            &request.get_ref().subscription,
+            &request,
+        )?;
+        let body = request.into_inner();
+        assert_eq!(body.ack_deadline_seconds, 0);
+        self.settle(body.subscription, body.ack_ids, false).await
+    }
+
     async fn create_subscription(
         &self,
         request: Request<Subscription>,

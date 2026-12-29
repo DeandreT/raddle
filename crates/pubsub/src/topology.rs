@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+pub(crate) mod shards;
+
 use tokio::time::timeout;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::transport::Channel;
@@ -13,7 +15,6 @@ use crate::protocol::{
 };
 #[cfg(feature = "wolverine-invocation")]
 use crate::wolverine::{PeerError, WolverinePubSubCodec, WolverinePubSubPeer};
-#[cfg(feature = "wolverine-invocation")]
 use crate::{PublishError, Publisher};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -227,7 +228,6 @@ impl Topology {
         )?)
     }
 
-    #[cfg(feature = "wolverine-invocation")]
     pub(crate) fn reply_publisher(
         &self,
         topic: &str,
@@ -240,7 +240,10 @@ impl Topology {
             Some(authorization) => {
                 Publisher::new(self.channel.clone(), topic, tenant, authorization.clone())
             }
+            #[cfg(feature = "wolverine-interop")]
             None => Publisher::new_unauthenticated_interop(self.channel.clone(), topic, tenant),
+            #[cfg(not(feature = "wolverine-interop"))]
+            None => Err(PublishError::Invalid),
         }
     }
 

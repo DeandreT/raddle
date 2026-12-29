@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::time::Duration;
 
+pub(crate) mod shards;
+
 use chrono::{DateTime, Utc};
 use futures_util::future::ready;
 use futures_util::stream::{self, StreamExt};

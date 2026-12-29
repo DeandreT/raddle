@@ -121,6 +121,39 @@ can proceed. The subscription must also enable broker ordering for guarantees
 across responses. Grouped PostgreSQL custody keeps its independent local
 admission rules. Intake order is not worker execution order.
 
+### Assigned numbered topics
+
+`Topology::sharded_topics::<M>` binds one project and tenant to numbered
+topics and shared, same-named ordered pull subscriptions. For example, with
+prefix `orders` and base `letters`, the first owned pair uses `orders-letters1`.
+External pairs use `letters1` verbatim. Register `TopicShards` under the base
+name. All senders and listeners must agree on the base, count and tenant.
+`SlotSet` selects the topic from the resolved logical group. An explicit
+partition key overrides only the Pub/Sub ordering key.
+
+Register `AgentSpec::exclusive_inbox` and a typed worker for each companion
+destination (`global-letters1`, etc.). Independent topologies sharing a jobs
+table and tenant must use disjoint destination names, even across projects
+and cluster namespaces. The full subscription path scopes receipt identity;
+workers claim by tenant and destination.
+
+After acquiring the assignment, call `listen` on the shared `Arc<TopicShards<M>>`.
+Renew membership and the lease externally. `intake` checks the grant before
+pulling one message and fences the original again in the custody transaction.
+Only confirmed custody permits ACK. `dispatch` polls the assigned inbox;
+stop and join work before transferring ownership. A false result grants nothing.
+
+`AssignedTopic::send` commits directly for its own assigned slot. Other slots
+and ordinary transport sends use the broker. Local errors return to the caller
+without a second publication. Retry the original unchanged. Delivery remains
+at least once: ordering follows durable admission, and a direct send can
+precede a message still in transit. These rules apply to durable canonical
+envelopes. Inline processing has no companion shortcut.
+
+The pre-pull probe releases its transaction before broker I/O. A handler
+already executing on the same slot can prevent admission. Retry outside
+that handler after its transaction ends.
+
 `receive_inline_once` is an explicit separate binding without an inbox write.
 The caller owns processing within the broker lease. If a terminal decision has
 an explicitly configured separate publish target, the original is acknowledged

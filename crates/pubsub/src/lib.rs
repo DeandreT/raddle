@@ -16,9 +16,11 @@ mod protocol {
 
 pub use failure::{Failure, InlineDisposition, InlineOutcome, InlineReport, NativeDeadLetter};
 pub use publisher::{PublishError, PublishReceipt, Publisher};
+pub use subscriber::shards::{AssignedTopic, ShardAssignment, ShardError};
 pub use subscriber::{Custody, DeliveryReport, Error, StreamingPull, Subscriber};
 pub use tonic::Code;
 pub use tonic::metadata::AsciiMetadataValue;
 pub use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+pub use topology::shards::{TopicShard, TopicShards};
 pub use topology::{DeadLetters, Provision, PullDefinition, Topology, TopologyError};
 pub use transport::PubsubTransport;
