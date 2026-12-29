@@ -656,6 +656,9 @@ impl MessageBus {
                 .filter(|route| matches!(self.0.endpoints[&route.destination], Endpoint::Remote(_)))
                 .cloned()
                 .collect::<Vec<_>>();
+            if required && remote_routes.is_empty() {
+                return Err(BusError::ServerlessDurabilityDisabled);
+            }
             remote_routes.as_slice()
         } else {
             routes
