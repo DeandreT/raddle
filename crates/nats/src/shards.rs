@@ -23,6 +23,34 @@ use crate::{
 
 type Group = dyn Fn(&Envelope) -> Result<GroupId, Error> + Send + Sync;
 
+#[derive(Clone)]
+enum Routing {
+    Typed(Arc<Group>),
+    Resolved(fn(&Envelope) -> Result<(), Error>),
+}
+
+impl Routing {
+    fn check(&self, envelope: &Envelope) -> Result<(), Error> {
+        envelope
+            .require_plaintext()
+            .map_err(|_| Error::Unsupported)?;
+        match self {
+            Self::Typed(_) => envelope
+                .require_legacy_dispatch()
+                .map_err(|_| Error::Unsupported),
+            Self::Resolved(validate) => {
+                if !envelope
+                    .dispatch()
+                    .is_some_and(|d| d.is_resolved() && d.group().is_some())
+                {
+                    return Err(Error::Unsupported);
+                }
+                validate(envelope)
+            }
+        }
+    }
+}
+
 /// A fixed set of subjects for one typed contract and configured tenant.
 /// The source endpoint is the base alias. All participants must use the
 /// same deterministic grouping rule, account, alias and count.
@@ -31,7 +59,7 @@ pub struct Shards {
     source: Source,
     slots: Arc<SlotSet>,
     bindings: Arc<[Shard]>,
-    group: Arc<Group>,
+    routing: Routing,
 }
 
 /// One numbered subject with its own stream, durable and local destination.
@@ -50,9 +78,41 @@ impl Shards {
         count: usize,
         group: impl Fn(&M) -> GroupId + Send + Sync + 'static,
     ) -> Result<Self, Error> {
+        Self::build::<M>(
+            source,
+            count,
+            Routing::Typed(Arc::new(move |envelope| {
+                let message = envelope
+                    .decode::<M>()
+                    .map_err(|_| Error::Invalid("shard contract"))?;
+                Ok(group(&message))
+            })),
+        )
+    }
+
+    /// Binds a typed contract with an already resolved native group. A supplied
+    /// transport partition key stays in the envelope; it does not choose a slot.
+    pub fn resolved<M: WireMessage>(source: Source, count: usize) -> Result<Self, Error> {
+        Self::build::<M>(
+            source,
+            count,
+            Routing::Resolved(|envelope| {
+                envelope
+                    .decode::<M>()
+                    .map(|_| ())
+                    .map_err(|_| Error::Invalid("shard contract"))
+            }),
+        )
+    }
+
+    fn build<M: WireMessage>(
+        source: Source,
+        count: usize,
+        routing: Routing,
+    ) -> Result<Self, Error> {
         source.validate()?;
         let slots = SlotSet::new(&source.endpoint, count).map_err(Error::Invalid)?;
-        let topology = format!(
+        let mut topology = format!(
             "{:x}",
             Sha256::digest(format!(
                 "{}\0{}\0{}\0{count}\0{}\0{}",
@@ -63,6 +123,9 @@ impl Shards {
                 M::VERSION
             ))
         );
+        if matches!(routing, Routing::Resolved(_)) {
+            topology.insert_str(0, "resolved:");
+        }
         let bindings = (1..=count)
             .map(|n| {
                 let subject = format!("{}{n}", source.endpoint);
@@ -88,12 +151,7 @@ impl Shards {
             source,
             slots,
             bindings,
-            group: Arc::new(move |envelope| {
-                let message = envelope
-                    .decode::<M>()
-                    .map_err(|_| Error::Invalid("shard contract"))?;
-                Ok(group(&message))
-            }),
+            routing,
         })
     }
 
@@ -102,18 +160,23 @@ impl Shards {
         &self.bindings
     }
 
-    /// Selects a stable slot from the configured tenant and typed payload.
+    /// Selects a stable slot from the configured tenant and logical group.
     pub fn slot(&self, envelope: &Envelope) -> Result<usize, Error> {
-        envelope
-            .require_legacy_dispatch()
-            .map_err(|_| Error::Unsupported)?;
-        envelope
-            .require_plaintext()
-            .map_err(|_| Error::Unsupported)?;
-        let group = (self.group)(envelope)?;
+        self.routing.check(envelope)?;
+        let typed;
+        let group = match &self.routing {
+            Routing::Typed(extract) => {
+                typed = extract(envelope)?;
+                &typed
+            }
+            Routing::Resolved(_) => envelope
+                .dispatch()
+                .and_then(|d| d.group())
+                .ok_or(Error::Unsupported)?,
+        };
         Ok(self
             .slots
-            .slot(&self.source.tenant, Some(&group), envelope.id()))
+            .slot(&self.source.tenant, Some(group), envelope.id()))
     }
 
     /// Creates or verifies all streams before returning a confirmed sender.
@@ -250,31 +313,68 @@ impl Listener {
         let envelope = message
             .decode()
             .map_err(|_| Error::Invalid("shard envelope"))?;
-        if self.shards.slot(&envelope)? != self.index {
+        self.admit(&envelope, Some(&message)).await?;
+        message.complete().await?;
+        Ok(Some(position))
+    }
+
+    /// Admits a resolved original directly to this listener's assigned slot.
+    /// No broker send or fallback occurs, including on uncertain commit.
+    /// Reconcile or retry the same identity. This does not drain broker backlog.
+    pub async fn admit_local(&mut self, envelope: &Envelope) -> Result<uuid::Uuid, ShardError> {
+        if !matches!(self.shards.routing, Routing::Resolved(_)) {
+            return Err(Error::Unsupported.into());
+        }
+        self.admit(envelope, None).await
+    }
+
+    async fn admit(
+        &self,
+        envelope: &Envelope,
+        message: Option<&crate::HeldMessage>,
+    ) -> Result<uuid::Uuid, ShardError> {
+        if self.shards.slot(envelope)? != self.index {
             return Err(Error::Invalid("misrouted group").into());
         }
+        let shard = &self.shards.bindings[self.index];
         let mut scope = self.store.begin().await?;
-        scope
-            .enforce_agent(&self.cluster, &self.lease)
-            .await
-            .map_err(raddle_postgres::Error::from)?;
-        if !message.is_owned() {
+        if message.is_some_and(|m| !m.is_owned()) {
             return Err(Error::Lost.into());
         }
         let now = Utc::now();
         let mut delivery = Delivery::new(DeliveryKind::ExclusiveInbox, &shard.destination, now);
         delivery.partition_key = Some(shard.destination.clone());
-        scope
-            .stage_received(
-                &shard.source,
-                &self.shards.source.tenant,
-                &envelope,
-                &[delivery],
-            )
-            .await?;
+        let tenant = &self.shards.source.tenant;
+        let job = match self.shards.routing {
+            Routing::Resolved(_) => {
+                scope
+                    .stage_received_exclusive(
+                        &shard.source,
+                        tenant,
+                        envelope,
+                        &delivery,
+                        (&self.cluster, &self.lease),
+                        None,
+                    )
+                    .await?
+            }
+            Routing::Typed(_) => {
+                scope
+                    .enforce_agent(&self.cluster, &self.lease)
+                    .await
+                    .map_err(raddle_postgres::Error::from)?;
+                if message.is_some_and(|m| !m.is_owned()) {
+                    return Err(Error::Lost.into());
+                }
+                scope
+                    .stage_received(&shard.source, tenant, envelope, &[delivery])
+                    .await?
+                    .pop()
+                    .ok_or(Error::Invalid("missing inbox job"))?
+            }
+        };
         scope.commit(now).await?;
-        message.complete().await?;
-        Ok(Some(position))
+        Ok(job)
     }
 
     /// Recovers expired claims and runs at most one durable job independently
@@ -350,9 +450,7 @@ impl Transport for Publisher {
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), TransportError> {
-        if destination != self.shards.slots.domain()
-            || envelope.require_legacy_dispatch().is_err()
-            || envelope.require_plaintext().is_err()
+        if destination != self.shards.slots.domain() || self.shards.routing.check(envelope).is_err()
         {
             return Err(TransportError::Rejected);
         }

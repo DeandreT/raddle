@@ -46,6 +46,45 @@ fn topology(base: &str, count: usize) -> Shards {
     Shards::new(source(base), count, |m: &Order| GroupId::new(&m.1)).unwrap()
 }
 
+fn resolved(n: i32, group: &str, key: &str) -> Envelope {
+    order(n, "payload")
+        .with_dispatch(Dispatch::resolved(
+            Some(GroupId::new(group)),
+            Some(key.into()),
+        ))
+        .unwrap()
+}
+
+#[test]
+fn resolved_slots_use_the_original_group_and_preserve_transport_keys() {
+    let slots = Shards::resolved::<Order>(source("resolved"), 4).unwrap();
+    let expected = raddle::sequencing::SlotSet::new("resolved", 4).unwrap();
+    for group in ["", "east", "west", "水"] {
+        for key in ["not-the-group", "another-key"] {
+            let original = resolved(1, group, key);
+            assert_eq!(
+                slots.slot(&original).unwrap(),
+                expected.slot(TENANT, Some(&GroupId::new(group)), original.id())
+            );
+            assert_eq!(original.dispatch().unwrap().partition_key(), Some(key));
+        }
+    }
+    for invalid in [
+        order(1, "no-dispatch"),
+        order(1, "absent")
+            .with_dispatch(Dispatch::resolved(None, Some("key".into())))
+            .unwrap(),
+        order(1, "unresolved")
+            .with_dispatch(Dispatch::explicit(raddle::grouping::DispatchOptions {
+                group: Some(GroupId::new("explicit")),
+                partition_key: None,
+            }))
+            .unwrap(),
+    ] {
+        assert!(matches!(slots.slot(&invalid), Err(Error::Unsupported)));
+    }
+}
+
 #[test]
 fn numbered_work_queues_are_stable_and_reject_unsupported_dispatch() {
     let a = topology("shop.orders", 4);
@@ -131,6 +170,7 @@ struct Gate {
 #[derive(Clone)]
 enum Action {
     Run,
+    Original(Arc<Vec<Vec<u8>>>),
     Hold(Arc<Gate>),
     #[cfg(unix)]
     Die,
@@ -166,6 +206,13 @@ fn assignment(
                     .unwrap();
                 match action {
                     Action::Run => (),
+                    Action::Original(originals) => {
+                        assert_eq!(scope.tenant(), Some(TENANT));
+                        assert_eq!(
+                            scope.envelope().unwrap().unwrap().to_vec().unwrap(),
+                            originals[(n - 1) as usize]
+                        );
+                    }
                     Action::Hold(gate) => {
                         gate.entered.notify_one();
                         gate.release.notified().await;
@@ -346,6 +393,118 @@ async fn joined_transfer_drains_one_group_while_another_slot_commits(pool: PgPoo
         ]
     );
     assert_eq!(messages(shard.stream()).await, 0);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable JetStream and PostgreSQL"]
+async fn owner_and_broker_share_one_canonical_job_in_either_order(pool: PgPool) {
+    setup(&pool).await;
+    let base = "resolved";
+    let js = broker(base).await;
+    let slots = Shards::resolved::<Order>(source(base), 2).unwrap();
+    let sender = slots
+        .publisher(js.clone(), Provision::Create)
+        .await
+        .unwrap();
+    assert!(matches!(
+        topology(base, 2)
+            .publisher(js.clone(), Provision::Verify)
+            .await,
+        Err(Error::Drift)
+    ));
+    let first = resolved(1, "", "key-one");
+    let second = resolved(2, "", "key-two");
+    let i = slots.slot(&first).unwrap();
+    let shard = &slots.bindings()[i];
+    let wrong = (0..64)
+        .map(|n| resolved(3, &n.to_string(), "key-one"))
+        .find(|m| slots.slot(m).unwrap() != i)
+        .unwrap();
+    let cluster = cluster(&pool, &slots).await;
+    let node = cluster.register("owner", &["worker"]).await.unwrap();
+    let lease = cluster
+        .acquire(&node, &agent(&slots, i))
+        .await
+        .unwrap()
+        .unwrap();
+    let originals = Arc::new(vec![first.to_vec().unwrap(), second.to_vec().unwrap()]);
+    let mut listener = slots
+        .listen(
+            &js,
+            i,
+            Provision::Create,
+            assignment(
+                &pool,
+                shard.destination(),
+                &cluster,
+                &lease,
+                Action::Original(originals),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        listener.admit_local(&wrong).await,
+        Err(ShardError::Broker(Error::Invalid(_)))
+    ));
+    let job = listener.admit_local(&first).await.unwrap();
+    assert_eq!(messages(shard.stream()).await, 0);
+    let snapshot = || async {
+        sqlx::query_as::<_, (uuid::Uuid, String, chrono::DateTime<chrono::Utc>, Vec<u8>)>(
+            "SELECT id,source,available_at,envelope FROM raddle_jobs WHERE tenant=$1 AND destination=$2
+             AND partition_key=destination AND kind='exclusive-inbox' AND kafka_topic IS NULL ORDER BY sequence"
+        ).bind(TENANT).bind(shard.destination()).fetch_all(&pool).await.unwrap()
+    };
+    let local = snapshot().await;
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].0, job);
+    assert_eq!(local[0].3, first.to_vec().unwrap());
+    send(&sender, base, &first).await;
+    assert_eq!(messages(shard.stream()).await, 1);
+    assert_eq!(admit(&mut listener).await.sequence, 1);
+    assert_eq!(snapshot().await, local);
+    send(&sender, base, &second).await;
+    assert_eq!(admit(&mut listener).await.sequence, 2);
+    let both = snapshot().await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[1].1, local[0].1);
+    assert_eq!(both[1].3, second.to_vec().unwrap());
+    assert_eq!(listener.admit_local(&second).await.unwrap(), both[1].0);
+    let changed = first
+        .clone()
+        .with_dispatch(Dispatch::resolved(
+            Some(GroupId::new("")),
+            Some("changed".into()),
+        ))
+        .unwrap();
+    assert!(matches!(
+        listener.admit_local(&changed).await,
+        Err(ShardError::Store(raddle_postgres::Error::IdentityConflict))
+    ));
+    assert_eq!(snapshot().await, both);
+    assert_eq!(messages(shard.stream()).await, 0);
+    for _ in 0..2 {
+        assert!(listener.dispatch(8).await.unwrap());
+    }
+    assert_eq!(
+        effects(&pool).await,
+        [(1, lease.epoch()), (2, lease.epoch())]
+    );
+    cluster.release(&lease).await.unwrap();
+    assert!(matches!(
+        listener.admit_local(&resolved(3, "", "third")).await,
+        Err(ShardError::Store(raddle_postgres::Error::Cluster(
+            raddle_postgres::cluster::ClusterError::StaleLease
+        )))
+    ));
+    assert_eq!(messages(shard.stream()).await, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        2
+    );
 }
 
 #[cfg(unix)]

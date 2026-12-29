@@ -33,8 +33,18 @@ streams. Each stream has one exact-filter, deliver-all durable named after
 the stream. Use disjoint subject and stream names between topologies and
 tenants. All nodes must agree on the group rule; drain before changing it
 or the count. The scoped publisher checks the configured tenant and expected
-stream. Every send goes through JetStream, including sends by a listener.
-This path rejects protected payloads and native dispatch metadata.
+stream. Every publisher send goes through JetStream. The typed accessor
+path rejects native dispatch metadata. Both profiles require plaintext.
+
+Use `Shards::resolved::<M>` on **all** participants for canonical envelopes
+with a resolved group (including an empty group). The original transport
+partition key is preserved independently of group routing. The stream
+metadata rejects mixed profiles. Only this profile supports direct
+`Listener::admit_local` on the assigned slot. It checks the live lease and
+uses the same durable identity as broker intake. It never republishes on
+failure. Retry the original envelope after an uncertain outcome. The slot
+orders admitted jobs; direct admission can precede messages still in the
+broker. Use only the publisher when broker backlog must take precedence.
 
 For each `Shard::destination()` (for example `global-shop.orders1`), register
 `AgentSpec::exclusive_inbox` and a matching worker handler. Pass the same
