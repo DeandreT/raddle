@@ -35,6 +35,9 @@ use crate::{Permission, Principal};
 use super::AuthenticationFailure;
 use super::authentication::Verify;
 
+#[path = "late_replay.rs"]
+mod late_replay;
+
 /// Explicit native endpoint with typed input, resource and domain error.
 /// All runtime hooks, including binding and resource authorization, execute while
 /// holding the *same* application's core admission permit. Do not recursively
@@ -88,8 +91,13 @@ pub trait Endpoint: Send + Sync + 'static {
     ) -> impl Future<Output = Validation> + Send {
         async { Validation::NoProblems }
     }
-    /// Executes application behavior. PostgreSQL replay enrolls business writes
-    /// through `context.scope()`; SQLite claims do not enroll business writes.
+    /// Extract a logical key from the authorized DTO for `DeduplicationKey::Input`.
+    /// An absent optional member returns `Ok(None)`; no implicit fallback.
+    fn deduplication_key(&self, _input: &Self::Input) -> Result<Option<String>, Problem> {
+        Err(Problem::internal().detail("Missing input key extractor"))
+    }
+    /// Executes application behavior. PostgreSQL replay and duplicate refusal
+    /// enroll business writes through `context.scope()`; SQLite claims do not.
     /// For MariaDB replay, use `context.mysql_connection()` instead.
     fn handle(
         &self,
@@ -142,8 +150,8 @@ pub trait Endpoint: Send + Sync + 'static {
         None
     }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
-    /// roll back committed work and must retain the response claim. In separate
-    /// claim mode this precedes recording; in same-transaction mode it follows
+    /// roll back committed work or release its response claim or refusal key.
+    /// In separate claim mode this precedes recording; in same-transaction mode it follows
     /// atomic response recording. SQLite replay does not enroll a business
     /// scope or run this hook. Do not use this hook for transactional writes.
     fn after_commit(
@@ -273,6 +281,10 @@ pub enum ReplayMode {
     /// Claim, business writes and response commit on the *same* supplied scope.
     /// A crash before commit rolls back all; concurrent duplicates return 409.
     SameTransaction,
+    /// Required-key JSON only. Concurrent handlers may both run. Use only
+    /// scope-bound writes and staged outbox intents, never external I/O.
+    /// A JSON serialization error commits the work with an unanswered claim.
+    LateTransaction,
 }
 
 /// Persisted response replay, not the legacy durable acceptance API.
@@ -418,10 +430,23 @@ impl<E: Endpoint> EndpointRegistration<E> {
         }
         contract.validate(replay_enabled)?;
         let forwarding = endpoint.forwarding();
+        let has_postgres_scope = contract.replay.is_some() || contract.deduplication.is_some();
         for declaration in &forwarding {
-            declaration.validate(contract.replay.is_some())?;
+            declaration.validate(has_postgres_scope)?;
         }
         let writers = endpoint.writers();
+        if let Some(policy) = &contract.replay
+            && policy.mode == ReplayMode::LateTransaction
+            && (!policy.required
+                || contract.responses != [super::ResponseKind::Json]
+                || !writers.is_empty()
+                || !forwarding.is_empty()
+                || contract.response_cache.is_some())
+        {
+            return Err(Problem::invalid(
+                "late replay requires a mandatory key and transactional JSON only",
+            ));
+        }
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {
             return Err(Problem::invalid(
                 "resource writers require a JSON resource alternative",
@@ -700,8 +725,32 @@ async fn execute_inner<E: Endpoint>(
     {
         return Ok(required.on_missing.response());
     }
+    if let Some(policy) = &contract.replay
+        && policy.mode == ReplayMode::LateTransaction
+    {
+        return late_replay::execute(
+            endpoint,
+            contract,
+            policy,
+            context,
+            bound,
+            fingerprint.ok_or_else(Problem::internal)?,
+        )
+        .await;
+    }
     if let Validation::Reject(problem) = endpoint.validate(context, &bound).await {
         return Err(problem);
+    }
+    if let Some(policy) = &contract.deduplication {
+        let key = policy.key(endpoint, &bound, &input.parameters)?;
+        let Some(scope) = policy
+            .begin(contract, context, key)
+            .await
+            .map_err(store_error)?
+        else {
+            return Ok(policy.duplicate());
+        };
+        context.scope = Some(scope);
     }
     let cache_slot = contract
         .output_cache
@@ -772,31 +821,25 @@ enum ReplayStart {
     Return(Response),
 }
 
-async fn start_replay(
+fn replay_key(
     contract: &EndpointContract,
-    context: &mut EndpointContext,
-    fingerprint: Option<[u8; 32]>,
-) -> Result<ReplayStart, Problem> {
-    let Some(policy) = &contract.replay else {
-        return Ok(ReplayStart::Run(None));
-    };
-    let key = context
-        .headers
-        .get("idempotency-key")
-        .map(|value| {
-            value
-                .to_str()
-                .map_err(|_| Problem::invalid("Idempotency-Key"))
-        })
-        .transpose()?;
-    let Some(key) = key else {
+    context: &EndpointContext,
+    policy: &ReplayPolicy,
+) -> Result<Option<ResponseKey>, Problem> {
+    let mut keys = context.headers.get_all("idempotency-key").iter();
+    let Some(key) = keys.next() else {
         return if policy.required {
             Err(Problem::invalid("Idempotency-Key"))
         } else {
-            context.scope = Some(policy.store.begin().await.map_err(store_error)?);
-            Ok(ReplayStart::Run(None))
+            Ok(None)
         };
     };
+    if keys.next().is_some() {
+        return Err(Problem::invalid("Idempotency-Key"));
+    }
+    let key = key
+        .to_str()
+        .map_err(|_| Problem::invalid("Idempotency-Key"))?;
     let tenant = if policy.scope.tenant {
         if context.principal().is_none() {
             return Err(Problem::new(StatusCode::UNAUTHORIZED));
@@ -829,6 +872,21 @@ async fn start_replay(
         key,
     )
     .map_err(|_| Problem::invalid("Idempotency-Key"))?;
+    Ok(Some(key))
+}
+
+async fn start_replay(
+    contract: &EndpointContract,
+    context: &mut EndpointContext,
+    fingerprint: Option<[u8; 32]>,
+) -> Result<ReplayStart, Problem> {
+    let Some(policy) = &contract.replay else {
+        return Ok(ReplayStart::Run(None));
+    };
+    let Some(key) = replay_key(contract, context, policy)? else {
+        context.scope = Some(policy.store.begin().await.map_err(store_error)?);
+        return Ok(ReplayStart::Run(None));
+    };
     let mut scope = policy.store.begin().await.map_err(store_error)?;
     let expires =
         Utc::now() + chrono::Duration::from_std(policy.ttl).map_err(|_| Problem::internal())?;
@@ -936,11 +994,13 @@ async fn execute_work<E: Endpoint>(
             return Ok(response);
         }
         let Some(replay) = replay.as_mut() else {
-            if let Some(scope) = context.scope.take()
-                && rendered.response.status().as_u16() < 400
-            {
-                scope.commit(Utc::now()).await.map_err(store_error)?;
-                endpoint.after_commit(context).await?;
+            if let Some(scope) = context.scope.take() {
+                if rendered.response.status().as_u16() < 400 {
+                    scope.commit(Utc::now()).await.map_err(store_error)?;
+                    endpoint.after_commit(context).await?;
+                } else if contract.deduplication.is_some() {
+                    scope.rollback().await.map_err(store_error)?;
+                }
             }
             return Ok(rendered.response);
         };
@@ -1007,7 +1067,11 @@ async fn execute_work<E: Endpoint>(
     }
     .await;
     if result.is_err() {
-        context.scope.take();
+        if let Some(scope) = context.scope.take()
+            && contract.deduplication.is_some()
+        {
+            scope.rollback().await.map_err(store_error)?;
+        }
         if let Some(replay) = replay
             && !replay.committed
             && replay.policy.mode == ReplayMode::SeparateClaim

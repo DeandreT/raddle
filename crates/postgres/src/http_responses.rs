@@ -165,6 +165,62 @@ pub async fn claim(
     result
 }
 
+/// Read a committed answer without reserving the key. An unanswered row is
+/// `InFlight`, not absence. Expiry only takes effect through explicit pruning.
+pub async fn lookup(
+    store: &Store,
+    key: &ResponseKey,
+    fingerprint: &[u8; 32],
+) -> Result<Option<ClaimResult>, Error> {
+    let row=sqlx::query("SELECT request_hash,status,body,location FROM raddle_http_responses WHERE scope_hash=$1 AND key=$2")
+        .bind(key.scope.as_slice()).bind(&key.key).fetch_optional(&store.pool).await?;
+    let Some(row) = row else { return Ok(None) };
+    if row.try_get::<Vec<u8>, _>("request_hash")?.as_slice() != fingerprint.as_slice() {
+        return Ok(Some(ClaimResult::Mismatch));
+    }
+    Ok(Some(match row.try_get::<Option<i16>, _>("status")? {
+        None => ClaimResult::InFlight,
+        Some(status) => ClaimResult::Replay(StoredResponse {
+            status: status as u16,
+            body: row
+                .try_get::<Option<Vec<u8>>, _>("body")?
+                .unwrap_or_default(),
+            location: row.try_get("location")?,
+        }),
+    }))
+}
+
+/// Arbitrate after transactional work. A losing insert, cancellation or SQL
+/// error poisons the scope. Roll back before looking up the winning answer.
+pub async fn claim_at_commit(
+    scope: &mut Scope<'_>,
+    key: &ResponseKey,
+    fingerprint: &[u8; 32],
+    expires: DateTime<Utc>,
+) -> Result<Option<ResponseClaim>, Error> {
+    let mut operation = Operation {
+        scope,
+        success: false,
+    };
+    // Dropping the client future cannot interrupt a server-side unique wait.
+    // pg_settings reports milliseconds; zero disables the timeout. Leave a
+    // shorter statement budget and any caller lock_timeout in force.
+    sqlx::query(
+        "SELECT set_config('statement_timeout', least(nullif(setting::int, 0), 4500)::text, true)
+         FROM pg_settings WHERE name = 'statement_timeout'",
+    )
+    .execute(operation.scope.connection())
+    .await?;
+    let owner = Uuid::new_v4();
+    let inserted=sqlx::query("INSERT INTO raddle_http_responses(scope_hash,key,request_hash,owner,expires_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT (scope_hash,key) DO NOTHING")
+        .bind(key.scope.as_slice()).bind(&key.key).bind(fingerprint.as_slice()).bind(owner).bind(expires).execute(operation.scope.connection()).await?;
+    operation.success = inserted.rows_affected() == 1;
+    Ok(operation.success.then(|| ResponseClaim {
+        key: key.clone(),
+        owner,
+    }))
+}
+
 /// Records the response on the application's exact scope before its commit.
 /// Cancellation/failure poisons the scope, preventing a partial response commit.
 pub async fn complete(
