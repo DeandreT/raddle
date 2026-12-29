@@ -123,6 +123,28 @@ existing core runtime is built. See [native HTTP contracts](../../docs/http-cont
 for binding, response, policy, replay and remaining-parity boundaries. Existing
 `ApiBuilder` behavior is unchanged.
 
+### PostgreSQL event streams
+
+In `Endpoint::bind`, use `AggregateRoute::bind(&input.parameters, "target")`
+for an explicit route capture, or `AggregateRoute::for_type(&input.parameters,
+"cart")` to try `cartId` and then `id` only if `cartId` is absent. Neither
+reads a body ID. In `handle`, `route.stream::<Cart>(context)?` uses the
+authenticated principal's tenant and the aggregate's name and epoch. Keep
+object authorization in the application.
+
+The [mounted cart example](tests/native_versioned_aggregate/binding.rs)
+enrolls a PostgreSQL scope through `DeduplicationPolicy`. It loads the required
+cart, checks the caller's revision, appends with `ExpectedRevision::Exact`
+and rehydrates on the same scope. Return the updated resource through the
+endpoint so the pipeline commits before sending success. Propagate failures
+to roll back the append and claim together.
+
+For history, read `load_events` after an exclusive revision cursor and cap
+the page at the authorized head. The example maps missing streams and its
+own `Archived` state to 404. It exposes original envelopes, including headers;
+authorize that data or project a narrower response. These are native
+PostgreSQL event streams, with no built-in document soft-delete convention.
+
 ## SignalR messaging
 
 Enable `signalr`, create a `signalr::Hub` with the application's event source,

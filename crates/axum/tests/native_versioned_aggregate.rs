@@ -23,9 +23,13 @@ use sqlx::PgPool;
 use tokio::sync::Barrier;
 use uuid::Uuid;
 
+#[path = "native_versioned_aggregate/binding.rs"]
+mod binding;
+
 #[derive(Serialize, Deserialize)]
 enum CartEvent {
     Add(u32),
+    Archived,
 }
 
 impl WireMessage for CartEvent {
@@ -36,6 +40,7 @@ impl WireMessage for CartEvent {
 #[derive(Default)]
 struct Cart {
     units: u64,
+    archived: bool,
 }
 
 impl Aggregate for Cart {
@@ -46,6 +51,7 @@ impl Aggregate for Cart {
     fn apply(&mut self, event: CartEvent) -> Result<(), EventError> {
         match event {
             CartEvent::Add(units) => self.units += u64::from(units),
+            CartEvent::Archived => self.archived = true,
         }
         Ok(())
     }
