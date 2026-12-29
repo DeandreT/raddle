@@ -224,6 +224,12 @@ impl BusDescription {
     }
 }
 
+mod handlers;
+pub use handlers::{
+    HandlerEvidence, HandlerExplanation, HandlerLookupError, HandlerMatch, HandlerRegistration,
+    MatchedEndpoint,
+};
+
 impl MessageBus {
     /// Describes the actual frozen bus without contacting providers or calling
     /// routing sources, policy filters or handlers. Provider connection settings
