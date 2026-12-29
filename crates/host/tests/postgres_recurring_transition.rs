@@ -5,7 +5,7 @@ use std::{borrow::Cow, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Envelope, WireMessage};
-use raddle_host::{Host, HostError, RuntimeMode};
+use raddle_host::{Host, HostError, RuntimeMode, ServiceFailure};
 use raddle_postgres::{
     CronExecutionPath, CronSchedule, Delivery, DeliveryKind, Error, RecurringOccurrence,
     RecurringSchedule, RecurringScheduler, ScheduleKey, Store,
@@ -263,6 +263,93 @@ async fn balanced_start_withdraws_the_old_booking_and_preserves_the_manual_ident
     assert_eq!(remaining, [id]);
     drop(listener);
     peer.close().await;
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn shutdown_observes_a_failed_adoption_commit(pool: PgPool) {
+    let key = ScheduleKey::new("north", "app", "rollup").unwrap();
+    let store = Store::new(pool.clone());
+    register(
+        &store,
+        &definition(&key, Utc::now() + TimeDelta::minutes(1)),
+    )
+    .await;
+    let scheduler = RecurringScheduler::new(store.clone());
+    assert_eq!(scheduler.run_once(1, 1).await.unwrap().occurrences, 1);
+    let booked = store.recurring_state(&key).await.unwrap().unwrap();
+    assert_eq!(booked.pending_jobs.len(), 1);
+    let (cluster, operator, member) = coordinator(&pool).await;
+    let leader = cluster
+        .acquire_leadership(&operator)
+        .await
+        .unwrap()
+        .unwrap();
+    // A deferred trigger blocks only after PostgreSQL has received COMMIT.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_adoption() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM pg_advisory_xact_lock(3402);
+             RAISE EXCEPTION 'adoption commit refused';
+         END; $$;
+         CREATE CONSTRAINT TRIGGER reject_adoption AFTER UPDATE ON raddle_recurring
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         WHEN (NEW.timer_after IS NOT NULL) EXECUTE FUNCTION reject_adoption();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(3402)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let mut host = Host::new(WAIT).unwrap();
+    let start = host
+        .postgres_startable_recurring_timer(
+            cluster,
+            member,
+            AGENT,
+            key.clone(),
+            store.clone(),
+            |_, _| Box::pin(async { Ok(()) }),
+        )
+        .unwrap();
+    let stop = host.handle();
+    let mut run = tokio::spawn(host.run());
+    assert!(start.request(&leader).await.unwrap());
+    timeout(WAIT, async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                 AND NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.shutdown();
+    assert!(timeout(Duration::from_millis(100), &mut run).await.is_err());
+    gate.rollback().await.unwrap();
+    assert!(matches!(
+        timeout(WAIT, run).await.unwrap().unwrap(),
+        Err(HostError::ServiceFailed {
+            failure: ServiceFailure::Transient,
+            ..
+        })
+    ));
+    let state = store.recurring_state(&key).await.unwrap().unwrap();
+    assert_eq!(state.execution_path, CronExecutionPath::ScheduledMessages);
+    assert_eq!(state.pending_jobs, booked.pending_jobs);
+    assert_eq!(state.next_due, booked.next_due);
+    assert_eq!(scheduler.run_once(1, 1).await.unwrap().schedules, 0);
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]

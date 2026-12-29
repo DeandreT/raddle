@@ -86,13 +86,11 @@ impl Host {
             let (cluster, key, store, invoke) =
                 (cluster.clone(), key.clone(), store.clone(), invoke.clone());
             async move {
-                let mut context = context;
-                let adoption = tokio::select! {
-                    biased;
-                    () = context.cancelled() => return Ok(()),
-                    result = store.adopt_recurring_timer(&key, &cluster, &lease) => result,
-                };
-                let timer = match adoption {
+                if *context.shutdown().borrow() {
+                    return Ok(());
+                }
+                // Once adoption starts, observe its COMMIT result during Host drain.
+                let timer = match store.adopt_recurring_timer(&key, &cluster, &lease).await {
                     Ok(timer) => timer,
                     Err(Error::Cluster(ClusterError::StaleLease) | Error::ScheduleCancelled) => {
                         return Ok(());
