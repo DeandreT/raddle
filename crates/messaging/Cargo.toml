@@ -12,6 +12,7 @@ readme = "README.md"
 default = []
 crypto-ingress = ["dep:raddle-crypto"]
 endpoint-metrics = ["dep:opentelemetry"]
+rabbitmq-agent-control = ["rabbitmq-hosted-system", "raddle-host/postgres-agent-remote"]
 rabbitmq-hosted-system = ["dep:raddle-rabbitmq"]
 rabbitmq-native-ack = ["dep:raddle-rabbitmq"]
 rabbitmq-postgres-recovery = ["dep:raddle-rabbitmq", "raddle-rabbitmq/postgres-recovery"]

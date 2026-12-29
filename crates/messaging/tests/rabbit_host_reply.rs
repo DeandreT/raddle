@@ -18,6 +18,9 @@ use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
+#[cfg(feature = "rabbitmq-agent-control")]
+#[path = "rabbit_host_reply/control.rs"]
+mod control;
 #[path = "rabbit_host_reply/stub_startup.rs"]
 mod stub_startup;
 
