@@ -490,8 +490,17 @@ mod loss {
         observed.observe_slot(sibling.agent()).await.unwrap();
         assert!(observed.release_after_exit().await.is_err());
         let node = cluster.register("next", &["worker"]).await.unwrap();
-        sqlx::query("UPDATE raddle_cluster_agents SET lease_until=clock_timestamp() WHERE namespace='native' AND name LIKE 'native.%'")
-            .execute(&pool).await.unwrap();
+        let expired = sqlx::query(
+            "UPDATE raddle_cluster_agents SET lease_until=clock_timestamp()
+            WHERE namespace='native' AND owner IS NOT NULL AND name IN ($1,$2,$3)",
+        )
+        .bind(input.agent())
+        .bind(sibling.agent())
+        .bind(spare.agent())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(expired.rows_affected(), 3);
         let lease = cluster
             .acquire(&node, input.agent())
             .await
