@@ -20,10 +20,14 @@ use raddle_policies::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, mpsc};
 
+#[path = "policy_execution/filter_order.rs"]
+mod filter_order;
 #[path = "policy_execution/inline_invoke.rs"]
 mod inline_invoke;
 #[path = "policy_execution/no_handlers.rs"]
 mod no_handlers;
+#[path = "policy_execution/scheduled_trace.rs"]
+mod scheduled_trace;
 
 #[derive(Serialize, Deserialize)]
 struct Work(u32);
