@@ -62,9 +62,25 @@ the original envelope without changing the selection. The publisher rejects
 unscoped sends, other tenants and aliases, protected payloads and missing or
 unresolved groups before requesting a connection.
 
-Offline coverage checks routing and refusal only. This adapter adds no
-tables, listeners, ownership protocol or recovery guarantees. It does not
-establish SQL execution, cross-runtime slot compatibility or delivery order.
+`ShardedQueueReceiver::new("north", "orders", 4, 0)` binds zero-based slot
+zero to `orders1`. Use the same base and count as the publisher. Inside
+`Store::transaction` for `north`, call the receiver's `process_one` with the
+active scope, layout, time and callback. The transaction has already opened
+a connection. A tenant mismatch fails before polling. The receiver polls
+`Lane::Queue` at the exact numbered name, with no companion inbox.
+
+The receiver checks the stored envelope before calling application code.
+Protected envelopes, missing or unresolved groups and groups mapped to a
+different slot cause an error and make the transaction rollback-only.
+Propagate the error. The row stays pending and can be refused repeatedly;
+the receiver neither reroutes it nor moves it to a dead letter. Investigate
+the stored work and mapping before resuming polling.
+
+The transaction locks one row. `READPAST` can skip a locked predecessor,
+so concurrent pollers can process different rows in the same slot. This
+binding provides no shard exclusion, assignment, failover or ordering
+guarantee. Offline checks cover mapping and callback admission only.
+They do not establish SQL execution or cross-runtime slot compatibility.
 
 ## External tables
 
