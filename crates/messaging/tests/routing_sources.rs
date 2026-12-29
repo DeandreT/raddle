@@ -494,6 +494,145 @@ async fn selectors_are_finite_concrete_versioned_and_module_boundary_aware() {
 }
 
 #[tokio::test]
+async fn publish_only_selectors_route_exact_versions_before_filtered_conventions() {
+    let recorder = Recorder::default();
+    let mut config = config();
+    let nested = "app::orders::events::paid";
+    let sibling = "app::orders_extra::events";
+    for message in [
+        MessageDeclaration::of::<Version<3>>(MessageRole::PublishOnly)
+            .unwrap()
+            .module(nested)
+            .unwrap()
+            .family("orders")
+            .unwrap(),
+        MessageDeclaration::of::<Version<4>>(MessageRole::PublishOnly)
+            .unwrap()
+            .module(nested)
+            .unwrap(),
+        MessageDeclaration::of::<Version<5>>(MessageRole::PublishOnly)
+            .unwrap()
+            .module(sibling)
+            .unwrap()
+            .family("orders")
+            .unwrap(),
+        MessageDeclaration::of::<Version<6>>(MessageRole::Outgoing)
+            .unwrap()
+            .module(sibling)
+            .unwrap(),
+    ] {
+        config.declare(message).unwrap();
+    }
+    for (id, selector, destination) in [
+        (
+            "family",
+            MessageSelector::family("orders").unwrap(),
+            "explicit",
+        ),
+        (
+            "module",
+            MessageSelector::module("app::orders").unwrap(),
+            "projected",
+        ),
+        (
+            "predicate",
+            MessageSelector::predicate(|m| {
+                m.role() == MessageRole::PublishOnly && m.contract().name() == Version::<3>::NAME
+            }),
+            "custom",
+        ),
+    ] {
+        config
+            .rule(
+                id,
+                "Declared publication selection",
+                selector,
+                vec![alias(destination)],
+            )
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    config
+        .convention(
+            "fallback",
+            "Publish-only fallback",
+            move |m: &MessageDeclaration| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(if m.role() == MessageRole::PublishOnly {
+                    vec![alias("convention")]
+                } else {
+                    vec![]
+                })
+            },
+        )
+        .unwrap();
+    let bus = builder(&recorder).build_routed(config).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+    let frozen = bus.routing_plans().cloned().collect::<Vec<_>>();
+
+    async fn check<M: WireMessage>(
+        bus: &raddle_messaging::MessageBus,
+        recorder: &Recorder,
+        message: M,
+        expected: &[(&str, &str)],
+    ) {
+        let plan = bus.explain::<M>().unwrap();
+        assert_eq!(plan.routes.len(), expected.len());
+        for (route, &(alias, source)) in plan.routes.iter().zip(expected) {
+            assert_eq!(route.endpoint, alias);
+            assert_eq!(
+                (route.contract.as_str(), route.version),
+                (M::NAME, M::VERSION)
+            );
+            assert_eq!(route.sources, [source]);
+        }
+        bus.publish(&message, origin()).await.unwrap();
+        let mut history = recorder.0.lock().unwrap();
+        assert_eq!(history.len(), expected.len());
+        for ((alias, envelope), &(destination, _)) in history.drain(..).zip(expected) {
+            assert_eq!(alias, destination);
+            assert_eq!(
+                (envelope.contract(), envelope.version()),
+                (M::NAME, M::VERSION)
+            );
+            assert_eq!(
+                serde_json::to_value(envelope.decode::<M>().unwrap()).unwrap(),
+                serde_json::to_value(&message).unwrap()
+            );
+        }
+    }
+
+    let family = ("explicit", "family");
+    let module = ("projected", "module");
+    let predicate = ("custom", "predicate");
+    check(&bus, &recorder, V2(12), &[family, module]).await;
+    check(
+        &bus,
+        &recorder,
+        Version::<3>(13),
+        &[family, module, predicate],
+    )
+    .await;
+    check(&bus, &recorder, Version::<4>(14), &[module, predicate]).await;
+    check(&bus, &recorder, Version::<5>(15), &[family, predicate]).await;
+    check(&bus, &recorder, Version::<6>(16), &[]).await;
+    check(&bus, &recorder, Other(17), &[("convention", "fallback")]).await;
+    bus.publish(&Reply(18), origin()).await.unwrap();
+    assert!(bus.explain_contract(Reply::NAME, Reply::VERSION).is_none());
+    assert!(names(&recorder).is_empty());
+
+    bus.send_to("explicit", &Other(19), origin()).await.unwrap();
+    assert_eq!(names(&recorder), ["explicit"]);
+    assert_eq!(
+        recorder.0.lock().unwrap()[0].1.decode::<Other>().unwrap().0,
+        19
+    );
+    assert_eq!(bus.routing_plans().cloned().collect::<Vec<_>>(), frozen);
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
+}
+
+#[tokio::test]
 async fn transform_priority_mixed_intents_stable_identity_and_origin_namespace() {
     let recorder = Recorder::default();
     let mut config = config();
