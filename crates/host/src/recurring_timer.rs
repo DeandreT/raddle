@@ -157,6 +157,8 @@ impl Host {
         let schedule = Arc::new(schedule);
         let dispatch = Arc::new(dispatch);
         let schedule_name: Arc<str> = Arc::from(name);
+        #[cfg(test)]
+        let initial_cursor = self.initial_cron_cursor;
         self.service(name, RestartPolicy::NEVER, move |mut context| {
             let (schedule, dispatch) = (schedule.clone(), dispatch.clone());
             let schedule_name = schedule_name.clone();
@@ -164,6 +166,10 @@ impl Host {
             async move {
                 let mut paused = pause_control.subscribe();
                 let mut after = Utc::now();
+                #[cfg(test)]
+                if let Some(cursor) = initial_cursor {
+                    after = cursor;
+                }
                 context.set_ready(true);
                 loop {
                     if *paused.borrow_and_update() {
@@ -205,5 +211,66 @@ impl Host {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::ServiceState;
+    use std::convert::Infallible;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn manual_trigger_survives_the_last_annual_occurrence_without_rearming() {
+        let schedule = CronSchedule::new("0 0 1 JAN *", None).unwrap();
+        let last = schedule
+            .next_after("4999-12-31T23:59:59Z".parse().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(schedule.next_after(last).unwrap(), None);
+        let mut host = Host::new(Duration::from_secs(2)).unwrap();
+        // Only the initial grid cursor is simulated. Manual requests use UTC now.
+        host.initial_cron_cursor = Some(last);
+        let (publish, mut manual) = mpsc::unbounded_channel();
+        let (dispatch, mut automatic) = mpsc::unbounded_channel();
+        let control = host
+            .cron_timer_with_control(
+                "yearly",
+                schedule,
+                move |due| {
+                    dispatch.send(due).unwrap();
+                    async {}
+                },
+                move |requested| {
+                    publish.send(requested).unwrap();
+                    async { Ok::<_, Infallible>(()) }
+                },
+            )
+            .unwrap();
+        let handle = host.handle();
+        tokio::time::timeout(Duration::from_secs(2), host.run())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(handle.snapshot().services[0].state, ServiceState::Stopped);
+        assert!(manual.try_recv().is_err());
+        let before = Utc::now();
+        control.trigger().await.unwrap();
+        assert!((before..=Utc::now()).contains(&manual.try_recv().unwrap()));
+        assert!(manual.try_recv().is_err());
+        control.pause();
+        assert!(matches!(
+            control.trigger().await,
+            Err(LocalCronTriggerError::Paused)
+        ));
+        control.resume();
+        assert!(manual.try_recv().is_err());
+        assert!(automatic.is_closed());
+        assert!(automatic.try_recv().is_err());
+        assert_eq!(handle.snapshot().services[0].attempt, 1);
+        assert_eq!(handle.snapshot().services[0].state, ServiceState::Stopped);
     }
 }

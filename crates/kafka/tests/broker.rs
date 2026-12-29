@@ -27,6 +27,8 @@ mod failure_handoff;
 mod listener;
 #[path = "broker/membership.rs"]
 mod membership;
+#[path = "broker/observer.rs"]
+mod observer;
 #[path = "broker/quorum.rs"]
 mod quorum;
 #[cfg(feature = "replay")]

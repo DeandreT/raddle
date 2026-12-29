@@ -21,7 +21,9 @@ use uuid::Uuid;
 use crate::policy::AttemptFailure;
 use crate::scoped::{self, Flush, ScopedHandler};
 use crate::tracking::ActivityKind;
-use crate::{BoxFuture, Cancellation, EndpointPolicies, MessageContext};
+use crate::{BoxFuture, Cancellation, EndpointPolicies, ExceptionHooks, MessageContext};
+
+mod recovery;
 
 type Key = (String, u32);
 type Handler =
@@ -249,22 +251,81 @@ impl PolicyQueueBuilder {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
+        self.register_scoped::<M, H>(handler, store, flush, replay, None)
+    }
+
+    /// Runs ordered application-error hooks after rollback and scoped cleanup.
+    /// A match commits all returned children together before completing the
+    /// volatile parent. The parent itself has no durable crash recovery.
+    /// Unmatched errors and known local recovery failures retain the original
+    /// typed retry policy. Uncertain commits require reconciliation.
+    pub fn scoped_with_exception_hooks<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        store: Store,
+        flush: Arc<dyn Flush>,
+        replay: ReplaySafety,
+        hooks: ExceptionHooks<H::Error>,
+    ) -> Result<(), DriverError>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
+        self.register_scoped::<M, H>(handler, store, flush, replay, Some(Arc::new(hooks)))
+    }
+
+    fn register_scoped<M, H>(
+        &mut self,
+        handler: Arc<H>,
+        store: Store,
+        flush: Arc<dyn Flush>,
+        replay: ReplaySafety,
+        hooks: Option<Arc<ExceptionHooks<H::Error>>>,
+    ) -> Result<(), DriverError>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
         let timeout = self.timeout;
         self.register::<M>(
             Arc::new(move |context| {
                 let handler = Arc::clone(&handler);
                 let store = store.clone();
                 let flush = Arc::clone(&flush);
+                let recovery = hooks
+                    .as_ref()
+                    .map(|hooks| (hooks.clone(), context.clone(), flush.clone()));
                 Box::pin(async move {
                     let deadline = tokio::time::Instant::now() + timeout;
                     let scope = store
                         .begin()
                         .await
                         .map_err(AttemptFailure::Infrastructure)?;
-                    scoped::run_strict::<M, H>(handler, scope, context, deadline, flush, |_| ())
-                        .await
-                        .map(|_| ())
-                        .map_err(AttemptFailure::scoped)
+                    let result = scoped::run_strict::<M, H>(
+                        handler,
+                        scope,
+                        context,
+                        deadline,
+                        flush,
+                        |_| (),
+                    )
+                    .await
+                    .map(|_| ());
+                    if let (Err(scoped::Failure::Handler(error)), Some((hooks, context, flush))) =
+                        (&result, recovery)
+                        && recovery::handle(
+                            &hooks,
+                            error,
+                            &store,
+                            &context,
+                            deadline,
+                            flush.as_ref(),
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    result.map_err(AttemptFailure::scoped)
                 })
             }),
             replay,

@@ -18,7 +18,7 @@ type Hook<E> = Box<
         + Sync,
 >;
 
-/// Ordered, typed application-error hooks for a durable policy handler.
+/// Ordered, typed application-error hooks for a scoped policy handler.
 ///
 /// A hook returns `None` when it does not handle the error. Returning `Some`
 /// handles it and contributes outgoing effects; `Some(())` handles it without
@@ -51,7 +51,7 @@ impl<E: std::error::Error + Send + Sync + 'static> ExceptionHooks<E> {
         }));
     }
 
-    async fn outgoing(
+    pub(crate) async fn outgoing(
         &self,
         error: &E,
         context: &MessageContext,

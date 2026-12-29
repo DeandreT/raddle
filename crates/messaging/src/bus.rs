@@ -162,6 +162,17 @@ impl Default for InvokeOptions {
     }
 }
 
+impl InvokeOptions {
+    /// Limit a skip-while-running timer's remote wait to five seconds.
+    /// Retains shorter budgets, local execution limits and remote routing policy.
+    /// A timeout releases the caller; remote work may continue past the next tick.
+    #[must_use]
+    pub fn for_skip_while_running(mut self) -> Self {
+        self.remote_timeout = self.remote_timeout.min(Duration::from_secs(5));
+        self
+    }
+}
+
 /// Explicit expiry for one Send or Publish, overriding configured defaults.
 #[derive(Clone, Copy, Debug)]
 pub enum DeliveryExpiration {

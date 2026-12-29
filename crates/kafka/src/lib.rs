@@ -13,6 +13,7 @@ mod error;
 mod failure;
 #[cfg(feature = "listener")]
 mod listener;
+mod observer;
 mod offsets;
 mod publisher;
 #[cfg(feature = "raw-json")]
@@ -39,6 +40,7 @@ pub use error::Error;
 pub use failure::{Failure, FailureHandoff};
 #[cfg(feature = "listener")]
 pub use listener::{Listener, ListenerError};
+pub use observer::{Observer, ObserverSettings};
 pub use publisher::{Publication, Publisher};
 #[cfg(feature = "raw-json")]
 pub use raw_json::{ForeignScope, RawJson};
