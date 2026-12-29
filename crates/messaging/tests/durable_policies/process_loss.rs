@@ -105,6 +105,15 @@ async fn lost_attempt_requires_audited_recovery(pool: PgPool) {
             .await
             .unwrap()
     );
+    // Reconciliation clears the guard. The next attempt registers its own
+    // guard; the completed job then establishes the durable outcome.
+    let recovered: (i64, bool) =
+        sqlx::query_as("SELECT handling, uncertain FROM raddle_policy_attempts WHERE job_id=$1")
+            .bind(lost)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(recovered, (1, false));
     assert_eq!(worker.run_once().await.unwrap(), 1);
     assert_eq!(worker.run_once().await.unwrap(), 0);
     assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
@@ -112,13 +121,13 @@ async fn lost_attempt_requires_audited_recovery(pool: PgPool) {
         store.inspect("tenant", lost).await.unwrap().unwrap().status,
         JobStatus::Completed
     );
-    let attempts: (i64, bool) =
-        sqlx::query_as("SELECT handling, uncertain FROM raddle_policy_attempts WHERE job_id=$1")
+    let attempts: (i64, i32) =
+        sqlx::query_as("SELECT p.handling, j.attempts FROM raddle_policy_attempts p JOIN raddle_jobs j ON j.id=p.job_id WHERE j.id=$1")
             .bind(lost)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(attempts, (2, false));
+    assert_eq!(attempts, (2, 2));
     let audit: Vec<(String, String)> =
         sqlx::query_as("SELECT actor, reason FROM raddle_replay_audit WHERE job_id=$1")
             .bind(lost)
