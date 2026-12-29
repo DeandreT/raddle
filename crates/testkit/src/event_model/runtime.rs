@@ -2,6 +2,8 @@
 
 #[cfg(feature = "event-model-http")]
 pub mod http;
+#[cfg(feature = "event-model-relays")]
+pub mod relays;
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -11,7 +13,7 @@ use raddle::{Event, Request, Runtime, SubscriptionName};
 use serde::Serialize;
 
 /// Contract identity projected from a validated `WireMessage`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Contract {
     name: &'static str,
     version: u32,

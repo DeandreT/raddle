@@ -25,6 +25,7 @@ use crate::{
 mod destinations;
 pub mod diagnostics;
 pub use destinations::{EndpointUriError, TopicDeliveryOptions};
+mod external;
 mod hosted_publish;
 mod inline;
 #[cfg(feature = "rabbitmq-receive")]

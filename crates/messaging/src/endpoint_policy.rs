@@ -57,6 +57,7 @@ pub(crate) struct EndpointConfiguration {
     pub(crate) system: bool,
     pub(crate) convention_created: bool,
     pub(crate) deadline: Option<EndpointDeadline>,
+    pub(crate) external_system: Option<raddle::SubscriptionName>,
 }
 
 type ChooseDeadline = dyn Fn(EndpointDescription<'_>) -> Option<EndpointDeadline> + Send + Sync;
