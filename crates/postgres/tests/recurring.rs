@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "recurring/agent_pause.rs"]
+mod agent_pause;
 #[path = "recurring/terminal.rs"]
 mod terminal;
 

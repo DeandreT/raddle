@@ -315,24 +315,18 @@ impl Scope<'_> {
     /// grid or replacing its pending scheduled delivery. If the scheduled path
     /// already recorded a manual trigger, take over that exact request and clear
     /// it only with the commit that stages its original occurrence identity.
+    /// The same pause and assignment contention rules apply as for
+    /// [`Scope::trigger_recurring`].
     pub async fn stage_manual_cron_occurrence(
         &mut self,
         key: &ScheduleKey,
     ) -> Result<Vec<Uuid>, Error> {
         let operation = RecurringOperation::new(self);
         let result = async {
-            let row = sqlx::query(
-                "SELECT envelope,deliveries,cron_expression IS NOT NULL AS is_cron,paused_at, \
-                        cancelled,trigger_requested_at,trigger_id,clock_timestamp() AS requested \
-                 FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE",
-            )
-            .bind(&key.tenant)
-            .bind(&key.source)
-            .bind(&key.name)
-            .fetch_optional(operation.scope.connection())
-            .await?
-            .ok_or(Error::UnknownSchedule)?;
-            require_active_cron(&row)?;
+            let row = control::lock_manual(operation.scope, key).await?;
+            if row.try_get::<Option<&str>, _>("cron_expression")?.is_none() {
+                return Err(Error::Invalid("cron timer requires a cron definition"));
+            }
             let requested: Option<DateTime<Utc>> = row.try_get("trigger_requested_at")?;
             let (due, id) = match requested {
                 Some(due) => (due, row.try_get("trigger_id")?),
@@ -513,7 +507,11 @@ impl RecurringScheduler {
             }
             let mut scope = self.store.begin().await?;
             let seen = serde_json::to_value(&visited).map_err(raddle::wire::WireError::from)?;
-            let row = sqlx::query("SELECT r.*,work.cadence_at,work.manual_at,inventory.missing FROM raddle_recurring r
+            // Check the agent after ordering, before charging the page. Doing
+            // this inside the sort would lock every eligible timer's agent.
+            // OFFSET 0 keeps the locking predicate outside that sort.
+            let row = sqlx::query("SELECT candidate.* FROM (
+                SELECT r.*,work.cadence_at,work.manual_at,inventory.missing FROM raddle_recurring r
                 CROSS JOIN LATERAL (
                     SELECT preschedule AND EXISTS (
                         SELECT 1 FROM unnest(pending_jobs) AS pending(job_id)
@@ -531,11 +529,18 @@ impl RecurringScheduler {
                     CASE WHEN trigger_requested_at <= $1 THEN trigger_requested_at END AS manual_at
                  ) work
                 WHERE NOT cancelled AND paused_at IS NULL
+                 AND (r.timer_namespace IS NULL OR EXISTS (SELECT FROM raddle_cluster_agents a
+                     WHERE a.namespace=r.timer_namespace AND a.name=r.timer_agent AND NOT a.paused))
                  AND (work.cadence_at IS NOT NULL OR work.manual_at IS NOT NULL)
                  AND (retry_after IS NULL OR retry_after <= $1)
                  AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2) AS seen(tenant text,source text,name text)
                     WHERE seen.tenant=r.tenant AND seen.source=r.source AND seen.name=r.name)
-                 ORDER BY LEAST(work.cadence_at,work.manual_at),tenant,source,name LIMIT 1 FOR UPDATE OF r SKIP LOCKED")
+                 ORDER BY LEAST(work.cadence_at,work.manual_at),tenant,source,name OFFSET 0 FOR UPDATE OF r SKIP LOCKED
+                ) candidate
+                WHERE candidate.timer_namespace IS NULL OR EXISTS (
+                    SELECT FROM raddle_cluster_agents a WHERE a.namespace=candidate.timer_namespace
+                      AND a.name=candidate.timer_agent AND NOT a.paused FOR SHARE SKIP LOCKED
+                ) LIMIT 1")
                 .bind(now).bind(seen).bind(EXHAUSTED_CRON).fetch_optional(scope.connection()).await?;
             let Some(row) = row else {
                 scope.rollback().await?;
