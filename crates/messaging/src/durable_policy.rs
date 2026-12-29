@@ -62,6 +62,14 @@ impl PolicyExecutorDriver for Driver<'_> {
         self.deadline
     }
 
+    async fn prepare_cooldown(&mut self, delay: Duration) -> Result<(), DriverError> {
+        let result = self
+            .store
+            .prepare_policy_cooldown(self.claim, delay, Utc::now())
+            .await;
+        self.result(result)
+    }
+
     async fn transition(&mut self, transition: Transition) -> Result<(), DriverError> {
         let settlement = match transition {
             Transition::QueueAt(due) => PolicySettlement::QueueAt(self.wall(due)?),

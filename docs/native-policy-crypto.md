@@ -311,6 +311,12 @@ timestamp for scheduling and audit, without mixing in server wall time. Audit
 validation and shared database errors still propagate rather than becoming a
 false denial. Recovery never relaxes the active-status or tenant boundary.
 
+After confirmed rollback, replay authorization and any successful repair, an
+ordinary durable cooldown records its due time and clears attempt uncertainty
+in one fenced transaction before waiting. The owner retains its lease and
+partition position. If it stops or loses ownership, another owner can claim
+the same job only after both the lease and the remaining cooldown expire.
+
 Lease expiry during cooldown or asynchronous cleanup can end this owner's retry
 permission. Stale ownership affects only that claim, never the Host's cancellation
 signal or healthy siblings. The owner cannot extend an expired lease or clear a

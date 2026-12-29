@@ -215,6 +215,51 @@ impl Store {
         })
     }
 
+    /// Records an authorized cooldown after joined rollback and successful repair.
+    /// Keep the live lease and partition order. If ownership ends during the
+    /// wait, ordinary claim acquisition still observes the original retry time.
+    /// Grouped jobs retain their separate admission and timing rules.
+    pub async fn prepare_policy_cooldown(
+        &self,
+        claim: &Claim,
+        delay: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        if claim.grouping_mode.is_some() {
+            return Ok(());
+        }
+        let clock = EffectiveNow::new(now);
+        let due = chrono::Duration::from_std(delay)
+            .ok()
+            .and_then(|delay| now.checked_add_signed(delay))
+            .ok_or(Error::Invalid("invalid policy cooldown"))?;
+        let mut tx = self.pool.begin().await?;
+        fence(&mut tx, claim, &clock, Fence::Custody).await?;
+        sqlx::query(
+            "SELECT job_id FROM raddle_policy_attempts WHERE job_id=$1 AND uncertain FOR UPDATE",
+        )
+        .bind(claim.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::StaleClaim)?;
+        let changed =
+            sqlx::query("UPDATE raddle_jobs SET available_at=$2 WHERE id=$1 AND lease_until>$3")
+                .bind(claim.id)
+                .bind(due)
+                .bind(clock.current()?)
+                .execute(&mut *tx)
+                .await?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::StaleClaim);
+        }
+        sqlx::query("UPDATE raddle_policy_attempts SET uncertain=false WHERE job_id=$1")
+            .bind(claim.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Clears the conservative in-flight marker only after the complete failed
     /// scoped attempt has joined a successful rollback and its cleanup. A stale
     /// owner cannot authorize retry by a successor.
