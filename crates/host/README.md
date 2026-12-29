@@ -159,8 +159,8 @@ its lease is still subject to expiry. Register a fresh factory for another
 run after the original registration exits.
 
 `PostgresAgentPlacement` evaluates vacancies for a set of these in-process
-routes. Schedule `tick` from the application; only the elected member queues
-starts. By default it skips held and live assignments, including factories that are
+routes. Schedule `tick` from the application; the elected member places
+vacancies. By default it skips held and live assignments, including factories that are
 still starting, and prefers eligible members with fewer live assignments.
 After the incumbent Host shuts down and its member leaves, the next elected
 pass can fill its vacancies through the same fenced START path.
@@ -171,6 +171,39 @@ joined transfers when a member joins. Register the new route with
 one-unit transfer reduces the imbalance. Pins and capacity admission still
 apply. Group, companion and store bindings exclude that agent from ordinary
 balancing. The source must join before the destination receives a new fence.
+
+### Moving one listener between live processes
+
+Apply the additive `listener_moves` migration before opting in. On each
+participating member, register `Host::postgres_startable_listener`, give
+its route to the local `PostgresAgentPlacement`, and call
+`enable_listener_handoff(agent)`. Keep running the Host and ticking placement
+on both members. Other evaluators need no configuration change.
+
+The elected evaluator can call `direct_listener(&assignment, &destination, ttl)`
+with current `Cluster::assignments` and `Cluster::members` observations.
+This is an explicit destination choice for an ordinary listener. A monitored
+leader requires a local route to measure that destination; missing readings
+block admission. A monitored destination also checks its own capacity.
+Allow time for multiple passes and the drain within the database-clock TTL.
+
+The offer reserves no lease. The destination reserves its one-shot START
+mailbox, then the source signals only that listener and continues ticking.
+Continue renewing the source through admitted work and provider withdrawal.
+Only a successful task join permits the destination to consume the plan
+and transfer the exact live epoch under the original leadership. The
+destination's `relocated` count records a joined transfer and enqueue.
+Check service readiness separately: attachment needs an independent
+provider grant and a fresh lease check.
+
+Expired offers can be replaced. Ticks discard obsolete reservations. If a
+participant exits, the leader changes, or withdrawal fails, never treat
+expiry as a join. A stop already requested cannot be undone. Stop renewing
+an exited task; use normal vacancy recovery and a fresh registration after
+a consumed START or failed attachment. A closed mailbox releases an undelivered
+lease when possible. A lost delivery can leave a lease until expiry. On hard
+loss, require independent provider exclusion before intake even after SQL
+reassignment. Host service failures retain the normal sibling shutdown policy.
 
 Warm-up members keep their advertised roles and heartbeat, but the evaluator
 does not use them for ordinary vacancies or leadership. PostgreSQL also
