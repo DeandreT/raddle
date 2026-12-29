@@ -132,7 +132,7 @@ async fn repair_runs_only_for_the_selected_send_slot_before_retry(pool: PgPool) 
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn failed_stopped_and_timed_out_repairs_require_audited_reconciliation(pool: PgPool) {
     use raddle_policies::DriverError;
-    use raddle_postgres::PolicyRecovery;
+    use raddle_postgres::endpoint_policies::PolicyRecovery;
     use tokio::sync::{mpsc, watch};
     let store = Store::new(pool.clone());
     let sender = Sender::default();
