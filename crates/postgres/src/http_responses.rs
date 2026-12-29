@@ -4,7 +4,7 @@
 //! claim-and-record mode is explicit at the adapter. Expired rows remain honored
 //! until bounded cleanup; a committed unanswered claim must not rerun work.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
@@ -172,16 +172,58 @@ pub async fn complete(
     claim: &ResponseClaim,
     response: &StoredResponse,
 ) -> Result<(), Error> {
+    record(scope, claim, response, None).await
+}
+
+/// Record on the same scope and start retention at PostgreSQL's recording time.
+/// The retention must be between one second and 365 days, inclusive.
+pub async fn complete_with_retention(
+    scope: &mut Scope<'_>,
+    claim: &ResponseClaim,
+    response: &StoredResponse,
+    retention: TimeDelta,
+) -> Result<(), Error> {
+    record(scope, claim, response, Some(retention)).await
+}
+
+async fn record(
+    scope: &mut Scope<'_>,
+    claim: &ResponseClaim,
+    response: &StoredResponse,
+    retention: Option<TimeDelta>,
+) -> Result<(), Error> {
     let mut operation = Operation {
         scope,
         success: false,
     };
-    let result=async {
+    let result = async {
         response.validate()?;
-        let changed=sqlx::query("UPDATE raddle_http_responses SET status=$1,body=$2,location=$3 WHERE scope_hash=$4 AND key=$5 AND owner=$6 AND status IS NULL").bind(response.status as i16).bind(&response.body).bind(&response.location).bind(claim.key.scope.as_slice()).bind(&claim.key.key).bind(claim.owner).execute(operation.scope.connection()).await?;
-        if changed.rows_affected()!=1 {return Err(Error::IdentityConflict);}
+        if retention
+            .is_some_and(|ttl| !(TimeDelta::seconds(1)..=TimeDelta::days(365)).contains(&ttl))
+        {
+            return Err(Error::Invalid("invalid HTTP response retention"));
+        }
+        let changed = sqlx::query(
+            "UPDATE raddle_http_responses SET status=$1, body=$2, location=$3,
+             expires_at=CASE WHEN $7::bigint IS NULL THEN expires_at
+                             ELSE clock_timestamp() + $7 * interval '1 microsecond' END
+             WHERE scope_hash=$4 AND key=$5 AND owner=$6 AND status IS NULL",
+        )
+        .bind(response.status as i16)
+        .bind(&response.body)
+        .bind(&response.location)
+        .bind(claim.key.scope.as_slice())
+        .bind(&claim.key.key)
+        .bind(claim.owner)
+        .bind(retention.and_then(|ttl| ttl.num_microseconds()))
+        .execute(operation.scope.connection())
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::IdentityConflict);
+        }
         Ok(())
-    }.await;
+    }
+    .await;
     operation.success = result.is_ok();
     result
 }
