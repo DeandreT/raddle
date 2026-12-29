@@ -5,6 +5,7 @@
 //! Applications can explicitly declare a validated [`Topology`] or open an
 //! opt-in system consumer. This does not provision cloud resources.
 
+mod brokers;
 mod connection;
 mod delivery;
 mod error;
@@ -19,6 +20,7 @@ mod topology;
 #[cfg(feature = "wolverine-interop")]
 pub mod wolverine;
 
+pub use brokers::{BrokerPublisher, BrokerRegistry, BrokerScope};
 pub use connection::{
     Connection, Publisher, Receiver, Route, StoppedReceiver, SystemQueue, SystemReceiver,
 };
