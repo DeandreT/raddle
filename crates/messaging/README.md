@@ -129,6 +129,21 @@ undoes remote work. Completion does not imply final broker settlement.
 Plain `send` waits only for admission or transport confirmation, and
 `handle_returning` with `Ok(())` still produces zero messages.
 
+## Invoking a recurring request
+
+Use `Host::cron_timer_skip_while_running` with an async callback that awaits
+`bus.invoke_context(request, context, options.for_skip_while_running())`.
+Build the context from the occurrence's envelope and trusted origin; attach
+the caller's cancellation signal with `with_cancellation`. Handle errors in
+the callback and return so the timer can resume on its next future grid tick.
+
+This opt-in policy caps the remote request/reply wait at five seconds. A
+shorter remote or total deadline still wins. Local handlers keep their normal
+execution budget. The invocation does not publish to subscribers or enqueue
+an inbox or dead-letter job. A timeout removes the native reply registration,
+but remote work can continue and overlap the next occurrence. Use an
+idempotent handler when that matters. Manual publication remains separate.
+
 ## Explicit replies
 
 `bus.send_with_reply_to(&query, "replies").await` advertises an alias and
