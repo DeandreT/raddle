@@ -275,7 +275,14 @@ impl RunningTimer {
         let mut cursor = due;
         let mut skipped = 0_u64;
         loop {
-            let active = !*paused.borrow_and_update();
+            let active = {
+                let state = paused.borrow_and_update();
+                // A pause and resume can arrive while we count the prior span.
+                if state.has_changed() {
+                    cursor = Utc::now().max(cursor);
+                }
+                !*state
+            };
             let mut next = if active {
                 schedule
                     .next_after(cursor)
@@ -364,6 +371,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(timer.0.borrow().skipped, elapsed);
+
+        // The previous completion left a newer, active version unseen, just
+        // as a transition during skip accounting would at the next borrow.
+        assert!(paused.has_changed().unwrap());
+        let before = Utc::now();
+        let through = timer
+            .dispatch(&schedule, due, &mut paused, std::future::ready(()))
+            .await
+            .unwrap();
+        let added = timer.0.borrow().skipped - elapsed;
+        assert!(added <= (through.timestamp() - before.timestamp()) as u64);
     }
 
     #[tokio::test]
