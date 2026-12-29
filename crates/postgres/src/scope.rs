@@ -20,6 +20,7 @@ enum Admission<'a> {
     Standard,
     Scheduled,
     Received(Option<&'a KafkaRecordCoordinates>),
+    UnknownJson(&'a [u8]),
     Exclusive(Option<&'a KafkaRecordCoordinates>),
     Grouped(GroupedStage<'a>),
 }
@@ -334,6 +335,40 @@ impl<'connection> Scope<'connection> {
             .await
     }
 
+    /// Accepts one explicitly tracked, unhandled JSON delivery. Only a new
+    /// admission retains the original; duplicate checks use canonical content.
+    pub async fn stage_unknown_json(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        original: &[u8],
+        delivery: &Delivery,
+    ) -> Result<Vec<Uuid>, Error> {
+        if self.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        let operation = StagingOperation::new(self);
+        let result = async {
+            let envelope = Envelope::from_slice(original, Default::default())?;
+            envelope.require_plaintext()?;
+            if delivery.kind != DeliveryKind::Local {
+                return Err(Error::Invalid("unknown JSON requires a local inbox"));
+            }
+            operation
+                .scope
+                .stage_inner(
+                    source,
+                    tenant,
+                    &envelope,
+                    std::slice::from_ref(delivery),
+                    Admission::UnknownJson(original),
+                )
+                .await
+        }
+        .await;
+        operation.finish(result)
+    }
+
     /// Accepts canonical Kafka ingress and its native coordinates atomically.
     /// Equivalent duplicates keep the coordinates of the first admission.
     pub async fn stage_received_kafka(
@@ -494,7 +529,12 @@ impl<'connection> Scope<'connection> {
         if !matches!(admission, Admission::Grouped(_) | Admission::Exclusive(_)) {
             envelope.require_legacy_dispatch()?;
         }
+        let mut unknown_json = None;
         let (received, coordinates, grouped) = match admission {
+            Admission::UnknownJson(bytes) => {
+                unknown_json = Some(bytes);
+                (true, None, None)
+            }
             Admission::Standard | Admission::Scheduled => (false, None, None),
             Admission::Received(coordinates) | Admission::Exclusive(coordinates) => {
                 (true, coordinates, None)
@@ -675,6 +715,13 @@ impl<'connection> Scope<'connection> {
             .fetch_optional(&mut *self.transaction)
             .await?;
             if let Some(id) = inserted {
+                if let Some(original) = unknown_json {
+                    sqlx::query("UPDATE raddle_jobs SET unknown_json=$2 WHERE id=$1")
+                        .bind(id)
+                        .bind(original)
+                        .execute(&mut *self.transaction)
+                        .await?;
+                }
                 added = true;
                 ids.push(id);
                 continue;

@@ -22,6 +22,8 @@ use tokio::sync::{Mutex, mpsc};
 
 #[path = "policy_execution/inline_invoke.rs"]
 mod inline_invoke;
+#[path = "policy_execution/no_handlers.rs"]
+mod no_handlers;
 
 #[derive(Serialize, Deserialize)]
 struct Work(u32);

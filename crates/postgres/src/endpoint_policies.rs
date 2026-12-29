@@ -234,6 +234,25 @@ impl Store {
         Ok(())
     }
 
+    /// Optional first-admission JSON for this exact active policy claim.
+    /// Settlement independently rechecks the lease after observers finish.
+    pub async fn unknown_json(&self, claim: &Claim) -> Result<Option<Vec<u8>>, Error> {
+        sqlx::query_scalar(
+            "SELECT unknown_json FROM raddle_jobs
+             WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active'
+               AND lease_until>clock_timestamp() AND envelope=$4 AND tenant=$5 AND source=$6",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .bind(&claim.envelope)
+        .bind(&claim.tenant)
+        .bind(&claim.source)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::StaleClaim)
+    }
+
     /// Atomically settles only the live fenced claim after the attempt's SQL
     /// transaction has rolled back. Database failure leaves custody recoverable.
     pub async fn settle_policy(

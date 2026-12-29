@@ -194,10 +194,20 @@ pub enum HeaderError {
     Invalid,
 }
 
+#[derive(Clone)]
+pub(crate) struct UnknownJson(pub(crate) Arc<[u8]>);
+
+impl std::fmt::Debug for UnknownJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnknownJson(..)")
+    }
+}
+
 /// Explicit immutable execution metadata plus a cooperative cancellation signal.
 /// No conversion exists from diagnostic `ExecutionContext` to authenticated origin.
 #[derive(Clone, Debug)]
 pub struct MessageContext {
+    pub(crate) unknown_json: Option<UnknownJson>,
     pub(crate) delivery_options: Option<Arc<crate::DeliveryOptions>>,
     origin: TrustedOrigin,
     envelope: Envelope,
@@ -216,6 +226,7 @@ impl MessageContext {
     /// `now` is explicit so the application can provide a deterministic clock.
     pub fn new(origin: TrustedOrigin, envelope: Envelope, now: DateTime<Utc>) -> Self {
         Self {
+            unknown_json: None,
             delivery_options: None,
             origin,
             envelope,

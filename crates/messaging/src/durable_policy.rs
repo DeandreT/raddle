@@ -125,12 +125,18 @@ impl DurableEndpoint {
             .get(&(envelope.contract().to_owned(), envelope.version()))
         else {
             // Unknown input bypasses ordinary error policies and handler counters.
-            let original = envelope.to_vec()?;
-            return match self
-                .unknown
-                .lock()
-                .await
-                .handle(&mut driver, &original)
+            let mut unknown = self.unknown.lock().await;
+            let original = if unknown.tracking_limits().is_some() {
+                match self.store.unknown_json(&claim).await {
+                    Ok(bytes) => bytes,
+                    Err(Error::StaleClaim) => return Ok(ClaimOutcome::OwnershipLost),
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            return match unknown
+                .handle_envelope(&mut driver, &envelope, original.as_deref())
                 .await
             {
                 Ok(_) => Ok(ClaimOutcome::Quarantined),

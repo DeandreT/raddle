@@ -187,6 +187,23 @@ produce outcomes after the queue updates its in-memory state. These records
 have no durable delivery ID. `RetryScheduled` also does not satisfy a typed wait
 for these queues.
 
+For missing wire handlers, call `UnknownMessageHandler::no_handlers()` before
+passing the handler to `unknown_messages`. Its private `snapshot()` lists
+settled outcomes oldest first, up to `tracking_capacity`. Zero disables
+collection. Give this handle only to callers authorized to read every message
+on the endpoint. General activity tracking does not receive these bytes.
+
+Register buffered queues with `BusBuilder::policy_queue`. For PostgreSQL,
+migrate the store, configure handlers first, then call `BusBuilder::durable_policy`
+with the same endpoint that will run the worker. Keep handler inventories
+consistent across workers. `ReceivingEndpoint::dispatch_json_bytes` accepts
+plaintext JSON using the bound trusted origin. Only tracked unknown contracts
+retain first-admission bytes, subject to the envelope and handler limits.
+Canonical identity still controls duplicates. PostgreSQL clears the extra
+bytes on terminal settlement or envelope edits. A decoded envelope, local send
+or replay has no original bytes. A missing local typed request still returns
+`ExecutionError::Unregistered`.
+
 Use `also_track` to enroll another bus and `wait_for_message_at` to select it
 for a typed wait. Tenant, correlation and causation do not filter the wait
 itself; observation filters can select which handler records are retained.

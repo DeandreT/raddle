@@ -397,6 +397,7 @@ pub struct BusBuilder {
     runtime: Runtime,
     mode: BusMode,
     pub(crate) endpoints: BTreeMap<String, Endpoint>,
+    unknown_json: BTreeMap<String, (raddle::wire::EnvelopeLimits, BTreeSet<Key>)>,
     uri_schemes: BTreeMap<String, destinations::UriResolver>,
     pub(crate) endpoint_configuration:
         BTreeMap<String, crate::endpoint_policy::EndpointConfiguration>,
@@ -448,6 +449,7 @@ impl BusBuilder {
             runtime,
             mode: BusMode::Managed,
             endpoints: BTreeMap::new(),
+            unknown_json: BTreeMap::new(),
             uri_schemes: BTreeMap::new(),
             endpoint_configuration: BTreeMap::new(),
             endpoint_policies: Vec::new(),
@@ -587,12 +589,40 @@ impl BusBuilder {
     /// sole runner to Host; Send/Publish acknowledge bounded volatile custody.
     pub fn policy_queue(&mut self, queue: crate::PolicyQueue) -> Result<(), BusError> {
         let name = queue.name().to_owned();
-        self.endpoint(&name, Endpoint::Policy(queue))
+        let capture = queue.unknown_json.clone();
+        self.endpoint(&name, Endpoint::Policy(queue))?;
+        if let Some(capture) = capture {
+            self.unknown_json.insert(name, capture);
+        }
+        Ok(())
     }
     /// Adds PostgreSQL custody, using the alias as an independent subscription.
     /// Register the matching handler on `DurableEndpoint` and attach it to the host.
     pub fn durable(&mut self, name: &str, store: Store) -> Result<(), BusError> {
         self.endpoint(name, Endpoint::Durable(store))
+    }
+
+    /// Register an ordinary policy inbox after configuring its handlers. With
+    /// `no_handlers()` enabled, freeze that inventory so raw JSON is retained
+    /// only for unregistered contracts. Attach this same endpoint to Host.
+    pub fn durable_policy(
+        &mut self,
+        endpoint: &mut crate::DurableEndpoint,
+    ) -> Result<(), BusError> {
+        if endpoint.policies.is_none() || endpoint.grouping.is_some() {
+            return Err(BusError::Invalid(
+                "expected an ordinary durable policy endpoint",
+            ));
+        }
+        self.durable(&endpoint.name, endpoint.store.clone())?;
+        if let Some(limits) = endpoint.unknown.get_mut().tracking_limits() {
+            endpoint.capture_frozen = true;
+            self.unknown_json.insert(
+                endpoint.name.clone(),
+                (limits, endpoint.contracts().cloned().collect()),
+            );
+        }
+        Ok(())
     }
 
     /// Enroll a concrete hosted receiver for grouped custody. Register its
