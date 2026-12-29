@@ -19,6 +19,10 @@ impl ExecutionMetrics {
                 .f64_histogram("raddle.handler.execution.duration")
                 .with_description("Elapsed time of a completed local request invocation")
                 .with_unit("ms")
+                .with_boundaries(vec![
+                    1., 2., 5., 10., 25., 50., 100., 250., 500., 1000., 2500., 5000., 10000.,
+                    30000., 60000.,
+                ])
                 .build(),
             failures: meter
                 .u64_counter("raddle.handler.execution.failures")

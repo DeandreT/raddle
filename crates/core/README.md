@@ -23,7 +23,8 @@ in milliseconds, including handler failures. A handler error also increments
 `message.type` (the registered Rust request type); failures also carry
 `exception.type` (the Rust error type). Admission wait, transport status, and
 per-request identities do not enter these measurements. Raddle does not install
-an exporter.
+an exporter. The duration histogram suggests bucket boundaries of 1, 2, 5, 10,
+25, 50, 100, 250, 500, 1,000, 2,500, 5,000, 10,000, 30,000 and 60,000 ms.
 
 The local runtime is volatile. Durable execution belongs to the separate
 PostgreSQL and SQLite adapters; it is not implied by invoking a local handler.
