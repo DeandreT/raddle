@@ -102,6 +102,11 @@ impl Endpoint for Write {
             .execute(scope.connection())
             .await
             .unwrap();
+        // Staging locks the tenant quota until commit. Let the winner commit
+        // first, then stage the loser's outbox entry before late arbitration.
+        if path == "loser" {
+            self.pause().await;
+        }
         scope
             .stage(
                 "endpoint",
@@ -111,9 +116,6 @@ impl Endpoint for Write {
             )
             .await
             .unwrap();
-        if path == "loser" {
-            self.pause().await;
-        }
         if path == "refuse" {
             return Err(Problem::invalid("work"));
         }
