@@ -277,6 +277,7 @@ impl DurableEndpoint {
     /// Opts a typed handler into one best-effort `Fault<M>` send after committed
     /// dead-letter or selected discard. No error text is copied. Publication
     /// failure or timeout cannot reopen custody; delivery is not guaranteed.
+    /// `Fault::source` identifies this receiving endpoint, not the original sender.
     pub fn handle_policy_with_faults<M, H, T>(
         &mut self,
         handler: Arc<H>,
@@ -291,7 +292,40 @@ impl DurableEndpoint {
         H: ScopedHandler<M>,
         T: Transport + 'static,
     {
-        use raddle_policies::{AttemptCounters, ExceptionNode, FailureOrigin, Fault};
+        self.handle_policy_with_labeled_faults::<M, H, T>(
+            handler,
+            flush,
+            replay,
+            destination,
+            transport,
+            options,
+            crate::FaultLabels::unlabeled(),
+        )
+    }
+
+    /// Like [`Self::handle_policy_with_faults`], with stable public labels for
+    /// the handler error and up to nine nested causes. The mapping is consumed
+    /// at registration. `Fault::source` is the receiving endpoint name, even
+    /// when the original sender differs. Message data and application headers remain
+    /// visible to subscribers. Serialized jobs expired before dispatch have no
+    /// handler error and never trigger deserialization for a notification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_policy_with_labeled_faults<M, H, T>(
+        &mut self,
+        handler: Arc<H>,
+        flush: Arc<dyn Flush>,
+        replay: raddle_policies::ReplaySafety,
+        destination: &str,
+        transport: T,
+        options: raddle_policies::FaultOptions,
+        labels: crate::FaultLabels<H::Error>,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+        T: Transport + 'static,
+    {
+        use raddle_policies::{AttemptCounters, FailureOrigin, Fault};
 
         if matches!(
             M::NAME,
@@ -303,7 +337,9 @@ impl DurableEndpoint {
             .map_err(|_| Error::Invalid("invalid fault destination"))?;
         let destination = destination.to_owned();
         let transport = Arc::new(transport);
+        let labels = Arc::new(labels);
         let notify: NotifyFault = Box::new(move |failure| {
+            let labels = Arc::clone(&labels);
             let transport = transport.clone();
             let destination = destination.clone();
             Box::pin(async move {
@@ -327,12 +363,12 @@ impl DurableEndpoint {
                     failure.source.to_owned(),
                     Some(failure.tenant.to_owned()),
                     failure.disposition,
-                    ExceptionNode {
-                        summary: "handler failed".into(),
-                        cause: None,
-                    },
+                    labels.capture(failure.error),
                 )
-                .and_then(|fault| raddle::wire::Envelope::encode(&fault));
+                .and_then(|fault| raddle::wire::Envelope::encode(&fault))
+                .and_then(|envelope| {
+                    envelope.with_header(raddle_postgres::AUTO_PUBLISHED.into(), "true".into())
+                });
                 if let Ok(envelope) = notification
                     && transport
                         .publish_scoped(&destination, Some(failure.tenant), &envelope)
