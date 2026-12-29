@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -614,6 +615,14 @@ impl MessageBus {
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
+        if routes.len() > 1
+            && context
+                .envelope()
+                .headers()
+                .contains_key(super::response::RESPONSE_TO)
+        {
+            return Err(BusError::Ambiguous);
+        }
         if context
             .envelope()
             .headers()
@@ -1005,7 +1014,17 @@ impl MessageBus {
                         if expires_at.is_some_and(|at| at <= Utc::now()) {
                             return Ok(None);
                         }
-                        execute(context.clone(), deadline, expires_at, pending)
+                        // Retained contexts cannot keep the handler's reply permission alive.
+                        let mut execution = context.clone();
+                        let scope = context
+                            .envelope()
+                            .headers()
+                            .contains_key(super::response::RESPONSE_TO)
+                            .then(|| tokio::sync::watch::channel(AtomicBool::new(false)));
+                        if let Some((_, permission)) = &scope {
+                            execution = execution.with_inline_reply(permission.clone());
+                        }
+                        execute(execution, deadline, expires_at, pending)
                             .await
                             .map(Some)
                     })

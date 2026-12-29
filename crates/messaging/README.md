@@ -83,6 +83,20 @@ undoes remote work. Completion does not imply final broker settlement.
 Plain `send` waits only for admission or transport confirmation, and
 `handle_returning` with `Ok(())` still produces zero messages.
 
+## Explicit replies
+
+`bus.send_with_reply_to(&query, "replies").await` advertises an alias and
+returns the sent ID. On the receiver, register a remote endpoint with that
+alias and bind it to the authenticated tenant and source using `response_route`.
+An inline handler can then call `context.respond_to_sender(&answer).await`.
+Only the configured caller receives that reply. Ordinary returned values
+still follow their publication routes.
+
+Await each reply before sending the next. A failed or cancelled publication
+can leave delivery uncertain, so the handler and its clones cannot send again.
+The permission expires when the handler ends. For a required response, use
+`send_requiring_response` and return the requested type from the handler.
+
 ## Opt-in message start logging
 
 Use `BusBuilder::handle_with_start_audit` in place of `handle` to register a

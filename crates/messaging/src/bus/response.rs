@@ -1,3 +1,5 @@
+use std::sync::atomic::Ordering;
+
 use raddle::wire::{Envelope, WireError, WireMessage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -136,6 +138,22 @@ impl BusBuilder {
 }
 
 impl MessageBus {
+    /// Advertises a configured return alias for an explicit handler response.
+    /// Returns the original message ID after publication, without a reply waiter.
+    /// Supplies no trusted tenant to the transport. The receiver must independently
+    /// authenticate the tenant and source and allow the advertised alias.
+    /// Invalid aliases, encoding failures, missing or ambiguous remote routes and
+    /// transport failures return errors. Dropping the future cannot recall a send.
+    pub async fn send_with_reply_to<M: WireMessage>(
+        &self,
+        message: &M,
+        reply_to: &str,
+    ) -> Result<Uuid, BusError> {
+        self.0.require_messaging()?;
+        self.send_addressed(Envelope::encode(message)?, reply_to)
+            .await
+    }
+
     /// Sends a message asking the receiver for the declared wire contract and
     /// version from one direct inline handler. Each matching return is sent
     /// as a separate message. Returns after broker acceptance of the request.
@@ -151,6 +169,10 @@ impl MessageBus {
         let (contract, version) = key::<R>()?;
         let envelope = Envelope::encode(message)?
             .with_header(REQUIRED_RESPONSE.into(), format!("{contract}:{version}"))?;
+        self.send_addressed(envelope, reply_to).await
+    }
+
+    async fn send_addressed(&self, envelope: Envelope, reply_to: &str) -> Result<Uuid, BusError> {
         raddle::SubscriptionName::try_new(reply_to)
             .map_err(|_| BusError::Invalid("invalid response route alias"))?;
         let contract = (envelope.contract().to_owned(), envelope.version());
@@ -172,6 +194,41 @@ impl MessageBus {
 }
 
 impl MessageContext {
+    /// Sends directly to the configured caller from an active inline handler.
+    /// This awaits transport acceptance; it does not stage a durable effect.
+    /// Await each publication before starting another. Clones share the same
+    /// permission, which expires when the handler finishes or is dropped.
+    /// An overlapping attempt, a required response or an unauthorized route is
+    /// rejected. Encoding and transport errors propagate. Once publication starts,
+    /// failure or cancellation can leave delivery uncertain and disables further
+    /// attempts for this handler. Earlier accepted responses are not rolled back.
+    pub async fn respond_to_sender<M: WireMessage>(&self, message: &M) -> Result<(), BusError> {
+        let inactive =
+            || BusError::Invalid("explicit reply requires an active addressed inline handler");
+        let mut scope = self.inline_reply().ok_or_else(inactive)?;
+        let bus = self.bus().ok_or_else(inactive)?;
+        scope.has_changed().map_err(|_| inactive())?;
+        if self.envelope().headers().contains_key(REQUIRED_RESPONSE) {
+            return Err(BusError::Invalid("cannot replace a required response"));
+        }
+        let endpoint = self.configured_response_route(bus)?;
+        let reply = self.outgoing(Envelope::encode(message)?, &bus.0.propagated)?;
+        if scope.borrow().swap(true, Ordering::AcqRel) {
+            return Err(BusError::Invalid(
+                "explicit publication pending or uncertain",
+            ));
+        }
+        // Only confirmed acceptance permits a subsequent deliberate publication.
+        // The handler owns the sole sender and never changes the watched value.
+        tokio::select! {
+            biased;
+            _ = scope.changed() => return Err(inactive()),
+            result = publish_response(bus, endpoint, self.origin().tenant(), &reply) => result?,
+        }
+        scope.borrow().store(false, Ordering::Release);
+        Ok(())
+    }
+
     pub(super) fn complete_returns<'a>(
         &'a self,
         bus: &'a MessageBus,

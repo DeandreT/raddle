@@ -477,6 +477,257 @@ async fn exchange(caller: &Connection, peer: &Connection) -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declared_return_reaches_sender_and_other_values_follow_publication_routes() -> TestResult {
+    with_broker(exchange).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handler_explicitly_responds_to_sender_without_publishing_the_response() -> TestResult {
+    with_broker(explicit_exchange).await
+}
+
+struct AttemptProbe(mpsc::UnboundedSender<Uuid>);
+
+impl Transport for AttemptProbe {
+    async fn publish(&self, alias: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        assert_eq!(alias, RETURN);
+        let value = envelope
+            .decode::<Pong>()
+            .map_err(|_| TransportError::Rejected)?
+            .0;
+        self.0.send(value).map_err(|_| TransportError::Rejected)?;
+        if value.is_nil() {
+            return Err(TransportError::Transient);
+        }
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn explicit_clones_cannot_overlap_or_retry_an_uncertain_send() -> TestResult {
+    let origin = TrustedOrigin::authenticated("fixture", CALLER, None)?;
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    let (attempts, mut observed) = mpsc::unbounded_channel();
+    builder.remote(RETURN, AttemptProbe(attempts))?;
+    builder.response_route(&origin, RETURN)?;
+    for name in [HANDLE, OTHER_HANDLER] {
+        let (queue, _runner) = LocalQueue::new(QueueSettings {
+            mode: QueueMode::Inline,
+            capacity: 1,
+            parallelism: 1,
+        })?;
+        builder.local(name, queue)?;
+        builder.route::<Fanout>(name)?;
+        builder.handle(name, |_: Fanout, _| async {
+            panic!("addressed fanout ran")
+        })?;
+    }
+    builder.route::<Ping>(HANDLE)?;
+    builder.handle(HANDLE, |ping: Ping, ctx: MessageContext| async move {
+        let other = ctx.clone();
+        let pong = Pong(ping.0);
+        if ping.0.is_nil() {
+            assert!(matches!(
+                ctx.respond_to_sender(&pong).await,
+                Err(BusError::Transport(TransportError::Transient))
+            ));
+        } else {
+            let mut attempt = std::pin::pin!(ctx.respond_to_sender(&pong));
+            tokio::select! {
+                biased;
+                _ = &mut attempt => panic!("probe should remain pending"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(matches!(
+                other.respond_to_sender(&pong).await,
+                Err(BusError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            other.respond_to_sender(&pong).await,
+            Err(BusError::Invalid(_))
+        ));
+        Ok(())
+    })?;
+    let bus = builder.build();
+    let addressed = |env: Envelope| -> TestResult<MessageContext> {
+        Ok(MessageContext::new(
+            origin.clone(),
+            env.with_header("raddle-response-to".into(), RETURN.into())?,
+            Utc::now(),
+        ))
+    };
+    assert!(matches!(
+        bus.dispatch(addressed(Envelope::encode(&Fanout)?)?, true)
+            .await,
+        Err(BusError::Ambiguous)
+    ));
+    for id in [Uuid::nil(), Uuid::new_v4()] {
+        tokio::time::timeout(
+            WAIT,
+            bus.dispatch(addressed(Envelope::encode(&Ping(id))?)?, true),
+        )
+        .await??;
+        assert_eq!(observed.try_recv()?, id);
+        assert!(observed.try_recv().is_err());
+    }
+    Ok(())
+}
+
+async fn explicit_exchange(caller: &Connection, peer: &Connection) -> TestResult {
+    let origin = TrustedOrigin::authenticated("fixture", CALLER, None)?;
+    let peer_origin = TrustedOrigin::authenticated("fixture", RESPONDER, None)?;
+    let settings = QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    };
+    let (inbox, _caller) = LocalQueue::new(settings)?;
+    let (work, _peer) = LocalQueue::new(settings)?;
+    let calls = Arc::new(caller.publisher([(CALL.into(), REQUESTS.into())]).await?);
+    let outgoing = Arc::new(
+        peer.publisher([
+            (RETURN.into(), REPLIES.into()),
+            (NEIGHBOR.into(), NEIGHBOR.into()),
+        ])
+        .await?,
+    );
+    let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
+    sender.remote(CALL, SharedPublisher(calls.clone()))?;
+    sender.route::<Ping>(CALL)?;
+    sender.local(OBSERVE, inbox.clone())?;
+    sender.route::<Pong>(OBSERVE)?;
+    let (seen, mut replies_seen) = mpsc::unbounded_channel();
+    sender.handle(OBSERVE, move |pong: Pong, ctx: MessageContext| {
+        let seen = seen.clone();
+        async move {
+            seen.send((
+                pong,
+                ctx.envelope().id(),
+                ctx.envelope().causation_id(),
+                ctx.envelope().correlation_id(),
+            ))
+            .map_err(|_| QueueError::Handler)
+        }
+    })?;
+    let sender = sender.build();
+    let mut responder = BusBuilder::new(RuntimeBuilder::default().build());
+    for alias in [RETURN, NEIGHBOR] {
+        responder.remote(alias, SharedPublisher(outgoing.clone()))?;
+    }
+    responder.response_route(&origin, RETURN)?;
+    responder.route::<Pong>(NEIGHBOR)?;
+    responder.local(HANDLE, work)?;
+    responder.route::<Ping>(HANDLE)?;
+    let (saved, mut retained) = mpsc::unbounded_channel();
+    let explicit = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let ordinary = Uuid::new_v4();
+    responder.handle_returning(HANDLE, move |ping: Ping, ctx: MessageContext| {
+        let saved = saved.clone();
+        async move {
+            let result = ctx.respond_to_sender(&Pong(ping.0)).await;
+            if ping.0 == explicit {
+                result.map_err(|_| QueueError::Handler)?;
+                ctx.clone()
+                    .respond_to_sender(&Pong(second))
+                    .await
+                    .map_err(|_| QueueError::Handler)?;
+                saved.send(ctx).map_err(|_| QueueError::Handler)?;
+            } else {
+                assert!(matches!(result, Err(BusError::Invalid(_))));
+            }
+            Ok(Pong(ordinary))
+        }
+    })?;
+    let responder = responder.build();
+    let mut requests = peer
+        .receiver(Source::Queue(REQUESTS.into()), None, 0)
+        .await?;
+    let mut replies = caller
+        .receiver(Source::Queue(REPLIES.into()), None, 0)
+        .await?;
+    let mut neighbor = caller
+        .receiver(Source::Queue(NEIGHBOR.into()), None, 0)
+        .await?;
+
+    sender.send(&Ping(ordinary), origin.clone()).await?;
+    let plain = dispatch_one(&responder, &mut requests, origin.clone()).await?;
+    let (pong, published) = take::<Pong>(&mut neighbor).await?;
+    assert_eq!(
+        (pong, published.causation_id()),
+        (Pong(ordinary), Some(plain))
+    );
+    assert!(replies.receive(1, EMPTY).await?.is_empty());
+
+    let sent = sender.send_with_reply_to(&Ping(explicit), RETURN).await?;
+    assert_eq!(
+        dispatch_one(&responder, &mut requests, origin.clone()).await?,
+        sent
+    );
+    let retained = retained.try_recv()?;
+    assert!(matches!(
+        retained.respond_to_sender(&Pong(explicit)).await,
+        Err(BusError::Invalid(_))
+    ));
+    drop(retained);
+    let reply = dispatch_one(&sender, &mut replies, peer_origin.clone()).await?;
+    assert_ne!(reply, sent);
+    assert_eq!(
+        replies_seen.try_recv()?,
+        (Pong(explicit), reply, Some(sent), Some(sent))
+    );
+    let next = dispatch_one(&sender, &mut replies, peer_origin.clone()).await?;
+    assert_ne!(next, reply);
+    assert_eq!(
+        replies_seen.try_recv()?,
+        (Pong(second), next, Some(sent), Some(sent))
+    );
+    assert_eq!(inbox.snapshot().completed, 2);
+    let (pong, published) = take::<Pong>(&mut neighbor).await?;
+    assert_eq!(
+        (pong, published.causation_id()),
+        (Pong(ordinary), Some(sent))
+    );
+    assert!(neighbor.receive(1, EMPTY).await?.is_empty());
+    assert!(replies.receive(1, EMPTY).await?.is_empty());
+
+    for (alias, identity) in [
+        ("wrong", origin.clone()),
+        (RETURN, TrustedOrigin::authenticated("other", CALLER, None)?),
+        (
+            RETURN,
+            TrustedOrigin::authenticated("fixture", "other", None)?,
+        ),
+    ] {
+        sender.send_with_reply_to(&Ping(ordinary), alias).await?;
+        dispatch_one(&responder, &mut requests, identity).await?;
+        assert_eq!(take::<Pong>(&mut neighbor).await?.0, Pong(ordinary));
+    }
+    assert!(replies.receive(1, EMPTY).await?.is_empty());
+    let required = sender
+        .send_requiring_response::<_, Pong>(&Ping(ordinary), RETURN)
+        .await?;
+    dispatch_one(&responder, &mut requests, origin).await?;
+    let id = dispatch_one(&sender, &mut replies, peer_origin).await?;
+    assert_eq!(
+        replies_seen.try_recv()?,
+        (Pong(ordinary), id, Some(required), Some(required))
+    );
+    for mut receiver in [requests, replies, neighbor] {
+        assert!(receiver.receive(1, EMPTY).await?.is_empty());
+        receiver.close().await?;
+    }
+    drop((sender, responder));
+    for publisher in [calls, outgoing] {
+        Arc::try_unwrap(publisher)
+            .map_err(|_| "publisher still in use")?
+            .close()
+            .await?;
+    }
+    Ok(())
+}
+
+async fn with_broker(exchange: impl AsyncFn(&Connection, &Connection) -> TestResult) -> TestResult {
     let mut broker = Command::new(env!("CARGO_BIN_EXE_switchyard_requested_returns_fixture"))
         .stdout(Stdio::piped())
         .kill_on_drop(true)
