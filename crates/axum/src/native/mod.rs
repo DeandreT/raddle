@@ -46,7 +46,7 @@ pub use input::{FormData, MultipartReader, RequestInput, UploadedFile};
 #[cfg(feature = "mysql-replay")]
 pub use mysql_replay::MySqlReplayPolicy;
 pub use problem::{Problem, Validation};
-pub use rate::{RateAlgorithm, RateLimiter, RatePolicy};
+pub use rate::{RateAlgorithm, RateLimiter, RatePartition, RatePolicy, RateRejection};
 pub use response::{
     EndpointResponse, MissingEntity, MissingResponse, Negotiation, ResourceWriter, ResponseKind,
 };
