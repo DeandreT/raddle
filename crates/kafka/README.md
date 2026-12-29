@@ -296,6 +296,26 @@ broker confirmation. This does not promise an absence of offsets on the broker,
 including at native close. The application's ordinary durable groups are
 independent of these ephemeral subscriptions.
 
+## Observing without custody
+
+Use `Observer::connect(client, subscription)` for dashboards and other readers
+that can miss work. `receive` waits for a bounded native `OwnedMessage`; `None`
+indicates a partition-end event when enabled. Poll within `max.poll.interval.ms`
+and await `shutdown` to close the client. Observations have no assignment token,
+failure handoff, completion or flush API.
+
+- `ObserverSettings::automatic(group, topics, membership, instance)` requires
+  explicit native `enable.auto.commit=true`, a nonzero commit interval and
+  `enable.auto.offset.store` unset or true. **Use a dedicated group.** Kafka
+  can advance its restart position before validation or processing, including
+  on close. With manual storage, choose `Receiver` and `StoreThenAutoFlush`
+  for safe completion. Native flags alone never opt a `Receiver` into observation.
+- Construct `ObserverSettings::uncommitted_tail(service, topic, membership)`
+  on every startup for a fresh latest-only group. It disables automatic storage
+  and commits, including on close. Group membership still exists on the broker.
+  Partitions start at the tail when assigned and can skip messages on reassignment.
+  The existing `tail_from_latest` remains available for safe ephemeral commits.
+
 ## Bounded offset replay
 
 Enable the `replay` feature and pass the application's Kafka `ClientSettings`,
