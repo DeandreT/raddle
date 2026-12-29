@@ -48,6 +48,7 @@ pub struct NativeApiBuilder {
     schemas: Map<String, Value>,
     cookie_auth: bool,
     missing_response_default: MissingResponse,
+    duplicate_status: StatusCode,
     response_cache: Option<ResponseCache>,
 }
 
@@ -89,6 +90,7 @@ impl NativeApiBuilder {
             schemas,
             cookie_auth: false,
             missing_response_default: MissingResponse::NotFound,
+            duplicate_status: StatusCode::CONFLICT,
             response_cache: None,
         }
     }
@@ -99,6 +101,18 @@ impl NativeApiBuilder {
         let mut builder = Self::new(runtime, sessions);
         builder.cookie_auth = true;
         builder
+    }
+
+    /// Default for opted-in logical duplicates. Explicit endpoint codes win.
+    pub fn default_duplicate_status(&mut self, status: StatusCode) -> Result<&mut Self, Problem> {
+        if !self.routes.is_empty() {
+            return Err(Problem::invalid(
+                "set duplicate status before mounting endpoints",
+            ));
+        }
+        super::deduplication::validate_status(status)?;
+        self.duplicate_status = status;
+        Ok(self)
     }
 
     /// Sets the application default for a missing GET/QUERY response before
@@ -177,6 +191,11 @@ impl NativeApiBuilder {
             forwarding,
             required_entity,
         } = registration;
+        if contract.deduplication.is_some()
+            && let Some(policy) = &mut Arc::make_mut(&mut contract).deduplication
+        {
+            policy.duplicate_status.get_or_insert(self.duplicate_status);
+        }
         if contract.missing == MissingResponse::Inherit {
             let missing = if contract.method.supports_empty_missing()
                 && self.missing_response_default == MissingResponse::NoContent
@@ -191,6 +210,15 @@ impl NativeApiBuilder {
             && contract.response_cache.is_none()
             && !contract.conditional_json
         {
+            if contract
+                .replay
+                .as_ref()
+                .is_some_and(|policy| policy.mode == super::ReplayMode::LateTransaction)
+            {
+                return Err(Problem::invalid(
+                    "late replay cannot inherit response caching",
+                ));
+            }
             Arc::make_mut(&mut contract).response_cache = Some(cache.clone());
         }
         #[cfg(feature = "mysql-replay")]
@@ -844,6 +872,9 @@ fn operation<E: Endpoint>(
     {
         parameters.push(json!({"name":"If-None-Match","in":"header","required":false,"schema":{"type":"string"}}));
     }
+    if let Some(policy) = &contract.deduplication {
+        policy.describe(&mut parameters, &mut responses);
+    }
     if let Some(required) = replay_required {
         parameters.push(json!({"name":"Idempotency-Key","in":"header","required":required,"schema":{"type":"string","minLength":1,"maxLength":128}}));
     }
@@ -984,6 +1015,9 @@ fn merge_operation(existing: &mut Value, other: Value) {
                 existing["responses"][status] = response.clone();
             } else {
                 merge_representation(&mut existing["responses"][status], response);
+                if response["x-duplicate-request"] == true {
+                    existing["responses"][status]["x-duplicate-request"] = json!(true);
+                }
             }
         }
     }

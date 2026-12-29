@@ -1,4 +1,4 @@
-//! Offline unit tests for the opt-in NATS & JetStream Wolverine V6.62.0 adapter.
+//! Codec checks and an explicit real JetStream publication fixture.
 #![cfg(feature = "wolverine-interop")]
 
 use std::sync::Arc;
@@ -35,6 +35,158 @@ impl WireMessage for PutReading {
 
 fn sample_utc() -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
     DateTime::from_timestamp(1_796_826_605, 123_456_000).ok_or_else(|| "invalid timestamp".into())
+}
+
+#[tokio::test]
+#[ignore = "requires disposable real JetStream via RADDLE_NATS_URL"]
+async fn direct_dedup_retains_the_first_original_and_never_forwards_a_received_key()
+-> Result<(), Box<dyn std::error::Error>> {
+    use raddle_nats::{
+        Core, JetStream, Provision, Route, StreamConfig, wolverine::WolverineNatsPeer,
+    };
+    let url = std::env::var("RADDLE_NATS_URL")?;
+    let name = format!("keys_{}", Uuid::new_v4().simple());
+    let bus = Core::connect(
+        &url,
+        raddle_nats::ConnectOptions::new(),
+        vec![Route {
+            alias: "send".into(),
+            subject: name.clone(),
+        }],
+        Default::default(),
+    )
+    .await?;
+    let js = JetStream::new(bus, None)?;
+    js.provision_stream(
+        StreamConfig {
+            name: name.clone(),
+            subjects: vec![name.clone()],
+            ..Default::default()
+        },
+        Provision::Create,
+    )
+    .await?;
+    let mut stream = async_nats::jetstream::new(async_nats::connect(url).await?)
+        .get_stream(&name)
+        .await?;
+    let peer = WolverineNatsPeer::new(sample_codec()?, None);
+    let reading = |sequence| PutReading {
+        sensor: "sensor".into(),
+        sequence,
+        note: None,
+    };
+    let first = Envelope::encode(&reading(1))?;
+    let second = Envelope::encode(&reading(2))?;
+    assert_ne!(first.id(), second.id());
+    let mut explicit = WolverineMetadata::default();
+    explicit
+        .foreign_headers
+        .insert("Nats-Msg-Id".into(), "business-key".into());
+    for (name, value) in [
+        ("Nats-Msg-Id", ""),
+        ("Nats-Msg-Id", "bad\nvalue"),
+        ("Nats-Msg-Id", " padded "),
+        ("nats-msg-id", "second"),
+        ("nAtS-Schedule", "@every 1s"),
+        ("Nats-Expected-Stream", "bad"),
+        ("Nats-Msg-Id", &"x".repeat(257)),
+    ] {
+        let mut invalid = explicit.clone();
+        invalid.foreign_headers.insert(name.into(), value.into());
+        assert!(matches!(
+            peer.send_jetstream(&js, "send", &first, &invalid, None)
+                .await,
+            Err(raddle_nats::Error::Invalid(_))
+        ));
+    }
+    assert!(matches!(
+        peer.schedule_jetstream(
+            &js,
+            &name,
+            "send",
+            ".scheduled",
+            &first,
+            &explicit,
+            Utc::now() + chrono::Duration::minutes(5),
+        )
+        .await,
+        Err(raddle_nats::Error::Invalid(_))
+    ));
+    let mut duplicate = HeaderMap::new();
+    duplicate.append("Nats-Msg-Id", "a");
+    duplicate.append("Nats-Msg-Id", "b");
+    assert!(matches!(
+        js.send_wolverine("send", duplicate, Some("c".into()), vec![1])
+            .await,
+        Err(raddle_nats::Error::Invalid(_))
+    ));
+    assert_eq!(stream.info().await?.state.last_sequence, 0);
+    let sent = peer
+        .send_jetstream(&js, "send", &first, &explicit, None)
+        .await?;
+    let again = peer
+        .send_jetstream(&js, "send", &second, &explicit, None)
+        .await?;
+    assert!(!sent.duplicate && again.duplicate);
+    assert_eq!(sent.sequence, again.sequence);
+    assert_eq!(stream.info().await?.state.messages, 1);
+    let raw = stream.get_raw_message(sent.sequence).await?;
+    assert_eq!(
+        raw.headers.get("Nats-Msg-Id").map(|v| v.as_str()),
+        Some("business-key")
+    );
+    let WolverineDecoded::Message(decoded) =
+        peer.codec()
+            .decode_header_map(None, Some(&raw.headers), &raw.payload, None, None)?
+    else {
+        return Err("missing original".into());
+    };
+    assert_eq!(decoded.envelope.id(), first.id());
+    assert_eq!(decoded.envelope.decode::<PutReading>()?, reading(1));
+    assert!(!decoded.metadata.foreign_headers.contains_key("Nats-Msg-Id"));
+    let forwarded = peer
+        .send_jetstream(&js, "send", &second, &decoded.metadata, None)
+        .await?;
+    assert!(!forwarded.duplicate);
+    let raw = stream.get_raw_message(forwarded.sequence).await?;
+    assert_eq!(
+        raw.headers.get("Nats-Msg-Id").map(|v| v.as_str()),
+        Some(second.id().to_string().as_str())
+    );
+    assert_eq!(stream.info().await?.state.messages, 2);
+    Ok(())
+}
+
+#[test]
+fn incoming_publication_keys_never_become_outgoing_controls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let codec = sample_codec()?;
+    let original = Envelope::encode(&PutReading {
+        sensor: "sensor".into(),
+        sequence: 1,
+        note: None,
+    })?;
+    let mut wire = codec.encode(&original, &WolverineMetadata::default(), None)?;
+    wire.headers.append("Nats-Msg-Id", "received");
+    wire.headers.append("Nats-Msg-Id", "duplicate");
+    wire.headers.append("nAtS-MsG-iD", "variant");
+    let WolverineDecoded::Message(decoded) =
+        codec.decode_header_map(None, Some(&wire.headers), &wire.body, None, None)?
+    else {
+        return Err("missing original".into());
+    };
+    assert_eq!(decoded.envelope.id(), original.id());
+    assert!(
+        !decoded
+            .metadata
+            .foreign_headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("Nats-Msg-Id"))
+    );
+    let forward = codec.encode(&decoded.envelope, &decoded.metadata, None)?;
+    assert_eq!(forward.msg_id, original.id().to_string());
+    assert!(forward.headers.get("Nats-Msg-Id").is_none());
+    Ok(())
 }
 
 fn sample_codec() -> Result<WolverineNatsCodec, Box<dyn std::error::Error>> {

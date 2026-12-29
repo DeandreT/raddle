@@ -71,6 +71,45 @@ impl Store {
         Ok(transaction.commit().await?)
     }
 
+    /// Starts synchronous HTTP work with a scoped logical ID, or returns `None`
+    /// for a duplicate. Supply the digest of the authenticated scope and key.
+    /// The unique insert waits for a competing transaction to commit or roll
+    /// back. Only committing the returned scope retains the claim.
+    pub async fn begin_http_claim(
+        &self,
+        digest: &str,
+        window: TimeDelta,
+    ) -> Result<Option<Scope<'static>>, Error> {
+        if window <= TimeDelta::zero()
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(Error::Invalid("invalid HTTP claim"));
+        }
+        let mut scope = self.begin().await?;
+        let expires = Utc::now()
+            .checked_add_signed(window)
+            .ok_or(Error::Invalid("HTTP claim expiry out of range"))?;
+        // Neither store-wide ("") nor a worker chain ("subscription/contract").
+        if claim_in(
+            scope.connection(),
+            self.logical_deduplication_mode,
+            "http",
+            digest,
+            expires,
+            None,
+        )
+        .await?
+        {
+            Ok(Some(scope))
+        } else {
+            scope.rollback().await?;
+            Ok(None)
+        }
+    }
+
     /// Deletes one page of at most `limit` expired logical claims for this
     /// store's selected comparison mode. `limit` must be 1–1000. Locked claims
     /// are skipped.

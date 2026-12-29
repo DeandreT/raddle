@@ -101,6 +101,65 @@ fn assert_correlated(child: &Envelope, parent: &Envelope) {
     assert!(child.headers().is_empty());
 }
 
+#[tokio::test]
+async fn only_the_authenticated_handler_can_send_sequential_explicit_replies() {
+    let (requests, mut incoming) = mpsc::channel(1);
+    let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
+    sender.remote("request", Capture(requests)).unwrap();
+    sender.route::<Work>("request").unwrap();
+    let id = sender
+        .build()
+        .send_with_reply_to(&Work(4), "reply")
+        .await
+        .unwrap();
+    let input = incoming.try_recv().unwrap();
+    assert_eq!(id, input.id());
+
+    let (replies, mut received) = mpsc::channel(2);
+    let (saved, mut retained) = mpsc::channel(1);
+    let mut peer = BusBuilder::new(RuntimeBuilder::default().build());
+    peer.remote("reply", TenantCapture(Capture(replies)))
+        .unwrap();
+    peer.response_route(&origin(), "reply").unwrap();
+    peer.local("handler", queue(QueueMode::Inline).0).unwrap();
+    peer.route::<Work>("handler").unwrap();
+    peer.handle("handler", move |work: Work, ctx: MessageContext| {
+        let saved = saved.clone();
+        async move {
+            let first = ctx.respond_to_sender(&Answer(work.0)).await;
+            if ctx.origin().source() != "caller" {
+                assert!(matches!(first, Err(BusError::Invalid(_))));
+                return Ok(());
+            }
+            first.unwrap();
+            ctx.clone()
+                .respond_to_sender(&Answer(work.0 + 1))
+                .await
+                .unwrap();
+            saved.try_send(ctx).map_err(|_| QueueError::Handler)
+        }
+    })
+    .unwrap();
+    let peer = peer.build();
+    let stranger = TrustedOrigin::authenticated("tenant", "other", None).unwrap();
+    for source in [stranger, origin()] {
+        peer.dispatch(MessageContext::new(source, input.clone(), Utc::now()), true)
+            .await
+            .unwrap();
+    }
+    for value in [4, 5] {
+        let reply = received.try_recv().unwrap();
+        assert_correlated(&reply, &input);
+        assert_eq!(reply.decode::<Answer>().unwrap(), Answer(value));
+    }
+    let stale = retained.try_recv().unwrap();
+    assert!(matches!(
+        stale.respond_to_sender(&Answer(6)).await,
+        Err(BusError::Invalid(_))
+    ));
+    assert!(received.try_recv().is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn inline_requested_and_ordinary_returns_keep_their_original_routes() {
     // Exercise #103's mixed return, multiplicity, missing-result and first-error

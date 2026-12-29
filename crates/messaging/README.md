@@ -60,6 +60,18 @@ only observed tokens. A replacement still needs a current assignment and
 fresh provider attachment. Without a supervised exit or confirmed withdrawal
 the slot stays unavailable. No SQL transaction spans handler or broker I/O.
 
+## Sending from a handler
+
+Use `bus.send_from(&context, &command)` or `bus.publish_from(&context, &event)`
+to carry the conversation ID and trusted origin into a new message. Each child
+gets a fresh ID and records the parent as its cause. `propagate_header` selects
+application headers; reply addresses, request tokens and response requirements
+stay with the parent.
+
+Set `BusBuilder::sender_service` to label ordinary remote sends and publications.
+`context.sender_service()` reads that diagnostic label. Use `context.origin()`
+for the identity authenticated by the receiving application.
+
 ## Starting a PostgreSQL agent over RabbitMQ
 
 Enable `rabbitmq-agent-control` and register `RabbitAgentStart::attach` on a
@@ -116,6 +128,20 @@ Dropping the wait releases its native reply registration. None of these
 undoes remote work. Completion does not imply final broker settlement.
 Plain `send` waits only for admission or transport confirmation, and
 `handle_returning` with `Ok(())` still produces zero messages.
+
+## Explicit replies
+
+`bus.send_with_reply_to(&query, "replies").await` advertises an alias and
+returns the sent ID. On the receiver, register a remote endpoint with that
+alias and bind it to the authenticated tenant and source using `response_route`.
+An inline handler can then call `context.respond_to_sender(&answer).await`.
+Only the configured caller receives that reply. Ordinary returned values
+still follow their publication routes.
+
+Await each reply before sending the next. A failed or cancelled publication
+can leave delivery uncertain, so the handler and its clones cannot send again.
+The permission expires when the handler ends. For a required response, use
+`send_requiring_response` and return the requested type from the handler.
 
 ## Opt-in message start logging
 

@@ -22,6 +22,8 @@ mod stale_nodes;
 pub use stale_nodes::StaleNodeObserver;
 
 mod authority;
+mod handoff;
+pub use handoff::{ListenerMove, MovePhase};
 mod identity;
 mod pin;
 pub use identity::{NodeDiagnostic, NodeIdentity, NodeRecord};
@@ -890,7 +892,7 @@ impl Cluster {
         source: &Lease,
         destination: &Node,
     ) -> Result<(), ClusterError> {
-        self.relocate(leadership, source, destination, false)
+        self.relocate(leadership, source, destination, false, None)
             .await?;
         Ok(())
     }
@@ -905,7 +907,7 @@ impl Cluster {
         destination: &Node,
     ) -> Result<Lease, ClusterError> {
         let epoch = self
-            .relocate(leadership, source, destination, true)
+            .relocate(leadership, source, destination, true, None)
             .await?
             .ok_or(ClusterError::StaleLease)?;
         Ok(Lease {
@@ -922,6 +924,7 @@ impl Cluster {
         source: &Lease,
         destination: &Node,
         transfer: bool,
+        step: Option<handoff::Step<'_>>,
     ) -> Result<Option<i64>, ClusterError> {
         self.lease_namespace(leadership)?;
         self.lease_namespace(source)?;
@@ -938,7 +941,16 @@ impl Cluster {
             self.deadlines(&mut tx).await?;
             self.lock(&mut tx, false).await?;
             if transfer {
-                self.lock_agent_row(&mut tx, &source.agent).await?;
+                if step.is_some() {
+                    // Never queue the namespace behind a busy shard transaction.
+                    sqlx::query("SELECT 1 FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2 FOR NO KEY UPDATE NOWAIT")
+                        .bind(self.namespace()).bind(source.agent()).execute(&mut *tx).await?;
+                } else {
+                    self.lock_agent_row(&mut tx, &source.agent).await?;
+                }
+            }
+            if let Some(step) = step {
+                step.apply(&mut tx, leadership, source, destination).await?;
             }
             let (eligible, epoch): (bool, Option<i64>) = sqlx::query_as(
                 "WITH matched AS MATERIALIZED (

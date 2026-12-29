@@ -249,7 +249,10 @@ async fn receive(
         .into_response())
 }
 
-fn authenticate(auth: &dyn Authenticator, headers: &HeaderMap) -> Result<Principal, ApiError> {
+pub(crate) fn authenticate(
+    auth: &dyn Authenticator,
+    headers: &HeaderMap,
+) -> Result<Principal, ApiError> {
     let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
     let mut credential = authorization
         .next()
