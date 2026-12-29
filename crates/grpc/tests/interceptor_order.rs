@@ -114,6 +114,80 @@ fn assert_terminal(status: &Status) {
     assert_eq!(status.metadata().get("x-order-error").unwrap(), "terminal");
 }
 
+#[derive(Default, Clone)]
+struct AttemptTimeouts(Arc<Mutex<Vec<String>>>);
+
+#[tonic::async_trait]
+impl Dispatch for AttemptTimeouts {
+    async fn invoke(
+        &self,
+        request: Request<InvokeRequest>,
+    ) -> Result<Response<InvokeReply>, Status> {
+        let timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let mut seen = self.0.lock().unwrap();
+        seen.push(timeout.to_owned());
+        if seen.len() == 1 {
+            return Err(Status::unavailable("try again"));
+        }
+        Ok(Response::new(InvokeReply::default()))
+    }
+}
+
+#[tokio::test]
+async fn caller_retry_reusing_request_parts_sends_the_original_relative_timeout() {
+    let seen = AttemptTimeouts::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let service = DispatchServer::new(seen.clone());
+    let server = tokio::spawn(async move {
+        Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let channel = Endpoint::from_shared(format!("http://{address}"))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut client = DispatchClient::new(channel);
+    let mut call = GrpcCall::new("fixture", Duration::from_secs(10)).unwrap();
+    let (metadata, extensions, message) = call.request(InvokeRequest::default()).into_parts();
+    let stamp = metadata
+        .get("grpc-timeout")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    call.finish(async {
+        let first = Request::from_parts(metadata.clone(), extensions.clone(), message.clone());
+        match client.invoke(first).await {
+            Err(status) if status.code() == Code::Unavailable => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                client
+                    .invoke(Request::from_parts(metadata, extensions, message))
+                    .await
+            }
+            other => other,
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*seen.0.lock().unwrap(), [stamp.clone(), stamp]);
+    drop(client);
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn generated_interceptor_stamps_each_wire_attempt_before_outer_classification() {
     use Step::*;
