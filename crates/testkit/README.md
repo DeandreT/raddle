@@ -16,6 +16,12 @@ declare each remaining slice's shape explicitly. It reports unknown triggers
 and duplicate IDs, and never replaces existing files. The generated functions
 return `Unimplemented`; the application owns their behavior and registration.
 
+For a partially implemented aggregate, call `Declaration::missing_aggregate_events`
+with the event IDs the application already handles for that slice. For example,
+if the aggregate declares `orders.placed` and `orders.paid` and the caller supplies
+only `orders.placed`, the result is `["orders.paid"]`. This comparison reads no
+files and makes no claim about runtime registration.
+
 `event_model::runtime::describe` compares declared slices with
 `Registered::command`, `Registered::query`, and `Registered::subscriber`
 observations of the actual local runtime. It keeps both views, exposes module

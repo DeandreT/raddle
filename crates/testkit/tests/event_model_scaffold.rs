@@ -9,6 +9,93 @@ use raddle_testkit::event_model::Slice;
 use raddle_testkit::event_model::scaffold::{Declaration, Shape, Status, Trigger, write_missing};
 
 #[test]
+fn partial_aggregate_notice_preserves_existing_source() {
+    let invalid = Slice {
+        id: "orders/state",
+        specifications: &[],
+    };
+    let bad_slice = Declaration {
+        slice: &invalid,
+        shape: Shape::Aggregate(&["orders.placed"]),
+    };
+    assert_eq!(
+        bad_slice.missing_aggregate_events(&[]),
+        Err(Status::InvalidIdentity)
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let file = root.join("slice-orders.state.rs");
+    let original = b"// orders.paid is mentioned but not implemented\r\nfn apply() {}\r\n";
+    fs::write(&file, original).unwrap();
+    let slice = Slice {
+        id: "orders.state",
+        specifications: &[],
+    };
+    let unknown = Slice {
+        id: "orders.unknown",
+        specifications: &[],
+    };
+    for events in [
+        ["orders.placed", "orders.paid", "orders.paid"],
+        ["orders.paid", "orders.placed", "orders.paid"],
+    ] {
+        let declarations = [
+            Declaration {
+                slice: &slice,
+                shape: Shape::Aggregate(&events),
+            },
+            Declaration {
+                slice: &unknown,
+                shape: Shape::Command(None),
+            },
+        ];
+        let aggregate = &declarations[0];
+        assert_eq!(
+            aggregate.missing_aggregate_events(&[]).unwrap(),
+            ["orders.paid", "orders.placed"]
+        );
+        let partial = aggregate
+            .missing_aggregate_events(&["orders.placed", "orders.placed", "paid"])
+            .unwrap();
+        assert_eq!(partial, ["orders.paid"]);
+        assert!(
+            aggregate
+                .missing_aggregate_events(&["orders.paid", "orders.placed"])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            aggregate.missing_aggregate_events(&["bad/id"]),
+            Err(Status::InvalidIdentity)
+        );
+        assert_eq!(
+            declarations[1].missing_aggregate_events(&[]),
+            Err(Status::NotAggregate)
+        );
+        let notices = write_missing(root, &declarations, &[]).unwrap();
+        assert_eq!(
+            notices[0].status,
+            Status::Exists {
+                file: "slice-orders.state.rs".into()
+            }
+        );
+        assert_eq!(notices[1].status, Status::UnknownTrigger);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+    for (events, expected) in [
+        (&[][..], Status::MissingEvents),
+        (&["bad/id"][..], Status::InvalidIdentity),
+    ] {
+        let declaration = Declaration {
+            slice: &slice,
+            shape: Shape::Aggregate(events),
+        };
+        assert_eq!(declaration.missing_aggregate_events(&[]), Err(expected));
+    }
+}
+
+#[test]
 fn declared_slices_write_compilable_placeholders_without_overwriting_source() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

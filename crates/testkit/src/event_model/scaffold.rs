@@ -40,6 +40,43 @@ pub struct Declaration<'a> {
     pub shape: Shape<'a>,
 }
 
+impl<'a> Declaration<'a> {
+    /// Lists aggregate events for which the application reports no `apply`
+    /// implementation on this slice. Supply the implemented event IDs for this
+    /// aggregate only. Valid extra IDs are ignored; duplicates count once.
+    ///
+    /// Returns sorted, exact IDs without inspecting files or invoking code.
+    /// An empty difference establishes no runtime registration. Rejects
+    /// non-aggregates, missing declarations and invalid native identifiers.
+    pub fn missing_aggregate_events(&self, implemented: &[&str]) -> Result<Vec<&'a str>, Status> {
+        let Shape::Aggregate(events) = &self.shape else {
+            return Err(Status::NotAggregate);
+        };
+        if SubscriptionName::try_new(self.slice.id).is_err() {
+            return Err(Status::InvalidIdentity);
+        }
+        if events.is_empty() {
+            return Err(Status::MissingEvents);
+        }
+        let mut missing = event_ids(events)?;
+        for event in event_ids(implemented)? {
+            missing.remove(event);
+        }
+        Ok(missing.into_iter().collect())
+    }
+}
+
+fn event_ids<'a>(events: &[&'a str]) -> Result<BTreeSet<&'a str>, Status> {
+    let ids: BTreeSet<_> = events.iter().copied().collect();
+    if ids
+        .iter()
+        .any(|event| SubscriptionName::try_new(*event).is_err())
+    {
+        return Err(Status::InvalidIdentity);
+    }
+    Ok(ids)
+}
+
 /// Result of considering one declared slice.
 #[derive(Debug, Eq, PartialEq, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -65,6 +102,8 @@ pub enum Status {
     InvalidIdentity,
     /// Multiple declarations use this slice ID.
     DuplicateSlice,
+    /// An aggregate event comparison was requested for a different shape.
+    NotAggregate,
 }
 
 /// One machine-readable result keyed by an exact slice ID.
@@ -153,13 +192,7 @@ fn render(slice: &str, shape: &Shape<'_>) -> Result<String, Status> {
                     Status::MissingEvents
                 });
             }
-            let events: BTreeSet<_> = events.iter().copied().collect();
-            if events
-                .iter()
-                .any(|event| SubscriptionName::try_new(*event).is_err())
-            {
-                return Err(Status::InvalidIdentity);
-            }
+            let events = event_ids(events)?;
             source.push_str("pub enum Event {\n");
             for (index, event) in events.into_iter().enumerate() {
                 source.push_str(&format!("    /// Contract `{event}`.\n    Event{index},\n"));
