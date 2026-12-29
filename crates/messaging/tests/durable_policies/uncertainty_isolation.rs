@@ -268,7 +268,7 @@ async fn completed(store: &Store, ids: &[Uuid]) -> bool {
     }
     true
 }
-async fn tainted(pool: &PgPool, id: Uuid) {
+pub(super) async fn tainted(pool: &PgPool, id: Uuid) {
     let state: (String, bool, i64, bool) = sqlx::query_as("SELECT j.status,p.uncertain,p.handling,j.completed_at IS NOT NULL FROM raddle_jobs j JOIN raddle_policy_attempts p ON p.job_id=j.id WHERE j.id=$1")
         .bind(id).fetch_one(pool).await.unwrap();
     assert_eq!(state, ("active".to_owned(), true, 1, false));
