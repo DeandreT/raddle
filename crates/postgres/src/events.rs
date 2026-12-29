@@ -20,7 +20,7 @@ mod rebuild;
 mod versioned_views;
 pub use versioned_views::{AssignedProjectionView, ProjectionVersion};
 mod relay;
-pub use relay::{EventRelay, EventRelayMappings};
+pub use relay::{EventRelay, EventRelayMappings, RelayContracts};
 
 /// Event persistence, optimistic concurrency, or deterministic application failure.
 /// Error text never includes event bodies.

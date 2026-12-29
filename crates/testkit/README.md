@@ -1,5 +1,20 @@
 # raddle-testkit
 
+With `event-model-relays`, `event_model::runtime::relays::describe` compares
+`Fold::of::<A>()` declarations with prepared PostgreSQL `EventRelay` instances
+and a frozen `MessageBus`. Each row describes a registered decoder target and
+its typed mapping result. Aggregate epochs and wire versions are independent.
+The report omits tenant and stream IDs and retains rows that look identical
+across scopes.
+
+Use `BusBuilder::external_system` to name an existing remote publisher before
+freezing the bus. The report includes that name only when the relay output's
+exact contract and version have a direct publication route to the same alias.
+A relay can stage an outbox delivery by alias without that route; `no_direct_route`
+describes the publication plan only. Inspection never runs mappings or
+handlers and makes no claim about event production or delivery. The report
+is separate from slice JSON and monitor uploads.
+
 With `event-model-monitor`, `event_model::monitor::publish` sends the native
 JSON produced by `event_model::runtime::describe` to an explicit HTTP(S) URL
 using PUT. The caller sets the timeout and receives a typed error on failure;

@@ -9,10 +9,32 @@ use crate::{Delivery, DeliveryKind, Store};
 
 type EventMapping<T = Envelope> = dyn Fn(&Envelope) -> Result<T, EventError> + Send + Sync;
 
+/// Wire contracts at a relay's typed mapping boundary. The input is the
+/// decoder's target version, not a list of historical versions it can upcast.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayContracts {
+    /// Event consumed by the mapping, as (stable name, version).
+    pub input: (&'static str, u32),
+    /// Message returned on success, as (stable name, version).
+    pub output: (&'static str, u32),
+}
+
+impl RelayContracts {
+    fn of<E: WireMessage, M: WireMessage>() -> Self {
+        Self {
+            input: (E::NAME, E::VERSION),
+            output: (M::NAME, M::VERSION),
+        }
+    }
+}
+
 /// Typed event contracts accepted by a checked relay. An unregistered
 /// contract stops the page without advancing its durable checkpoint.
 #[derive(Default)]
-pub struct EventRelayMappings(BTreeMap<&'static str, Box<EventMapping>>);
+pub struct EventRelayMappings {
+    maps: BTreeMap<&'static str, Box<EventMapping>>,
+    contracts: Vec<RelayContracts>,
+}
 
 impl EventRelayMappings {
     /// Binds one event contract to one explicit typed continuation.
@@ -22,10 +44,11 @@ impl EventRelayMappings {
         M: WireMessage,
         F: Fn(E) -> Result<M, EventError> + Send + Sync + 'static,
     {
-        if self.0.contains_key(E::NAME) || self.0.len() >= 256 {
+        if self.maps.contains_key(E::NAME) || self.maps.len() >= 256 {
             return Err(EventError::Invalid("duplicate or excessive relay mappings"));
         }
-        self.0.insert(E::NAME, mapping::<E, M, F>(codecs, map)?);
+        self.maps.insert(E::NAME, mapping::<E, M, F>(codecs, map)?);
+        self.contracts.push(RelayContracts::of::<E, M>());
         Ok(())
     }
 }
@@ -39,6 +62,7 @@ pub struct EventRelay {
     name: SubscriptionName,
     stream: EventStream,
     destination: SubscriptionName,
+    contracts: Vec<RelayContracts>,
     map: Box<EventMapping<Option<Envelope>>>,
 }
 
@@ -64,7 +88,8 @@ impl Store {
         F: Fn(E) -> Result<M, EventError> + Send + Sync + 'static,
     {
         let map = mapping::<E, M, F>(codecs, map)?;
-        self.event_relay(name, stream, destination, move |event| {
+        let contracts = vec![RelayContracts::of::<E, M>()];
+        self.event_relay(name, stream, destination, contracts, move |event| {
             if event.contract() == E::NAME {
                 map(event).map(Some)
             } else {
@@ -83,12 +108,16 @@ impl Store {
         destination: &str,
         mappings: EventRelayMappings,
     ) -> Result<EventRelay, EventError> {
-        if mappings.0.is_empty() {
+        let EventRelayMappings {
+            maps,
+            mut contracts,
+        } = mappings;
+        if maps.is_empty() {
             return Err(EventError::Invalid("empty checked relay mapping"));
         }
-        self.event_relay(name, stream, destination, move |event| {
-            let map = mappings
-                .0
+        contracts.sort_unstable_by_key(|pair| pair.input);
+        self.event_relay(name, stream, destination, contracts, move |event| {
+            let map = maps
                 .get(event.contract())
                 .ok_or(EventError::UnknownContract)?;
             map(event).map(Some)
@@ -100,6 +129,7 @@ impl Store {
         name: &str,
         stream: EventStream,
         destination: &str,
+        contracts: Vec<RelayContracts>,
         map: impl Fn(&Envelope) -> Result<Option<Envelope>, EventError> + Send + Sync + 'static,
     ) -> Result<EventRelay, EventError> {
         let name = SubscriptionName::try_new(name)
@@ -111,6 +141,7 @@ impl Store {
             name,
             stream,
             destination,
+            contracts,
             map: Box::new(map),
         })
     }
@@ -138,6 +169,27 @@ where
 }
 
 impl EventRelay {
+    /// Configured subscription name, independent of its checkpoint position.
+    pub fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    /// Stream contract and epoch, excluding tenant and stream identity.
+    pub fn aggregate(&self) -> (&str, u32) {
+        (self.stream.aggregate(), self.stream.epoch())
+    }
+
+    /// Remote outbox alias supplied at registration.
+    pub fn destination(&self) -> &str {
+        self.destination.as_str()
+    }
+
+    /// Validated input/output pairs in input-name order. Inspection never
+    /// evaluates a codec or mapping and cannot establish a successful send.
+    pub fn contracts(&self) -> &[RelayContracts] {
+        &self.contracts
+    }
+
     /// Scans one page of 1–256 stream events. Progress counts all scanned
     /// events, including nonmatches, which advance the checkpoint without
     /// staging a message. Failure rolls back the whole page.
