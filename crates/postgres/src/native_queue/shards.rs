@@ -176,8 +176,8 @@ impl QueueShards {
 }
 
 impl LocalSlot {
-    // False is only possible before staging, with no outstanding transaction.
-    async fn admit(
+    // Only a withdrawn session needs the ordinary pool-backed publisher.
+    async fn publish_on_session(
         &self,
         shard: &QueueShard,
         tenant: &str,
@@ -196,6 +196,29 @@ impl LocalSlot {
         let Some(connection) = guard.as_mut() else {
             return Ok(false);
         };
+        if self.source == shard.source
+            && self.try_inbox(connection, shard, tenant, envelope).await?
+        {
+            return Ok(true);
+        }
+        // The worker may hold the pool's only other connection while it
+        // awaits this send. Use the provider session for a distinct queue
+        // transaction, including when routing to a different slot.
+        let mut tx = connection.begin().await?;
+        shard.queue.insert(&mut tx, envelope, None).await?;
+        shard.queue.signal(&mut tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    // False is only possible before staging, after confirmed rollback.
+    async fn try_inbox(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        shard: &QueueShard,
+        tenant: &str,
+        envelope: &Envelope,
+    ) -> Result<bool, Error> {
         let mut tx = connection.begin_with(SHARD_TRANSACTION_START).await?;
         match self.cluster.fence_shard(&mut tx, &self.lease).await {
             Err(ClusterError::StaleLease) => {
@@ -317,9 +340,8 @@ where
         let slot = self.shards.slot_for(&self.tenant, group.as_ref(), envelope);
         let shard = &self.shards.shards[slot];
         if let Some(local) = &self.local
-            && local.source == shard.source
             && local
-                .admit(shard, &self.tenant, envelope)
+                .publish_on_session(shard, &self.tenant, envelope)
                 .await
                 .map_err(|error| match error {
                     Error::Wire(_) => TransportError::Rejected,

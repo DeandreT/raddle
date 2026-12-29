@@ -285,9 +285,10 @@ async fn attach(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
-async fn held_quota_before_first_insert_and_inside_handler_uses_transport(pool: PgPool) {
+async fn held_quota_before_first_insert_and_inside_handler_uses_transport(observer: PgPool) {
     let topology = shards();
-    initialize(&pool, &topology).await;
+    initialize(&observer, &topology).await;
+    let pool = two_connections(&observer).await;
     let first = order(1, "same");
     let slot = topology.slot_for(TENANT, order_group(&first).as_ref(), &first);
     let shard = &topology.shards()[slot];
@@ -324,7 +325,7 @@ async fn held_quota_before_first_insert_and_inside_handler_uses_transport(pool: 
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(transport(&pool, shard).await, [first.to_vec().unwrap()]);
+    assert_eq!(transport(&observer, shard).await, [first.to_vec().unwrap()]);
     pending.rollback().await.unwrap();
     assert_eq!(
         receiver.poll(Utc::now(), 8).await.unwrap(),
@@ -365,6 +366,85 @@ async fn held_quota_before_first_insert_and_inside_handler_uses_transport(pool: 
     );
     receiver.close().await.unwrap();
     cluster.leave(&node).await.unwrap();
+    pool.close().await;
+}
+
+async fn two_connections(observer: &PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_with(observer.connect_options().as_ref().clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn bound_remote_pending_and_stale_sends_need_no_third_connection(observer: PgPool) {
+    let topology = shards();
+    initialize(&observer, &topology).await;
+    let pool = two_connections(&observer).await;
+    let first = order(1, "same");
+    let slot = topology.slot_for(TENANT, order_group(&first).as_ref(), &first);
+    let shard = &topology.shards()[slot];
+    let other = &topology.shards()[1 - slot];
+    let remote = (0..64)
+        .map(|n| order(4, &format!("other-{n}")))
+        .find(|m| topology.slot_for(TENANT, order_group(m).as_ref(), m) != slot)
+        .unwrap();
+    let options = options(&topology, 90);
+    let (cluster, node) = member(&pool, &options, "owner").await;
+    let lease = cluster
+        .acquire(&node, shard.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let receiver = attach(&pool, &cluster, shard, &lease, Handler::Normal).await;
+    let sender = topology.assigned_publisher(&receiver, order_group).unwrap();
+    publish(&observer, &topology, &[&first]).await;
+    let second = order(2, "same");
+    let third = order(3, "same");
+    let held = pool.acquire().await.unwrap();
+    for message in [&remote, &second] {
+        sender
+            .publish_scoped(BASE, Some(TENANT), message)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        transport(&observer, other).await,
+        [remote.to_vec().unwrap()]
+    );
+    assert_eq!(
+        transport(&observer, shard).await,
+        [first.to_vec().unwrap(), second.to_vec().unwrap()]
+    );
+    drop(held);
+    cluster.release(&lease).await.unwrap();
+    let held = pool.acquire().await.unwrap();
+    sender
+        .publish_scoped(BASE, Some(TENANT), &third)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport(&observer, shard).await,
+        [
+            first.to_vec().unwrap(),
+            second.to_vec().unwrap(),
+            third.to_vec().unwrap()
+        ]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_jobs")
+            .fetch_one(&observer)
+            .await
+            .unwrap(),
+        0
+    );
+    drop(held);
+    receiver.close().await.unwrap();
+    cluster.leave(&node).await.unwrap();
+    pool.close().await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
