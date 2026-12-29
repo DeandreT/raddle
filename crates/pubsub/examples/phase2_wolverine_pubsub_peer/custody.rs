@@ -1,5 +1,8 @@
 //! Ordinary Subscriber intake with an independent PostgreSQL settlement observer.
 
+#[path = "batch.rs"]
+mod batch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -35,6 +38,7 @@ struct Settlement {
 pub(super) struct Observer {
     pool: PgPool,
     settlements: std::sync::Mutex<Vec<Settlement>>,
+    batch: Option<batch::Probe>,
 }
 
 type Counts = (i64, i64, i64);
@@ -64,6 +68,12 @@ impl Observer {
             "attempt": queued.attempt,
             "provider_id": queued.message.message_id,
         }));
+        if let Some(batch) = &self.batch {
+            return batch
+                .verify(&self.pool, subscription, handle, queued, acknowledge)
+                .await
+                .map_err(|error| Status::failed_precondition(error.to_string()));
+        }
         self.read_boundary(subscription, handle, queued, acknowledge)
             .await
             .map_err(|error| Status::failed_precondition(error.to_string()))
@@ -159,6 +169,11 @@ impl Observer {
 }
 
 async fn produce(args: &Args, port: u16, dll: PathBuf) -> Result<(), Failure> {
+    let (shape, count) = match args.shape.as_str() {
+        "single" => ("single", "1"),
+        "batched" => ("batched", "2"),
+        _ => return Err("expected single or batched custody".into()),
+    };
     let emulator = format!("127.0.0.1:{port}");
     let project = args.project.clone();
     let topic = args.outbound.clone();
@@ -187,7 +202,7 @@ async fn produce(args: &Args, port: u16, dll: PathBuf) -> Result<(), Failure> {
                 "--pubsub-project",
                 &project,
                 "--pubsub-shape",
-                "single",
+                shape,
                 "--outbound",
                 &topic,
                 "--tenant",
@@ -195,7 +210,7 @@ async fn produce(args: &Args, port: u16, dll: PathBuf) -> Result<(), Failure> {
                 "--action",
                 "send",
                 "--count",
-                "1",
+                count,
                 "--sensor",
                 &sensor,
                 "--sequence",
@@ -233,9 +248,12 @@ async fn exercise(
         .connect_timeout(Duration::from_secs(5))
         .connect()
         .await?;
-    let mut subscriber =
-        Subscriber::<PutReading>::new(channel, subscription, TENANT, DESTINATION, store.clone())?
-            .with_wolverine_custody(broker.codec.clone());
+    let subscriber =
+        Subscriber::<PutReading>::new(channel, subscription, TENANT, DESTINATION, store.clone())?;
+    if let Some(probe) = &observer.batch {
+        return batch::exercise(args, subscriber, store, broker, probe, &observer.pool).await;
+    }
+    let mut subscriber = subscriber.with_wolverine_custody(broker.codec.clone());
 
     let failed = subscriber.receive_once(None).await?;
     let [rejected] = failed.as_slice() else {
@@ -407,21 +425,29 @@ async fn run_owned(args: Args, codec: WolverinePubSubCodec) -> Result<(), Failur
     store.migrate().await?;
     sqlx::raw_sql(
         "CREATE TABLE pubsub_effect (id uuid PRIMARY KEY, sensor text, sequence bigint, note text);
-         CREATE SEQUENCE pubsub_commit_probe;
-         CREATE FUNCTION pubsub_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         CREATE SEQUENCE pubsub_commit_probe;",
+    )
+    .execute(&pool)
+    .await?;
+    let batched = args.shape == "batched";
+    sqlx::raw_sql(if batched {
+        batch::REFUSE_SECOND
+    } else {
+        "CREATE FUNCTION pubsub_refuse_commit() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              PERFORM nextval('pubsub_commit_probe');
              RAISE EXCEPTION 'fixture refuses Pub/Sub custody commit' USING ERRCODE='23514';
          END; $$;
          CREATE CONSTRAINT TRIGGER pubsub_fail_at_commit AFTER INSERT ON raddle_jobs
-         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pubsub_refuse_commit();",
-    )
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pubsub_refuse_commit();"
+    })
     .execute(&pool)
     .await?;
 
     let observer = std::sync::Arc::new(Observer {
         pool: reads,
         settlements: std::sync::Mutex::new(Vec::new()),
+        batch: batched.then(batch::Probe::default),
     });
     let mut broker = LoopbackBroker::new(args.project.clone(), codec);
     broker.custody = Some(observer.clone());
