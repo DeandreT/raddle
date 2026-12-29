@@ -15,6 +15,34 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize)]
 struct Inspectable;
 
+#[tokio::test]
+async fn outbox_and_custody_are_separate_roles_even_on_one_pool() {
+    use raddle_host::{Host, RuntimeMode};
+    use raddle_postgres::{RetryPolicy, Store};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    let host = Host::with_mode(RuntimeMode::ServerlessWithOutbox, Duration::from_secs(1)).unwrap();
+    let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+    pool.close().await;
+    let mut builder = BusBuilder::serverless_with_outbox(
+        RuntimeBuilder::default().build(),
+        &host.handle(),
+        Store::new(pool),
+        RetryPolicy::default(),
+    )
+    .unwrap();
+    builder.serverless_local("orders").unwrap();
+    let report = serde_json::to_value(builder.build().describe_configuration()).unwrap();
+    assert_eq!(report["mode"], "serverless_with_outbox");
+    assert_eq!(
+        report["stores"],
+        serde_json::json!([
+            {"provider": "postgres", "role": "serverless_outbox", "endpoint": null},
+            {"provider": "postgres", "role": "durable_custody", "endpoint": "orders"}
+        ])
+    );
+}
+
 impl WireMessage for Inspectable {
     const NAME: &'static str = "diagnostics.inspectable";
     const VERSION: u32 = 1;
