@@ -38,6 +38,22 @@ Applications supply bearer authentication, tenant/subject identity, and explicit
 permissions. Operational inspection, metrics, and audited replay are opt-in.
 No listener is started automatically, and payloads are not logged by default.
 
+`ReplayMode::LateTransaction` is an explicit PostgreSQL option for required-key
+JSON endpoints without alternate writers, caching or forwarding. Invalid
+registrations fail rather than silently falling back. Use `context.scope()` for
+business writes and outbox staging. Do not commit directly, call other services,
+or return inline effects: concurrent handlers can both execute, and rollback
+cannot undo external work. After authorization a committed answer wins before
+validation. Otherwise the unique insert at the end of business work arbitrates
+with a five-second wait. A loser rolls back before reading the winner afresh;
+a different fingerprint returns 422 and an unanswered claim returns 409.
+
+Only a JSON serialization error on a successful result commits the business
+writes and outbox with an unanswered claim, returning 500. Oversize responses
+and ordinary precommit failures roll back. A failed commit can have an unknown
+outcome; retry with the same key. Claims remain authoritative until explicitly
+pruned with `Store::prune_http_responses`.
+
 Durable acceptance requires an idempotency key scoped to the authenticated tenant
 and route. A 202 response means custody committed, not handler completion.
 

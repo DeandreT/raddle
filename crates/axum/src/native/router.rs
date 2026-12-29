@@ -210,6 +210,15 @@ impl NativeApiBuilder {
             && contract.response_cache.is_none()
             && !contract.conditional_json
         {
+            if contract
+                .replay
+                .as_ref()
+                .is_some_and(|policy| policy.mode == super::ReplayMode::LateTransaction)
+            {
+                return Err(Problem::invalid(
+                    "late replay cannot inherit response caching",
+                ));
+            }
             Arc::make_mut(&mut contract).response_cache = Some(cache.clone());
         }
         #[cfg(feature = "mysql-replay")]

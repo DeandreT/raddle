@@ -35,6 +35,9 @@ use crate::{Permission, Principal};
 use super::AuthenticationFailure;
 use super::authentication::Verify;
 
+#[path = "late_replay.rs"]
+mod late_replay;
+
 /// Explicit native endpoint with typed input, resource and domain error.
 /// All runtime hooks, including binding and resource authorization, execute while
 /// holding the *same* application's core admission permit. Do not recursively
@@ -278,6 +281,10 @@ pub enum ReplayMode {
     /// Claim, business writes and response commit on the *same* supplied scope.
     /// A crash before commit rolls back all; concurrent duplicates return 409.
     SameTransaction,
+    /// Required-key JSON only. Concurrent handlers may both run. Use only
+    /// scope-bound writes and staged outbox intents, never external I/O.
+    /// A JSON serialization error commits the work with an unanswered claim.
+    LateTransaction,
 }
 
 /// Persisted response replay, not the legacy durable acceptance API.
@@ -428,6 +435,18 @@ impl<E: Endpoint> EndpointRegistration<E> {
             declaration.validate(has_postgres_scope)?;
         }
         let writers = endpoint.writers();
+        if let Some(policy) = &contract.replay
+            && policy.mode == ReplayMode::LateTransaction
+            && (!policy.required
+                || contract.responses != [super::ResponseKind::Json]
+                || !writers.is_empty()
+                || !forwarding.is_empty()
+                || contract.response_cache.is_some())
+        {
+            return Err(Problem::invalid(
+                "late replay requires a mandatory key and transactional JSON only",
+            ));
+        }
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {
             return Err(Problem::invalid(
                 "resource writers require a JSON resource alternative",
@@ -701,6 +720,20 @@ async fn execute_inner<E: Endpoint>(
         .await?;
     // This check cannot be bypassed by output-cache hits or response replay.
     endpoint.authorize(context, &bound).await?;
+    if let Some(policy) = &contract.replay
+        && policy.mode == ReplayMode::LateTransaction
+    {
+        return late_replay::execute(
+            endpoint,
+            contract,
+            policy,
+            context,
+            bound,
+            required_entity,
+            fingerprint.ok_or_else(Problem::internal)?,
+        )
+        .await;
+    }
     if let Some(required) = required_entity
         && !(required.lookup)(context, &mut bound).await?
     {
@@ -789,14 +822,11 @@ enum ReplayStart {
     Return(Response),
 }
 
-async fn start_replay(
+fn replay_key(
     contract: &EndpointContract,
-    context: &mut EndpointContext,
-    fingerprint: Option<[u8; 32]>,
-) -> Result<ReplayStart, Problem> {
-    let Some(policy) = &contract.replay else {
-        return Ok(ReplayStart::Run(None));
-    };
+    context: &EndpointContext,
+    policy: &ReplayPolicy,
+) -> Result<Option<ResponseKey>, Problem> {
     let key = context
         .headers
         .get("idempotency-key")
@@ -810,8 +840,7 @@ async fn start_replay(
         return if policy.required {
             Err(Problem::invalid("Idempotency-Key"))
         } else {
-            context.scope = Some(policy.store.begin().await.map_err(store_error)?);
-            Ok(ReplayStart::Run(None))
+            Ok(None)
         };
     };
     let tenant = if policy.scope.tenant {
@@ -846,6 +875,21 @@ async fn start_replay(
         key,
     )
     .map_err(|_| Problem::invalid("Idempotency-Key"))?;
+    Ok(Some(key))
+}
+
+async fn start_replay(
+    contract: &EndpointContract,
+    context: &mut EndpointContext,
+    fingerprint: Option<[u8; 32]>,
+) -> Result<ReplayStart, Problem> {
+    let Some(policy) = &contract.replay else {
+        return Ok(ReplayStart::Run(None));
+    };
+    let Some(key) = replay_key(contract, context, policy)? else {
+        context.scope = Some(policy.store.begin().await.map_err(store_error)?);
+        return Ok(ReplayStart::Run(None));
+    };
     let mut scope = policy.store.begin().await.map_err(store_error)?;
     let expires =
         Utc::now() + chrono::Duration::from_std(policy.ttl).map_err(|_| Problem::internal())?;
