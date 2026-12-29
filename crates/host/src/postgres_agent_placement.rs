@@ -10,6 +10,12 @@ use raddle_postgres::cluster::{
 
 use crate::{HostError, PostgresAgentHandle, PostgresAgentStart, PostgresAgentStopError};
 
+mod handoff;
+
+fn improves_balance(source: usize, destination: usize) -> bool {
+    destination + 1 < source
+}
+
 /// One placement pass. Queued starts are not readiness reports.
 #[derive(Debug, Default)]
 pub struct PostgresAgentPlacementPass {
@@ -101,9 +107,14 @@ pub struct PostgresAgentPlacement {
     balancing: BTreeMap<String, Duration>,
     relocation_sources: Vec<PostgresAgentHandle>,
     capacity: Option<CapacityAdmission>,
+    handoffs: BTreeMap<String, handoff::Participant>,
 }
 
 impl PostgresAgentPlacement {
+    fn weight(&self, agent: &str) -> usize {
+        self.group_sizes.get(agent).copied().unwrap_or(1)
+    }
+
     /// Routes are in-process START handles; input order breaks equal-load ties.
     pub fn new(cluster: Cluster, member: Node, routes: Vec<PostgresAgentStart>) -> Self {
         let mut by_agent = BTreeMap::<String, Vec<_>>::new();
@@ -124,6 +135,7 @@ impl PostgresAgentPlacement {
             balancing: BTreeMap::new(),
             relocation_sources: Vec::new(),
             capacity: None,
+            handoffs: BTreeMap::new(),
         }
     }
 
@@ -346,7 +358,8 @@ impl PostgresAgentPlacement {
         Ok(())
     }
 
-    /// Heartbeats this member and places agents only while elected.
+    /// Heartbeats this member, advances opted-in listener moves, and places
+    /// vacancies only while elected.
     /// Warming members and members without the leadership role do not contend.
     /// The destination rechecks the leadership lease and its own eligibility
     /// in the existing START transaction before a factory is queued.
@@ -376,6 +389,9 @@ impl PostgresAgentPlacement {
         if self.member.mode() == MemberMode::Warmup {
             return Ok(PostgresAgentPlacementPass::default());
         }
+        // Followers also drive their own reservations and joined receipts.
+        let mut pass = PostgresAgentPlacementPass::default();
+        self.advance_listener_moves(&mut pass).await?;
         let (members, warming): (BTreeMap<_, _>, BTreeMap<_, _>) = self
             .cluster
             .members(1024)
@@ -391,7 +407,7 @@ impl PostgresAgentPlacement {
             .get(&self.member.instance())
             .ok_or(ClusterError::DeadMember)?;
         if !local.roles.iter().any(|role| role == leader_role) {
-            return Ok(PostgresAgentPlacementPass::default());
+            return Ok(pass);
         }
         if let Some(leadership) = &self.leadership {
             match self.cluster.renew(leadership).await {
@@ -404,7 +420,7 @@ impl PostgresAgentPlacement {
             self.leadership = self.cluster.acquire_leadership(&self.member).await?;
         }
         let Some(leadership) = &self.leadership else {
-            return Ok(PostgresAgentPlacementPass::default());
+            return Ok(pass);
         };
 
         let mut admission = BTreeMap::new();
@@ -429,7 +445,7 @@ impl PostgresAgentPlacement {
         }
 
         let mut assignments = self.cluster.assignments_with_pins(256).await?;
-        let size_of = |agent: &str| self.group_sizes.get(agent).copied().unwrap_or(1);
+        let size_of = |agent: &str| self.weight(agent);
         assignments.sort_by_key(|(row, _)| Reverse(size_of(&row.agent)));
         let mut load = BTreeMap::<_, usize>::new();
         let mut projection_counts = BTreeMap::<&str, BTreeMap<_, usize>>::new();
@@ -478,10 +494,7 @@ impl PostgresAgentPlacement {
                     .or_default() += 1;
             }
         }
-        let mut pass = PostgresAgentPlacementPass {
-            leader: true,
-            ..Default::default()
-        };
+        pass.leader = true;
         let shedding = self
             .capacity
             .as_ref()
@@ -604,7 +617,10 @@ impl PostgresAgentPlacement {
                 } else if let Some(confirm) = balance {
                     let source_load = load.get(&owner).copied().unwrap_or_default();
                     eligible.retain(|(instance, _)| {
-                        load.get(instance).copied().unwrap_or_default() + 1 < source_load
+                        improves_balance(
+                            source_load,
+                            load.get(instance).copied().unwrap_or_default(),
+                        )
                     });
                     eligible.sort_by_key(|(instance, _)| {
                         load.get(instance).copied().unwrap_or_default()

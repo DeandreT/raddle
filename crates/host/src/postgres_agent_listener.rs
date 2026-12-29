@@ -59,10 +59,13 @@ impl Host {
         L: PostgresAgentListener,
     {
         let authority = cluster.clone();
-        self.postgres_startable_agent(cluster, destination, agent, move |context, lease| {
-            let attaching = attach(lease.clone(), context.shutdown());
-            run_listener(context, authority.clone(), lease, attaching)
-        })
+        let mut route =
+            self.postgres_startable_agent(cluster, destination, agent, move |context, lease| {
+                let attaching = attach(lease.clone(), context.shutdown());
+                run_listener(context, authority.clone(), lease, attaching)
+            })?;
+        route.listener = true;
+        Ok(route)
     }
 }
 
