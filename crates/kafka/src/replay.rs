@@ -228,6 +228,8 @@ impl ReplayOptions {
         let mut native = settings.native.clone();
         native.remove("group.instance.id");
         native.remove("group.remote.assignor");
+        // librdkafka applies this alias to the same setting as auto.offset.reset.
+        native.remove("topic.auto.offset.reset");
         native
             .set("group.protocol", "classic")
             .set("group.id", group)
@@ -719,6 +721,31 @@ mod tests {
         TopicReplayRequest,
     };
     use crate::{CommitStrategy, Membership};
+
+    #[test]
+    fn replay_rejects_offset_reset_regardless_of_inherited_topic_alias() {
+        let topic = Topic::try_new("orders").unwrap();
+        let live = ConsumerSettings::tail_from_latest("orders", topic.clone(), Membership::Classic)
+            .unwrap();
+        let mut config = ClientConfig::new();
+        config
+            .set("bootstrap.servers", "127.0.0.1:9092")
+            .set("security.protocol", "plaintext")
+            .set("auto.offset.reset", "latest")
+            .set("topic.auto.offset.reset", "earliest")
+            .set("enable.auto.commit", "true")
+            .set("enable.auto.offset.store", "true");
+        let settings = ClientSettings::try_new(config, Limits::default()).unwrap();
+        let before = settings.native.config_map();
+        let replay = TopicReplayRequest::new(topic)
+            .native_config(&settings, &live)
+            .unwrap();
+        assert_eq!(replay.get("topic.auto.offset.reset"), None);
+        assert_eq!(replay.get("auto.offset.reset"), Some("error"));
+        assert_eq!(replay.get("enable.auto.commit"), Some("false"));
+        assert_eq!(replay.get("enable.auto.offset.store"), Some("false"));
+        assert_eq!(settings.native.config_map(), before);
+    }
 
     #[test]
     fn replay_group_is_explicit_or_unique_under_the_live_prefix() {
