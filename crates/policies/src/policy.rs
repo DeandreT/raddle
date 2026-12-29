@@ -291,6 +291,18 @@ impl Plan {
         self.recovery.get(&usize::try_from(attempt).ok()?)
     }
 
+    /// Returns a lazy repair for this exact failed send, if configured.
+    /// The outbox owner must fence custody before polling, bound the future
+    /// and apply the selected step only after successful repair.
+    pub fn sending_recovery<'a>(
+        &'a self,
+        attempt: u64,
+        error: &'a (dyn Error + Send + Sync + 'static),
+    ) -> Option<RecoveryFuture<'a>> {
+        let recovery = self.recovery(attempt)?;
+        Some(Box::pin(recovery.run(error)))
+    }
+
     pub(crate) async fn apply_inline(
         &self,
         error: &(dyn Error + Send + Sync + 'static),
