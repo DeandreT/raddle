@@ -29,6 +29,8 @@ pub use postgres_recovery::{
 pub use publisher::{Publication, Publisher, Route};
 #[cfg(feature = "managed-polling")]
 pub use receiver::managed::{ListenerControl, ListenerSnapshot, ListenerStatus};
+#[cfg(feature = "assigned-native-ack")]
+pub use receiver::native::{NativeQueue, NativeRetirement};
 pub use receiver::{Delivery, Disposition, ListenMode, ReceiveSettings, Receiver};
 pub use standard::{StandardBinding, StandardPublisher, TenantSelection, UnmatchedTenant};
 pub use topology::{QueueDefinition, Redrive, Topology};

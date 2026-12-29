@@ -23,6 +23,8 @@ use crate::{
 
 #[cfg(feature = "managed-polling")]
 pub(crate) mod managed;
+#[cfg(feature = "assigned-native-ack")]
+pub(crate) mod native;
 
 /// Listener execution contract.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -503,6 +505,13 @@ impl Receiver {
             #[cfg(feature = "assigned-shards")]
             if self.assigned_standard {
                 // The numbered queue carries the group; no FIFO key is required.
+                verify(&envelope)?;
+                return Ok(envelope);
+            }
+            // Only the private numbered listener installs a NativeAck verifier.
+            // Its logical group selects a slot, not an AWS fair-queue key.
+            #[cfg(feature = "assigned-native-ack")]
+            if self.settings.mode == ListenMode::NativeAck {
                 verify(&envelope)?;
                 return Ok(envelope);
             }
