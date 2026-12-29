@@ -99,7 +99,7 @@ impl Disposition {
 type Work = Box<
     dyn for<'a> FnOnce(&'a mut Scope<'static>) -> BoxFuture<'a, Result<Outcome, ApiError>> + Send,
 >;
-type Prepare = dyn Fn(Principal, PushItem) -> Result<Work, ApiError> + Send + Sync;
+type Prepare = dyn Fn(Principal, &PushItem) -> Result<Work, ApiError> + Send + Sync;
 type Mapper = dyn Fn(&[u8]) -> Result<Vec<PushItem>, ApiError> + Send + Sync;
 enum Access {
     Protected(Box<dyn Authenticator>),
@@ -263,7 +263,7 @@ impl PushReceiver {
             let hash = <[u8; 32]>::from(hash.finalize());
             // A later conflicting original must not leave a committed prefix.
             let id = item.id;
-            let work = prepare(principal.clone(), item)?;
+            let work = prepare(principal.clone(), &item)?;
             if let Some(previous) = originals.insert(id, hash) {
                 if previous != hash {
                     return Ok(StatusCode::UNPROCESSABLE_ENTITY);
