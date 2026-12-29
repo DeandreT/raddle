@@ -335,3 +335,38 @@ while disconnected are not recovered, groups are not rejoined, and a failed
 invocation is not replayed. To stop, cancel any pending `receive()` and call
 `close().await` on the client. The receive future owns recovery, so dropping
 it cancels pending attempts and leaves no background retry task.
+
+### Atomic MariaDB response replay
+
+Enable `mysql-replay`, migrate the existing `raddle_mysql::Store`, and use
+`EndpointRegistration::prepare_with_mysql_replay` with `MySqlReplayPolicy`.
+The route requires authentication, principal or required tenancy, and one
+`Idempotency-Key`. Each attempt is authorized. The effective tenant, subject,
+operation name and API version scope the key. Method, path, raw query and body
+bytes distinguish requests; do not vary business inputs through other headers.
+
+Use `EndpointContext::mysql_connection()` for transactional InnoDB writes.
+Writes, status, JSON bytes and optional `Location` commit together. The encoded
+answer is limited to 1 MiB; streaming, custom writers and arbitrary response
+headers are outside the replay contract. A matching concurrent request waits
+for the transaction and replays its committed answer. Changed input returns
+422. A refusal before commit rolls back the work and key; after an uncertain
+commit retry the same input and key. The existing store retains answers
+indefinitely. Keep the route identity and storage mode stable for those keys.
+
+### Separate MariaDB claims
+
+After migrating the store, `prepare_with_mysql_claims` accepts the same policy
+plus `raddle_mysql::responses::ResponseRetention` (one second to 365 days,
+in whole seconds). Choose one replay provider and mode per route. This mode commits a
+visible claim first. Matching unfinished calls return 409, changed input 422.
+Only the current unexpired attempt may commit transactional business writes,
+release a refusal, or record an answer. An expired writer loses its writes.
+The answer is recorded after `after_commit` and renews retention. A crash or
+error in that gap can leave committed effects without an answer. Retry the
+same key within retention; after expiry another execution is possible.
+
+Switching modes on a live operation is unsupported. Retained keys in the
+other table return 409, including atomic NULLs and unpruned expired claims.
+Do not mix old writers with separate claims, rename an operation to bypass
+retained keys, or use a retention shorter than the retry horizon.
