@@ -100,6 +100,48 @@ async fn mounted_push_authorizes_and_checks_the_whole_batch_before_claiming() {
     }
 }
 
+#[tokio::test]
+async fn mounted_push_distinguishes_oversize_and_interrupted_bodies_before_mapping() {
+    let pool = PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    pool.close().await;
+    let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marker = mapped.clone();
+    let mut receiver = PushReceiver::new(
+        "orders",
+        Store::new(pool),
+        Duration::from_secs(60),
+        move |bytes| {
+            marker.store(true, std::sync::atomic::Ordering::SeqCst);
+            map(bytes)
+        },
+    )
+    .unwrap()
+    .require_authorization(|_: &HeaderMap| Principal::try_new("a", "broker", [Permission::Invoke]));
+    receiver
+        .register::<Order>(|_, _| Box::pin(async { Ok(Disposition::Handled.into()) }))
+        .unwrap();
+    let app = receiver.build().unwrap();
+    let prefix = json!([original(Uuid::new_v4(), 1, "last")]).to_string();
+    let interrupted = Body::from_stream(futures_util::stream::iter([
+        Ok(Bytes::from(prefix)),
+        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+    ]));
+    for (body, expected) in [
+        (interrupted, 500),
+        (Body::from(vec![0u8; 1024 * 1024 + 1]), 413),
+    ] {
+        let request = Request::post(PUSH_PATH)
+            .header("authorization", "Bearer a")
+            .body(body)
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+        assert!(!mapped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn mounted_push_orders_claims_inline_outgoing_and_whole_request_redelivery(pool: PgPool) {
@@ -225,27 +267,6 @@ async fn mounted_push_orders_claims_inline_outgoing_and_whole_request_redelivery
         .build()
         .unwrap()
         .nest("/proxy", anonymous.build().unwrap());
-    // Inject a transport error after a complete-looking batch. An actual socket
-    // reset would prevent the client from reliably observing the response.
-    let prefix = json!([original(Uuid::new_v4(), 1, "last")]).to_string();
-    let interrupted = Body::from_stream(futures_util::stream::iter([
-        Ok(Bytes::from(prefix)),
-        Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
-    ]));
-    for (body, expected) in [
-        (interrupted, 500),
-        (Body::from(vec![0u8; 1024 * 1024 + 1]), 413),
-    ] {
-        let request = Request::post(PUSH_PATH)
-            .header("authorization", "Bearer a")
-            .body(body)
-            .unwrap();
-        assert_eq!(
-            app.clone().oneshot(request).await.unwrap().status(),
-            expected
-        );
-    }
-    assert!(calls.lock().unwrap().is_empty());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let root = format!("http://{}", listener.local_addr().unwrap());
     let (stop, done) = oneshot::channel();
