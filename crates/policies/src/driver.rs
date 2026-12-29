@@ -84,6 +84,15 @@ pub trait PolicyExecutorDriver: Send {
         tokio::time::Instant::now() + Duration::from_secs(60)
     }
 
+    /// Records an authorized retry after any repair succeeds, before the
+    /// interruptible wait. Volatile drivers need no durable checkpoint.
+    fn prepare_cooldown(
+        &mut self,
+        _delay: Duration,
+    ) -> impl Future<Output = Result<(), DriverError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Atomically changes the active delivery's custody state.
     fn transition(
         &mut self,
@@ -226,6 +235,7 @@ impl PolicyExecutor {
         }
         if let Action::Cooldown(delay) = step.action {
             let deadline = cooldown_deadline(delay)?;
+            driver.prepare_cooldown(delay).await?;
             tokio::select! {
                 biased;
                 _ = wait_for_stop(stop) => { driver.transition(Transition::Retain).await?; return Ok(Transition::Retain); }

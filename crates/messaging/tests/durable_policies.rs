@@ -32,6 +32,8 @@ mod buffered_recovery;
 mod commit_rejection;
 #[path = "durable_policies/completion_schema.rs"]
 mod completion_schema;
+#[path = "durable_policies/cooldown.rs"]
+mod cooldown;
 #[path = "durable_policies/custom_recovery.rs"]
 mod custom_recovery;
 #[path = "durable_policies/exception_hooks.rs"]
