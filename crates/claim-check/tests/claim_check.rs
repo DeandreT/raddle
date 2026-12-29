@@ -93,6 +93,108 @@ async fn filesystem_reopens_and_sweeps_bounded_tenant_scoped_objects() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn concurrent_filesystem_sweeps_count_each_expired_claim_once() {
+    use std::{sync::Barrier, thread};
+
+    let root = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let tenant = Tenant::new("production/a").unwrap();
+    let other = Tenant::new("production/b").unwrap();
+    let cutoff = Utc::now();
+    let mut expired = Vec::new();
+    let mut retained = Vec::new();
+    for (store, bytes, content_type) in [
+        (
+            Filesystem::open(root.path(), authority(id)).unwrap(),
+            b"frame",
+            "application/octet-stream",
+        ),
+        (
+            Filesystem::open_with_mime_sidecar(root.path(), authority(id)).unwrap(),
+            b"image",
+            "image/png",
+        ),
+    ] {
+        let old = Put {
+            id: Uuid::new_v4(),
+            bytes,
+            content_type,
+            retain_until: cutoff - TimeDelta::days(1),
+        };
+        let live = Put {
+            id: Uuid::new_v4(),
+            retain_until: cutoff + TimeDelta::days(1),
+            ..old
+        };
+        expired.push(store.put(&tenant, old).await.unwrap());
+        retained.push((&tenant, store.put(&tenant, live).await.unwrap(), live));
+        retained.push((&other, store.put(&other, old).await.unwrap(), old));
+    }
+
+    let reader = Filesystem::open(root.path(), authority(id)).unwrap();
+    let peer = Filesystem::open_with_mime_sidecar(root.path(), authority(id)).unwrap();
+    let mut left = reader.sweep(&tenant, cutoff).unwrap();
+    let mut right = peer.sweep(&tenant, cutoff).unwrap();
+    let start = Barrier::new(2);
+    let mut visits = [0, 0];
+    let mut removed = 0;
+    for _ in 0..16 {
+        let steps = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                left.step(1).unwrap()
+            });
+            start.wait();
+            let step = right.step(1).unwrap();
+            [worker.join().unwrap(), step]
+        });
+        for (visited, step) in visits.iter_mut().zip(steps) {
+            assert!(step.removed <= step.scanned && step.scanned <= 1);
+            assert!(step.complete || step.scanned == 1);
+            *visited += step.scanned;
+            removed += step.removed;
+        }
+        // A sidecar directory counts once, regardless of cursor order or winner.
+        let mut missing = 0;
+        for token in &expired {
+            match reader.load(&tenant, token).await {
+                Ok(_) => {}
+                Err(Error::Expired) => missing += 1,
+                Err(error) => panic!("unexpected claim read: {error}"),
+            }
+        }
+        assert_eq!(removed, missing);
+        if steps.iter().all(|step| step.complete) {
+            break;
+        }
+    }
+    // Both cursors must at least visit the two live claims.
+    assert!(visits.into_iter().all(|count| count >= 2));
+    assert_eq!(removed, expired.len());
+    for scan in [&mut left, &mut right] {
+        let end = scan.step(1).unwrap();
+        assert!(end.complete && end.scanned == 0 && end.removed == 0);
+    }
+    for (owner, token, original) in retained {
+        let payload = reader.load(owner, &token).await.unwrap();
+        assert_eq!(payload.bytes, original.bytes);
+        assert_eq!(payload.content_type, original.content_type);
+    }
+    for namespace in std::fs::read_dir(root.path()).unwrap() {
+        for entry in std::fs::read_dir(namespace.unwrap().path()).unwrap() {
+            assert!(
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".part-")
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn filesystem_mime_sidecar_survives_reopen_and_preserves_legacy_claims() {
     let root = tempfile::tempdir().unwrap();
     let id = Uuid::new_v4();
