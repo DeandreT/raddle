@@ -1,5 +1,5 @@
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -9,9 +9,9 @@ use raddle::grouping::GroupId;
 use raddle::transport::Transport;
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{
-    HandlerFailure, RetryPolicy, Store, Worker,
+    Delivery, DeliveryKind, HandlerFailure, RetryPolicy, Store, Worker,
     cluster::{AgentSpec, Cluster, ClusterOptions, Lease, Node},
-    native_queue::{AssignedShard, QueueShard, QueueShards, ShardPoll},
+    native_queue::{AssignedShard, QueueShard, QueueShards, ShardPoll, ShardPublisher},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -187,11 +187,14 @@ struct Gate {
     release: Notify,
 }
 
+type Sender = ShardPublisher<fn(&Envelope) -> Option<GroupId>>;
+
 #[derive(Clone)]
 enum Handler {
     Normal,
     Hold(Arc<Gate>),
     RetryOnce(Arc<AtomicBool>),
+    StageThenSend(Arc<OnceLock<Sender>>, Arc<Envelope>, Arc<Envelope>),
     #[cfg(unix)]
     ProcessLoss,
 }
@@ -232,6 +235,27 @@ async fn attach(
                 .await
                 .unwrap();
                 match handler {
+                    Handler::StageThenSend(sender, staged, child) if order.number == 1 => {
+                        scope
+                            .stage(
+                                "handler",
+                                TENANT,
+                                &staged,
+                                &[Delivery::new(DeliveryKind::Local, "side", Utc::now())],
+                            )
+                            .await
+                            .unwrap();
+                        timeout(
+                            Duration::from_secs(3),
+                            sender
+                                .get()
+                                .unwrap()
+                                .publish_scoped(BASE, Some(TENANT), &child),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    }
                     Handler::Hold(gate) => {
                         gate.entered.notify_one();
                         gate.release.notified().await;
@@ -246,7 +270,7 @@ async fn attach(
                         println!("uncommitted-shard-effect {}", envelope.id());
                         std::future::pending::<()>().await;
                     }
-                    Handler::Normal | Handler::RetryOnce(_) => {}
+                    Handler::Normal | Handler::RetryOnce(_) | Handler::StageThenSend(..) => {}
                 }
                 Ok(())
             })
@@ -257,6 +281,173 @@ async fn attach(
         .await
         .unwrap()
         .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn held_quota_before_first_insert_and_inside_handler_uses_transport(pool: PgPool) {
+    let topology = shards();
+    initialize(&pool, &topology).await;
+    let first = order(1, "same");
+    let slot = topology.slot_for(TENANT, order_group(&first).as_ref(), &first);
+    let shard = &topology.shards()[slot];
+    let (cluster, node) = member(&pool, &options(&topology, 90), "owner").await;
+    let lease = cluster
+        .acquire(&node, shard.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let sender = Arc::new(OnceLock::new());
+    let staged = Arc::new(order(10, "side"));
+    let child = Arc::new(order(2, "same"));
+    let handler = Handler::StageThenSend(sender.clone(), staged.clone(), child.clone());
+    let mut receiver = attach(&pool, &cluster, shard, &lease, handler).await;
+    let sender = sender.get_or_init(|| {
+        topology
+            .assigned_publisher(&receiver, order_group as fn(&Envelope) -> Option<GroupId>)
+            .unwrap()
+    });
+    let mut pending = Store::new(pool.clone()).begin().await.unwrap();
+    pending
+        .stage(
+            "pending",
+            TENANT,
+            &order(11, "side"),
+            &[Delivery::new(DeliveryKind::Local, "side", Utc::now())],
+        )
+        .await
+        .unwrap();
+    timeout(
+        Duration::from_secs(3),
+        sender.publish_scoped(BASE, Some(TENANT), &first),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(transport(&pool, shard).await, [first.to_vec().unwrap()]);
+    pending.rollback().await.unwrap();
+    assert_eq!(
+        receiver.poll(Utc::now(), 8).await.unwrap(),
+        ShardPoll {
+            admitted: 1,
+            processed: true
+        }
+    );
+    assert_eq!(custody(&pool, staged.id()).await, ("ready".into(), 0, 0));
+    assert_eq!(transport(&pool, shard).await, [child.to_vec().unwrap()]);
+    assert_eq!(
+        receiver.poll(Utc::now(), 8).await.unwrap(),
+        ShardPoll {
+            admitted: 1,
+            processed: true
+        }
+    );
+    let last = order(3, "same");
+    sender
+        .publish_scoped(BASE, Some(TENANT), &last)
+        .await
+        .unwrap();
+    assert!(transport(&pool, shard).await.is_empty());
+    assert_eq!(
+        receiver.poll(Utc::now(), 8).await.unwrap(),
+        ShardPoll {
+            admitted: 0,
+            processed: true
+        }
+    );
+    assert_eq!(
+        effects(&pool).await,
+        [
+            effect(1, &lease, &first),
+            effect(2, &lease, &child),
+            effect(3, &lease, &last)
+        ]
+    );
+    receiver.close().await.unwrap();
+    cluster.leave(&node).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn queued_publishers_cannot_extend_a_dropped_provider_session(pool: PgPool) {
+    let topology = shards();
+    initialize(&pool, &topology).await;
+    let first = order(1, "same");
+    let slot = topology.slot_for(TENANT, order_group(&first).as_ref(), &first);
+    let shard = &topology.shards()[slot];
+    let options = options(&topology, 90);
+    let (a, owner) = member(&pool, &options, "owner").await;
+    let b_pool = connect(&pool).await;
+    let (b, peer) = member(&b_pool, &options, "peer").await;
+    let lease = a.acquire(&owner, shard.agent()).await.unwrap().unwrap();
+    let receiver = attach(&pool, &a, shard, &lease, Handler::Normal).await;
+    let sender = topology.assigned_publisher(&receiver, order_group).unwrap();
+    let other = topology.assigned_publisher(&receiver, order_group).unwrap();
+    let second = order(2, "same");
+    let third = order(3, "same");
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE shard_transport.raddle_native_ready IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let mut active = std::pin::pin!(sender.publish_scoped(BASE, Some(TENANT), &first));
+    let mut queued = std::pin::pin!(other.publish_scoped(BASE, Some(TENANT), &second));
+    // Start the provider transaction, then park another publisher without
+    // driving the first future. No sleeps or scheduling races.
+    assert!(futures_util::poll!(&mut active).is_pending());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    drop(receiver);
+    blocker.rollback().await.unwrap();
+    active.await.unwrap();
+    assert_eq!(custody(&pool, first.id()).await, ("ready".into(), 0, 0));
+    // Even a suspended waiter must not retain the backend. Synchronize with
+    // the close-on-drop session before resuming that waiter.
+    timeout(
+        Duration::from_secs(3),
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+         'raddle.pg-native-shard.v1', 'shard_transport.raddle_native_ready'::regclass::oid,
+         $1::text)::text, 0))",
+        )
+        .bind(shard.name())
+        .execute(&pool),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    queued.await.unwrap();
+    assert_eq!(transport(&pool, shard).await, [second.to_vec().unwrap()]);
+    a.release(&lease).await.unwrap();
+    let next = b.acquire(&peer, shard.agent()).await.unwrap().unwrap();
+    let mut replacement = attach(&b_pool, &b, shard, &next, Handler::Normal).await;
+    sender
+        .publish_scoped(BASE, Some(TENANT), &third)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport(&pool, shard).await,
+        [second.to_vec().unwrap(), third.to_vec().unwrap()]
+    );
+    for admitted in [2, 0, 0] {
+        assert_eq!(
+            replacement.poll(Utc::now(), 8).await.unwrap(),
+            ShardPoll {
+                admitted,
+                processed: true
+            }
+        );
+    }
+    assert_eq!(
+        effects(&pool).await,
+        [
+            effect(1, &next, &first),
+            effect(2, &next, &second),
+            effect(3, &next, &third)
+        ]
+    );
+    replacement.close().await.unwrap();
+    a.leave(&owner).await.unwrap();
+    b.leave(&peer).await.unwrap();
 }
 
 #[sqlx::test(migrations = "./migrations")]

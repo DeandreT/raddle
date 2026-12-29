@@ -51,6 +51,7 @@ type Session = Mutex<Option<PoolConnection<Postgres>>>;
 
 struct LocalSlot {
     source: String,
+    admission: Arc<Mutex<()>>,
     session: Weak<Session>,
     cluster: Cluster,
     lease: Lease,
@@ -66,6 +67,7 @@ pub struct AssignedShard {
     tenant: String,
     cluster: Cluster,
     lease: Lease,
+    admission: Arc<Mutex<()>>,
     session: Arc<Session>,
 }
 
@@ -164,6 +166,7 @@ impl QueueShards {
             self.publisher(owner.inbox.store().pool.clone(), &owner.tenant, group)?;
         publisher.local = Some(LocalSlot {
             source: owner.shard.source.clone(),
+            admission: owner.admission.clone(),
             session: Arc::downgrade(&owner.session),
             cluster: owner.cluster.clone(),
             lease: owner.lease.clone(),
@@ -180,10 +183,16 @@ impl LocalSlot {
         tenant: &str,
         envelope: &Envelope,
     ) -> Result<bool, Error> {
+        // Wait without retaining the backend. Release the strong reference
+        // before waking another publisher, even on cancellation or error.
+        let _admission = self.admission.lock().await;
         let Some(session) = self.session.upgrade() else {
             return Ok(false);
         };
-        let mut guard = session.lock().await;
+        // Poll takes the same admission gate. Only close can hold this lock.
+        let Ok(mut guard) = session.try_lock() else {
+            return Ok(false);
+        };
         let Some(connection) = guard.as_mut() else {
             return Ok(false);
         };
@@ -206,7 +215,7 @@ impl LocalSlot {
         .bind(shard.name())
         .fetch_one(&mut *tx)
         .await?;
-        if pending {
+        if pending || !quota_available(&mut tx, tenant).await? {
             tx.rollback().await?;
             return Ok(false);
         }
@@ -218,6 +227,49 @@ impl LocalSlot {
         scope.commit(now).await?;
         Ok(true)
     }
+}
+
+// A handler may be awaiting this publisher while its own transaction holds
+// the quota row. Reserve it before staging, never during a fallback attempt.
+async fn quota_available(tx: &mut sqlx::PgConnection, tenant: &str) -> Result<bool, Error> {
+    let existing = sqlx::query("SELECT 1 FROM raddle_quotas WHERE tenant=$1 FOR UPDATE NOWAIT")
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await;
+    match existing {
+        Ok(Some(_)) => return Ok(true),
+        Err(e) if lock_unavailable(&e) => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(None) => {}
+    }
+    // A concurrent first insert is invisible to SELECT. PostgreSQL has no
+    // INSERT NOWAIT; limit the unique-index wait to its minimum positive value.
+    let previous: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("SET LOCAL lock_timeout = '1ms'")
+        .execute(&mut *tx)
+        .await?;
+    let inserted =
+        sqlx::query("INSERT INTO raddle_quotas(tenant) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(tenant)
+            .execute(&mut *tx)
+            .await;
+    match inserted {
+        Err(e) if lock_unavailable(&e) => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(result) if result.rows_affected() == 0 => return Ok(false),
+        Ok(_) => {}
+    }
+    sqlx::query("SELECT set_config('lock_timeout',$1,true)")
+        .bind(previous)
+        .execute(tx)
+        .await?;
+    Ok(true)
+}
+
+fn lock_unavailable(error: &sqlx::Error) -> bool {
+    error.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03")
 }
 
 impl<F> Transport for ShardPublisher<F>
@@ -347,6 +399,7 @@ impl QueueShard {
             tenant: tenant.into(),
             cluster,
             lease,
+            admission: Arc::new(Mutex::new(())),
             session: Arc::new(Mutex::new(Some(connection))),
         }))
     }
@@ -358,6 +411,7 @@ impl AssignedShard {
     /// transaction checks the assignment independently. Join an in-flight poll
     /// before cooperative shutdown; stop scheduling polls once shutdown begins.
     pub async fn poll(&mut self, now: DateTime<Utc>, limit: u32) -> Result<ShardPoll, Error> {
+        let admission = self.admission.lock().await;
         let mut guard = self.session.lock().await;
         let connection = guard
             .as_mut()
@@ -379,6 +433,7 @@ impl AssignedShard {
             .await?;
         scope.commit(now).await?;
         drop(guard);
+        drop(admission);
         let assignment = Some(Assignment::Shard(&self.cluster, &self.lease));
         self.inbox
             .release_with_assignment(limit, assignment)
