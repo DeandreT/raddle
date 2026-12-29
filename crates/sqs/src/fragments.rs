@@ -14,7 +14,7 @@ const ID: &str = "raddle-fragment-id";
 const INDEX: &str = "raddle-fragment-index";
 const COUNT: &str = "raddle-fragment-count";
 const BODY_HASH: &str = "raddle-fragment-sha256";
-const KEYS: [&str; 4] = [ID, INDEX, COUNT, BODY_HASH];
+pub(crate) const KEYS: [&str; 4] = [ID, INDEX, COUNT, BODY_HASH];
 pub(crate) const MAX_FRAGMENTS: usize = 10;
 const FRAGMENT_BYTES: usize = 200 * 1024;
 
