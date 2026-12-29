@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::{AckPolicy, Consumer, pull};
+use async_nats::jetstream::consumer::{self, AckPolicy, Consumer, PriorityPolicy, pull};
 use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::{Context, ContextBuilder};
 use futures_util::StreamExt;
@@ -349,6 +349,7 @@ impl JetStream {
 
     /// Creates or resumes a finite-window pull consumer. Replay/initial positions are
     /// explicit native options; Verify does not mutate an externally owned consumer.
+    /// Pinned clients require a persistent pull stream and cannot use bounded batches.
     pub async fn receiver(
         &self,
         stream: &str,
@@ -359,6 +360,7 @@ impl JetStream {
     ) -> Result<Receiver, Error> {
         stream_name(stream)?;
         source.validate()?;
+        validate_pull_priority(&config.priority_policy)?;
         config::metadata(&config.metadata)?;
         let name = config.durable_name.as_deref().or(config.name.as_deref());
         if let Some(name) = name {
@@ -435,8 +437,7 @@ impl JetStream {
                 || (config.num_replicas != 0 && actual.num_replicas != config.num_replicas)
                 || (config.memory_storage && !actual.memory_storage)
                 || !config::metadata_matches(&config.metadata, &actual.metadata)
-                || actual.priority_policy != config.priority_policy
-                || actual.priority_groups != config.priority_groups
+                || !priority_matches(&config, actual)
                 || (config.description.is_some() && actual.description != config.description)
                 || (config.pause_until.is_some() && actual.pause_until != config.pause_until)
             {
@@ -815,6 +816,20 @@ impl Receiver {
     }
 }
 
+fn validate_pull_priority(policy: &PriorityPolicy) -> Result<(), Error> {
+    if *policy == PriorityPolicy::PinnedClient {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
+fn priority_matches(expected: &pull::Config, actual: &consumer::Config) -> bool {
+    expected.priority_policy == actual.priority_policy
+        && expected.priority_groups == actual.priority_groups
+        && (expected.priority_timeout.is_zero()
+            || expected.priority_timeout == actual.priority_timeout)
+}
+
 pub(crate) fn stream_name(name: &str) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > 128
@@ -947,7 +962,50 @@ fn captures(filter: &str, subject: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{StreamConfig, stream_config, stream_matches};
+    use async_nats::jetstream::consumer::{self, PriorityPolicy, pull};
     use async_nats::jetstream::stream::Compression;
+    use std::time::Duration;
+
+    #[test]
+    fn bounded_pulls_refuse_only_pinned_clients() {
+        assert!(matches!(
+            super::validate_pull_priority(&PriorityPolicy::PinnedClient),
+            Err(crate::Error::Unsupported)
+        ));
+        for policy in [
+            PriorityPolicy::None,
+            PriorityPolicy::Overflow,
+            PriorityPolicy::Prioritized,
+        ] {
+            assert!(super::validate_pull_priority(&policy).is_ok());
+        }
+    }
+
+    #[test]
+    fn explicit_priority_timeout_detects_drift_but_zero_accepts_server_defaults() {
+        let mut expected = pull::Config {
+            priority_policy: PriorityPolicy::Overflow,
+            priority_groups: vec!["orders".into()],
+            ..Default::default()
+        };
+        let mut actual = consumer::Config {
+            priority_policy: expected.priority_policy.clone(),
+            priority_groups: expected.priority_groups.clone(),
+            priority_timeout: Duration::from_secs(120),
+            ..Default::default()
+        };
+        assert!(super::priority_matches(&expected, &actual));
+        expected.priority_timeout = Duration::from_secs(30);
+        assert!(!super::priority_matches(&expected, &actual));
+        actual.priority_timeout = expected.priority_timeout;
+        assert!(super::priority_matches(&expected, &actual));
+        actual.priority_groups.clear();
+        assert!(!super::priority_matches(&expected, &actual));
+        actual.priority_groups.clone_from(&expected.priority_groups);
+        actual.priority_policy = PriorityPolicy::Prioritized;
+        assert!(!super::priority_matches(&expected, &actual));
+    }
+
     #[test]
     fn native_scheduling_starts_at_server_2_12() {
         for version in ["2.11.99", "v2.9.12", "2.invalid.14", ""] {
