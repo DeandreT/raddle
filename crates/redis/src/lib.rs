@@ -13,6 +13,7 @@ mod saga;
 mod schedule;
 #[cfg(feature = "postgres-shards")]
 pub mod shards;
+mod store_policy;
 #[cfg(feature = "wolverine-interop")]
 pub mod wolverine;
 
@@ -28,3 +29,4 @@ pub use receiver::{GroupStart, Pending, Receiver};
 pub use redis::aio::MultiplexedConnection;
 pub use saga::{Saga, SagaError, SagaStore};
 pub use schedule::SchedulePass;
+pub use store_policy::{StorePolicy, StorePolicyError};

@@ -58,6 +58,15 @@ impl<D: Serialize + DeserializeOwned, Id: ?Sized> DocumentStore<D, Id> {
         })
     }
 
+    /// Check the selected server before using this mapping. Does not write keys
+    /// or change the application's connection. See [`crate::StorePolicy`].
+    pub async fn check_durability(
+        &self,
+        required: crate::Durability,
+    ) -> Result<crate::StorePolicy, crate::StorePolicyError> {
+        crate::store_policy::check(&self.connection, self.timeout, required).await
+    }
+
     /// Sets a positive Redis TTL in milliseconds. Every store resets the TTL;
     /// reads do not extend it. The default mapping writes without a TTL.
     pub fn with_expiry(mut self, expiry: Duration) -> Result<Self, DocumentError> {

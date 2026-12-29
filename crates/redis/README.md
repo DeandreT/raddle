@@ -67,6 +67,25 @@ and delivery generation before and after handling, then checks that the ID
 has left the group's pending list after fenced `XACK`. Retained stream data
 is independent of acknowledgement.
 
+## Checking typed stores at startup
+
+`DocumentStore::from_connection` and `SagaStore::from_connection` still
+construct unchecked mappings. Before exposing either store to handlers, call
+`store.check_durability(Durability::FsyncAlways).await?` to require
+`noeviction`, AOF and `appendfsync always`. `AppendOnly` also requires
+`noeviction` and AOF but permits other fsync policies. A `Mismatch` includes
+the requested level and observed settings.
+
+For diagnostics without enforcement, use `Durability::Volatile` and inspect
+`can_evict_unexpiring_keys()` and `persistence_configured()`. `allkeys-*`
+can evict live sagas. `volatile-*` can still evict documents with an expiry.
+Scheduled RDB snapshots count as persistence but do not meet either AOF
+requirement. The probe reads `CONFIG GET` on the mapping's own multiplexer
+under its operation timeout, without opening a broker or changing settings.
+If Redis denies the command or the result is incomplete, `Unavailable` lets
+the application decide whether to warn or stop. Check again after changing
+servers. These settings cannot guarantee survival of a crash or failover.
+
 ## Mapped documents
 
 Use `DocumentStore<D, Id>::from_connection` to map one Serde document type to
