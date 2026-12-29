@@ -43,8 +43,7 @@ pub(super) async fn execute<E: Endpoint>(
     contract: &EndpointContract,
     policy: &ReplayPolicy,
     context: &mut EndpointContext,
-    mut bound: E::Input,
-    required: Option<&RequiredEntity<E::Input>>,
+    bound: E::Input,
     hash: [u8; 32],
 ) -> Result<Response, Problem> {
     let key = replay_key(contract, context, policy)?.ok_or_else(Problem::internal)?;
@@ -53,17 +52,6 @@ pub(super) async fn execute<E: Endpoint>(
         return Ok(response);
     }
     context.scope = Some(policy.store.begin().await.map_err(store_error)?);
-    if let Some(required) = required {
-        match (required.lookup)(context, &mut bound).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return arbitration
-                    .resolve(context, Ok(required.on_missing.response()))
-                    .await;
-            }
-            Err(problem) => return arbitration.resolve(context, Err(problem)).await,
-        }
-    }
     if let Validation::Reject(problem) = endpoint.validate(context, &bound).await {
         return arbitration.resolve(context, Err(problem)).await;
     }

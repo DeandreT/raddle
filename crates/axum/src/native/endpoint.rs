@@ -720,6 +720,11 @@ async fn execute_inner<E: Endpoint>(
         .await?;
     // This check cannot be bypassed by output-cache hits or response replay.
     endpoint.authorize(context, &bound).await?;
+    if let Some(required) = required_entity
+        && !(required.lookup)(context, &mut bound).await?
+    {
+        return Ok(required.on_missing.response());
+    }
     if let Some(policy) = &contract.replay
         && policy.mode == ReplayMode::LateTransaction
     {
@@ -729,15 +734,9 @@ async fn execute_inner<E: Endpoint>(
             policy,
             context,
             bound,
-            required_entity,
             fingerprint.ok_or_else(Problem::internal)?,
         )
         .await;
-    }
-    if let Some(required) = required_entity
-        && !(required.lookup)(context, &mut bound).await?
-    {
-        return Ok(required.on_missing.response());
     }
     if let Validation::Reject(problem) = endpoint.validate(context, &bound).await {
         return Err(problem);
@@ -827,22 +826,20 @@ fn replay_key(
     context: &EndpointContext,
     policy: &ReplayPolicy,
 ) -> Result<Option<ResponseKey>, Problem> {
-    let key = context
-        .headers
-        .get("idempotency-key")
-        .map(|value| {
-            value
-                .to_str()
-                .map_err(|_| Problem::invalid("Idempotency-Key"))
-        })
-        .transpose()?;
-    let Some(key) = key else {
+    let mut keys = context.headers.get_all("idempotency-key").iter();
+    let Some(key) = keys.next() else {
         return if policy.required {
             Err(Problem::invalid("Idempotency-Key"))
         } else {
             Ok(None)
         };
     };
+    if keys.next().is_some() {
+        return Err(Problem::invalid("Idempotency-Key"));
+    }
+    let key = key
+        .to_str()
+        .map_err(|_| Problem::invalid("Idempotency-Key"))?;
     let tenant = if policy.scope.tenant {
         if context.principal().is_none() {
             return Err(Problem::new(StatusCode::UNAUTHORIZED));

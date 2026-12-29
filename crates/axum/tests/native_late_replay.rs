@@ -1,7 +1,10 @@
 //! Two independent HTTP requests race after admission, using a real business scope.
 #![allow(clippy::unwrap_used)]
 
-use axum::http::{HeaderMap, StatusCode};
+use axum::{
+    body::Body,
+    http::{HeaderMap, Request, StatusCode},
+};
 use chrono::Utc;
 use raddle::{
     RuntimeBuilder,
@@ -11,8 +14,9 @@ use raddle_axum::{
     ApiError, Permission, Principal,
     native::{
         BodyMode, Endpoint, EndpointContext, EndpointContract, EndpointOutput,
-        EndpointRegistration, EndpointResponse, HttpMethod, NativeApiBuilder, Problem, ReplayMode,
-        ReplayPolicy, ReplayScope, RequestInput, ResponseCache, ResponseKind, Validation,
+        EndpointRegistration, EndpointResponse, HttpMethod, MissingEntity, NativeApiBuilder,
+        Problem, ReplayMode, ReplayPolicy, ReplayScope, RequestInput, ResponseCache, ResponseKind,
+        Validation,
     },
 };
 use raddle_postgres::{Delivery, DeliveryKind, Store};
@@ -29,6 +33,7 @@ use tokio::{
     net::TcpListener,
     sync::{Notify, oneshot},
 };
+use tower::ServiceExt;
 
 #[derive(Serialize, Deserialize)]
 struct Notice(String);
@@ -190,6 +195,75 @@ async fn late_replay_rejects_inherited_caching_mixed_responses_and_optional_keys
     }
 }
 
+#[tokio::test]
+async fn postgres_replay_rejects_repeated_keys_and_checks_required_entities_before_storage() {
+    let pool = PgPool::connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    pool.close().await;
+    let store = Store::new(pool);
+    for (mode, required) in [
+        (ReplayMode::LateTransaction, true),
+        (ReplayMode::SameTransaction, false),
+        (ReplayMode::SeparateClaim, false),
+    ] {
+        let mut runtime = RuntimeBuilder::default();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let observed = lookups.clone();
+        let registration = EndpointRegistration::prepare(
+            &mut runtime,
+            contract(&store, mode, required),
+            Write(Arc::new(Gates::default())),
+        )
+        .unwrap()
+        .require_entity(MissingEntity::NotFound, move |ctx, input| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            assert!(ctx.scope().is_err());
+            Box::pin(async move {
+                match input.as_str() {
+                    "missing" => Ok(false),
+                    "error" => Err(Problem::new(StatusCode::BAD_GATEWAY)),
+                    _ => Ok(true),
+                }
+            })
+        })
+        .unwrap();
+        let mut builder = NativeApiBuilder::new(runtime.build(), |_: &HeaderMap| {
+            Principal::try_new("tenant", "user", [Permission::Invoke])
+        });
+        builder.endpoint(registration).unwrap();
+        let app = builder.build().router();
+        // The closed pool returns 503 only if the request reaches storage.
+        for (index, (item, keys, expected)) in [
+            ("missing", &["a"][..], 404),
+            ("error", &["a"][..], 502),
+            ("present", &["a", "a"][..], 400),
+            ("present", &["a", "b"][..], 400),
+            ("present", &[][..], if required { 400 } else { 503 }),
+            ("present", &["a"][..], 503),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request = Request::post("/work")
+                .header("authorization", "Bearer verified")
+                .header("content-type", "application/json");
+            for key in keys {
+                request = request.header("idempotency-key", *key);
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    request
+                        .body(Body::from(serde_json::to_vec(item).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{mode:?} {item} {keys:?}");
+            assert_eq!(lookups.load(Ordering::SeqCst), index + 1);
+        }
+    }
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn late_winner_replaces_loser_and_serialization_failure_keeps_unanswered_work(pool: PgPool) {
@@ -199,6 +273,17 @@ async fn late_winner_replaces_loser_and_serialization_failure_keeps_unanswered_w
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("CREATE TABLE required_item (item text PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO required_item VALUES ('same')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let lookup_pool = pool.clone();
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let observed = lookups.clone();
     let gates = Arc::new(Gates::default());
     let mut runtime = RuntimeBuilder::default();
     let mode = ReplayMode::LateTransaction;
@@ -207,6 +292,28 @@ async fn late_winner_replaces_loser_and_serialization_failure_keeps_unanswered_w
         contract(&store, mode, true),
         Write(gates.clone()),
     )
+    .unwrap()
+    .require_entity(MissingEntity::NotFound, move |ctx, input| {
+        let pool = lookup_pool.clone();
+        let observed = observed.clone();
+        Box::pin(async move {
+            assert!(ctx.scope().is_err());
+            if input != "same" {
+                return Ok(true);
+            }
+            observed.fetch_add(1, Ordering::SeqCst);
+            if ctx.headers["x-path"] == "lookup-error" {
+                return Err(Problem::new(StatusCode::BAD_GATEWAY));
+            }
+            Ok(
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM required_item WHERE item=$1)")
+                    .bind(input.as_str())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap(),
+            )
+        })
+    })
     .unwrap();
     let mut builder = NativeApiBuilder::new(
         runtime.build(),
@@ -284,6 +391,27 @@ async fn late_winner_replaces_loser_and_serialization_failure_keeps_unanswered_w
             if loser == "loser" { 2 } else { 1 }
         );
     }
+    assert_eq!(counts().await, (3, 3, 3));
+    assert_eq!(lookups.load(Ordering::SeqCst), 2);
+    let before = gates.calls.load(Ordering::SeqCst);
+    let replay = request("same", "again", "same").send().await.unwrap();
+    assert_eq!(replay.status(), 200);
+    assert_eq!(replay.json::<String>().await.unwrap(), "winner");
+    assert_eq!(
+        sqlx::query("DELETE FROM required_item WHERE item='same'")
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    for (path, status) in [("deleted", 404), ("lookup-error", 502)] {
+        let result = request("same", path, "same").send().await.unwrap();
+        assert_eq!(result.status(), status);
+        assert!(!result.headers().contains_key("x-live"));
+    }
+    assert_eq!(lookups.load(Ordering::SeqCst), 5);
+    assert_eq!(gates.calls.load(Ordering::SeqCst), before);
     assert_eq!(counts().await, (3, 3, 3));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM work WHERE path!='winner'")
