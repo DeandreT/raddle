@@ -33,11 +33,12 @@ jobs:
         run: |
           rustup show active-toolchain
           cargo fmt --all --check
-      - name: Install native dependencies
+      - &native-dependencies
+        name: Install native dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev zlib1g-dev mold protobuf-compiler
+            build-essential cmake pkg-config libcurl4-openssl-dev libssl-dev zlib1g-dev mold protobuf-compiler
       - name: Lint all targets
         run: cargo clippy --workspace --all-targets --locked --features "$TEST_FEATURES" -- -D warnings
       - name: Build documentation
@@ -63,11 +64,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install native dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake pkg-config libssl-dev zlib1g-dev mold protobuf-compiler
+      - *native-dependencies
       - name: Install cargo-nextest
         run: |
           archive=cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz

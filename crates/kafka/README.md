@@ -446,5 +446,6 @@ cancellable hard-deadline guarantee. A dropped send future does not cancel a
 record already admitted by the SDK.
 
 The package links bundled librdkafka through the safe `rdkafka` Rust API. Linux
-builds use CMake, a C toolchain, zlib and OpenSSL development files. No .NET runtime
+builds use CMake, a C toolchain, and development headers for libcurl, zlib and
+OpenSSL. No .NET runtime
 or Wolverine wire-compatibility claim is implied.
