@@ -5,7 +5,7 @@ use raddle::wire::Envelope;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, FromRedisValue};
 
-use crate::{AckMode, Config, Durability, Error, Route};
+use crate::{AckMode, Config, Error, Route};
 use crate::{config, native};
 
 /// Actual startup observations. Redis acknowledgement is not a database commit.
@@ -88,8 +88,7 @@ impl Broker {
                 append_fsync: settings.get("appendfsync").cloned().ok_or(Error::Unsupported)?,
             };
             if config.acknowledgement == AckMode::DeleteWhenAcknowledged && !atomic_ack_delete { return Err(Error::Unsupported); }
-            if config.durability != Durability::Volatile && (capabilities.eviction_policy != "noeviction" || !capabilities.append_only) { return Err(Error::Unsupported); }
-            if config.durability == Durability::FsyncAlways && capabilities.append_fsync != "always" { return Err(Error::Unsupported); }
+            if !config.durability.accepts(&capabilities.eviction_policy, capabilities.append_only, &capabilities.append_fsync) { return Err(Error::Unsupported); }
             Ok(capabilities)
         }).await.map_err(|_| Error::Uncertain)??;
         Ok(Self {

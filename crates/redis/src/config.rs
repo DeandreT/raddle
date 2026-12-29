@@ -33,12 +33,21 @@ pub enum AckMode {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Durability {
-    /// Explicitly accepts volatile Redis broker custody.
+    /// Observe the configuration without requiring persistence or eviction protection.
     Volatile,
     /// Requires noeviction and AOF; everysec can still lose recent accepted writes.
     AppendOnly,
     /// Requires noeviction, AOF, and appendfsync always.
     FsyncAlways,
+}
+
+impl Durability {
+    pub(crate) fn accepts(self, eviction: &str, append_only: bool, fsync: &str) -> bool {
+        self == Self::Volatile
+            || (eviction == "noeviction"
+                && append_only
+                && (self != Self::FsyncAlways || fsync == "always"))
+    }
 }
 /// Whether the caller authorizes group creation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

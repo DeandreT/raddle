@@ -92,6 +92,15 @@ impl<S: Serialize + DeserializeOwned, Id: ?Sized> SagaStore<S, Id> {
         })
     }
 
+    /// Check the selected server before using this mapping. Does not create a
+    /// saga or change the application's connection. See [`crate::StorePolicy`].
+    pub async fn check_durability(
+        &self,
+        required: crate::Durability,
+    ) -> Result<crate::StorePolicy, crate::StorePolicyError> {
+        crate::store_policy::check(&self.connection, self.timeout, required).await
+    }
+
     /// Creates a new saga at revision 1. An existing saga is never overwritten.
     pub async fn create(
         &self,
