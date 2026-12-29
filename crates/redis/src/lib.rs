@@ -11,6 +11,8 @@ mod native_ack;
 mod receiver;
 mod saga;
 mod schedule;
+#[cfg(feature = "postgres-shards")]
+pub mod shards;
 #[cfg(feature = "wolverine-interop")]
 pub mod wolverine;
 

@@ -19,6 +19,36 @@ still belongs to it; `Retry` leaves the original pending for reclaim. Shutdown
 drains admitted work. Use one active registration per stream/group if logical
 groups must never run concurrently across hosts.
 
+## Assigned streams
+
+With `postgres-shards`, build `shards::Streams::new::<M>` from a trusted
+source and fixed slot count. Give each tenant a separate database-zero
+broker or unique stream names. Use `routes()` for both publishers and
+dedicated reader connections. All participants must agree on the base,
+count, contract and tenant. Drain before changing them. For a shared jobs
+table and tenant, keep `global-<stream>` destinations disjoint even across
+brokers and cluster namespaces.
+
+Register one `AgentSpec::exclusive_inbox` per binding. In the Host's
+assigned service, pass the current lease and a worker for the companion
+destination to `listen`. Provision `wolverine` before publishing with
+`GroupStart::New`; choose `Beginning` for retained history. Existing
+offsets survive transfer. Use `publisher` as a scoped transport: the
+resolved group selects `<base>1`, `<base>2`, etc. The canonical plaintext
+envelope retains its native partition key.
+
+Alternate bounded `intake` and `dispatch` per slot. Intake reclaims idle
+pending entries and commits custody before generation-fenced XACK. Dispatch
+recovers expired SQL claims independently. The assignment owner renews
+the lease and joins outstanding calls before release. Retry contention
+outside handlers. A Redis disconnect alone cannot transfer execution.
+
+`admit_local` uses the same identity and assignment as intake. Retry the
+original after an uncertain commit; there is no automatic broker fallback.
+Execution follows SQL admission order. Local sends and newly read entries
+can precede an older entry still pending in Redis. Keep streams and pending
+bodies available through recovery; do not mix other readers into this group.
+
 See the repository's [streaming transport guide](../../docs/native-streams.md)
 for durability, scheduling format, ownership, lease and interoperability limits.
 
