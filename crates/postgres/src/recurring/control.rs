@@ -2,14 +2,15 @@ use chrono::{DateTime, Utc};
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
 
-use super::{Cadence, CronExecutionPath, RecurringOperation, ScheduleKey};
+use super::{Cadence, CronExecutionPath, EXHAUSTED_CRON, RecurringOperation, ScheduleKey};
 use crate::{Error, Scope, Store};
 
 /// Database state for one tenant's configured schedule; contains no payload.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ScheduleState {
-    /// Stored cadence cursor. It is hidden while a schedule cannot fire.
+    /// Stored cadence cursor. None while paused, cancelled or exhausted.
+    /// An exhausted schedule still accepts manual triggers.
     pub next_due: Option<DateTime<Utc>>,
     /// First successful pause time, preserved on double pause.
     pub paused_at: Option<DateTime<Utc>>,
@@ -47,9 +48,11 @@ impl Store {
                     None
                 } else if let Some(after) = timer_after {
                     let observed: DateTime<Utc> = row.try_get("observed")?;
-                    Some(Cadence::from_row(&row)?.next_after(after, observed.max(after))?)
+                    Cadence::from_row(&row)?.next_after(after, observed.max(after))?
                 } else {
-                    row.try_get("next_due")?
+                    let due = row.try_get("next_due")?;
+                    let cron = row.try_get::<Option<&str>, _>("cron_expression")?.is_some();
+                    (!cron || due != EXHAUSTED_CRON).then_some(due)
                 },
                 execution_path: if timer_after.is_some() {
                     CronExecutionPath::Timer
@@ -129,9 +132,11 @@ impl Scope<'_> {
             sqlx::query(
                 "UPDATE raddle_recurring SET paused_at=NULL,next_due=$4,retry_after=NULL,last_error=NULL, \
                      timer_after=CASE WHEN timer_after IS NOT NULL THEN GREATEST(timer_after,$5) END, \
-                     pending_work_at=CASE WHEN preschedule THEN $5 END \
+                     preschedule=preschedule AND $6, \
+                     pending_work_at=CASE WHEN preschedule AND $6 THEN $5 END \
                  WHERE tenant=$1 AND source=$2 AND name=$3",
-            ).bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).bind(now)
+            ).bind(&key.tenant).bind(&key.source).bind(&key.name)
+                .bind(due.unwrap_or(EXHAUSTED_CRON)).bind(now).bind(due.is_some())
                 .execute(operation.scope.connection()).await?;
             Ok(true)
         }.await;

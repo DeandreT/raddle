@@ -14,6 +14,9 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "recurring/terminal.rs"]
+mod terminal;
+
 #[derive(Serialize, Deserialize)]
 struct Tick(u32);
 impl WireMessage for Tick {
