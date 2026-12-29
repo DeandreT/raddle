@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, LocalResult, TimeDelta, TimeZone, Utc, Weekday};
+use chrono::{DateTime, Datelike, LocalResult, Offset, TimeDelta, TimeZone, Utc, Weekday};
 use chrono_tz::{GapInfo, Tz};
 use croner::errors::CronError;
 use croner::parser::{CronParser, FixedTimeRule, Seconds, Year};
@@ -134,7 +134,8 @@ impl CronSchedule {
     /// Resolves the path at configuration time, without starting either runner.
     /// The shortest gap over a fixed UTC week determines automatic selection,
     /// so weekday-only and business-hour schedules agree across nodes. The
-    /// five-second floor also applies to bursts outside that sample.
+    /// five-second floor also applies to bursts outside that sample, including
+    /// elapsed gaps at time-zone transitions from the 2000 anchor onward.
     pub fn execution_path(
         &self,
         options: CronExecutionOptions,
@@ -189,6 +190,15 @@ impl CronSchedule {
         {
             return Ok(true);
         }
+        // Modern offset changes and adjusted missing times land on minute
+        // boundaries. A newly short pair needs a tick within four seconds
+        // of one, on either side (the other tick can be the boundary itself).
+        if self.zone != Tz::UTC
+            && seconds.iter().any(|s| matches!(*s, 1..=4 | 56..=59))
+            && self.has_short_transition_gap(anchor)?
+        {
+            return Ok(true);
+        }
         if cutoff == floor {
             return Ok(false);
         }
@@ -204,6 +214,42 @@ impl CronSchedule {
                 return Ok(true);
             }
             start = next;
+        }
+        Ok(false)
+    }
+
+    fn has_short_transition_gap(&self, mut left: DateTime<Utc>) -> Result<bool, Error> {
+        // chrono-tz 0.10.4 has no transitions after 2099. From 2000 on,
+        // consecutive changes in a zone are more than six days apart.
+        // Bracket each one without enumerating the schedule's occurrences.
+        let offset = |at: DateTime<Utc>| self.zone.offset_from_utc_datetime(&at.naive_utc()).fix();
+        let mut previous = offset(left);
+        while left.year() < 2100 {
+            let right = left + TimeDelta::days(4);
+            let current = offset(right);
+            if current != previous {
+                let mut change = right;
+                while change - left > TimeDelta::seconds(1) {
+                    let mid = left + TimeDelta::seconds((change - left).num_seconds() / 2);
+                    if offset(mid) == previous {
+                        left = mid;
+                    } else {
+                        change = mid;
+                    }
+                }
+                // Use the runner's own gap adjustment and repeated-hour rules.
+                // Starting five seconds before the change excludes equality.
+                let floor = TimeDelta::seconds(5);
+                if let Some(first) = self.next_after(change - floor)?
+                    && first <= change
+                    && let Some(second) = self.next_after(first)?
+                    && second - first < floor
+                {
+                    return Ok(true);
+                }
+                previous = current;
+            }
+            left = right;
         }
         Ok(false)
     }

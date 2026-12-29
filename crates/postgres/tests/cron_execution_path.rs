@@ -87,6 +87,40 @@ fn elapsed_gaps_include_clock_changes_and_adjusted_missing_times() {
 }
 
 #[test]
+fn timer_floor_uses_elapsed_time_at_zone_changes() {
+    for (expression, zone, rapid) in [
+        ("0,59 0,59 1,3 * MAR SUN", "America/Chicago", true),
+        ("59 0,59 1,2 * MAR SUN", "America/Chicago", true),
+        ("2 0 2,3 * MAR SUN", "America/Chicago", true),
+        ("0,59 30,59 1,2 * OCT SUN", "Australia/Lord_Howe", true),
+        ("0,59 0,59 1-1 * NOV SUN", "America/Chicago", true),
+        ("0,55 0,59 1,3 * MAR SUN", "America/Chicago", false),
+        ("5 0 2,3 * MAR SUN", "America/Chicago", false),
+        ("0,59 0,59 1,3 * MAR MON", "America/Chicago", false),
+        ("0,59 0,59 1,3 * MAR SUN", "America/Phoenix", false),
+    ] {
+        let schedule = CronSchedule::new(expression, Some(zone)).unwrap();
+        let options = CronExecutionOptions {
+            timer_threshold: Duration::ZERO,
+            ..CronExecutionOptions::default()
+        };
+        let expected = if rapid { Timer } else { ScheduledMessages };
+        for automatic in [options, CronExecutionOptions::default()] {
+            assert_eq!(
+                schedule.execution_path(automatic).unwrap(),
+                expected,
+                "{expression} {zone}"
+            );
+        }
+        let forced = schedule.execution_path(CronExecutionOptions {
+            override_path: Some(ScheduledMessages),
+            ..options
+        });
+        assert_eq!(forced.is_err(), rapid, "{expression} {zone}");
+    }
+}
+
+#[test]
 fn sparse_bursts_below_five_seconds_always_require_timers() {
     let disabled = CronExecutionOptions {
         timer_threshold: Duration::ZERO,
