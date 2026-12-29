@@ -108,6 +108,7 @@ pub struct DurableEndpoint {
     pub(crate) policy_handlers: BTreeMap<(String, u32), PolicyRegistration>,
     pub(crate) started: tokio::time::Instant,
     pub(crate) unknown: Mutex<raddle_policies::UnknownMessageHandler>,
+    pub(crate) capture_frozen: bool,
     pub(crate) grouping: Option<Grouping>,
     trace_attempts: bool,
 }
@@ -145,6 +146,7 @@ impl DurableEndpoint {
                     .map_err(|_| Error::Invalid("invalid unknown-message options"))?,
             ),
             grouping: None,
+            capture_frozen: false,
             trace_attempts: false,
         })
     }
@@ -169,6 +171,9 @@ impl DurableEndpoint {
     /// Joins a PostgreSQL sequencing domain. Configure after selecting optional
     /// typed policies and enroll the resulting subscription on the bus.
     pub fn partitioned(&mut self, domain: &str, slots: usize) -> Result<(), Error> {
+        if self.capture_frozen {
+            return Err(Error::Invalid("unknown JSON inventory already registered"));
+        }
         if self.grouping.is_some() {
             return Err(Error::Invalid("duplicate durable grouping"));
         }
@@ -241,6 +246,9 @@ impl DurableEndpoint {
         &mut self,
         unknown: raddle_policies::UnknownMessageHandler,
     ) -> Result<(), Error> {
+        if self.capture_frozen {
+            return Err(Error::Invalid("unknown JSON inventory already registered"));
+        }
         if self.policies.is_none() {
             return Err(Error::Invalid(
                 "unknown-message options require policy endpoint",
@@ -377,7 +385,8 @@ impl DurableEndpoint {
         let key = (M::NAME.to_owned(), M::VERSION);
         raddle::routing::WireMessageType::of::<M>()
             .map_err(|_| Error::Invalid("invalid wire contract"))?;
-        if self.policies.is_none()
+        if self.capture_frozen
+            || self.policies.is_none()
             || replay == raddle_policies::ReplaySafety::AtLeastOnceSend
             || self.policy_handlers.contains_key(&key)
             || self.policy_handlers.len() >= 1024

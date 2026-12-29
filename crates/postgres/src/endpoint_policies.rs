@@ -234,6 +234,34 @@ impl Store {
         Ok(())
     }
 
+    /// Optional first-admission JSON for this exact active policy claim.
+    /// Omit bytes exceeding a restarted worker's capture budget. Release the
+    /// row before observers run; settlement independently rechecks the lease.
+    pub async fn unknown_json(
+        &self,
+        claim: &Claim,
+        max_bytes: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let clock = EffectiveNow::new(now);
+        let mut tx = self.pool.begin().await?;
+        fence(&mut tx, claim, &clock, Fence::Custody).await?;
+        let original = sqlx::query_scalar(
+            "SELECT CASE WHEN octet_length(unknown_json) <= $5 THEN unknown_json END
+             FROM raddle_jobs WHERE id=$1 AND envelope=$2 AND tenant=$3 AND source=$4",
+        )
+        .bind(claim.id)
+        .bind(&claim.envelope)
+        .bind(&claim.tenant)
+        .bind(&claim.source)
+        .bind(i32::try_from(max_bytes).unwrap_or(i32::MAX))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::StaleClaim)?;
+        tx.rollback().await?;
+        Ok(original)
+    }
+
     /// Atomically settles only the live fenced claim after the attempt's SQL
     /// transaction has rolled back. Database failure leaves custody recoverable.
     pub async fn settle_policy(

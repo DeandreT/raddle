@@ -33,5 +33,6 @@ pub use quota::{
 };
 pub use terminal::{FaultPublication, TerminalFaultPublisher};
 pub use unknown::{
-    MissingHandlerFuture, UnknownMessageHandler, UnknownMessageReport, UnknownRecord,
+    MissingHandlerFuture, NoHandlerOutcome, NoHandlers, UnknownMessageHandler,
+    UnknownMessageReport, UnknownRecord,
 };

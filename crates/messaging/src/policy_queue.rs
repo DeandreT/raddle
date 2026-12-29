@@ -48,6 +48,10 @@ enum Command {
 /// all custody; no broker acknowledgement or durability claim is implied.
 #[derive(Clone)]
 pub struct PolicyQueue {
+    pub(crate) unknown_json: Option<(
+        raddle::wire::EnvelopeLimits,
+        std::collections::BTreeSet<Key>,
+    )>,
     name: String,
     sender: mpsc::Sender<Command>,
     capacity: Arc<Semaphore>,
@@ -350,6 +354,10 @@ impl PolicyQueueBuilder {
             self.policies.executor.policies(),
         ));
         let queue = PolicyQueue {
+            unknown_json: self
+                .unknown
+                .tracking_limits()
+                .map(|limits| (limits, self.handlers.keys().cloned().collect())),
             name: self.name.clone(),
             sender,
             capacity: Arc::new(Semaphore::new(self.capacity)),
@@ -496,13 +504,18 @@ impl PolicyQueueRunner {
                 delivery.envelope.version(),
             ))
         {
-            let original = delivery
-                .envelope
-                .to_vec()
-                .map_err(|_| DriverError::Invalid)?;
+            let (context, _) = self
+                .contexts
+                .get_mut(&delivery.envelope.id())
+                .ok_or(DriverError::Custody)?;
             self.queue
-                .handle_unknown(&mut self.unknown, &original, now)
+                .handle_next_unknown(
+                    &mut self.unknown,
+                    context.unknown_json.as_ref().map(|raw| raw.0.as_ref()),
+                    now,
+                )
                 .await?;
+            context.unknown_json = None;
             return self.snapshot();
         }
         let handlers = &self.handlers;

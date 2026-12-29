@@ -335,6 +335,29 @@ impl InMemoryEndpoint {
         self.deliveries[index].status = MemoryStatus::Active;
         handler.handle(self, original).await
     }
+    /// Settles the next eligible unknown envelope without fabricating wire bytes.
+    pub async fn handle_next_unknown(
+        &mut self,
+        handler: &mut crate::UnknownMessageHandler,
+        original: Option<&[u8]>,
+        now: Duration,
+    ) -> Result<crate::UnknownMessageReport, DriverError> {
+        let envelope = self
+            .next_ready(now)
+            .ok_or(DriverError::Custody)?
+            .envelope
+            .clone();
+        handler.validate_delivery(&envelope, original)?;
+        let position = self
+            .queue
+            .iter()
+            .position(|index| self.deliveries[*index].envelope.id() == envelope.id())
+            .ok_or(DriverError::Custody)?;
+        let index = self.queue.remove(position).ok_or(DriverError::Custody)?;
+        self.active = Some(index);
+        self.deliveries[index].status = MemoryStatus::Active;
+        handler.settle(self, &envelope, original).await
+    }
     /// Executes at most one queued item (plus explicitly authorized inline
     /// retries). Cancellation drops the running future and retains the item.
     /// Closures receive owned wire copies, not mutable endpoint messages. If

@@ -89,6 +89,30 @@ impl ReceivingEndpoint {
         self.dispatch_delivery(envelope).await.map(|_| ())
     }
 
+    /// Admit a plaintext JSON envelope using the bound origin and normal
+    /// duplicate guard. Only explicitly tracked unknown policy deliveries
+    /// retain these bytes. Decoded and locally constructed envelopes never do.
+    pub async fn dispatch_json_bytes(&self, bytes: &[u8]) -> Result<ReceiveAdmission, BusError> {
+        let envelope = Envelope::from_slice(bytes, Default::default())
+            .map_err(|_| BusError::Invalid("invalid JSON envelope"))?;
+        envelope.require_plaintext()?;
+        let mut original = None;
+        if let Some((limits, known)) = self.bus.0.unknown_json.get(&self.destination)
+            && !known.contains(&(envelope.contract().to_owned(), envelope.version()))
+        {
+            if bytes.len() > limits.max_bytes {
+                return Err(BusError::Invalid("unknown JSON exceeds tracking limit"));
+            }
+            envelope.validate(*limits)?;
+            original = Some(crate::context::UnknownJson(Arc::from(bytes)));
+        }
+        self.dispatch_delivery_with(envelope, |mut context| {
+            context.unknown_json = original;
+            context
+        })
+        .await
+    }
+
     /// Admits Kafka ingress with coordinates supplied by the native consumer.
     /// The configured endpoint and origin still determine custody.
     pub async fn dispatch_kafka(
@@ -1116,7 +1140,16 @@ impl MessageBus {
                 let mut scope = store.begin().await?;
                 let origin = context.origin();
                 let deliveries = [delivery];
-                if let Some(coordinates) = context.kafka_coordinates() {
+                if let Some(original) = &context.unknown_json {
+                    scope
+                        .stage_unknown_json(
+                            origin.source(),
+                            origin.tenant(),
+                            &original.0,
+                            &deliveries[0],
+                        )
+                        .await?;
+                } else if let Some(coordinates) = context.kafka_coordinates() {
                     scope
                         .stage_received_kafka(
                             origin.source(),
