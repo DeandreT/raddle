@@ -350,15 +350,15 @@ async fn joined_transfer_drains_one_group_while_another_slot_commits(pool: PgPoo
         .listen(&js, i, Provision::Verify, bind(&old, Action::Run))
         .await
         .unwrap();
+    send(&sender, base, &order(2, "same")).await;
+    admit(&mut concurrent).await;
     let joined = tokio::spawn(async move {
         assert!(owner.dispatch(8).await.unwrap());
         owner
     });
     timeout(WAIT, gate.entered.notified()).await.unwrap();
-    send(&sender, base, &order(2, "same")).await;
     send(&sender, base, &peer).await;
     timeout(WAIT,async {
-        admit(&mut concurrent).await;
         assert!(!concurrent.dispatch(8).await.unwrap());
         admit(&mut neighbor).await;
         assert!(neighbor.dispatch(8).await.unwrap());

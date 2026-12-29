@@ -31,7 +31,9 @@ publisher alias. For `shop.orders` and two slots, provision `shop.orders1`
 and `shop.orders2` on separate `SHOP_ORDERS1` and `SHOP_ORDERS2` WorkQueue
 streams. Each stream has one exact-filter, deliver-all durable named after
 the stream. Use disjoint subject and stream names between topologies and
-tenants. All nodes must agree on the group rule; drain before changing it
+tenants. Give independent topologies disjoint companion destinations even
+across accounts or namespaces when they share a tenant and jobs table.
+All nodes must agree on the group rule; drain before changing it
 or the count. The scoped publisher checks the configured tenant and expected
 stream. Every publisher send goes through JetStream. The typed accessor
 path rejects native dispatch metadata. Both profiles require plaintext.
@@ -49,7 +51,10 @@ broker. Use only the publisher when broker backlog must take precedence.
 For each `Shard::destination()` (for example `global-shop.orders1`), register
 `AgentSpec::exclusive_inbox` and a matching worker handler. Pass the same
 application database, cluster and issued Host agent lease to `Shards::listen`.
-Drive bounded `Listener::intake` and `Listener::dispatch` calls independently.
+Alternate bounded `Listener::intake` and `Listener::dispatch` calls per slot.
+Never await same-slot admission from an active handler: the admission
+transaction would wait on that handler's assignment lock. Dispatch can
+continue between pulls even if the broker is unavailable.
 Intake commits the exclusive inbox job before confirming the broker ACK.
 After a lost ACK, redelivery can repeat admission under the same identity.
 Dispatch recovers expired claims and fences handler transactions under that

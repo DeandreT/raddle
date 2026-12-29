@@ -100,7 +100,7 @@ impl HeldMessage {
         self.message.headers.as_ref()
     }
     /// Actual broker subject on which this JetStream delivery arrived.
-    #[cfg(feature = "wolverine-interop")]
+    #[cfg(any(feature = "wolverine-interop", feature = "postgres"))]
     pub fn subject(&self) -> &str {
         self.message.subject.as_str()
     }
