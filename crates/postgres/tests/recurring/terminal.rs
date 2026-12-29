@@ -5,7 +5,7 @@ use raddle_postgres::{
 };
 
 fn final_date() -> DateTime<Utc> {
-    "5000-01-01T00:00:00Z".parse().unwrap()
+    "5000-12-31T23:59:59Z".parse().unwrap()
 }
 
 fn yearly(key: &ScheduleKey) -> RecurringSchedule {
@@ -13,7 +13,7 @@ fn yearly(key: &ScheduleKey) -> RecurringSchedule {
     RecurringSchedule::cron(
         key.clone(),
         due - TimeDelta::seconds(1),
-        CronSchedule::new("0 0 1 JAN *", None).unwrap(),
+        CronSchedule::new("59 59 23 31 DEC *", None).unwrap(),
         &Tick(7),
         &[Delivery::new(DeliveryKind::Local, "ticks", due)],
     )
@@ -47,7 +47,10 @@ async fn final_cron_delivery_leaves_only_manual_work_and_survives_resume(pool: P
     let key = key("tenant", "yearly");
     let definition = yearly(&key);
     register(&store, &definition).await;
-    let page = scheduler.run_at(1, 1, due).await.unwrap();
+    let page = scheduler
+        .run_at(1, 1, due + TimeDelta::seconds(1))
+        .await
+        .unwrap();
     assert_eq!(page.occurrences, 1);
     assert!(page.failures.is_empty());
     let original = envelopes(&pool).await.pop().unwrap();
@@ -171,7 +174,10 @@ async fn final_bookings_preserve_identity_and_repairs_without_timer_adoption(poo
             );
             scope.commit(due).await.unwrap();
         }
-        let page = scheduler.run_at(1, 1, due).await.unwrap();
+        let page = scheduler
+            .run_at(1, 1, due + TimeDelta::seconds(1))
+            .await
+            .unwrap();
         assert!(page.failures.is_empty());
         assert_eq!(page.occurrences, u32::from(name != "booked"));
         let state = store.recurring_state(&key).await.unwrap().unwrap();

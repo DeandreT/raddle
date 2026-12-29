@@ -782,14 +782,7 @@ impl Cadence {
         }
         match self {
             Self::Interval(interval) => next_interval_after(due, *interval, now).map(Some),
-            Self::Cron(schedule) => {
-                let next = schedule.next_after(now)?;
-                if next.is_none() && schedule.next_after(due - TimeDelta::seconds(1))? != Some(due)
-                {
-                    return Err(Error::Invalid("invalid final cron occurrence"));
-                }
-                Ok(next)
-            }
+            Self::Cron(schedule) => schedule.advance(due, now),
         }
     }
 }

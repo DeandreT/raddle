@@ -291,6 +291,37 @@ impl CronSchedule {
                 "recurring cron timestamp outside supported calendar",
             ));
         }
+        self.next_in_calendar(after)
+    }
+
+    /// A late poll can cross the UTC year boundary after the last local
+    /// firing. Only an authentic final cursor permits that out-of-range poll.
+    pub(super) fn advance(
+        &self,
+        due: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, Error> {
+        if now.year() <= YEAR_UPPER_LIMIT {
+            if let Some(next) = self.next_after(now)? {
+                return Ok(Some(next));
+            }
+        } else if due.with_timezone(&self.zone).year() > YEAR_UPPER_LIMIT
+            || self.next_in_calendar(due)?.is_some()
+        {
+            return Err(Error::Invalid(
+                "recurring cron timestamp outside supported calendar",
+            ));
+        }
+        let before = due
+            .checked_sub_signed(TimeDelta::seconds(1))
+            .ok_or(Error::Invalid("invalid final cron occurrence"))?;
+        if self.next_in_calendar(before)? != Some(due) {
+            return Err(Error::Invalid("invalid final cron occurrence"));
+        }
+        Ok(None)
+    }
+
+    fn next_in_calendar(&self, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, Error> {
         let next = match self.last_day {
             Some((offset, weekday)) => self.next_with_month_end_offset(after, offset, weekday),
             None => next_in_zone(&self.cron, self.zone, after),
@@ -479,6 +510,21 @@ mod tests {
 
     fn time(value: &str) -> DateTime<Utc> {
         value.parse().unwrap()
+    }
+
+    #[test]
+    fn only_an_authentic_last_local_cursor_accepts_a_late_out_of_range_poll() {
+        let cron = CronSchedule::new("59 59 23 31 DEC *", Some("America/Chicago")).unwrap();
+        let due = time("5001-01-01T05:59:59Z");
+        let late = due + TimeDelta::seconds(1);
+        assert_eq!(
+            cron.next_after(time("5000-12-31T23:59:59Z")).unwrap(),
+            Some(due)
+        );
+        assert_eq!(cron.advance(due, late).unwrap(), None);
+        assert!(cron.advance(due - TimeDelta::seconds(1), late).is_err());
+        assert!(cron.advance(time("4999-01-01T05:59:59Z"), late).is_err());
+        assert!(cron.next_after(late).is_err());
     }
 
     #[test]
