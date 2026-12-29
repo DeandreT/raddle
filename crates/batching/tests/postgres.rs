@@ -15,6 +15,9 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, PgPool, Row};
 use uuid::Uuid;
 
+#[path = "postgres/original_settlement.rs"]
+mod original_settlement;
+
 #[path = "postgres/preparation.rs"]
 mod preparation;
 
