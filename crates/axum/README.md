@@ -41,6 +41,30 @@ No listener is started automatically, and payloads are not logged by default.
 Durable acceptance requires an idempotency key scoped to the authenticated tenant
 and route. A 202 response means custody committed, not handler completion.
 
+## Inline broker push
+
+`push::PushReceiver` mounts an opt-in POST at `/_raddle/push`. Choose
+`require_authorization` or `allow_anonymous` with a fixed application identity.
+The mapper gets at most 1 MiB. Return the original per-item JSON bytes, contract,
+version, stable UUID and positive attempt; never take routing or identity from
+the wrapper. Map malformed input to an empty batch (400); mapper errors return
+500. Oversized bodies return 413; interrupted body reads return 500 for retry.
+All members (up to 128) must decode against registered handlers before
+work. Within a batch the first instance of an original wins; conflicting
+versions, contracts or payloads for the same UUID reject the batch with 422.
+
+Use the handler's PostgreSQL scope for writes. Each member commits separately
+before 200; redelivery skips completed members by endpoint, tenant, subject
+and UUID. A stored fingerprint mismatch returns 422 at that member. An active
+duplicate, handler error, retry or failed success-path send returns 500 and
+stops the batch. Return `HandledError` for a settled error policy. Await a
+dead-letter copy before reporting `DeadLettered`; a later failed fault
+notification cannot undo that decision. The whole request has 15 seconds
+and the mount admits 32 concurrently. Use `Store::prune_http_responses`
+explicitly after the retention period measured from receipt recording, not
+claim acquisition. Remote sends and the
+database commit are not atomic: use stable outgoing identities on retry.
+
 ## Buffered HTTP queue sends
 
 With `transport-buffered`, call `TransportClient::buffered(&mut host, name,
