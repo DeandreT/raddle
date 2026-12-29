@@ -653,11 +653,9 @@ async fn execute_inner<E: Endpoint>(
     context
         .request_span
         .record("authenticated", context.principal.is_some());
-    context._rate = contract
-        .rate
-        .as_ref()
-        .map(|policy| policy.limiter.admit(&policy.name, context.principal()))
-        .transpose()?;
+    if let Some(policy) = &contract.rate {
+        context._rate = Some(policy.admit(context.principal()).await?);
+    }
     if let CsrfPolicy::Session(sessions) = &contract.csrf {
         sessions.check_csrf(input.parameters.headers(), context.principal())?;
     }

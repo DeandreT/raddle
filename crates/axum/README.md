@@ -18,6 +18,33 @@ with the current ETag and private cache headers. The limit is 1 MiB; this policy
 does not combine with output caching, response replay or separate cache headers.
 The application cache default does not override its private revalidation.
 
+**Native rate policies.**
+
+Set `EndpointContract::rate` to `Some(policy.clone())` on routes that share
+a quota. Choose a different policy to override it or `None` to exempt a route.
+`RateLimiter::new` rejects immediately with 429 by default. To wait in FIFO
+order, configure both queue limits and a deadline:
+
+```rust,ignore
+let limiter = RateLimiter::queued(
+    RateAlgorithm::Concurrency { permits: 4 },
+    256, Duration::from_secs(60), // partition count and idle lifetime
+    8, 128, Duration::from_secs(2), // per partition, total, maximum wait
+)?;
+let policy = RatePolicy::new("reports", limiter)?
+    .partition_by(RatePartition::Tenant)
+    .reject_with(RateRejection::ServiceUnavailable);
+```
+
+Authentication runs first. By default, verified tenant and subject share a
+partition; `Tenant` groups all subjects in that tenant. Both give anonymous
+requests one separate quota. `Shared` groups everyone. Clones share the
+limiter's partition and queue limits across policy names. Exhausted tables,
+full queues and expired waits return the configured problem status (429 or
+503). Cancellation frees the waiting position. Concurrency permits last
+through `finally`; fixed, sliding and token quotas refill on monotonic time.
+Waiting requests still occupy core runtime capacity, so size queues accordingly.
+
 With `sqlite-replay`, set `EndpointContract::sqlite_replay` to a
 `SqliteReplayPolicy` with `store.enable_response_claims().await?` and a
 retention period. Authenticated POSTs require an `Idempotency-Key` scoped to
