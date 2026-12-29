@@ -34,6 +34,135 @@ impl WireMessage for Tick {
     const VERSION: u32 = 1;
 }
 
+impl Request for Tick {
+    type Reply = Tick;
+    type Error = std::io::Error;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn direct_failure_skips_elapsed_grid_ticks_without_queueing_or_dead_letters() {
+    use raddle::ExecutionError;
+    use raddle_host::CronTimerOwner;
+    use raddle_messaging::{EndpointPolicies, InvokeError, PolicyQueueBuilder};
+    use raddle_policies::{MemoryStatus, PolicySet, ReplaySafety};
+
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
+    let grace = Duration::from_secs(12);
+    let mut host = Host::new(grace).unwrap();
+    let handle = host.handle();
+    let (entered, mut invocations) = mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
+    let release = gate.clone();
+    let first = AtomicBool::new(true);
+    let mut runtime = RuntimeBuilder::default();
+    runtime
+        .handle(move |tick: Tick| {
+            let block = first.swap(false, Ordering::SeqCst);
+            let gate = gate.clone();
+            entered.send(tick.0).unwrap();
+            async move {
+                if block {
+                    gate.notified().await;
+                    return Err(std::io::Error::other("failed tick"));
+                }
+                Ok(tick)
+            }
+        })
+        .unwrap();
+    let (published, mut publications) = mpsc::unbounded_channel();
+    let mut queue = PolicyQueueBuilder::new(
+        "subscriber",
+        8,
+        grace,
+        EndpointPolicies::new(PolicySet::default()),
+    )
+    .unwrap();
+    queue
+        .handle::<Tick, std::io::Error, _, _>(
+            move |tick, _| {
+                published.send(tick.0).unwrap();
+                async { Ok(()) }
+            },
+            ReplaySafety::Idempotent,
+        )
+        .unwrap();
+    let (queue, runner) = queue.build().unwrap();
+    runner.attach(&mut host, "subscriber").unwrap();
+    let mut builder = BusBuilder::new(runtime.build());
+    builder.policy_queue(queue.clone()).unwrap();
+    builder.route::<Tick>("subscriber").unwrap();
+    let bus = builder.build();
+    let local = bus.clone();
+    let origin = || TrustedOrigin::authenticated("tenant", "cron", None).unwrap();
+    let (finished, mut results) = mpsc::unbounded_channel();
+    let control = host
+        .cron_timer_with_control(
+            "direct",
+            CronSchedule::new("* * * * * *", None).unwrap(),
+            move |due| {
+                let local = local.clone();
+                let finished = finished.clone();
+                async move {
+                    let result = local.invoke(Tick(due), origin()).await;
+                    if let Err(error) = &result {
+                        tracing::warn!(%error, "direct tick failed");
+                    }
+                    finished.send(result).unwrap();
+                }
+            },
+            move |due| {
+                let bus = bus.clone();
+                async move { bus.publish(&Tick(due), origin()).await }
+            },
+        )
+        .unwrap();
+    let status = || {
+        let mut timers = handle.cron_timers();
+        assert_eq!(timers.len(), 1);
+        timers.pop().unwrap()
+    };
+    assert_eq!(status().owner, None);
+    let task = tokio::spawn(host.run());
+    let first = timeout(grace, invocations.recv()).await.unwrap().unwrap();
+    assert_eq!(status().name, "direct");
+    assert_eq!(status().path, CronExecutionPath::Timer);
+    assert_eq!(status().owner, Some(CronTimerOwner::Local));
+    assert!(queue.deliveries().unwrap().is_empty());
+    timeout(grace, control.trigger()).await.unwrap().unwrap();
+    let manual = timeout(grace, publications.recv()).await.unwrap().unwrap();
+    // A local handler may still be running past the remote five-second budget.
+    tokio::time::sleep(Duration::from_millis(5250)).await;
+    assert!(results.try_recv().is_err());
+    assert!(invocations.try_recv().is_err());
+    assert!(status().skipped >= 5);
+    let released = Utc::now();
+    release.notify_one();
+    assert!(matches!(
+        timeout(grace, results.recv()).await.unwrap().unwrap(),
+        Err(InvokeError::Local(ExecutionError::Handler(_)))
+    ));
+    let next = timeout(grace, invocations.recv()).await.unwrap().unwrap();
+    assert!(next > released);
+    assert_eq!(status().skipped, (next - first).num_seconds() as u64 - 1);
+    assert_eq!(
+        timeout(grace, results.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0,
+        next
+    );
+    handle.shutdown();
+    timeout(grace, task).await.unwrap().unwrap().unwrap();
+    assert_eq!(status().owner, None);
+    assert!(publications.try_recv().is_err());
+    let deliveries = queue.deliveries().unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, MemoryStatus::Completed);
+    assert_eq!(deliveries[0].envelope.decode::<Tick>().unwrap().0, manual);
+}
+
 const PUBLICATION_SCHEDULE: &str = "publication-ticks";
 
 #[derive(Default)]
@@ -271,6 +400,7 @@ async fn manual_trigger_publishes_while_timed_invocation_is_blocked_and_refuses_
     assert!(invocations.try_recv().is_err());
 
     control.pause();
+    let skipped = stop.cron_timers()[0].skipped;
     assert!(matches!(
         control.trigger().await,
         Err(LocalCronTriggerError::Paused)
@@ -282,11 +412,23 @@ async fn manual_trigger_publishes_while_timed_invocation_is_blocked_and_refuses_
             .is_err()
     );
     let resumed = Utc::now();
+    assert_eq!(stop.cron_timers()[0].skipped, skipped);
     control.resume();
     let next = timeout(grace, invocations.recv()).await.unwrap().unwrap();
     assert!(next > resumed && next > first);
     assert_eq!(next.timestamp_subsec_nanos(), 0);
     assert!(publications.try_recv().is_err());
+
+    // Keep the single-threaded executor from observing the pause until
+    // after a grid instant and resume. Completion wins the next select.
+    control.pause();
+    let before_delay = stop.cron_timers()[0].skipped;
+    std::thread::sleep(Duration::from_millis(1100));
+    control.resume();
+    release.notify_one();
+    let after_delay = timeout(grace, invocations.recv()).await.unwrap().unwrap();
+    assert!(after_delay > next);
+    assert_eq!(stop.cron_timers()[0].skipped, before_delay);
 
     stop.shutdown();
     release.notify_one();

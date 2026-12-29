@@ -1,13 +1,45 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
-use raddle_postgres::CronSchedule;
+use raddle_postgres::{CronExecutionPath, CronSchedule};
 use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::{Host, HostError, RestartPolicy, ServiceFailure};
 
 mod postgres;
+
+/// Where a running timer is hosted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CronTimerOwner {
+    /// This process owns the timer without a distributed lease.
+    Local,
+}
+
+/// A point-in-time sample of one registered cron timer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CronTimerStatus {
+    /// Service name supplied at registration.
+    pub name: String,
+    /// Actual execution path, independent of the automatic cadence preference.
+    pub path: CronExecutionPath,
+    /// Present while the local timer task runs, including while paused.
+    pub owner: Option<CronTimerOwner>,
+    /// Total grid instants skipped during automatic dispatch. Excludes paused
+    /// time, manual triggers and time before startup. If pause changes
+    /// coalesce between observations, that uncertain span is excluded.
+    pub skipped: u64,
+}
+
+struct RunningTimer(watch::Sender<CronTimerStatus>);
+
+impl Drop for RunningTimer {
+    fn drop(&mut self) {
+        self.0.send_modify(|status| status.owner = None);
+    }
+}
 
 /// Controls one storeless timer registered on this host.
 pub struct LocalCronControl<F> {
@@ -157,13 +189,24 @@ impl Host {
         let schedule = Arc::new(schedule);
         let dispatch = Arc::new(dispatch);
         let schedule_name: Arc<str> = Arc::from(name);
+        let (status, observer) = watch::channel(CronTimerStatus {
+            name: name.to_owned(),
+            path: CronExecutionPath::Timer,
+            owner: None,
+            skipped: 0,
+        });
         #[cfg(test)]
         let initial_cursor = self.initial_cron_cursor;
         self.service(name, RestartPolicy::NEVER, move |mut context| {
             let (schedule, dispatch) = (schedule.clone(), dispatch.clone());
             let schedule_name = schedule_name.clone();
             let pause_control = paused.clone();
+            let status = status.clone();
             async move {
+                let timer = RunningTimer(status);
+                timer
+                    .0
+                    .send_modify(|s| s.owner = Some(CronTimerOwner::Local));
                 let mut paused = pause_control.subscribe();
                 let mut after = Utc::now();
                 #[cfg(test)]
@@ -206,11 +249,86 @@ impl Host {
                         schedule.name = %schedule_name,
                         schedule.occurrence = %due,
                     );
-                    async { dispatch(due).await }.instrument(occurrence).await;
-                    after = Utc::now().max(due);
+                    after = timer
+                        .dispatch(&schedule, due, &mut paused, async { dispatch(due).await })
+                        .instrument(occurrence)
+                        .await?;
                 }
             }
-        })
+        })?;
+        self.timers.send_modify(|timers| timers.push(observer));
+        Ok(())
+    }
+}
+
+impl RunningTimer {
+    // Observe one upcoming instant at a time. Keep polling the same callback
+    // through pauses and shutdown; the host owns the shutdown grace period.
+    async fn dispatch(
+        &self,
+        schedule: &CronSchedule,
+        due: DateTime<Utc>,
+        paused: &mut watch::Receiver<bool>,
+        work: impl Future<Output = ()>,
+    ) -> Result<DateTime<Utc>, ServiceFailure> {
+        tokio::pin!(work);
+        let mut cursor = due;
+        let mut skipped = 0_u64;
+        loop {
+            let active = {
+                let state = paused.borrow_and_update();
+                // A pause and resume can arrive while we count the prior span.
+                if state.has_changed() {
+                    cursor = Utc::now().max(cursor);
+                }
+                !*state
+            };
+            let mut next = if active {
+                schedule
+                    .next_after(cursor)
+                    .map_err(|_| ServiceFailure::Permanent)?
+            } else {
+                None
+            };
+            let (done, changed) = tokio::select! {
+                biased;
+                () = &mut work => (true, false),
+                _ = paused.changed() => (false, true),
+                () = async {
+                    if let Some(next) = next {
+                        tokio::time::sleep((next - Utc::now()).to_std().unwrap_or_default()).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                } => (false, false),
+            };
+            let now = Utc::now().max(cursor);
+            // A watch version can cover both a pause and a resume, even if
+            // the callback won the select. Count only known active spans.
+            if changed || paused.has_changed().unwrap_or(false) {
+                next = None;
+            }
+            // The callback can finish on the same wake as the timer or
+            // after a delayed wake. Include every due instant through now.
+            while let Some(at) = next.filter(|at| *at <= now) {
+                skipped += 1;
+                self.0.send_modify(|s| s.skipped += 1);
+                tracing::debug!(schedule.occurrence = %at, "skipped recurring occurrence");
+                if at.timestamp() == now.timestamp() {
+                    break;
+                }
+                next = schedule
+                    .next_after(at)
+                    .map_err(|_| ServiceFailure::Permanent)?;
+            }
+            cursor = now;
+            if done {
+                if skipped != 0 {
+                    tracing::info!(skipped, "resuming recurring timer");
+                }
+                return Ok(cursor);
+            }
+        }
     }
 }
 
@@ -222,6 +340,49 @@ mod tests {
     use crate::ServiceState;
     use std::convert::Infallible;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn late_local_completion_counts_elapsed_instants_except_across_pause_changes() {
+        let schedule = CronSchedule::new("* * * * * *", None).unwrap();
+        let timer = RunningTimer(watch::Sender::new(CronTimerStatus {
+            name: "late".into(),
+            path: CronExecutionPath::Timer,
+            owner: Some(CronTimerOwner::Local),
+            skipped: 0,
+        }));
+        let (control, mut paused) = watch::channel(false);
+        // Simulate a delayed wake. Completion wins the first poll, so no
+        // pending tick is observed. Local accounting still covers the grid.
+        let due = DateTime::from_timestamp(Utc::now().timestamp() - 5, 0).unwrap();
+        let through = timer
+            .dispatch(&schedule, due, &mut paused, std::future::ready(()))
+            .await
+            .unwrap();
+        let elapsed = (through - due).num_seconds() as u64;
+        assert!(elapsed >= 5);
+        assert_eq!(timer.0.borrow().skipped, elapsed);
+
+        // Both changes coalesce before the same ready completion is observed.
+        timer
+            .dispatch(&schedule, due, &mut paused, async {
+                control.send_replace(true);
+                control.send_replace(false);
+            })
+            .await
+            .unwrap();
+        assert_eq!(timer.0.borrow().skipped, elapsed);
+
+        // The previous completion left a newer, active version unseen, just
+        // as a transition during skip accounting would at the next borrow.
+        assert!(paused.has_changed().unwrap());
+        let before = Utc::now();
+        let through = timer
+            .dispatch(&schedule, due, &mut paused, std::future::ready(()))
+            .await
+            .unwrap();
+        let added = timer.0.borrow().skipped - elapsed;
+        assert!(added <= (through.timestamp() - before.timestamp()) as u64);
+    }
 
     #[tokio::test]
     async fn manual_trigger_survives_the_last_annual_occurrence_without_rearming() {

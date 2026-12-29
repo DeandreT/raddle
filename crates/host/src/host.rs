@@ -89,6 +89,7 @@ pub struct Snapshot {
 #[derive(Clone)]
 pub struct HostHandle {
     mode: RuntimeMode,
+    timers: watch::Receiver<Vec<watch::Receiver<crate::CronTimerStatus>>>,
     suppress_external: watch::Receiver<bool>,
     shutdown: watch::Sender<bool>,
     running: watch::Receiver<bool>,
@@ -96,6 +97,16 @@ pub struct HostHandle {
 }
 
 impl HostHandle {
+    /// Samples registered local cron timers in registration order. Handles
+    /// obtained during wiring also see timers registered later.
+    pub fn cron_timers(&self) -> Vec<crate::CronTimerStatus> {
+        self.timers
+            .borrow()
+            .iter()
+            .map(|timer| timer.borrow().clone())
+            .collect()
+    }
+
     /// The host's immutable messaging policy.
     pub fn mode(&self) -> RuntimeMode {
         self.mode
@@ -142,6 +153,7 @@ impl HostHandle {
 /// Owns at most 256 service factories. No tasks start during registration.
 pub struct Host {
     mode: RuntimeMode,
+    pub(crate) timers: watch::Sender<Vec<watch::Receiver<crate::CronTimerStatus>>>,
     #[cfg(test)]
     pub(crate) initial_cron_cursor: Option<chrono::DateTime<chrono::Utc>>,
     solo_retirement: Option<Cluster>,
@@ -166,6 +178,7 @@ impl Host {
         }
         Ok(Self {
             mode,
+            timers: watch::channel(Vec::new()).0,
             #[cfg(test)]
             initial_cron_cursor: None,
             solo_retirement: None,
@@ -370,6 +383,7 @@ impl Host {
     pub fn handle(&self) -> HostHandle {
         HostHandle {
             mode: self.mode,
+            timers: self.timers.subscribe(),
             suppress_external: self.suppress_external.subscribe(),
             shutdown: self.shutdown.clone(),
             running: self.running.subscribe(),
