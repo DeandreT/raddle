@@ -507,7 +507,11 @@ impl RecurringScheduler {
             }
             let mut scope = self.store.begin().await?;
             let seen = serde_json::to_value(&visited).map_err(raddle::wire::WireError::from)?;
-            let row = sqlx::query("SELECT r.*,work.cadence_at,work.manual_at,inventory.missing FROM raddle_recurring r
+            // Check the agent after ordering, before charging the page. Doing
+            // this inside the sort would lock every eligible timer's agent.
+            // OFFSET 0 keeps the locking predicate outside that sort.
+            let row = sqlx::query("SELECT candidate.* FROM (
+                SELECT r.*,work.cadence_at,work.manual_at,inventory.missing FROM raddle_recurring r
                 CROSS JOIN LATERAL (
                     SELECT preschedule AND EXISTS (
                         SELECT 1 FROM unnest(pending_jobs) AS pending(job_id)
@@ -531,7 +535,12 @@ impl RecurringScheduler {
                  AND (retry_after IS NULL OR retry_after <= $1)
                  AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2) AS seen(tenant text,source text,name text)
                     WHERE seen.tenant=r.tenant AND seen.source=r.source AND seen.name=r.name)
-                 ORDER BY LEAST(work.cadence_at,work.manual_at),tenant,source,name LIMIT 1 FOR UPDATE OF r SKIP LOCKED")
+                 ORDER BY LEAST(work.cadence_at,work.manual_at),tenant,source,name OFFSET 0 FOR UPDATE OF r SKIP LOCKED
+                ) candidate
+                WHERE candidate.timer_namespace IS NULL OR EXISTS (
+                    SELECT FROM raddle_cluster_agents a WHERE a.namespace=candidate.timer_namespace
+                      AND a.name=candidate.timer_agent AND NOT a.paused FOR SHARE SKIP LOCKED
+                ) LIMIT 1")
                 .bind(now).bind(seen).bind(EXHAUSTED_CRON).fetch_optional(scope.connection()).await?;
             let Some(row) = row else {
                 scope.rollback().await?;
@@ -646,9 +655,6 @@ async fn dispatch(
         }
     }
     if cadence_at.is_none() && manual_at.is_none() {
-        return Ok(0);
-    }
-    if manual_at.is_some() && !control::manual_allowed(scope, row, true).await? {
         return Ok(0);
     }
     let cadence = Cadence::from_row(row)?;

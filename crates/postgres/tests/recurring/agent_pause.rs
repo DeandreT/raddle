@@ -183,11 +183,24 @@ async fn agent_pause_preserves_manual_identity_and_is_scoped_to_the_bound_namesp
 async fn manual_poll_defers_a_fenced_agent_and_expired_assignments_are_not_owners(pool: PgPool) {
     let store = Store::new(pool.clone());
     let scheduler = RecurringScheduler::new(store.clone());
+    let later = key("south", "rollup");
     let key = key("north", "rollup");
     let (cluster, node, _, lease) = adopt(&pool, &store, &key, "alpha").await;
+    adopt(&pool, &store, &later, "beta").await;
     let mut scope = store.begin().await.unwrap();
     assert!(scope.trigger_recurring(&key).await.unwrap());
+    assert!(scope.trigger_recurring(&later).await.unwrap());
     scope.commit(Utc::now()).await.unwrap();
+    let requests: Vec<(DateTime<Utc>, Uuid)> = sqlx::query_as(
+        "SELECT trigger_requested_at,trigger_id FROM raddle_recurring ORDER BY tenant",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [first, second] = requests.as_slice() else {
+        panic!("expected both requests")
+    };
+    assert!(first.0 < second.0);
     let mut fenced = store.begin().await.unwrap();
     fenced.enforce_agent(&cluster, &lease).await.unwrap();
     // Fenced operations take the agent before the schedule. Manual admission
@@ -198,12 +211,22 @@ async fn manual_poll_defers_a_fenced_agent_and_expired_assignments_are_not_owner
             Err(Error::Database(sqlx::Error::Database(e))) if e.code().as_deref() == Some("55P03")));
         scope.rollback().await.unwrap();
         let page = scheduler.run_once(1, 1).await.unwrap();
-        assert!(page.failures.is_empty() && page.occurrences == 0);
+        assert!(page.failures.is_empty());
+        assert_eq!((page.schedules, page.occurrences), (1, 1));
+        let jobs = envelopes(&pool).await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id(), second.1);
+        assert_eq!(observe(&store, &key).await.trigger_requested_at, Some(first.0));
+        assert_eq!(scheduler.run_once(1, 1).await.unwrap().schedules, 0);
         assert!(fenced.pause_recurring(&key).await.unwrap());
     }).await.unwrap();
     fenced.rollback().await.unwrap();
     assert_eq!(scheduler.run_once(1, 1).await.unwrap().occurrences, 1);
-    assert_eq!(envelopes(&pool).await.len(), 1);
+    assert_eq!(scheduler.run_once(1, 1).await.unwrap().schedules, 0);
+    let jobs = envelopes(&pool).await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!((jobs[0].created_at(), jobs[0].id()), *first);
+    assert_eq!(jobs[1].id(), second.1);
 
     sqlx::query(
         "UPDATE raddle_cluster_agents SET lease_until=clock_timestamp()-interval '1 second'

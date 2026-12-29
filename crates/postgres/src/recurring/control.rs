@@ -240,7 +240,7 @@ pub(super) async fn lock_manual(scope: &mut Scope<'_>, key: &ScheduleKey) -> Res
     if row
         .try_get::<Option<DateTime<Utc>>, _>("paused_at")?
         .is_some()
-        || !manual_allowed(scope, &row, false).await?
+        || !manual_allowed(scope, &row).await?
     {
         return Err(Error::SchedulePaused);
     }
@@ -248,24 +248,17 @@ pub(super) async fn lock_manual(scope: &mut Scope<'_>, key: &ScheduleKey) -> Res
 }
 
 // Read the binding from the locked schedule, then serialize with pause through
-// commit. Never wait for the agent in reverse fence order. A poll can defer a
-// busy row; an explicit request gets the database's retryable lock error.
-pub(super) async fn manual_allowed(
-    scope: &mut Scope<'_>,
-    row: &PgRow,
-    polling: bool,
-) -> Result<bool, Error> {
+// commit. Never wait for the agent in reverse fence order. The scheduler
+// skips contention in candidate selection instead of charging a page slot.
+async fn manual_allowed(scope: &mut Scope<'_>, row: &PgRow) -> Result<bool, Error> {
     let namespace = match row.try_get::<Option<&str>, _>("timer_namespace") {
         Ok(Some(namespace)) => namespace,
         Ok(None) | Err(sqlx::Error::ColumnNotFound(_)) => return Ok(true),
         Err(error) => return Err(error.into()),
     };
-    let query = if polling {
-        "SELECT NOT paused FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2 FOR SHARE SKIP LOCKED"
-    } else {
-        "SELECT NOT paused FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2 FOR SHARE NOWAIT"
-    };
-    let allowed = sqlx::query_scalar(query)
+    let allowed = sqlx::query_scalar(
+        "SELECT NOT paused FROM raddle_cluster_agents WHERE namespace=$1 AND name=$2 FOR SHARE NOWAIT",
+    )
         .bind(namespace)
         .bind(row.try_get::<&str, _>("timer_agent")?)
         .fetch_optional(scope.connection())
