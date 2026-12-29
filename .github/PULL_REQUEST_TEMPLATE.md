@@ -25,13 +25,11 @@ See CONTRIBUTING.md for style, verification, and delivery rules.
 
 ## Evidence and limits
 
-<!-- Point to the issue comment recording current-head qualification results.
-     Summarize only what matters for review:
-     - live path exercised (runtime, OS/backend, observed outcome) for behavior changes
-     - comparable before/after measurement if claiming a performance change
-     - current native before/after screenshots (or short recording) for any visible
-       UI change, or note that no visual surface changed
-     - platforms, adapters, or features not exercised -->
+<!-- Link the issue comment holding current-head qualification evidence; record
+     check results, live observations, and performance measurements on the issue
+     only. Note affected scope limits and any platforms, adapters, or features
+     not exercised. For visible UI changes only, attach current before-and-after
+     native screenshots (or a short recording) directly on this PR. -->
 
 ## Known problems
 

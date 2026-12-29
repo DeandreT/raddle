@@ -74,9 +74,9 @@ unchanged, which crates and contracts are affected, and any known problems or
 unverified targets. Omit file lists, diff walkthroughs, commit hashes, and raw
 command dumps from the PR description.
 
-Keep qualification results in issue updates on the linked issue rather than in
-pull request descriptions. Evidence must cover the current committed head;
-re-run affected checks after later edits. Include:
+Keep qualification evidence in updates on the linked issue rather than in pull
+request descriptions. Evidence must cover the current committed head; re-run
+affected checks after later edits. Record on the issue:
 
 - Current check outcomes and limits for the exact head, naming any platforms,
   adapters, or features not exercised.
@@ -85,11 +85,12 @@ re-run affected checks after later edits. Include:
 - Comparable before-and-after measurements on the same quiet host and pinned
   toolchain for performance claims, such as the standalone Criterion benchmark
   in [Development](README.md#development).
-- Current before-and-after native screenshots from the running app directly on
-  the PR (or a short recording for interactions) if a change affects any visible
-  UI surface; otherwise note that no visual surface changed.
 - Known problems and remaining gaps stated plainly rather than pre-filled as
   resolved.
+
+If a change affects a visible UI surface, attach current before-and-after native
+screenshots from the running app (or a short recording for interactions)
+directly on the PR.
 
 Qualify ordinary pull requests locally with the relevant README checks. Merge
 only with an exact-head guard against the commit that passed local verification.
