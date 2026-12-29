@@ -40,6 +40,8 @@ impl WireMessage for Work {
 #[derive(Debug)]
 struct Entry {
     host: &'static str,
+    destination: String,
+    group: GroupId,
     number: u32,
     id: Uuid,
 }
@@ -72,16 +74,22 @@ fn handler_host(
         let destination = &shards.queue_names()[*slot];
         builder.local(destination, queue).unwrap();
         let probe = Arc::clone(probe);
+        // Record the endpoint bound to the consuming queue, independently of the sender.
+        let queue_name = destination.clone();
         builder
             .handle(destination, move |Work(number), context| {
                 let probe = Arc::clone(&probe);
+                let destination = queue_name.clone();
                 async move {
                     assert_eq!(context.origin().tenant(), TENANT);
                     assert_eq!(context.origin().source(), "fixture-broker");
+                    let dispatch = context.envelope().dispatch().unwrap();
                     probe
                         .entered
                         .try_send(Entry {
                             host: node,
+                            destination,
+                            group: dispatch.group().unwrap().clone(),
                             number,
                             id: context.envelope().id(),
                         })
@@ -114,6 +122,24 @@ async fn next(entries: &mut mpsc::Receiver<Entry>) -> Entry {
         .await
         .unwrap()
         .unwrap()
+}
+
+async fn publisher(base: &str, connection: &Connection) -> MessageBus {
+    let shards = NativeAckShards::new(base, 2).unwrap();
+    let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
+    sender
+        .remote(
+            base,
+            shards
+                .publisher(connection)
+                .await
+                .unwrap()
+                .for_tenant(TENANT)
+                .unwrap(),
+        )
+        .unwrap();
+    sender.route::<Work>(base).unwrap();
+    sender.build()
 }
 
 async fn send(bus: &MessageBus, number: u32, group: &GroupId) {
@@ -197,6 +223,7 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
     let connection = Connection::connect(&uri).await.unwrap();
     let standby_connection = Connection::connect(&uri).await.unwrap();
     let publisher_connection = Connection::connect(&uri).await.unwrap();
+    let peer_connection = Connection::connect(&uri).await.unwrap();
     let base = format!("host-shard-{}-", Uuid::new_v4().simple());
     let shards = NativeAckShards::new(&base, 2).unwrap();
     shards.declare(&connection).await.unwrap();
@@ -204,6 +231,7 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
     let stub = Envelope::encode(&Work(0)).unwrap();
     let slot = shards.slot_for(TENANT, &first_key, &stub);
     let selected = &shards.queue_names()[slot];
+    let alternate = &shards.queue_names()[1 - slot];
     let lanes = SlotSet::new(selected, 2).unwrap();
     let first_lane = lanes.slot(TENANT, Some(&first_key), stub.id());
     let mut keys = (0..256).map(|n| GroupId::new(format!("other-{n}")));
@@ -217,20 +245,8 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
         .find(|key| shards.slot_for(TENANT, key, &stub) != slot)
         .unwrap();
 
-    let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
-    sender
-        .remote(
-            &base,
-            shards
-                .publisher(&publisher_connection)
-                .await
-                .unwrap()
-                .for_tenant(TENANT)
-                .unwrap(),
-        )
-        .unwrap();
-    sender.route::<Work>(&base).unwrap();
-    let bus = sender.build();
+    let bus = publisher(&base, &publisher_connection).await;
+    let peer = publisher(&base, &peer_connection).await;
     assert!(matches!(
         bus.send_with_options(
             &Work(0),
@@ -256,13 +272,22 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
     send(&bus, 1, &first_key).await;
     let first = next(&mut entries).await;
     assert_eq!((first.host, first.number), ("old", 1));
+    assert_eq!((&first.group, &first.destination), (&first_key, selected));
     broker_counts(&container, selected, [0, 1, 1]).await;
 
-    let successor = handler_host("successor", &standby_connection, &shards, &[slot], &probe);
+    broker_counts(&container, alternate, [0, 0, 1]).await;
+    let successor = handler_host(
+        "successor",
+        &standby_connection,
+        &shards,
+        &[slot, 1 - slot],
+        &probe,
+    );
     let stop_successor = successor.handle();
     let successor_task = tokio::spawn(successor.run());
     broker_counts(&container, selected, [0, 1, 2]).await;
-    send(&bus, 2, &first_key).await;
+    broker_counts(&container, alternate, [0, 0, 2]).await;
+    send(&peer, 2, &first_key).await;
     send(&bus, 3, &same_queue).await;
     send(&bus, 4, &other_queue).await;
     let a = next(&mut entries).await;
@@ -270,6 +295,12 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
     assert_eq!(a.host, "old");
     assert_eq!(b.host, "old");
     assert!(matches!((a.number, b.number), (3, 4) | (4, 3)));
+    let (same, other) = if a.number == 3 { (a, b) } else { (b, a) };
+    assert_eq!((&same.group, &same.destination), (&same_queue, selected));
+    assert_eq!(
+        (&other.group, &other.destination),
+        (&other_queue, alternate)
+    );
     assert!(entries.try_recv().is_err());
     broker_counts(&container, selected, [0, 2, 2]).await;
     println!(
@@ -279,6 +310,7 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
     probe.first.add_permits(1);
     let second = next(&mut entries).await;
     assert_eq!((second.host, second.number), ("old", 2));
+    assert_eq!((&second.group, &second.destination), (&first_key, selected));
     assert_ne!(second.id, first.id);
     stop_old.shutdown();
     broker_counts(&container, selected, [0, 1, 2]).await;
@@ -288,11 +320,26 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
     join(&stop_old, old_task).await;
 
     broker_counts(&container, selected, [0, 0, 1]).await;
-    send(&bus, 5, &first_key).await;
-    let resumed = next(&mut entries).await;
-    assert_eq!((resumed.host, resumed.number), ("successor", 5));
-    assert_ne!(resumed.id, second.id);
+    broker_counts(&container, alternate, [0, 0, 1]).await;
+    let mut ids = std::collections::HashSet::from([first.id, second.id, same.id, other.id]);
+    assert_eq!(ids.len(), 4);
+    for (sender, number, group, queue) in [
+        (&bus, 5, &first_key, selected),
+        (&peer, 6, &first_key, selected),
+        (&peer, 7, &same_queue, selected),
+        (&peer, 8, &other_queue, alternate),
+    ] {
+        send(sender, number, group).await;
+        let resumed = next(&mut entries).await;
+        assert_eq!((resumed.host, resumed.number), ("successor", number));
+        assert_eq!((&resumed.group, &resumed.destination), (group, queue));
+        assert!(ids.insert(resumed.id));
+    }
     broker_counts(&container, selected, [0, 0, 1]).await;
+    broker_counts(&container, alternate, [0, 0, 1]).await;
+    println!(
+        "both publishers preserved group destinations {selected} and {alternate} across handoff"
+    );
     println!(
         "old owner kept custody through in-flight shutdown; successor handled fresh same-group work after drain"
     );
@@ -301,4 +348,5 @@ async fn registered_shard_handlers_exclude_one_group_and_drain_before_clean_hand
     connection.close().await.unwrap();
     standby_connection.close().await.unwrap();
     publisher_connection.close().await.unwrap();
+    peer_connection.close().await.unwrap();
 }
