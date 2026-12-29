@@ -181,6 +181,8 @@ pub struct EndpointContract {
     /// Separately committed SQLite claims for authenticated POSTs.
     #[cfg(feature = "sqlite-replay")]
     pub sqlite_replay: Option<super::SqliteReplayPolicy>,
+    /// Refuse a repeated synchronous intent without storing its response.
+    pub deduplication: Option<super::DeduplicationPolicy>,
 }
 
 impl EndpointContract {
@@ -263,6 +265,7 @@ impl EndpointContract {
             replay: None,
             #[cfg(feature = "sqlite-replay")]
             sqlite_replay: None,
+            deduplication: None,
         }
     }
 
@@ -461,6 +464,9 @@ impl EndpointContract {
         }
         if let Some(cache) = &self.response_cache {
             cache.validate()?;
+        }
+        if let Some(policy) = &self.deduplication {
+            policy.validate(self)?;
         }
         if let Some(replay) = &self.replay {
             replay.validate()?;

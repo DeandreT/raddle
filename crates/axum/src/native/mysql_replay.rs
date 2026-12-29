@@ -28,6 +28,7 @@ pub struct MySqlReplayPolicy {
 impl MySqlReplayPolicy {
     pub(super) fn validate(&self, contract: &EndpointContract) -> Result<(), Problem> {
         if contract.replay_required().is_some()
+            || contract.deduplication.is_some()
             || contract.anonymous
             || matches!(
                 contract.tenancy,
