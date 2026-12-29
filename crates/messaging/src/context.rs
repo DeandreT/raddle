@@ -205,6 +205,7 @@ pub struct MessageContext {
     now: DateTime<Utc>,
     cancellation: Cancellation,
     bus: Option<crate::MessageBus>,
+    inline_reply: Option<watch::Receiver<std::sync::atomic::AtomicBool>>,
     local_data: Option<Arc<dyn Any + Send + Sync>>,
     return_data: Option<Arc<dyn Any + Send + Sync>>,
     trace_durable_attempt: bool,
@@ -222,6 +223,7 @@ impl MessageContext {
             now,
             cancellation: Cancellation::new(),
             bus: None,
+            inline_reply: None,
             local_data: None,
             return_data: None,
             trace_durable_attempt: false,
@@ -377,7 +379,18 @@ impl MessageContext {
 
     pub(crate) fn with_bus(mut self, bus: crate::MessageBus) -> Self {
         self.bus = Some(bus);
+        self.inline_reply = None;
         self
+    }
+    pub(crate) fn with_inline_reply(
+        mut self,
+        scope: watch::Receiver<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.inline_reply = Some(scope);
+        self
+    }
+    pub(crate) fn inline_reply(&self) -> Option<watch::Receiver<std::sync::atomic::AtomicBool>> {
+        self.inline_reply.clone()
     }
     pub(crate) fn enable_durable_attempt_trace(&mut self) {
         self.trace_durable_attempt = true;
