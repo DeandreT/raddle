@@ -1,4 +1,4 @@
-//! Broker-free Solo exclusive listener against a disposable PostgreSQL store.
+//! Broker-free exclusive listeners against a disposable PostgreSQL store.
 #![allow(clippy::unwrap_used)]
 
 use std::{sync::Arc, time::Duration};
@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::sync::Notify;
 use uuid::Uuid;
+
+#[path = "exclusive_inbox/assigned.rs"]
+mod assigned;
 
 const EXCLUSIVE: DeliveryKind = DeliveryKind::ExclusiveInbox;
 const LOCAL: DeliveryKind = DeliveryKind::Local;
