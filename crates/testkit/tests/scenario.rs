@@ -10,6 +10,9 @@ use raddle_testkit::scenario::{Checks, Phase, ScenarioError, run};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[path = "scenario/schedule_only.rs"]
+mod schedule_only;
+
 struct Reserve(u32);
 
 impl Request for Reserve {
