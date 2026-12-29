@@ -81,9 +81,17 @@ fn due_at(now: DateTime<Utc>, delay: Duration) -> Result<DateTime<Utc>, Error> {
 }
 
 impl<T: Transport> OutboxWorker<T> {
-    // Commit the guard before constructing application work. A lost reply,
-    // dropped future or process exit leaves only audited recovery available.
-    async fn guard_send_repair(&self, claim: &Claim) -> Result<(), Error> {
+    // Never autocommit a blocked guard: cancellation before COMMIT must
+    // roll back even if PostgreSQL only gets the row lock after shutdown.
+    async fn guard_send_repair(
+        &self,
+        claim: &Claim,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Error> {
+        let mut tx = self.store.pool.begin().await?;
+        sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+            .bind(format!("{}ms", self.policy.timeout().as_millis() + 1000))
+            .execute(&mut *tx)
+            .await?;
         let changed = sqlx::query(
             "WITH owned AS MATERIALIZED (
                 SELECT id,lease_until,expires_at FROM raddle_jobs
@@ -104,12 +112,12 @@ impl<T: Transport> OutboxWorker<T> {
         .bind(claim.generation)
         .bind(claim.attempts)
         .bind(self.policy.timeout().as_millis() as i64 + 5000)
-        .execute(&self.store.pool)
+        .execute(&mut *tx)
         .await?;
         if changed.rows_affected() != 1 {
             return Err(Error::StaleClaim);
         }
-        Ok(())
+        Ok(tx)
     }
 
     pub(super) async fn publish_with_policy(
@@ -201,14 +209,29 @@ impl<T: Transport> OutboxWorker<T> {
             if !exhausted && let Some(repair) = plan.sending_recovery(claim.attempts as u64, error)
             {
                 let deadline = Instant::now() + self.policy.timeout();
-                self.guard_send_repair(claim).await?;
+                let mut signal = shutdown.clone();
                 let stop = async {
-                    if let Some(stop) = &mut shutdown {
+                    if let Some(stop) = &mut signal {
                         let _ = stop.wait_for(|stopping| *stopping).await;
                     } else {
                         std::future::pending::<()>().await;
                     }
                 };
+                tokio::pin!(stop);
+                let guard_tx = tokio::select! {
+                    biased;
+                    () = &mut stop => return Ok(()),
+                    () = tokio::time::sleep_until(deadline) => return Ok(()),
+                    result = self.guard_send_repair(claim) => result?,
+                };
+                // Once COMMIT is in flight, its outcome may be unknown. Do
+                // not undo the guard or release the claim on a lost reply.
+                tokio::select! {
+                    biased;
+                    () = &mut stop => return Ok(()),
+                    () = tokio::time::sleep_until(deadline) => return Ok(()),
+                    result = guard_tx.commit(), if Instant::now() < deadline => result?,
+                }
                 let outcome = tokio::select! {
                     biased;
                     () = stop => return Ok(()),

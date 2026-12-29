@@ -239,6 +239,122 @@ async fn failed_stopped_and_timed_out_repairs_require_audited_reconciliation(poo
     }
 }
 
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn repair_admission_obeys_stop_and_deadline_before_callback(pool: PgPool) {
+    use sqlx::{Postgres, Transaction, postgres::PgPoolOptions};
+    use tokio::{
+        sync::{mpsc, watch},
+        time::timeout,
+    };
+
+    struct Block {
+        pool: PgPool,
+        held: mpsc::UnboundedSender<Transaction<'static, Postgres>>,
+    }
+    impl Transport for Block {
+        async fn publish(&self, _: &str, envelope: &Envelope) -> Result<(), TransportError> {
+            let mut tx = self.pool.begin().await.unwrap();
+            sqlx::query(
+                "SELECT id FROM raddle_jobs WHERE message_id=$1 AND status='active' FOR UPDATE",
+            )
+            .bind(envelope.id())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            self.held.send(tx).unwrap();
+            Err(TransportError::Transient)
+        }
+    }
+
+    for (alias, block_pool, shutdown) in [
+        ("pool-stop", true, true),
+        ("row-stop", false, true),
+        ("pool-deadline", true, false),
+        ("row-deadline", false, false),
+    ] {
+        let single = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let store = Store::new(single.clone());
+        let (held, mut locked) = mpsc::unbounded_channel();
+        let sender = Block {
+            pool: if block_pool {
+                single.clone()
+            } else {
+                pool.clone()
+            },
+            held,
+        };
+        let (entry, mut called) = mpsc::unbounded_channel();
+        let plan = Plan::do_then_retry(2, move |_| {
+            entry.send(()).unwrap();
+            Box::pin(async { Ok(()) })
+        })
+        .unwrap();
+        let mut rules = PolicySet::default();
+        rules.endpoint(
+            alias,
+            Rule {
+                filter: ErrorFilter::any(),
+                plan,
+            },
+        );
+        let mut policies = SendingPolicies::new(rules);
+        policies.register(alias, None).unwrap();
+        let second = Duration::from_secs(1);
+        let retry =
+            RetryPolicy::try_new(second, second, if shutdown { DELAY } else { second }).unwrap();
+        let worker =
+            OutboxWorker::new(store.clone(), sender, retry).with_sending_policies(policies);
+        let (ids, _) = stage(&store, 1, &[(DeliveryKind::Remote, alias)]).await;
+        let (stop, rx) = watch::channel(false);
+        let mut run = std::pin::pin!(worker.run_once_until_shutdown(1, rx));
+        let mut lock = tokio::select! {
+            result = &mut run => panic!("unexpected pre-guard result {result:?}"),
+            tx = locked.recv() => tx.unwrap(),
+        };
+        assert!(timeout(Duration::from_millis(150), &mut run).await.is_err());
+        if block_pool {
+            assert!(single.try_acquire().is_none());
+        } else {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE datname=current_database() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+            assert!(waiting);
+        }
+        if shutdown {
+            stop.send_replace(true);
+        }
+        // The blocker stays in place until after the worker returns.
+        assert_eq!(
+            timeout(second + second, &mut run).await.unwrap().unwrap(),
+            1
+        );
+        lock.rollback().await.unwrap();
+        // Using the sole worker connection waits for any dropped transaction
+        // to roll back before checking for a late marker or transition.
+        assert_eq!(state(&store, ids[0]).await, (JobStatus::Active, 1, None));
+        let marked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM raddle_policy_attempts WHERE job_id=$1)",
+        )
+        .bind(ids[0])
+        .fetch_one(&single)
+        .await
+        .unwrap();
+        assert!(!marked);
+        assert!(called.try_recv().is_err());
+        assert!(locked.try_recv().is_err());
+        single.close().await;
+    }
+}
+
 fn rule(error: TransportError, steps: Vec<Step>, terminal: Action) -> Rule {
     Rule {
         filter: ErrorFilter::predicate(move |cause| cause.downcast_ref() == Some(&error)),

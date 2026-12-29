@@ -388,8 +388,12 @@ earlier. Matched failures bypass the fallback circuit. Only successful
 repair permits the selected pause and transition.
 
 Before running a repair, the worker commits an uncertainty marker without
-incrementing handling attempts. The repair has its own `RetryPolicy` timeout
-and must yield and tolerate cancellation. Stop during an unconfirmed publish
+incrementing handling attempts. The `RetryPolicy` repair timeout and stop
+signal cover pool admission, row locking, guard commit and the callback.
+Before commit, cancellation rolls the guard transaction back and leaves
+the original claim under its existing lease. An unknown commit outcome
+never authorizes the worker to start the callback or release the claim.
+The callback must yield and tolerate cancellation. Stop during an unconfirmed publish
 returns the unsent claim. Stop during repair, failed repair, timeout or lost
 settlement leaves the failed send guarded against automatic replay. After
 reconciling both publication and repair effects, use `recover_policy_uncertain`
