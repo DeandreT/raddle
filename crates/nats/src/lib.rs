@@ -11,6 +11,8 @@ mod native_ack;
 mod postgres;
 mod push;
 mod routed_subject;
+#[cfg(feature = "postgres")]
+pub mod shards;
 #[cfg(feature = "wolverine-interop")]
 pub mod wolverine;
 

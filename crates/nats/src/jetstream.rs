@@ -716,6 +716,17 @@ impl Receiver {
         limit: usize,
         wait: Duration,
     ) -> Result<Vec<HeldMessage>, Error> {
+        self.pull(limit, wait, true).await
+    }
+
+    // Shard streams disable scheduling. Do not let a schedule-like header
+    // bypass their durable custody check, even on malformed input.
+    async fn pull(
+        &mut self,
+        limit: usize,
+        wait: Duration,
+        settle_controls: bool,
+    ) -> Result<Vec<HeldMessage>, Error> {
         config::wait(wait)?;
         if limit == 0 || limit > usize::from(self.jetstream.core.bounds.prefetch) {
             return Err(Error::Invalid("batch limit"));
@@ -757,9 +768,12 @@ impl Receiver {
                     }
                     Ok(Some(Ok(message))) => {
                         inspected += 1;
-                        if message.headers.as_ref().is_some_and(|h| {
-                            h.get("Nats-Schedule").is_some() && h.get("Nats-Scheduler").is_none()
-                        }) {
+                        if settle_controls
+                            && message.headers.as_ref().is_some_and(|h| {
+                                h.get("Nats-Schedule").is_some()
+                                    && h.get("Nats-Scheduler").is_none()
+                            })
+                        {
                             // A scheduling control is not an application delivery. It counts
                             // against this bounded pull page and is never dispatched early.
                             let _ = tokio::time::timeout_at(
@@ -789,6 +803,14 @@ impl Receiver {
             }
         }
         Ok(result)
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn pull_shard(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<HeldMessage>, Error> {
+        Ok(self.pull(1, wait, false).await?.pop())
     }
 }
 

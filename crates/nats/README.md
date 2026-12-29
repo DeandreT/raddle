@@ -23,6 +23,39 @@ Consumers retain native receipts across decoding failures and require explicit
 settlement after handling or inbox commit. For caller-polled consumers, the
 application owns lease renewal and the receiving lifecycle.
 
+### Assigned durable JetStream shards (`postgres`)
+
+`shards::Shards::new` binds one typed contract, a trusted `Source`, a count
+and a deterministic group accessor. The source endpoint doubles as the
+publisher alias. For `shop.orders` and two slots, provision `shop.orders1`
+and `shop.orders2` on separate `SHOP_ORDERS1` and `SHOP_ORDERS2` WorkQueue
+streams. Each stream has one exact-filter, deliver-all durable named after
+the stream. Use disjoint subject and stream names between topologies and
+tenants. All nodes must agree on the group rule; drain before changing it
+or the count. The scoped publisher checks the configured tenant and expected
+stream. Every send goes through JetStream, including sends by a listener.
+This path rejects protected payloads and native dispatch metadata.
+
+For each `Shard::destination()` (for example `global-shop.orders1`), register
+`AgentSpec::exclusive_inbox` and a matching worker handler. Pass the same
+application database, cluster and issued Host agent lease to `Shards::listen`.
+Drive bounded `Listener::intake` and `Listener::dispatch` calls independently.
+Intake commits the exclusive inbox job before confirming the broker ACK.
+After a lost ACK, redelivery can repeat admission under the same identity.
+Dispatch recovers expired claims and fences handler transactions under that
+same assignment. An unfinished predecessor delays the whole slot. A false
+dispatch result does not establish ownership. Malformed or misrouted work
+stays unsettled and can block its durable until an operator intervenes.
+
+The caller maintains membership and renews the lease. On withdrawal, stop
+starting calls and join admitted work before releasing the assignment.
+After process death, allow the assignment and abandoned claims to expire;
+reattach to the existing durable and resume dispatch. A broker disconnect
+alone does not transfer the assignment. Keep effects in the handler's SQL
+transaction. The fence cannot undo external effects or guarantee arbitrary
+code has stopped after losing its database connection. This is separate from
+the process-local `NativeAck` listener and does not support Core NATS.
+
 With `host-native-ack`, use `JetStream::native_ack(...).attach(...)` to register
 an external pull service on a Host using a caller-opened connection.
 `Host::suppress_external_startup()` skips the service, including pull consumer
