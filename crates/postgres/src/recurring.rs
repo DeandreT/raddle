@@ -315,24 +315,18 @@ impl Scope<'_> {
     /// grid or replacing its pending scheduled delivery. If the scheduled path
     /// already recorded a manual trigger, take over that exact request and clear
     /// it only with the commit that stages its original occurrence identity.
+    /// The same pause and assignment contention rules apply as for
+    /// [`Scope::trigger_recurring`].
     pub async fn stage_manual_cron_occurrence(
         &mut self,
         key: &ScheduleKey,
     ) -> Result<Vec<Uuid>, Error> {
         let operation = RecurringOperation::new(self);
         let result = async {
-            let row = sqlx::query(
-                "SELECT envelope,deliveries,cron_expression IS NOT NULL AS is_cron,paused_at, \
-                        cancelled,trigger_requested_at,trigger_id,clock_timestamp() AS requested \
-                 FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE",
-            )
-            .bind(&key.tenant)
-            .bind(&key.source)
-            .bind(&key.name)
-            .fetch_optional(operation.scope.connection())
-            .await?
-            .ok_or(Error::UnknownSchedule)?;
-            require_active_cron(&row)?;
+            let row = control::lock_manual(operation.scope, key).await?;
+            if row.try_get::<Option<&str>, _>("cron_expression")?.is_none() {
+                return Err(Error::Invalid("cron timer requires a cron definition"));
+            }
             let requested: Option<DateTime<Utc>> = row.try_get("trigger_requested_at")?;
             let (due, id) = match requested {
                 Some(due) => (due, row.try_get("trigger_id")?),
@@ -531,6 +525,8 @@ impl RecurringScheduler {
                     CASE WHEN trigger_requested_at <= $1 THEN trigger_requested_at END AS manual_at
                  ) work
                 WHERE NOT cancelled AND paused_at IS NULL
+                 AND (r.timer_namespace IS NULL OR EXISTS (SELECT FROM raddle_cluster_agents a
+                     WHERE a.namespace=r.timer_namespace AND a.name=r.timer_agent AND NOT a.paused))
                  AND (work.cadence_at IS NOT NULL OR work.manual_at IS NOT NULL)
                  AND (retry_after IS NULL OR retry_after <= $1)
                  AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2) AS seen(tenant text,source text,name text)
@@ -650,6 +646,9 @@ async fn dispatch(
         }
     }
     if cadence_at.is_none() && manual_at.is_none() {
+        return Ok(0);
+    }
+    if manual_at.is_some() && !control::manual_allowed(scope, row, true).await? {
         return Ok(0);
     }
     let cadence = Cadence::from_row(row)?;
