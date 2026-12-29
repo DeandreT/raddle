@@ -65,13 +65,13 @@ impl AttemptFailureTrace {
     fn emit(self, stage: &'static str, kind: &'static str, category: &'static str) {
         match self {
             Self::Off => (),
-            Self::TypeOnly => tracing::error!(
+            Self::TypeOnly => tracing::event!(
                 target: "raddle_messaging::attempt_failure", parent: None,
-                "exception.type" = kind,
+                tracing::Level::ERROR, { "exception.type" = kind }
             ),
-            Self::Redacted => tracing::error!(
+            Self::Redacted => tracing::event!(
                 target: "raddle_messaging::attempt_failure", parent: None,
-                "exception.type" = kind, stage, category,
+                tracing::Level::ERROR, { "exception.type" = kind, stage, category }
             ),
         }
     }
