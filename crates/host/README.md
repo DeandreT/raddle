@@ -10,6 +10,14 @@ has joined every owned task, including deadline-aborted tasks. Dropping run
 aborts tasks but cannot asynchronously join them; always await it for graceful
 shutdown. Service code must yield and must not detach its own work.
 
+With `mysql-response-cleanup`, explicitly enroll one migrated MariaDB store
+using `MySqlResponseCleanup::new(store, interval, batch_size)` and
+`host.service("prune-replies", RestartPolicy::NEVER, move |ctx| cleanup.clone().run(ctx))`.
+Each interval removes at most one batch of expired separate claims and replies
+across that store's tenants. Size the interval and batch for the expiry rate.
+The service reports ready after its first successful delete, including zero
+rows. It never enrolls other stores or removes indefinite atomic responses.
+
 For a foreground process, enable the `signals` feature and await
 `Host::run_until_signal` at the entry point. Ctrl+C, and SIGTERM on Unix,
 request the same bounded shutdown and the call returns after all owned tasks
