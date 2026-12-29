@@ -58,7 +58,7 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
             assert_eq!(cleanup.finalized.load(Ordering::SeqCst), count);
             assert_eq!(cleanup.disposed.load(Ordering::SeqCst), count);
             first.lock().await.push((context.envelope().id(), 1));
-            match context.origin().source() {
+            match context.origin().username().unwrap() {
                 "unmatched" => Ok(None),
                 "first" => Err(EffectError::Failed("first hook")),
                 _ => Ok(Some((notice(context, 100)?, Some(notice(context, 101)?)))),
@@ -69,15 +69,16 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
         let second = second.clone();
         Box::pin(async move {
             second.lock().await.push((context.envelope().id(), 2));
-            match context.origin().source() {
+            let case = context.origin().username().unwrap();
+            match case {
                 "unmatched" => return Ok(None),
                 "second" => return Err(EffectError::Failed("second hook")),
                 _ => {}
             }
             let mut last = context.returned(&Notice(103), true).unwrap();
-            if context.origin().source() == "stage" {
+            if case == "stage" {
                 last.deliveries[0].destination = "invalid alias".into();
-            } else if context.origin().source() == "wire" {
+            } else if case == "wire" {
                 last.envelope = at_wire_limit();
             }
             Ok(Some(vec![notice(context, 102)?, Effect::Outgoing(last)]))
@@ -106,7 +107,7 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
     bus.durable("notices", store.clone()).unwrap();
     bus.route::<Notice>("notices").unwrap();
     let bus = bus.build();
-    for source in [
+    for case in [
         "matched",
         "unmatched",
         "first",
@@ -115,10 +116,10 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
         "wire",
         "healthy",
     ] {
-        let value = if source == "healthy" { 7 } else { 42 };
+        let value = if case == "healthy" { 7 } else { 42 };
         bus.send(
             &Work(value),
-            TrustedOrigin::authenticated("tenant", source, None).unwrap(),
+            TrustedOrigin::authenticated("tenant", "source", Some(case.into())).unwrap(),
         )
         .await
         .unwrap();
