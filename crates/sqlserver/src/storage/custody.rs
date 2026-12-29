@@ -142,19 +142,36 @@ where
         self.preflight_dispatch(destination, envelope)?;
         let delivery = Delivery::new(&self.source, Lane::Queue, &self.target, Utc::now())
             .map_err(|_| TransportError::Rejected)?;
-        let envelope = envelope.clone();
         self.store
-            .transaction(&self.tenant, move |mut scope| {
-                Box::pin(async move {
-                    scope.stage_received(&delivery, &envelope).await?;
-                    Ok(())
-                })
-            })
+            .publish_queue(&self.tenant, delivery, envelope)
             .await
-            .map_err(|error| match error {
-                Error::Invalid(_) | Error::Wire(_) | Error::Conflict => TransportError::Rejected,
-                _ => TransportError::Transient,
+    }
+}
+
+impl<F, S, O> Store<F>
+where
+    F: Fn() -> O + Send + Sync,
+    O: Future<Output = Result<Client<S>, Error>> + Send,
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    pub(super) async fn publish_queue(
+        &self,
+        tenant: &str,
+        delivery: Delivery,
+        envelope: &Envelope,
+    ) -> Result<(), TransportError> {
+        let envelope = envelope.clone();
+        self.transaction(tenant, move |mut scope| {
+            Box::pin(async move {
+                scope.stage_received(&delivery, &envelope).await?;
+                Ok(())
             })
+        })
+        .await
+        .map_err(|error| match error {
+            Error::Invalid(_) | Error::Wire(_) | Error::Conflict => TransportError::Rejected,
+            _ => TransportError::Transient,
+        })
     }
 }
 
