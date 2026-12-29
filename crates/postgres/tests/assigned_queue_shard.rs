@@ -62,7 +62,7 @@ async fn reissued_assignment_cannot_take_a_live_provider_session(pool: PgPool) {
         .unwrap()
         .unwrap();
     let sender = topology
-        .publisher(pool.clone(), "tenant", move |_| Some(group.clone()))
+        .assigned_publisher(&incumbent, move |_| Some(group.clone()))
         .unwrap();
     assert!(matches!(
         sender
@@ -70,15 +70,15 @@ async fn reissued_assignment_cannot_take_a_live_provider_session(pool: PgPool) {
             .await,
         Err(TransportError::Rejected)
     ));
-    sender
-        .publish_scoped("orders", Some("tenant"), &envelope)
-        .await
-        .unwrap();
-
     // Deliberately reissue the SQL assignment without closing its old
     // receiver. This is an exclusion control, not a graceful handoff.
     cluster.release(&old_lease).await.unwrap();
     let lease = cluster.acquire(&b, shard.agent()).await.unwrap().unwrap();
+    // The old provider session still exists but its assignment is stale.
+    sender
+        .publish_scoped("orders", Some("tenant"), &envelope)
+        .await
+        .unwrap();
     assert!(
         shard
             .activate(worker(), "tenant", cluster.clone(), lease.clone())

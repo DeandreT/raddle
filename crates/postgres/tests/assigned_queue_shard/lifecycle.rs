@@ -50,6 +50,33 @@ fn shards() -> QueueShards {
     QueueShards::new("shard_transport", BASE, 2).unwrap()
 }
 
+fn order_group(envelope: &Envelope) -> Option<GroupId> {
+    envelope
+        .decode::<Order>()
+        .ok()
+        .map(|order| GroupId::new(order.group))
+}
+
+#[tokio::test]
+async fn shard_publication_refuses_untrusted_scope_before_selecting_a_slot() {
+    use raddle::transport::TransportError;
+    let pool = PgPoolOptions::new().connect_lazy_with(Default::default());
+    let sender = shards()
+        .publisher(pool, TENANT, |_| panic!("unexpected routing"))
+        .unwrap();
+    let message = order(1, "same");
+    for (alias, tenant) in [
+        (BASE, None),
+        (BASE, Some("other")),
+        ("orders1", Some(TENANT)),
+    ] {
+        assert!(matches!(
+            sender.publish_scoped(alias, tenant, &message).await,
+            Err(TransportError::Rejected)
+        ));
+    }
+}
+
 fn options(topology: &QueueShards, member_ttl: u64) -> ClusterOptions {
     let mut agents: Vec<_> = topology
         .shards()
@@ -108,10 +135,7 @@ async fn initialize(pool: &PgPool, topology: &QueueShards) {
 
 async fn publish(pool: &PgPool, topology: &QueueShards, messages: &[&Envelope]) {
     let publisher = topology
-        .publisher(pool.clone(), TENANT, |envelope| {
-            let message = envelope.decode::<Order>().unwrap();
-            Some(GroupId::new(message.group))
-        })
+        .publisher(pool.clone(), TENANT, order_group)
         .unwrap();
     for envelope in messages {
         publisher
@@ -237,6 +261,131 @@ async fn attach(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn assigned_publication_preserves_local_and_remote_custody(pool: PgPool) {
+    let topology = shards();
+    initialize(&pool, &topology).await;
+    let first = order(1, "same");
+    let slot = topology.slot_for(TENANT, order_group(&first).as_ref(), &first);
+    let shard = &topology.shards()[slot];
+    let other = &topology.shards()[1 - slot];
+    let remote = (0..64)
+        .map(|n| order(5, &format!("other-{n}")))
+        .find(|m| topology.slot_for(TENANT, order_group(m).as_ref(), m) != slot)
+        .unwrap();
+    let options = options(&topology, 90);
+    let (a, owner) = member(&pool, &options, "owner").await;
+    let b_pool = connect(&pool).await;
+    let (b, peer) = member(&b_pool, &options, "peer").await;
+    let lease = a.acquire(&owner, shard.agent()).await.unwrap().unwrap();
+    let adjacent = b.acquire(&peer, other.agent()).await.unwrap().unwrap();
+    let mut receiver = attach(&pool, &a, shard, &lease, Handler::Normal).await;
+    let mut neighbor = attach(&b_pool, &b, other, &adjacent, Handler::Normal).await;
+    let sender = topology.assigned_publisher(&receiver, order_group).unwrap();
+    assert!(
+        QueueShards::new("shard_transport", BASE, 3)
+            .unwrap()
+            .assigned_publisher(&receiver, order_group)
+            .is_err()
+    );
+    let second = order(2, "same");
+    for msg in [&first, &first, &second, &remote] {
+        sender
+            .publish_scoped(BASE, Some(TENANT), msg)
+            .await
+            .unwrap();
+    }
+    assert!(transport(&pool, shard).await.is_empty());
+    assert_eq!(transport(&pool, other).await, [remote.to_vec().unwrap()]);
+    for msg in [&first, &second] {
+        assert_eq!(custody(&pool, msg.id()).await, ("ready".into(), 0, 0));
+    }
+    assert!(effects(&pool).await.is_empty());
+    let third = order(3, "same");
+    let fourth = order(4, "same");
+    publish(&pool, &topology, &[&third]).await;
+    sender
+        .publish_scoped(BASE, Some(TENANT), &fourth)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport(&pool, shard).await,
+        [third.to_vec().unwrap(), fourth.to_vec().unwrap()]
+    );
+    for admitted in [2, 0, 0, 0] {
+        assert_eq!(
+            receiver.poll(Utc::now(), 8).await.unwrap(),
+            ShardPoll {
+                admitted,
+                processed: true
+            }
+        );
+    }
+    assert_eq!(
+        neighbor.poll(Utc::now(), 8).await.unwrap(),
+        ShardPoll {
+            admitted: 1,
+            processed: true
+        }
+    );
+    assert_eq!(
+        effects(&pool).await,
+        [
+            effect(1, &lease, &first),
+            effect(2, &lease, &second),
+            effect(3, &lease, &third),
+            effect(4, &lease, &fourth),
+            effect(5, &adjacent, &remote)
+        ]
+    );
+    receiver.close().await.unwrap();
+    neighbor.close().await.unwrap();
+    a.leave(&owner).await.unwrap();
+    b.leave(&peer).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn local_commit_error_does_not_publish_a_second_copy(pool: PgPool) {
+    let topology = shards();
+    initialize(&pool, &topology).await;
+    let message = order(1, "same");
+    let slot = topology.slot_for(TENANT, order_group(&message).as_ref(), &message);
+    let shard = &topology.shards()[slot];
+    let (cluster, node) = member(&pool, &options(&topology, 90), "owner").await;
+    let lease = cluster
+        .acquire(&node, shard.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let receiver = attach(&pool, &cluster, shard, &lease, Handler::Normal).await;
+    let sender = topology.assigned_publisher(&receiver, order_group).unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_commit() RETURNS trigger AS $$
+         BEGIN RAISE EXCEPTION 'local commit refused'; END $$ LANGUAGE plpgsql;
+         CREATE CONSTRAINT TRIGGER refuse_commit AFTER INSERT ON raddle_jobs
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_commit();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        sender.publish_scoped(BASE, Some(TENANT), &message).await,
+        Err(raddle::transport::TransportError::Transient)
+    ));
+    assert!(transport(&pool, shard).await.is_empty());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM raddle_jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    receiver.close().await.unwrap();
+    cluster.leave(&node).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
     let topology = shards();
     initialize(&pool, &topology).await;
@@ -264,7 +413,8 @@ async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
         Handler::Hold(gate.clone()),
     )
     .await;
-    publish(&pool, &topology, &[&first, &follower]).await;
+    let sender = topology.assigned_publisher(&receiver, order_group).unwrap();
+    publish(&pool, &topology, &[&first]).await;
     let drain = tokio::spawn(async move {
         let report = receiver.poll(Utc::now(), 8).await.unwrap();
         receiver.close().await.unwrap();
@@ -272,6 +422,11 @@ async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
     });
     timeout(WAIT, gate.entered.notified()).await.unwrap();
     assert!(!drain.is_finished());
+    sender
+        .publish_scoped(BASE, Some(TENANT), &follower)
+        .await
+        .unwrap();
+    assert!(transport(&pool, shard).await.is_empty());
     assert_eq!(custody(&pool, first.id()).await, ("active".into(), 1, 1));
     assert_eq!(custody(&pool, follower.id()).await, ("ready".into(), 0, 0));
     assert!(effects(&pool).await.is_empty());
@@ -279,7 +434,7 @@ async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
     assert_eq!(
         timeout(WAIT, drain).await.unwrap().unwrap(),
         ShardPoll {
-            admitted: 2,
+            admitted: 1,
             processed: true
         }
     );
@@ -293,10 +448,16 @@ async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
     assert_eq!(replacement.owner(), successor.instance());
     assert_eq!(replacement.epoch(), first_lease.epoch() + 1);
     let mut receiver = attach(&b_pool, &b, shard, &replacement, Handler::Normal).await;
+    let last = order(3, "same");
+    sender
+        .publish_scoped(BASE, Some(TENANT), &last)
+        .await
+        .unwrap();
+    assert_eq!(transport(&pool, shard).await, [last.to_vec().unwrap()]);
     assert_eq!(
         receiver.poll(Utc::now(), 8).await.unwrap(),
         ShardPoll {
-            admitted: 0,
+            admitted: 1,
             processed: true
         }
     );
@@ -310,6 +471,11 @@ async fn joined_provider_drain_transfers_the_native_shard(pool: PgPool) {
     assert_eq!(
         custody(&pool, follower.id()).await,
         ("completed".into(), 1, 1)
+    );
+    assert!(receiver.poll(Utc::now(), 8).await.unwrap().processed);
+    assert_eq!(
+        effects(&pool).await.last(),
+        Some(&effect(3, &replacement, &last))
     );
     receiver.close().await.unwrap();
     a.leave(&owner).await.unwrap();
