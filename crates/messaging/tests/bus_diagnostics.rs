@@ -124,6 +124,86 @@ async fn describe_reports_frozen_routes_and_declarative_plans_without_executing_
     }
     assert_eq!(
         serde_json::to_value(bus.describe()).unwrap(),
-        serde_json::to_value(description).unwrap()
+        serde_json::to_value(&description).unwrap()
+    );
+    let report = description.explain_handlers("orders").unwrap();
+    let selected = &report.matches[0];
+    assert_eq!(selected.handlers[0].identity, &contract.identity);
+    assert_eq!(serde_json::to_value(selected.policy).unwrap(), described);
+    let sender = description.explain_handlers("audit").unwrap();
+    assert!(sender.matches[0].handlers.is_empty());
+}
+
+#[tokio::test]
+async fn handler_aliases_choose_one_tier_and_keep_every_matching_registration() {
+    use raddle_messaging::diagnostics::{HandlerEvidence, HandlerLookupError, HandlerMatch};
+    use raddle_messaging::{LocalQueue, QueueMode, QueueSettings};
+
+    #[derive(Serialize, Deserialize)]
+    struct Revised;
+    impl WireMessage for Revised {
+        const NAME: &'static str = Inspectable::NAME;
+        const VERSION: u32 = 2;
+    }
+
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    for alias in ["west.orders", "orders-copy", "east.orders", "east"] {
+        let (queue, _runner) = LocalQueue::new(QueueSettings {
+            mode: QueueMode::Inline,
+            capacity: 1,
+            parallelism: 1,
+        })
+        .unwrap();
+        builder.local(alias, queue).unwrap();
+        builder
+            .handle::<Revised, _, _>(alias, |_, _| async { panic!("offline revision") })
+            .unwrap();
+        builder
+            .handle::<Inspectable, _, _>(alias, |_, _| async { panic!("offline handler") })
+            .unwrap();
+    }
+    builder.remote("external.east", NoNetwork).unwrap();
+    builder.remote("orders-sender", NoNetwork).unwrap();
+    let bus = builder.build();
+    let snapshot = bus.describe();
+    let exact = snapshot.explain_handlers("east").unwrap();
+    assert_eq!(exact.match_kind, HandlerMatch::Exact);
+    assert_eq!(exact.matches.len(), 1);
+    assert_eq!(exact.matches[0].alias, "east");
+    let short = snapshot.explain_handlers("orders").unwrap();
+    assert_eq!(short.match_kind, HandlerMatch::Short);
+    assert_eq!(short.matches.len(), 2);
+    for (endpoint, alias) in short.matches.iter().zip(["east.orders", "west.orders"]) {
+        assert_eq!(endpoint.alias, alias);
+        assert_eq!(endpoint.evidence, HandlerEvidence::Registered);
+        let versions: Vec<_> = endpoint
+            .handlers
+            .iter()
+            .map(|handler| handler.identity.version)
+            .collect();
+        assert_eq!(versions, [1, 2]);
+    }
+    let partial = snapshot.explain_handlers("order").unwrap();
+    assert_eq!(partial.match_kind, HandlerMatch::Contains);
+    let aliases: Vec<_> = partial.matches.iter().map(|item| item.alias).collect();
+    assert_eq!(
+        aliases,
+        ["east.orders", "orders-copy", "orders-sender", "west.orders"]
+    );
+    assert_eq!(partial.matches[2].evidence, HandlerEvidence::EndpointOnly);
+    assert_eq!(
+        serde_json::to_vec(&partial).unwrap(),
+        serde_json::to_vec(&bus.describe().explain_handlers("order").unwrap()).unwrap()
+    );
+    assert!(matches!(
+        snapshot.explain_handlers(Inspectable::NAME),
+        Err(HandlerLookupError::Unknown)
+    ));
+    assert!(
+        matches!(snapshot.lookup("inspectable"), Err(raddle_messaging::diagnostics::ContractLookupError::Ambiguous(entries)) if entries.len() == 2)
+    );
+    assert_eq!(
+        snapshot.lookup("inspectable@2").unwrap().identity.version,
+        2
     );
 }
