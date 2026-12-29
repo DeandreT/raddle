@@ -4,6 +4,7 @@
 //! [`NativeApiBuilder`]. This is not ASP.NET, CLR discovery or Asp.Versioning.
 //! Legacy [`crate::ApiBuilder`] contracts and defaults remain unchanged.
 
+mod aggregate;
 mod authentication;
 mod binding;
 mod cache;
@@ -29,6 +30,7 @@ mod session;
 mod tenant;
 mod version;
 
+pub use aggregate::AggregateRoute;
 pub use authentication::AuthenticationFailure;
 pub use binding::{BindingPolicy, Parameter, ParameterSource, Parameters, RouteParseFailure};
 pub use cache::{CacheEligibility, OutputCache, OutputCachePolicy, ResponseCache};
