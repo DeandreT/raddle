@@ -44,7 +44,12 @@ fn broker(key: &str) -> String {
     let uri = std::env::var(key).unwrap();
     let parsed = url::Url::parse(&uri).unwrap();
     assert_eq!(parsed.scheme(), "amqp");
-    assert!(matches!(parsed.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback()));
+    let ip = parsed
+        .host_str()
+        .unwrap()
+        .parse::<std::net::Ipv4Addr>()
+        .unwrap();
+    assert!(ip.is_loopback());
     uri
 }
 
