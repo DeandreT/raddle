@@ -40,6 +40,20 @@ including when a pause and resume happened during one delayed wake.
 A direct callback can log a handler error and return to continue on the
 next future tick.
 
+`Host::cron_timer_occurrences` passes a `LocalCronOccurrence` to the publisher.
+It carries the schedule name, UTC grid or request time, and a manual flag.
+Use `deduplication_id()` when forwarding the occurrence. Automatic attempts
+share the same ID; a manual trigger uses a separate `:manual:` marker.
+The callback owns mapping these values to outgoing application metadata.
+
+`LocalCronRetry::Never` advances after a failed publication, as the date-only
+API does. `BeforeNext { retries }` allows that many additional attempts, one
+second apart, strictly before the following grid instant. A pause, shutdown
+or exhausted calendar ends the retry wait. A manual trigger publishes once
+independently and returns its own result. `LocalCronControl::is_paused()` and
+`next_due()` report pause state and the next future automatic grid instant;
+paused, stopped and exhausted timers have no next firing.
+
 `Host::postgres_startable_cron_timer` registers a Balanced agent on the
 ordinary START route. Its callback runs in the same PostgreSQL transaction as
 the assignment fence. Loss of that assignment ends the timer; the successor

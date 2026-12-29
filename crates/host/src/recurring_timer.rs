@@ -7,7 +7,9 @@ use tracing::Instrument;
 
 use crate::{Host, HostError, RestartPolicy, ServiceFailure};
 
+mod occurrence;
 mod postgres;
+pub use occurrence::{LocalCronOccurrence, LocalCronRetry};
 
 /// Where a running timer is hosted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,24 @@ impl Drop for RunningTimer {
 pub struct LocalCronControl<F> {
     paused: watch::Sender<bool>,
     publish: F,
+    schedule: CronSchedule,
+    status: watch::Receiver<CronTimerStatus>,
+}
+
+impl<F> LocalCronControl<F> {
+    /// Whether this timer currently refuses automatic and manual admission.
+    pub fn is_paused(&self) -> bool {
+        *self.paused.borrow()
+    }
+
+    /// Next future grid instant, excluding retries and manual requests.
+    /// Paused, stopped and exhausted timers have no next firing.
+    pub fn next_due(&self) -> Result<Option<DateTime<Utc>>, raddle_postgres::Error> {
+        if self.is_paused() || self.status.borrow().owner.is_none() {
+            return Ok(None);
+        }
+        self.schedule.next_after(Utc::now())
+    }
 }
 
 /// Failure to publish a manual local cron occurrence.
@@ -113,14 +133,15 @@ impl Host {
         Fut: Future<Output = Result<(), E>> + Send + 'static,
         E: std::fmt::Display + Send + 'static,
     {
-        self.local_cron_timer(name, schedule, watch::Sender::new(false), move |due| {
+        self.local_cron_timer(name, schedule, watch::Sender::new(false), move |due, _| {
             let publication = publish(due);
             async move {
                 if let Err(error) = publication.await {
                     tracing::warn!(%error, "recurring publication failed");
                 }
             }
-        })
+        })?;
+        Ok(())
     }
 
     /// Runs a local cron timer and waits for each invocation to finish.
@@ -142,7 +163,10 @@ impl Host {
         F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        self.local_cron_timer(name, schedule, watch::Sender::new(false), invoke)
+        self.local_cron_timer(name, schedule, watch::Sender::new(false), move |due, _| {
+            invoke(due)
+        })?;
+        Ok(())
     }
 
     /// Registers a storeless cron timer with pause, resume and manual trigger.
@@ -165,8 +189,16 @@ impl Host {
         PublishFut: Future<Output = Result<(), E>> + Send,
     {
         let paused = watch::Sender::new(false);
-        self.local_cron_timer(name, schedule, paused.clone(), dispatch)?;
-        Ok(LocalCronControl { paused, publish })
+        let status =
+            self.local_cron_timer(name, schedule.clone(), paused.clone(), move |due, _| {
+                dispatch(due)
+            })?;
+        Ok(LocalCronControl {
+            paused,
+            publish,
+            schedule,
+            status,
+        })
     }
 
     fn local_cron_timer<F, Fut>(
@@ -175,9 +207,9 @@ impl Host {
         schedule: CronSchedule,
         paused: watch::Sender<bool>,
         dispatch: F,
-    ) -> Result<(), HostError>
+    ) -> Result<watch::Receiver<CronTimerStatus>, HostError>
     where
-        F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
+        F: Fn(DateTime<Utc>, watch::Receiver<bool>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         if !self.mode().starts_messaging_services() {
@@ -215,7 +247,14 @@ impl Host {
                 }
                 context.set_ready(true);
                 loop {
-                    if *paused.borrow_and_update() {
+                    let is_paused = {
+                        let state = paused.borrow_and_update();
+                        if state.has_changed() {
+                            after = Utc::now().max(after);
+                        }
+                        *state
+                    };
+                    if is_paused {
                         tokio::select! {
                             biased;
                             () = context.cancelled() => return Ok(()),
@@ -249,15 +288,19 @@ impl Host {
                         schedule.name = %schedule_name,
                         schedule.occurrence = %due,
                     );
+                    let admission = paused.clone();
                     after = timer
-                        .dispatch(&schedule, due, &mut paused, async { dispatch(due).await })
+                        .dispatch(&schedule, due, &mut paused, async {
+                            dispatch(due, admission).await
+                        })
                         .instrument(occurrence)
                         .await?;
                 }
             }
         })?;
-        self.timers.send_modify(|timers| timers.push(observer));
-        Ok(())
+        self.timers
+            .send_modify(|timers| timers.push(observer.clone()));
+        Ok(observer)
     }
 }
 
