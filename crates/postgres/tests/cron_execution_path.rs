@@ -1,4 +1,4 @@
-//! Public cron selection takes account of the whole sampled week.
+//! Public cron selection samples a week and enforces the durable cadence floor.
 #![allow(clippy::unwrap_used)]
 
 use std::time::Duration;
@@ -33,6 +33,153 @@ fn automatic_path_uses_the_weekly_gap_and_the_scheduled_worker_floor() {
         ScheduledMessages
     );
     assert_eq!(every_second.execution_path(disabled).unwrap(), Timer);
+}
+
+#[test]
+fn elapsed_gaps_include_clock_changes_and_adjusted_missing_times() {
+    for (expression, zone, before, seconds) in [
+        (
+            "0,59 0,59 1,3 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T07:59:59Z",
+            1,
+        ),
+        (
+            "59 0,59 1,2 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T07:59:59Z",
+            1,
+        ),
+        (
+            "2 0 2,3 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T08:00:00Z",
+            2,
+        ),
+        (
+            "0,59 30,59 1,2 * OCT SUN",
+            "Australia/Lord_Howe",
+            "2026-10-03T15:29:59Z",
+            1,
+        ),
+        (
+            "0,55 0,59 1,3 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T07:59:55Z",
+            5,
+        ),
+    ] {
+        let schedule = CronSchedule::new(expression, Some(zone)).unwrap();
+        let first = before.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        assert_eq!(
+            schedule
+                .next_after(first - chrono::TimeDelta::seconds(1))
+                .unwrap(),
+            Some(first),
+            "{expression}"
+        );
+        assert_eq!(
+            schedule.next_after(first).unwrap(),
+            Some(first + chrono::TimeDelta::seconds(seconds)),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn timer_floor_uses_elapsed_time_at_zone_changes() {
+    for (expression, zone, rapid) in [
+        ("0,59 0,59 1,3 * MAR SUN", "America/Chicago", true),
+        ("59 0,59 1,2 * MAR SUN", "America/Chicago", true),
+        ("2 0 2,3 * MAR SUN", "America/Chicago", true),
+        ("0,59 30,59 1,2 * OCT SUN", "Australia/Lord_Howe", true),
+        ("0,59 0,59 1-1 * NOV SUN", "America/Chicago", true),
+        ("0,55 0,59 1,3 * MAR SUN", "America/Chicago", false),
+        ("5 0 2,3 * MAR SUN", "America/Chicago", false),
+        ("0,59 0,59 1,3 * MAR MON", "America/Chicago", false),
+        ("0,59 0,59 1,3 * MAR SUN", "America/Phoenix", false),
+    ] {
+        let schedule = CronSchedule::new(expression, Some(zone)).unwrap();
+        let options = CronExecutionOptions {
+            timer_threshold: Duration::ZERO,
+            ..CronExecutionOptions::default()
+        };
+        let expected = if rapid { Timer } else { ScheduledMessages };
+        for automatic in [options, CronExecutionOptions::default()] {
+            assert_eq!(
+                schedule.execution_path(automatic).unwrap(),
+                expected,
+                "{expression} {zone}"
+            );
+        }
+        let forced = schedule.execution_path(CronExecutionOptions {
+            override_path: Some(ScheduledMessages),
+            ..options
+        });
+        assert_eq!(forced.is_err(), rapid, "{expression} {zone}");
+    }
+}
+
+#[test]
+fn sparse_bursts_below_five_seconds_always_require_timers() {
+    let disabled = CronExecutionOptions {
+        timer_threshold: Duration::ZERO,
+        ..CronExecutionOptions::default()
+    };
+    for (expression, zone) in [
+        ("* * * 15 * *", None),
+        ("0,30,34 0 8 * DEC *", Some("America/Chicago")),
+        ("*/7 * 9 29 FEB *", None), // 56 to 00 across adjacent minutes
+        ("0,59 0,59 9,10 L-2 * *", None),
+        ("0,59 0,59 0,23 15,16 * *", None),
+    ] {
+        let schedule = CronSchedule::new(expression, zone).unwrap();
+        for options in [CronExecutionOptions::default(), disabled] {
+            assert_eq!(
+                schedule.execution_path(options).unwrap(),
+                Timer,
+                "{expression}"
+            );
+        }
+        assert!(
+            matches!(
+                schedule.execution_path(CronExecutionOptions {
+                    override_path: Some(ScheduledMessages),
+                    ..disabled
+                }),
+                Err(raddle_postgres::Error::Invalid(
+                    "cron cadence is too fast for durable scheduling"
+                ))
+            ),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn sparse_schedules_keep_the_weekly_threshold_and_strict_floor() {
+    for expression in [
+        "*/5 * * 15 * *",
+        "0,55 * * * DEC *",
+        "0,59 0 9 15 * *",
+        "0,59 0,59 0,23 15 * *",
+        "*/10 9-17 15 * *",
+        "0 9 29 FEB *",
+    ] {
+        let schedule = CronSchedule::new(expression, None).unwrap();
+        for override_path in [None, Some(ScheduledMessages)] {
+            assert_eq!(
+                schedule
+                    .execution_path(CronExecutionOptions {
+                        override_path,
+                        ..CronExecutionOptions::default()
+                    })
+                    .unwrap(),
+                ScheduledMessages,
+                "{expression}"
+            );
+        }
+    }
 }
 
 #[test]
