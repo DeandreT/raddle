@@ -12,6 +12,9 @@ use crate::routing::{
     ExplainedRoute, Key, MessageRole, RoutingConfig, RoutingError, SourceOptions,
 };
 
+mod configured;
+pub use configured::BusConfiguration;
+
 /// Stable qualified wire contract and its exact schema version.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ContractIdentity {
