@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::Envelope;
 use sqlx::Row;
@@ -6,7 +8,7 @@ use uuid::Uuid;
 use super::{CronSchedule, OccurrenceEnvelope, ScheduleKey, control, cron, occurrence_id};
 use crate::{
     Error, Scope, Store,
-    cluster::{Cluster, Lease},
+    cluster::{Cluster, ClusterError, Lease},
 };
 
 /// A leased timer bound to one registered cron incarnation. Ownership and
@@ -39,11 +41,10 @@ impl Store {
                 "cron timer requires a local application agent",
             ));
         }
-        let mut scope = self.begin().await?;
-        scope.enforce_agent(cluster, lease).await?;
+        let mut scope = fenced_scope(self, cluster, lease).await?;
         let row = sqlx::query(
             "SELECT incarnation,cron_expression,cron_timezone,cancelled,preschedule,next_due,
-                    pending_jobs,timer_namespace,timer_agent,timer_after
+                    pending_jobs,pending_needs_repair,timer_namespace,timer_agent,timer_after
              FROM raddle_recurring WHERE tenant=$1 AND source=$2 AND name=$3 FOR UPDATE",
         )
         .bind(key.tenant())
@@ -89,6 +90,16 @@ impl Store {
             let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
                 .fetch_one(scope.connection())
                 .await?;
+            if due <= now
+                && (row.try_get::<bool, _>("pending_needs_repair")?
+                    || untouched.len() != jobs.len())
+            {
+                // The old scheduler owes a specific materialized firing, not
+                // general outage backfill. Let it repair under its normal rules.
+                return Err(Error::Invalid(
+                    "repair due recurring booking before timer adoption",
+                ));
+            }
             let after = if due > now && untouched.iter().all(|ready| *ready) {
                 control::cancel_pending(&mut scope, &jobs).await?;
                 due - TimeDelta::seconds(1)
@@ -138,8 +149,9 @@ impl RecurringTimer {
         &self.cron
     }
 
-    /// Returns the canonical envelope and a fenced transaction for this tick.
-    /// Commit the effects with this scope. A paused, early or already consumed
+    /// Waits for a tick using PostgreSQL time. An early wake releases the
+    /// entire transaction before waiting, then rechecks the same grid instant.
+    /// Commit the effects with the returned scope. A paused or already consumed
     /// tick yields `None`; a lost lease or superseded definition stops the timer.
     pub async fn begin_occurrence(
         &self,
@@ -148,37 +160,44 @@ impl RecurringTimer {
         if due < self.first || self.cron.next_after(due - TimeDelta::seconds(1))? != Some(due) {
             return Err(Error::Invalid("invalid leased cron occurrence"));
         }
-        let mut scope = self.store.begin().await?;
-        scope.enforce_agent(&self.cluster, &self.lease).await?;
-        let row = sqlx::query(
-            "SELECT envelope,paused_at,timer_after FROM raddle_recurring
+        loop {
+            let mut scope = fenced_scope(&self.store, &self.cluster, &self.lease).await?;
+            let row = sqlx::query(
+                "SELECT envelope,paused_at,timer_after FROM raddle_recurring
              WHERE tenant=$1 AND source=$2 AND name=$3 AND incarnation=$4 AND NOT cancelled
                AND timer_namespace=$5 AND timer_agent=$6 FOR UPDATE",
-        )
-        .bind(self.key.tenant())
-        .bind(self.key.source())
-        .bind(self.key.name())
-        .bind(self.incarnation)
-        .bind(self.lease.namespace())
-        .bind(self.lease.agent())
-        .fetch_optional(scope.connection())
-        .await?
-        .ok_or(Error::ScheduleCancelled)?;
-        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(scope.connection())
-            .await?;
-        if row
-            .try_get::<Option<DateTime<Utc>>, _>("paused_at")?
-            .is_some()
-            || due <= row.try_get::<DateTime<Utc>, _>("timer_after")?
-            || due > now
-        {
-            scope.rollback().await?;
-            return Ok(None);
-        }
-        let envelope = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?
-            .materialize(due, occurrence_id(self.incarnation, due))?;
-        sqlx::query(
+            )
+            .bind(self.key.tenant())
+            .bind(self.key.source())
+            .bind(self.key.name())
+            .bind(self.incarnation)
+            .bind(self.lease.namespace())
+            .bind(self.lease.agent())
+            .fetch_optional(scope.connection())
+            .await?
+            .ok_or(Error::ScheduleCancelled)?;
+            let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(scope.connection())
+                .await?;
+            if due > now {
+                let delay = (due - now)
+                    .to_std()
+                    .map_err(|_| Error::Invalid("invalid timer delay"))?;
+                scope.rollback().await?;
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            if row
+                .try_get::<Option<DateTime<Utc>>, _>("paused_at")?
+                .is_some()
+                || due <= row.try_get::<DateTime<Utc>, _>("timer_after")?
+            {
+                scope.rollback().await?;
+                return Ok(None);
+            }
+            let envelope = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?
+                .materialize(due, occurrence_id(self.incarnation, due))?;
+            sqlx::query(
             "UPDATE raddle_recurring SET timer_after=$4 WHERE tenant=$1 AND source=$2 AND name=$3",
         )
         .bind(self.key.tenant())
@@ -187,6 +206,46 @@ impl RecurringTimer {
         .bind(due)
         .execute(scope.connection())
         .await?;
-        Ok(Some((envelope, scope)))
+            return Ok(Some((envelope, scope)));
+        }
+    }
+
+    /// Computes the next future tick after a completed or skipped occurrence
+    /// on the database clock, without accumulating handler latency.
+    pub async fn next_after_tick(
+        &self,
+        due: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, Error> {
+        let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.store.pool)
+            .await?;
+        self.cron.next_after(now.max(due))
+    }
+}
+
+// Only retry a refused NOWAIT fence, before touching the schedule or invoking
+// the callback. Each retry starts a fresh transaction and validates the lease.
+async fn fenced_scope(
+    store: &Store,
+    cluster: &Cluster,
+    lease: &Lease,
+) -> Result<Scope<'static>, Error> {
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        let mut scope = store.begin().await?;
+        match scope.enforce_agent(cluster, lease).await {
+            Ok(()) => return Ok(scope),
+            Err(ClusterError::Database(error))
+                if backoff < Duration::from_secs(2)
+                    && error
+                        .as_database_error()
+                        .is_some_and(|err| err.code().as_deref() == Some("55P03")) =>
+            {
+                scope.rollback().await?;
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
 }

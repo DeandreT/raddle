@@ -291,11 +291,44 @@ async fn a_committed_tick_fences_duplicate_callbacks_for_the_same_assignment(poo
         .unwrap();
     let due = timer.first_due();
     assert_eq!(due, duplicate.first_due());
-    assert!(timer.begin_occurrence(due).await.unwrap().is_none());
-    tokio::time::sleep((due - Utc::now()).to_std().unwrap()).await;
-    let (first, transaction) = timer.begin_occurrence(due).await.unwrap().unwrap();
+    let early = timer.begin_occurrence(due);
+    tokio::pin!(early);
+    assert!(
+        timeout(Duration::from_millis(100), &mut early)
+            .await
+            .is_err()
+    );
+    // Neither the schedule nor the namespace stays locked during the wait.
+    let mut competing = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM raddle_cluster_namespaces, raddle_recurring FOR UPDATE NOWAIT")
+        .execute(&mut *competing)
+        .await
+        .unwrap();
+    competing.rollback().await.unwrap();
+    let (first, mut transaction) = timeout(WAIT, early).await.unwrap().unwrap().unwrap();
+    let observed: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(transaction.connection())
+        .await
+        .unwrap();
+    assert!(observed >= due);
+    assert_eq!(
+        RecurringOccurrence::from_envelope(&first)
+            .unwrap()
+            .occurred_at,
+        due
+    );
     transaction.rollback().await.unwrap();
-    let (second, transaction) = duplicate.begin_occurrence(due).await.unwrap().unwrap();
+    let mut busy = store.begin().await.unwrap();
+    busy.enforce_agent(&cluster, &lease).await.unwrap();
+    let retry = duplicate.begin_occurrence(due);
+    tokio::pin!(retry);
+    assert!(
+        timeout(Duration::from_millis(100), &mut retry)
+            .await
+            .is_err()
+    );
+    busy.rollback().await.unwrap();
+    let (second, transaction) = timeout(WAIT, retry).await.unwrap().unwrap().unwrap();
     assert_eq!(first.id(), second.id());
     transaction.commit(Utc::now()).await.unwrap();
     assert!(timer.begin_occurrence(due).await.unwrap().is_none());
@@ -306,6 +339,65 @@ async fn a_committed_tick_fences_duplicate_callbacks_for_the_same_assignment(poo
         timer.begin_occurrence(due).await,
         Err(Error::ScheduleCancelled)
     ));
+}
+
+#[sqlx::test(migrations = "../postgres/migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn adoption_preserves_due_repairs_until_the_scheduler_restores_custody(pool: PgPool) {
+    let key = ScheduleKey::new("north", "app", "rollup").unwrap();
+    let store = Store::new(pool.clone());
+    let (cluster, _, member) = coordinator(&pool).await;
+    let lease = cluster.acquire(&member, AGENT).await.unwrap().unwrap();
+    register(
+        &store,
+        &definition(&key, Utc::now() - TimeDelta::seconds(10)),
+    )
+    .await;
+    let scheduler = RecurringScheduler::new(store.clone());
+    assert_eq!(scheduler.run_once(1, 1).await.unwrap().occurrences, 1);
+    let booking = || {
+        sqlx::query_as::<_, (Uuid, DateTime<Utc>)>(
+            "SELECT message_id,available_at FROM raddle_jobs",
+        )
+        .fetch_all(&pool)
+    };
+    let original = booking().await.unwrap();
+    assert_eq!(original.len(), 1);
+    for explicit in [true, false] {
+        let mut scope = store.begin().await.unwrap();
+        if explicit {
+            assert_eq!(
+                scope
+                    .cancel_pending_recurring_occurrence(&key)
+                    .await
+                    .unwrap(),
+                1
+            );
+        } else {
+            sqlx::query("DELETE FROM raddle_jobs")
+                .execute(scope.connection())
+                .await
+                .unwrap();
+        }
+        scope.commit(Utc::now()).await.unwrap();
+        assert!(matches!(
+            store.adopt_recurring_timer(&key, &cluster, &lease).await,
+            Err(Error::Invalid(
+                "repair due recurring booking before timer adoption"
+            ))
+        ));
+        let state = store.recurring_state(&key).await.unwrap().unwrap();
+        assert_eq!(state.execution_path, CronExecutionPath::ScheduledMessages);
+        assert_eq!(state.next_due, Some(original[0].1));
+        assert_eq!(scheduler.run_once(1, 1).await.unwrap().occurrences, 1);
+        assert_eq!(booking().await.unwrap(), original);
+    }
+    let timer = store
+        .adopt_recurring_timer(&key, &cluster, &lease)
+        .await
+        .unwrap();
+    assert!(timer.first_due() > original[0].1);
+    assert_eq!(booking().await.unwrap(), original);
 }
 
 #[sqlx::test(migrations = "../postgres/migrations")]

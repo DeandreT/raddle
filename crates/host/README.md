@@ -45,7 +45,10 @@ success; a rejected tick rolls back and the loop skips to the next future tick.
 External actions are outside the transaction.
 
 The transition withdraws a future booking only while its routes are untouched.
-Due or started deliveries remain in ordinary worker custody. Keep the ordinary
+Due or started deliveries remain in ordinary worker custody. If a due booking
+needs repair, let the scheduler restore it before requesting START again.
+The timer waits on PostgreSQL time and retries brief namespace lock conflicts
+before invoking the callback. Keep the ordinary
 scheduler running for manual triggers, or use `stage_manual_cron_occurrence`.
 Pauses, queued manual IDs and the schedule incarnation survive adoption.
 `Store::recurring_state` reports the execution path and next grid instant.

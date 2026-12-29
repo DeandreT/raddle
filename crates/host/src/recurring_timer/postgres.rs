@@ -48,15 +48,7 @@ impl Host {
                 store.clone(),
                 invoke.clone(),
             );
-            async move {
-                let first = schedule
-                    .next_after(Utc::now())
-                    .map_err(|_| ServiceFailure::Permanent)?;
-                run_timer(context, &schedule, lease.agent(), first, |due| {
-                    run_occurrence(&cluster, &lease, &store, due, &*invoke)
-                })
-                .await
-            }
+            async move { run_timer(context, &schedule, &cluster, &lease, &store, &*invoke).await }
         })
     }
 
@@ -94,7 +86,13 @@ impl Host {
             let (cluster, key, store, invoke) =
                 (cluster.clone(), key.clone(), store.clone(), invoke.clone());
             async move {
-                let timer = match store.adopt_recurring_timer(&key, &cluster, &lease).await {
+                let mut context = context;
+                let adoption = tokio::select! {
+                    biased;
+                    () = context.cancelled() => return Ok(()),
+                    result = store.adopt_recurring_timer(&key, &cluster, &lease) => result,
+                };
+                let timer = match adoption {
                     Ok(timer) => timer,
                     Err(Error::Cluster(ClusterError::StaleLease) | Error::ScheduleCancelled) => {
                         return Ok(());
@@ -105,32 +103,29 @@ impl Host {
                     ) => return Err(ServiceFailure::Transient),
                     Err(_) => return Err(ServiceFailure::Permanent),
                 };
-                run_timer(
-                    context,
-                    timer.schedule(),
-                    key.name(),
-                    Some(timer.first_due()),
-                    |due| run_registered(&timer, due, &*invoke),
-                )
-                .await
+                run_registered(context, &timer, key.name(), &*invoke).await
             }
         })
     }
 }
 
-async fn run_timer<F, Fut>(
+async fn run_timer<F>(
     mut context: ServiceContext,
     schedule: &CronSchedule,
-    name: &str,
-    mut next: Option<DateTime<Utc>>,
-    fire: F,
+    cluster: &Cluster,
+    lease: &Lease,
+    store: &Store,
+    invoke: &F,
 ) -> Result<(), ServiceFailure>
 where
-    F: Fn(DateTime<Utc>) -> Fut,
-    Fut: Future<Output = Result<ControlFlow<()>, ServiceFailure>>,
+    F: for<'a> Fn(DateTime<Utc>, &'a mut Scope<'static>) -> HandlerFuture<'a>,
 {
+    let mut after = Utc::now();
     context.set_ready(true);
-    while let Some(due) = next {
+    while let Some(due) = schedule
+        .next_after(after)
+        .map_err(|_| ServiceFailure::Permanent)?
+    {
         let delay = due
             .signed_duration_since(Utc::now())
             .to_std()
@@ -143,52 +138,68 @@ where
         let occurrence = tracing::info_span!(
             parent: None,
             "raddle.recurring.occurrence",
-            schedule.name = name,
+            schedule.name = lease.agent(),
             schedule.occurrence = %due,
         );
-        if fire(due).instrument(occurrence).await?.is_break() {
+        if run_occurrence(cluster, lease, store, due, invoke)
+            .instrument(occurrence)
+            .await?
+            .is_break()
+        {
             return Ok(());
         }
-        next = schedule
-            .next_after(Utc::now().max(due))
-            .map_err(|_| ServiceFailure::Permanent)?;
+        after = Utc::now().max(due);
     }
     Ok(())
 }
 
 async fn run_registered<F>(
+    mut context: ServiceContext,
     timer: &RecurringTimer,
-    due: DateTime<Utc>,
+    name: &str,
     invoke: &F,
-) -> Result<ControlFlow<()>, ServiceFailure>
+) -> Result<(), ServiceFailure>
 where
     F: for<'a> Fn(Envelope, &'a mut Scope<'static>) -> HandlerFuture<'a>,
 {
-    let (envelope, mut scope) = match timer.begin_occurrence(due).await {
-        Ok(Some(occurrence)) => occurrence,
-        Ok(None) => return Ok(ControlFlow::Continue(())),
-        Err(Error::Cluster(ClusterError::StaleLease) | Error::ScheduleCancelled) => {
-            return Ok(ControlFlow::Break(()));
+    let mut next = Some(timer.first_due());
+    context.set_ready(true);
+    while let Some(due) = next {
+        let admitted = tokio::select! {
+            biased;
+            () = context.cancelled() => return Ok(()),
+            result = timer.begin_occurrence(due) => result,
+        };
+        match admitted {
+            Ok(Some((envelope, mut scope))) => {
+                let span = tracing::info_span!(
+                    parent: None, "raddle.recurring.occurrence",
+                    schedule.name = name, schedule.occurrence = %due,
+                );
+                let result = if invoke(envelope, &mut scope).instrument(span).await.is_ok() {
+                    scope.commit(Utc::now()).await
+                } else {
+                    scope.rollback().await
+                };
+                result.map_err(|_| ServiceFailure::Transient)?;
+            }
+            Ok(None) => {}
+            Err(Error::Cluster(ClusterError::StaleLease) | Error::ScheduleCancelled) => {
+                return Ok(());
+            }
+            Err(
+                Error::Database(_)
+                | Error::Cluster(ClusterError::Database(_) | ClusterError::Timeout),
+            ) => return Err(ServiceFailure::Transient),
+            Err(_) => return Err(ServiceFailure::Permanent),
         }
-        Err(Error::Cluster(ClusterError::Database(error)))
-            if error
-                .as_database_error()
-                .is_some_and(|err| err.code().as_deref() == Some("55P03")) =>
-        {
-            return Ok(ControlFlow::Continue(()));
-        }
-        Err(
-            Error::Database(_) | Error::Cluster(ClusterError::Database(_) | ClusterError::Timeout),
-        ) => return Err(ServiceFailure::Transient),
-        Err(_) => return Err(ServiceFailure::Permanent),
-    };
-    let result = if invoke(envelope, &mut scope).await.is_ok() {
-        scope.commit(Utc::now()).await
-    } else {
-        scope.rollback().await
-    };
-    result.map_err(|_| ServiceFailure::Transient)?;
-    Ok(ControlFlow::Continue(()))
+        next = tokio::select! {
+            biased;
+            () = context.cancelled() => return Ok(()),
+            result = timer.next_after_tick(due) => result.map_err(|_| ServiceFailure::Transient)?,
+        };
+    }
+    Ok(())
 }
 
 async fn run_occurrence<F>(
