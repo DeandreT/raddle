@@ -199,6 +199,11 @@ impl Worker {
 }
 
 impl ExclusiveInbox {
+    /// Assignment name used by [`crate::cluster::AgentSpec::exclusive_inbox`].
+    pub fn agent_name(destination: &str) -> Result<String, ClusterError> {
+        exclusive_inbox_agent(destination)
+    }
+
     pub(crate) fn store(&self) -> &crate::Store {
         &self.worker.store
     }
@@ -360,6 +365,37 @@ impl ExclusiveInbox {
     /// Use [`Self::release_abandoned`] separately to return expired claims to Ready.
     pub async fn run_once(&mut self) -> Result<bool, Error> {
         self.run_with_assignment(None).await
+    }
+
+    /// Recovers up to `release_limit` abandoned claims (1–256) and processes
+    /// at most one delivery under the caller's exclusive inbox assignment.
+    /// The caller owns renewal and must join this poll before transferring
+    /// the assignment. Use the same database, schema and cluster namespace
+    /// for every owner of this destination. Do not mix with Solo polling.
+    ///
+    /// Release, claim, execution and separate failure settlement each check
+    /// the supplied lease. The execution transaction holds the assignment
+    /// row through handler completion without locking the whole namespace.
+    /// As with [`Self::run_once`], true includes terminal disposal. False
+    /// means latched, busy or empty; it does not confirm a live grant.
+    pub async fn poll_assigned(
+        &mut self,
+        cluster: &Cluster,
+        lease: &Lease,
+        release_limit: u32,
+    ) -> Result<bool, Error> {
+        if lease.agent() != Self::agent_name(&self.destination)? {
+            return Err(ClusterError::StaleLease.into());
+        }
+        let assignment = Some(Assignment::Shard(cluster, lease));
+        if self
+            .release_with_assignment(release_limit, assignment)
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.run_with_assignment(assignment).await
     }
 
     pub(crate) async fn run_with_assignment(
