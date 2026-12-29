@@ -314,6 +314,88 @@ async fn hosted_outbox_stop_preserves_unconfirmed_send_and_cooldown(pool: PgPool
     tcp.stop().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn excluded_unroutable_sends_neither_trip_nor_dilute_the_hosted_sender_circuit() {
+    use raddle::transport::Transport;
+
+    struct Script(Arc<Mutex<Vec<u32>>>);
+    impl Transport for Script {
+        async fn publish(
+            &self,
+            destination: &str,
+            envelope: &Envelope,
+        ) -> Result<(), TransportError> {
+            assert_eq!(destination, OUTBOX);
+            let Work(n) = envelope.decode::<Work>().unwrap();
+            self.0.lock().unwrap().push(n);
+            match n {
+                1 | 3 | 6 => Err(TransportError::Unroutable),
+                2 | 4 | 7 => Err(TransportError::Transient),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    let pause = Duration::from_secs(5);
+    let circuit = CircuitBreaker::new(CircuitOptions {
+        minimum_samples: 2,
+        failure_basis_points: 10_000,
+        pause,
+        include: ErrorFilter::typed::<TransportError>(),
+        exclude: Some(ErrorFilter::predicate(|error| {
+            error.downcast_ref() == Some(&TransportError::Unroutable)
+        })),
+        ..Default::default()
+    })
+    .unwrap();
+    let host = Host::new(GRACE).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder
+        .remote_for_host(OUTBOX, Script(calls.clone()), &host.handle(), Some(circuit))
+        .unwrap();
+    let bus = builder.build();
+    let origin = TrustedOrigin::authenticated("tenant", "source", None).unwrap();
+    // A missing application route never reaches the configured publisher.
+    assert!(matches!(
+        bus.send(&Work(0), origin.clone()).await,
+        Err(BusError::NoRoute)
+    ));
+    assert!(calls.lock().unwrap().is_empty());
+    let send = |n| {
+        let origin = origin.clone();
+        let bus = &bus;
+        async move { bus.send_to(OUTBOX, &Work(n), origin).await }
+    };
+
+    // Counting an exclusion as a failure would pause too early. Counting it
+    // as a success would prevent the two network failures reaching 100%.
+    for (n, expected) in [
+        (1, TransportError::Unroutable),
+        (2, TransportError::Transient),
+        (3, TransportError::Unroutable),
+        (4, TransportError::Transient),
+    ] {
+        assert!(matches!(send(n).await, Err(BusError::Transport(error)) if error == expected));
+    }
+    assert!(matches!(send(5).await, Err(BusError::SendingPaused)));
+    tokio::time::advance(pause).await;
+    // An excluded probe releases the slot without resetting the circuit.
+    assert!(matches!(
+        send(6).await,
+        Err(BusError::Transport(TransportError::Unroutable))
+    ));
+    assert!(matches!(
+        send(7).await,
+        Err(BusError::Transport(TransportError::Transient))
+    ));
+    assert!(matches!(send(8).await, Err(BusError::SendingPaused)));
+    tokio::time::advance(pause).await;
+    send(9).await.unwrap();
+    send(10).await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), [1, 2, 3, 4, 6, 7, 9, 10]);
+}
+
 #[derive(Clone, Default)]
 struct SendEvents(Arc<Mutex<Vec<tracing::Level>>>);
 
