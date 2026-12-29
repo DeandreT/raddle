@@ -42,6 +42,8 @@ mod custom_recovery;
 mod exception_hooks;
 #[path = "durable_policies/handler_outcomes.rs"]
 mod handler_outcomes;
+#[path = "durable_policies/labeled_faults.rs"]
+mod labeled_faults;
 #[path = "durable_policies/no_handlers.rs"]
 mod no_handlers;
 #[path = "durable_policies/policy_clock.rs"]
