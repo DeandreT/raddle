@@ -47,7 +47,9 @@ pub use postgres_agent_placement::{
     PostgresAgentPlacement, PostgresAgentPlacementPass, UnplacedAgent,
 };
 pub use postgres_agent_start::PostgresAgentStart;
-pub use recurring_timer::{LocalCronControl, LocalCronTriggerError};
+pub use recurring_timer::{
+    CronTimerOwner, CronTimerStatus, LocalCronControl, LocalCronTriggerError,
+};
 pub use service::{
     PanicPolicy, RestartPolicy, ServiceContext, ServiceFailure, ServiceState, Status,
 };

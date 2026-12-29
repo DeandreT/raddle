@@ -29,6 +29,17 @@ store. It waits for the invocation to finish and picks the next cron instant
 afterward. Missed ticks are not queued or replayed after restart. The callback
 can invoke a typed runtime handler directly and owns its error policy.
 
+`HostHandle::cron_timers()` reports each registered local timer's name,
+execution path, owner and cumulative skipped occurrences. Ownership starts
+when the task runs and ends when it exits. While an automatic callback runs,
+the timer counts each elapsed cron instant, including ticks crossed during
+a late wake. It never queues those ticks. Paused time, manual triggers and
+time before startup do not add to the count. If the timer observes a change
+in pause state, it excludes the interval since its previous observation,
+including when a pause and resume happened during one delayed wake.
+A direct callback can log a handler error and return to continue on the
+next future tick.
+
 `Host::postgres_startable_cron_timer` registers a Balanced agent on the
 ordinary START route. Its callback runs in the same PostgreSQL transaction as
 the assignment fence. Loss of that assignment ends the timer; the successor

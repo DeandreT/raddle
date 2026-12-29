@@ -50,6 +50,7 @@ fn local_cron_timers_require_a_messaging_mode_before_registration() {
         }
         let count = if allowed { 3 } else { 0 };
         assert_eq!(host.handle().snapshot().services.len(), count, "{mode:?}");
+        assert_eq!(host.handle().cron_timers().len(), count, "{mode:?}");
         host.service("app", RestartPolicy::NEVER, |_| async { Ok(()) })
             .unwrap();
         assert_eq!(
@@ -82,7 +83,7 @@ async fn local_cron_timer_skips_overlapping_ticks_and_keeps_its_cron_grid() {
     let started = Utc::now();
     host.cron_timer_skip_while_running(
         "rollup",
-        CronSchedule::new("* * * * * *", Some("America/Chicago")).unwrap(),
+        CronSchedule::new("*/2 * * * * *", Some("America/Chicago")).unwrap(),
         move |due| {
             let runtime = runtime.clone();
             async move { runtime.invoke(Rollup(due)).await.unwrap() }
@@ -98,7 +99,8 @@ async fn local_cron_timer_skips_overlapping_ticks_and_keeps_its_cron_grid() {
     assert!(first > started);
     assert_eq!(first.timestamp_subsec_nanos(), 0);
 
-    tokio::time::sleep(Duration::from_millis(2200)).await;
+    tokio::time::sleep(Duration::from_millis(4200)).await;
+    assert!(handle.cron_timers()[0].skipped >= 2);
     assert!(
         invocations.try_recv().is_err(),
         "overlapping invocation started"
@@ -109,7 +111,11 @@ async fn local_cron_timer_skips_overlapping_ticks_and_keeps_its_cron_grid() {
         .await
         .unwrap()
         .unwrap();
-    assert!(second > resumed && second >= first + TimeDelta::seconds(3));
+    assert!(second > resumed && second >= first + TimeDelta::seconds(6));
+    assert_eq!(
+        handle.cron_timers()[0].skipped,
+        (second - first).num_seconds() as u64 / 2 - 1
+    );
     assert_eq!(second.timestamp_subsec_nanos(), 0);
 
     handle.shutdown();
