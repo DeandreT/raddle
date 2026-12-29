@@ -19,6 +19,26 @@ send confirmation is uncertain, so retries retain the original envelope identity
 Durability also depends on the application's exchanges, bindings, and queue
 configuration. Use `declare_topology` to set up a validated owned plan explicitly.
 
+`BrokerRegistry::new([("east", &east), ("west", &west)])` freezes names for
+application-owned connections. Declare the same topology on each selected broker.
+Call `registry.topic_publisher(scope, &topology, route)` for each remote alias.
+`BrokerScope::Named("east")` always uses east. For tenant routing use
+`BrokerScope::Tenants { bindings: &[("A", "east"), ("B", "west")], default: None }`.
+The bus checks the exact trusted tenant before ordinary fanout. Headers and
+payload claims have no authority. `Some("west")` explicitly shares west with
+missing and unknown tenants; a failed send never switches brokers. Publishers
+retain their channels after registry drop. Closing a connection affects every
+publisher sharing it. Bind receiving endpoints to trusted ingress separately.
+
+By default ordinary sends use the route's fixed key. Before `BusBuilder::remote`,
+call `publisher.with_topic::<Order>(order_topic)` with a deterministic
+`fn(&Order) -> Topic` to choose a concrete key inside that exchange. Register
+both local and remote routes for `Order` to publish to both. Each branch keeps
+its own completion semantics; a later failure cannot undo earlier effects.
+`broadcast_to_topic` uses its explicit key and expiration on the remote endpoint
+alone. Ordinary expiring sends lack a trusted tenant argument in `Transport`
+and are unsupported by `BrokerPublisher`.
+
 For a `ServerlessWithOutbox` application whose queues may appear after the
 request, register `publisher.retry_missing_queues()` with `BusBuilder::remote`.
 A mandatory `NO_ROUTE` return on the default exchange then leaves the original
