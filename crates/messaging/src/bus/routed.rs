@@ -1040,7 +1040,11 @@ impl MessageBus {
                     .submit_inline(async {
                         // A local admission permit can arrive long after receive.
                         if let Some(grant) = native_slot {
-                            grant.check().await.map_err(|_| QueueError::Cancelled)?;
+                            // Keep the PostgreSQL transaction future out of every
+                            // nested dispatch, including ordinary sends without a grant.
+                            Box::pin(grant.check())
+                                .await
+                                .map_err(|_| QueueError::Cancelled)?;
                         }
                         if expires_at.is_some_and(|at| at <= Utc::now()) {
                             if native_slot.is_some() {
