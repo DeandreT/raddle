@@ -1,4 +1,4 @@
-//! Public cron selection takes account of the whole sampled week.
+//! Public cron selection samples a week and enforces the durable cadence floor.
 #![allow(clippy::unwrap_used)]
 
 use std::time::Duration;
@@ -33,6 +33,68 @@ fn automatic_path_uses_the_weekly_gap_and_the_scheduled_worker_floor() {
         ScheduledMessages
     );
     assert_eq!(every_second.execution_path(disabled).unwrap(), Timer);
+}
+
+#[test]
+fn sparse_bursts_below_five_seconds_always_require_timers() {
+    let disabled = CronExecutionOptions {
+        timer_threshold: Duration::ZERO,
+        ..CronExecutionOptions::default()
+    };
+    for (expression, zone) in [
+        ("* * * 15 * *", None),
+        ("0,30,34 0 8 * DEC *", Some("America/Chicago")),
+        ("*/7 * 9 29 FEB *", None), // 56 to 00 across adjacent minutes
+        ("0,59 0,59 9,10 L-2 * *", None),
+        ("0,59 0,59 0,23 15,16 * *", None),
+    ] {
+        let schedule = CronSchedule::new(expression, zone).unwrap();
+        for options in [CronExecutionOptions::default(), disabled] {
+            assert_eq!(
+                schedule.execution_path(options).unwrap(),
+                Timer,
+                "{expression}"
+            );
+        }
+        assert!(
+            matches!(
+                schedule.execution_path(CronExecutionOptions {
+                    override_path: Some(ScheduledMessages),
+                    ..disabled
+                }),
+                Err(raddle_postgres::Error::Invalid(
+                    "cron cadence is too fast for durable scheduling"
+                ))
+            ),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn sparse_schedules_keep_the_weekly_threshold_and_strict_floor() {
+    for expression in [
+        "*/5 * * 15 * *",
+        "0,55 * * * DEC *",
+        "0,59 0 9 15 * *",
+        "0,59 0,59 0,23 15 * *",
+        "*/10 9-17 15 * *",
+        "0 9 29 FEB *",
+    ] {
+        let schedule = CronSchedule::new(expression, None).unwrap();
+        for override_path in [None, Some(ScheduledMessages)] {
+            assert_eq!(
+                schedule
+                    .execution_path(CronExecutionOptions {
+                        override_path,
+                        ..CronExecutionOptions::default()
+                    })
+                    .unwrap(),
+                ScheduledMessages,
+                "{expression}"
+            );
+        }
+    }
 }
 
 #[test]

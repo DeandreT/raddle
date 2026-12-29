@@ -133,7 +133,8 @@ impl CronSchedule {
 
     /// Resolves the path at configuration time, without starting either runner.
     /// The shortest gap over a fixed UTC week determines automatic selection,
-    /// so weekday-only and business-hour schedules agree across nodes.
+    /// so weekday-only and business-hour schedules agree across nodes. The
+    /// five-second floor also applies to bursts outside that sample.
     pub fn execution_path(
         &self,
         options: CronExecutionOptions,
@@ -152,7 +153,7 @@ impl CronSchedule {
         } else {
             options.timer_threshold.max(floor)
         };
-        if self.has_gap_below(cutoff)? {
+        if self.has_gap_below(cutoff, floor)? {
             if force_scheduled {
                 return Err(Error::Invalid(
                     "cron cadence is too fast for durable scheduling",
@@ -163,13 +164,34 @@ impl CronSchedule {
         Ok(ScheduledMessages)
     }
 
-    fn has_gap_below(&self, cutoff: Duration) -> Result<bool, Error> {
+    fn has_gap_below(&self, cutoff: Duration, floor: Duration) -> Result<bool, Error> {
         // Midnight UTC on Saturday, 2000-01-01 covers every weekday once.
         let anchor = DateTime::UNIX_EPOCH + TimeDelta::seconds(946_684_800);
         let end = anchor + TimeDelta::days(7);
         let Some(mut start) = self.next_after(anchor)? else {
             return Ok(false);
         };
+        // Every selected minute uses the same seconds. Check that field even
+        // when no dates match the sample, without walking every tick in a burst.
+        let pattern = &self.cron.pattern;
+        let seconds = pattern.seconds.values();
+        if seconds
+            .windows(2)
+            .any(|s| u64::from(s[1] - s[0]) < floor.as_secs())
+        {
+            return Ok(true);
+        }
+        // A short gap can also straddle a minute, but only if both minutes
+        // actually run (e.g. 0,59 once an hour is safe).
+        if let (Some(first), Some(last)) = (seconds.first(), seconds.last())
+            && u64::from(60 + first - last) < floor.as_secs()
+            && self.has_adjacent_minutes(anchor + TimeDelta::seconds(i64::from(*first)))?
+        {
+            return Ok(true);
+        }
+        if cutoff == floor {
+            return Ok(false);
+        }
         while start < end {
             let Some(next) = self.next_after(start)? else {
                 break;
@@ -182,6 +204,35 @@ impl CronSchedule {
                 return Ok(true);
             }
             start = next;
+        }
+        Ok(false)
+    }
+
+    fn has_adjacent_minutes(&self, anchor: DateTime<Utc>) -> Result<bool, Error> {
+        let pattern = &self.cron.pattern;
+        for (values, last) in [(pattern.minutes.values(), 59), (pattern.hours.values(), 23)] {
+            if values.windows(2).any(|v| v[1] == v[0] + 1) {
+                return Ok(true);
+            }
+            if values.first() != Some(&0) || values.last() != Some(&last) {
+                return Ok(false);
+            }
+        }
+        // Only midnight remains. A month-end offset selects one isolated
+        // date per month. Otherwise check dates over one Gregorian cycle.
+        if self.last_day.is_some() {
+            return Ok(false);
+        }
+        let mut previous = false;
+        for day in 0..=146_097 {
+            let matches = self
+                .cron
+                .is_time_matching(&(anchor + TimeDelta::days(day)))
+                .map_err(|_| Error::Invalid("cannot compute next recurring cron occurrence"))?;
+            if matches && previous {
+                return Ok(true);
+            }
+            previous = matches;
         }
         Ok(false)
     }
