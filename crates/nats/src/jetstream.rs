@@ -179,13 +179,22 @@ impl JetStream {
         envelope: &Envelope,
         options: PublishOptions,
     ) -> Result<Receipt, Error> {
+        let message = self.prepare_subject(subject, envelope, options)?;
+        self.publish_message(subject, message).await
+    }
+
+    pub(crate) fn prepare_subject(
+        &self,
+        subject: &str,
+        envelope: &Envelope,
+        options: PublishOptions,
+    ) -> Result<PublishMessage, Error> {
         config::validate_subject(subject, false)?;
         envelope
             .validate(self.core.bounds.envelope)
             .map_err(|_| Error::Invalid("envelope"))?;
         let body = envelope.to_vec().map_err(|_| Error::Invalid("envelope"))?;
-        self.send_payload(subject, body, Some(envelope.id()), options)
-            .await
+        self.prepare_payload(subject, body, Some(envelope.id()), options)
     }
 
     /// Publishes bounded native bytes to an explicitly configured subject.
@@ -213,17 +222,17 @@ impl JetStream {
         }) {
             return Err(Error::Invalid("native JetStream control header"));
         }
-        self.send_payload(subject, body.to_vec(), None, options)
-            .await
+        let message = self.prepare_payload(subject, body.to_vec(), None, options)?;
+        self.publish_message(subject, message).await
     }
 
-    async fn send_payload(
+    fn prepare_payload(
         &self,
         subject: &str,
         body: Vec<u8>,
         envelope_id: Option<uuid::Uuid>,
         options: PublishOptions,
-    ) -> Result<Receipt, Error> {
+    ) -> Result<PublishMessage, Error> {
         config::headers(&options.headers, self.core.bounds.envelope.max_headers)?;
         let mut header_dedup = None;
         let mut headers = async_nats::HeaderMap::new();
@@ -277,10 +286,9 @@ impl JetStream {
             );
         }
         config::headers(&headers, self.core.bounds.envelope.max_headers)?;
-        let message = PublishMessage::build()
+        Ok(PublishMessage::build()
             .headers(headers)
-            .payload(body.into());
-        self.publish_message(subject, message).await
+            .payload(body.into()))
     }
 
     pub(crate) async fn publish_message(

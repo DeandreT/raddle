@@ -120,6 +120,10 @@ fn numbered_work_queues_are_stable_and_reject_unsupported_dispatch() {
 }
 
 async fn broker(base: &str) -> JetStream {
+    bounded_broker(base, Bounds::default()).await
+}
+
+async fn bounded_broker(base: &str, bounds: Bounds) -> JetStream {
     let core = Core::connect(
         &std::env::var("RADDLE_NATS_URL").unwrap(),
         ConnectOptions::new(),
@@ -127,7 +131,7 @@ async fn broker(base: &str) -> JetStream {
             alias: base.into(),
             subject: format!("{base}1"),
         }],
-        Bounds::default(),
+        bounds,
     )
     .await
     .unwrap();
@@ -260,6 +264,93 @@ async fn messages(stream: &str) -> u64 {
         .cached_info()
         .state
         .messages
+}
+
+#[tokio::test]
+#[ignore = "requires disposable JetStream"]
+async fn prepared_shards_refuse_fanout_before_any_sibling_publish() {
+    use raddle::grouping::DispatchOptions;
+    use raddle_messaging::{BusBuilder, TrustedOrigin};
+
+    // Expected stream costs one native header. Scoped dedup adds another.
+    for (name, bytes, headers, dedup, accepted) in [
+        ("body", 1024, 2, false, false),
+        ("zero", 4096, 0, false, false),
+        ("short", 4096, 1, true, false),
+        ("plain", 4096, 1, false, true),
+        ("scoped", 4096, 2, true, true),
+    ] {
+        let mut bounds = Bounds::default();
+        bounds.envelope.max_bytes = bytes;
+        bounds.envelope.max_headers = headers;
+        let payload = "x".repeat(2048);
+        let typed = format!("typed{name}");
+        let mut js = bounded_broker(&typed, bounds).await;
+        if dedup {
+            js = js.with_dedup_scope(source(&typed)).unwrap();
+        }
+        let typed_slots = topology(&typed, 1);
+        let publisher = typed_slots.publisher(js, Provision::Create).await.unwrap();
+        let original = order(1, &payload);
+        assert_eq!(
+            publisher.preflight_dispatch(&typed, &original).is_ok(),
+            accepted
+        );
+        let result = publisher
+            .publish_scoped(&typed, Some(TENANT), &original)
+            .await;
+        if accepted {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(TransportError::Rejected)));
+        }
+        assert_eq!(
+            messages(typed_slots.bindings()[0].stream()).await,
+            u64::from(accepted)
+        );
+
+        let mut builder = BusBuilder::new(raddle::RuntimeBuilder::default().build());
+        let mut streams = Vec::new();
+        for (base, limited) in [
+            (format!("peer{name}"), false),
+            (format!("target{name}"), true),
+        ] {
+            let slots = Shards::resolved::<Order>(source(&base), 1).unwrap();
+            let mut js =
+                bounded_broker(&base, if limited { bounds } else { Bounds::default() }).await;
+            if limited && dedup {
+                js = js.with_dedup_scope(source(&base)).unwrap();
+            }
+            let publisher = slots.publisher(js, Provision::Create).await.unwrap();
+            streams.push(slots.bindings()[0].stream().to_owned());
+            builder.remote(&base, publisher).unwrap();
+            builder.route::<Order>(&base).unwrap();
+        }
+        let result = builder
+            .build()
+            .publish_with_options(
+                &Order(1, payload),
+                TrustedOrigin::authenticated(TENANT, "source", None).unwrap(),
+                DispatchOptions {
+                    group: Some(GroupId::new("same")),
+                    partition_key: Some("native-key".into()),
+                },
+            )
+            .await;
+        if accepted {
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(raddle_messaging::BusError::Invalid(
+                    "native dispatch unsupported by destination"
+                ))
+            ));
+        }
+        for stream in streams {
+            assert_eq!(messages(&stream).await, u64::from(accepted));
+        }
+    }
 }
 
 async fn admit(listener: &mut Listener) -> raddle_nats::Position {

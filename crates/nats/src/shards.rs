@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use async_nats::jetstream::consumer::AckPolicy;
+use async_nats::jetstream::message::PublishMessage;
 use chrono::Utc;
 use raddle::{
     grouping::GroupId,
@@ -436,6 +437,25 @@ pub struct Publisher {
     shards: Shards,
 }
 
+impl Publisher {
+    fn prepare(&self, envelope: &Envelope) -> Result<(&Shard, PublishMessage), TransportError> {
+        let slot = self.shards.slot(envelope).map_err(publication_error)?;
+        let shard = &self.shards.bindings[slot];
+        let message = self
+            .broker
+            .prepare_subject(
+                &shard.subject,
+                envelope,
+                PublishOptions {
+                    expected_stream: Some(shard.stream.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(publication_error)?;
+        Ok((shard, message))
+    }
+}
+
 impl Transport for Publisher {
     fn preflight_publish(
         &self,
@@ -453,11 +473,10 @@ impl Transport for Publisher {
         destination: &str,
         envelope: &Envelope,
     ) -> Result<(), TransportError> {
-        if destination != self.shards.slots.domain() || self.shards.routing.check(envelope).is_err()
-        {
+        if destination != self.shards.slots.domain() {
             return Err(TransportError::Rejected);
         }
-        Ok(())
+        self.prepare(envelope).map(|_| ())
     }
 
     async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
@@ -471,18 +490,10 @@ impl Transport for Publisher {
         envelope: &Envelope,
     ) -> Result<(), TransportError> {
         self.preflight_publish(destination, tenant)?;
-        let slot = self.shards.slot(envelope).map_err(publication_error)?;
-        let shard = &self.shards.bindings[slot];
+        let (shard, message) = self.prepare(envelope)?;
         let receipt = self
             .broker
-            .send_subject(
-                &shard.subject,
-                envelope,
-                PublishOptions {
-                    expected_stream: Some(shard.stream.clone()),
-                    ..Default::default()
-                },
-            )
+            .publish_message(&shard.subject, message)
             .await
             .map_err(publication_error)?;
         if receipt.stream != shard.stream {
