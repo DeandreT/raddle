@@ -26,6 +26,8 @@ use sqlx::PgPool;
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
+#[path = "durable_policies/buffered_recovery.rs"]
+mod buffered_recovery;
 #[path = "durable_policies/commit_rejection.rs"]
 mod commit_rejection;
 #[path = "durable_policies/completion_schema.rs"]
