@@ -274,7 +274,7 @@ where
 async fn run_inner<M, H>(
     handler: Arc<H>,
     scope: Scope<'static>,
-    context: MessageContext,
+    mut context: MessageContext,
     deadline: Instant,
     flush: Arc<dyn Flush>,
     strict_rollback: bool,
@@ -284,6 +284,9 @@ where
     M: WireMessage,
     H: ScopedHandler<M>,
 {
+    // Only this registered attempt owns the failure mode. A handler may
+    // clone the context for a separate MessageBus::execute invocation.
+    let failure_trace = std::mem::take(&mut context.failure_trace);
     if !scope.is_grouped_execution() {
         context.envelope().require_legacy_dispatch()?;
     }
@@ -293,7 +296,7 @@ where
     let decoded = context.envelope().decode::<M>();
     observe_phase(&context, "deserialization", decoded.is_ok());
     if decoded.is_err() {
-        context.failure_trace.decode_failed();
+        failure_trace.decode_failed();
         observe_phase(&context, "attempt_finished", false);
     }
     let message = decoded?;
@@ -310,7 +313,7 @@ where
     {
         Ok(resources) => resources,
         Err(error) => {
-            context.failure_trace.failure("create", &error);
+            failure_trace.failure("create", &error);
             let rollback = scope.rollback().await;
             observe_phase(&context, "rollback", rollback.is_ok());
             observe_phase(&context, "attempt_finished", false);
@@ -337,7 +340,7 @@ where
             let commit = scope.commit(Utc::now()).await;
             observe_phase(&context, "commit", commit.is_ok());
             if commit.is_err() {
-                context.failure_trace.commit_failed();
+                failure_trace.commit_failed();
             }
             match commit {
                 Ok(()) => {
@@ -376,7 +379,7 @@ where
             }
         }
         Err(error) => {
-            context.failure_trace.failure("execution", &error);
+            failure_trace.failure("execution", &error);
             // Keep the original failure if rollback also fails; the connection's
             // drop still prevents it being reused as a successful transaction.
             let rollback = scope.rollback().await;

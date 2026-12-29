@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tracing::field::{Field, Visit};
@@ -22,13 +23,28 @@ impl Visit for Fields {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Capture(Arc<Mutex<Vec<Fields>>>);
+pub(crate) struct Capture {
+    events: Arc<Mutex<Vec<Fields>>>,
+    pub(crate) finished: Arc<AtomicUsize>,
+}
+
+struct Finished<'a>(&'a AtomicUsize);
+
+impl Visit for Finished<'_> {
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "phase" && value == "attempt_finished" {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
 
 type Expected<'a> = (&'a str, Option<(&'a str, &'a str)>);
 
 impl Capture {
     pub(crate) fn assert_events(&self, expected: &[Expected<'_>]) {
-        let actual = std::mem::take(&mut *self.0.lock().expect("capture lock"));
+        let actual = std::mem::take(&mut *self.events.lock().expect("capture lock"));
         assert_eq!(actual.len(), expected.len());
         for (event, &(kind, labels)) in actual.iter().zip(expected) {
             let mut fields = BTreeMap::from([("exception.type", kind.to_owned())]);
@@ -48,7 +64,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
             assert!(ctx.event_span(event).is_none());
             let mut fields = Fields::default();
             event.record(&mut fields);
-            self.0.lock().expect("capture lock").push(fields);
+            self.events.lock().expect("capture lock").push(fields);
+        } else if event.metadata().target() == "raddle_messaging::attempt" {
+            event.record(&mut Finished(&self.finished));
         }
     }
 }

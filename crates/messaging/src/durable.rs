@@ -453,10 +453,14 @@ impl DurableEndpoint {
                     let recovery = hooks
                         .as_ref()
                         .map(|hooks| {
+                            // Recovery retains a clone made before run_inner
+                            // consumes the registered attempt's failure mode.
+                            let mut recovery_context = context.clone();
+                            recovery_context.failure_trace = crate::AttemptFailureTrace::Off;
                             (
                                 Arc::clone(hooks),
                                 store.clone(),
-                                context.clone(),
+                                recovery_context,
                                 Arc::clone(&flush),
                             )
                         });

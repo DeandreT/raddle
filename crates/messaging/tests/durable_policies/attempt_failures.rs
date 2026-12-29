@@ -1,5 +1,5 @@
 use super::*;
-use raddle_messaging::AttemptFailureTrace;
+use raddle_messaging::{AttemptFailureTrace, LocalQueue, QueueMode, QueueSettings};
 use std::any::type_name;
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::SubscriberExt;
@@ -54,6 +54,120 @@ async fn ordinary_failure_modes_and_commit_rejection(pool: PgPool) {
 }
 
 struct Recovering(AtomicUsize);
+
+struct Nested {
+    store: Store,
+    failures: AtomicUsize,
+}
+
+impl ScopedHandler<Work> for Nested {
+    type Resources = ();
+    type Reply = ();
+    type Error = TypedFailure;
+
+    fn create<'a>(
+        &'a self,
+        _: &'a mut Scope<'static>,
+        _: &'a MessageContext,
+    ) -> BoxFuture<'a, Result<(), TypedFailure>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn handle<'a>(
+        &'a self,
+        work: &'a Work,
+        _: &'a mut (),
+        _: &'a mut Scope<'static>,
+        context: &'a MessageContext,
+    ) -> raddle_messaging::scoped::HandleFuture<'a, (), (), TypedFailure> {
+        Box::pin(async move {
+            let child = Arc::new(Handler::new(work.0));
+            let result = context
+                .bus()
+                .unwrap()
+                .execute::<Work, _>(
+                    child.clone(),
+                    context.clone(),
+                    self.store.clone(),
+                    Arc::new(LocalOnlyFlush),
+                )
+                .await;
+            let Err(Failure::Handler(error)) = result else {
+                panic!("expected typed nested failure");
+            };
+            assert_eq!(child.calls.load(Ordering::SeqCst), 1);
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            if work.0 == 1 {
+                Ok(HandlerOutput::reply(()))
+            } else {
+                Err(error)
+            }
+        })
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn nested_execute_cannot_inherit_durable_failure_events(pool: PgPool) {
+    schema(&pool).await;
+    // The queue spawns its own tasks. Keep both executions under one local
+    // subscriber without installing a process-global subscriber for sibling tests.
+    tokio::task::spawn_blocking(move || {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(nested_attempts(Store::new(pool), capture));
+        });
+    })
+    .await
+    .unwrap();
+}
+
+async fn nested_attempts(store: Store, capture: Capture) {
+    let (queue, runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Buffered,
+        capacity: 2,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut host = Host::new(Duration::from_secs(10)).unwrap();
+    runner.attach(&mut host, "nested-executions").unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.execution_queue(queue).unwrap();
+    let mut ep = DurableEndpoint::new(store.clone(), "nested", 1, RetryPolicy::default()).unwrap();
+    ep.message_bus(builder.build());
+    ep.trace_attempts(true);
+    ep.trace_attempt_failures(AttemptFailureTrace::Redacted);
+    let outer = Arc::new(Nested {
+        store: store.clone(),
+        failures: AtomicUsize::new(0),
+    });
+    ep.handle::<Work, _>(outer.clone(), Arc::new(LocalOnlyFlush))
+        .unwrap();
+    let shutdown = host.handle();
+    let task = tokio::spawn(host.run());
+    for (value, status) in [(1, JobStatus::Completed), (2, JobStatus::Dead)] {
+        let id = stage(&store, "nested", value).await;
+        assert_eq!(ep.run_once().await.unwrap(), 1);
+        assert_eq!(
+            store.inspect("tenant", id).await.unwrap().unwrap().status,
+            status
+        );
+        assert_eq!(capture.finished.swap(0, Ordering::SeqCst), 2);
+        if value == 1 {
+            capture.assert_events(&[]);
+        } else {
+            capture.assert_events(&[(type_name::<TypedFailure>(), Some(("execution", "handler")))]);
+        }
+    }
+    shutdown.shutdown();
+    task.await.unwrap().unwrap();
+    assert_eq!(outer.failures.load(Ordering::SeqCst), 2);
+}
 
 struct CountedFlush(AtomicUsize);
 
