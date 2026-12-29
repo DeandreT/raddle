@@ -781,6 +781,34 @@ impl Publisher {
         original: &mut HeldMessage,
         failure: DeadLetterFailure<'_>,
     ) -> Result<DeadLetterReport, TransportError> {
+        self.dead_letter_inner(destination, original, failure, None)
+            .await
+    }
+
+    /// Like [`Self::dead_letter`], but bounds publication through confirmation
+    /// only (1 ms through 30 s). A timeout is an uncertain copy; it never
+    /// cancels a source ACK.
+    pub async fn dead_letter_with_confirmation_timeout(
+        &self,
+        destination: &str,
+        original: &mut HeldMessage,
+        failure: DeadLetterFailure<'_>,
+        wait: Duration,
+    ) -> Result<DeadLetterReport, TransportError> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(30)).contains(&wait) {
+            return Err(TransportError::Rejected);
+        }
+        self.dead_letter_inner(destination, original, failure, Some(wait))
+            .await
+    }
+
+    async fn dead_letter_inner(
+        &self,
+        destination: &str,
+        original: &mut HeldMessage,
+        failure: DeadLetterFailure<'_>,
+        wait: Option<Duration>,
+    ) -> Result<DeadLetterReport, TransportError> {
         let route = self
             .routes
             .get(destination)
@@ -802,7 +830,7 @@ impl Publisher {
             }
             let (body, incoming) = original.native().map_err(|_| TransportError::Rejected)?;
             let properties = failure_properties(incoming, &original.source_queue, failure)?;
-            self.publish_native(destination, body, &properties).await?;
+            confirm_copy(wait, self.publish_native(destination, body, &properties)).await?;
             original.failure_route = Some(route.clone());
         }
         let source_settlement = if original.settled {
@@ -819,6 +847,18 @@ impl Publisher {
             .close(200, "shutdown".into())
             .await
             .map_err(|_| Error::Broker)
+    }
+}
+
+async fn confirm_copy(
+    wait: Option<Duration>,
+    publish: impl Future<Output = Result<(), TransportError>>,
+) -> Result<(), TransportError> {
+    match wait {
+        Some(wait) => tokio::time::timeout(wait, publish)
+            .await
+            .map_err(|_| TransportError::Transient)?,
+        None => publish.await,
     }
 }
 
@@ -1050,6 +1090,16 @@ fn validate_endpoint(parsed: &url::Url) -> Result<(), Error> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::validate_endpoint;
+
+    #[tokio::test]
+    async fn withheld_copy_confirmation_returns_an_uncertain_publish() {
+        use std::time::Duration;
+        let copy = super::confirm_copy(Some(Duration::from_millis(1)), std::future::pending());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), copy).await,
+            Ok(Err(super::TransportError::Transient))
+        ));
+    }
 
     #[test]
     fn plaintext_is_limited_to_numeric_loopback_including_ipv6() {

@@ -107,8 +107,9 @@ where
     /// ID. The publisher must use this receiver's connection and a distinct
     /// route. Ensure exchange bindings cannot route copies back to the source.
     ///
-    /// An unconfirmed copy (including invalid diagnostics) delays then requeues
-    /// the original. A lost confirmation or ACK can produce duplicate copies.
+    /// Publication has five seconds to confirm. Unconfirmed copies (including
+    /// invalid diagnostics) delay requeue by one second. Once confirmed, an ACK
+    /// error propagates without a NACK. Lost confirms or ACKs can duplicate copies.
     /// Decode failures still use native rejection. This cannot observe handler
     /// failures after buffered acceptance or durable admission.
     pub fn with_enhanced_dead_letter(
@@ -262,9 +263,12 @@ where
                     && let Some(copy) = &self.enhanced
                 {
                     let failure = (copy.diagnostics)(&error, id);
-                    let publish = copy
-                        .publisher
-                        .dead_letter(&copy.alias, &mut delivery, failure);
+                    let publish = copy.publisher.dead_letter_with_confirmation_timeout(
+                        &copy.alias,
+                        &mut delivery,
+                        failure,
+                        Duration::from_secs(5),
+                    );
                     if confirm_terminal(publish, || {
                         self.target
                             .settled(id, ReceiveSettlement::ConfirmedTerminal);
