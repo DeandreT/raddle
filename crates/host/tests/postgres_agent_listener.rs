@@ -28,6 +28,10 @@ const SHARD: &str = "native-shard-1";
 const LOCK: i64 = 961601;
 const WAIT: Duration = Duration::from_secs(20);
 
+#[cfg(unix)]
+#[path = "postgres_agent_listener/directed.rs"]
+mod directed;
+
 #[derive(Default)]
 struct Drain {
     attaching: Notify,

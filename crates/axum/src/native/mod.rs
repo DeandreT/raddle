@@ -15,6 +15,8 @@ mod sqlite_replay;
 #[cfg(feature = "sqlite-replay")]
 pub use sqlite_replay::SqliteReplayPolicy;
 mod input;
+#[cfg(feature = "mysql-replay")]
+mod mysql_replay;
 mod offline_openapi;
 mod problem;
 mod rate;
@@ -39,6 +41,8 @@ pub use endpoint::{
     ReplayPolicy, ReplayScope,
 };
 pub use input::{FormData, MultipartReader, RequestInput, UploadedFile};
+#[cfg(feature = "mysql-replay")]
+pub use mysql_replay::MySqlReplayPolicy;
 pub use problem::{Problem, Validation};
 pub use rate::{RateAlgorithm, RateLimiter, RatePolicy};
 pub use response::{

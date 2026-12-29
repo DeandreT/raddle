@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use async_nats::HeaderMap;
 use chrono::{DateTime, Utc};
+use raddle::transport::{Transport, TransportError};
 use raddle::wire::Envelope;
 use raddle_serialization::wolverine::identity::jetstream_message_identity;
 use raddle_serialization::wolverine::metadata::{
@@ -96,6 +97,108 @@ pub struct WolverineNatsFailure<'a> {
     pub attempts: u32,
 }
 
+/// Confirmed one-way JetStream MessageBus publisher using Wolverine wire framing.
+pub struct WolverinePublisher {
+    stream: JetStream,
+    codec: WolverineNatsCodec,
+}
+
+impl WolverinePublisher {
+    /// Binds ordinary sends to the configured JetStream route aliases.
+    pub fn new(stream: JetStream, codec: WolverineNatsCodec) -> Self {
+        Self { stream, codec }
+    }
+
+    fn one_way_metadata(
+        envelope: &Envelope,
+        mut metadata: WolverineMetadata,
+    ) -> Result<WolverineMetadata, TransportError> {
+        // Check the original before the one-way codec discards native RPC headers.
+        if [
+            "raddle-reply-to",
+            "raddle-request-token",
+            "raddle-reply-mode",
+        ]
+        .iter()
+        .any(|key| envelope.headers().contains_key(*key))
+        {
+            return Err(TransportError::Rejected);
+        }
+        if metadata.correlation_id.is_none() {
+            metadata.correlation_id = envelope.correlation_id().map(|id| id.to_string());
+        }
+        if metadata.parent_id.is_none() {
+            metadata.parent_id = envelope.causation_id().map(|id| id.to_string());
+        }
+        Ok(metadata)
+    }
+}
+
+impl Transport for WolverinePublisher {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        let metadata = Self::one_way_metadata(envelope, WolverineMetadata::default())?;
+        let frame = self
+            .codec
+            .encode(envelope, &metadata, None)
+            .map_err(|_| TransportError::Rejected)?;
+        self.stream
+            .send_wolverine(destination, frame.headers, Some(frame.msg_id), frame.body)
+            .await
+            .map(|_| ())
+            .map_err(crate::jetstream::publication_error)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_way_headers_do_not_replace_typed_metadata_or_enable_rpc()
+-> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Reading(u32);
+    impl raddle::wire::WireMessage for Reading {
+        const NAME: &'static str = "interop.reading";
+        const VERSION: u32 = 1;
+    }
+    let plain = Envelope::encode(&Reading(1))?
+        .with_header("correlation-id".into(), "loose".into())?
+        .with_header("parent-id".into(), "loose".into())?;
+    let project = WolverinePublisher::one_way_metadata;
+    let absent = project(&plain, WolverineMetadata::default())?;
+    assert!(absent.correlation_id.is_none() && absent.parent_id.is_none());
+    let (correlation, parent) = (Uuid::new_v4(), Uuid::new_v4());
+    let original = plain.correlated(correlation, parent)?;
+    for key in [
+        "raddle-reply-to",
+        "raddle-request-token",
+        "raddle-reply-mode",
+    ] {
+        let marked = original.clone().with_header(key.into(), "present".into())?;
+        assert!(matches!(
+            project(&marked, WolverineMetadata::default()),
+            Err(TransportError::Rejected)
+        ));
+    }
+    let a = project(
+        &original,
+        WolverineMetadata {
+            correlation_id: Some("explicit".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(a.correlation_id.as_deref(), Some("explicit"));
+    assert_eq!(a.parent_id, Some(parent.to_string()));
+    let b = project(
+        &original,
+        WolverineMetadata {
+            parent_id: Some("explicit".into()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(b.correlation_id, Some(correlation.to_string()));
+    assert_eq!(b.parent_id.as_deref(), Some("explicit"));
+    Ok(())
+}
+
 /// Bidirectional Wolverine V6.62.0 Core NATS and JetStream wire codec matching
 /// `NatsEnvelopeMapper.cs` (`22b06b26`).
 #[derive(Clone)]
@@ -176,24 +279,17 @@ impl WolverineNatsCodec {
         let raw_pairs = out_meta.to_broker_headers(true)?;
         let mut headers = HeaderMap::new();
         for (key, value) in raw_pairs {
-            if key.starts_with(CONTROL_HEADER_PREFIX) {
+            if crate::jetstream::control_header(&key) {
                 return Err(WolverineError::Reserved);
             }
             let clean = sanitize_nats_header_value(&value)?;
             headers.insert(key, clean);
         }
 
-        let msg_id = out_meta
-            .foreign_headers
-            .get("Nats-Msg-Id")
-            .cloned()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| envelope.id().to_string());
-
         Ok(WolverineNatsMessage {
             headers,
             body,
-            msg_id,
+            msg_id: envelope.id().to_string(),
             reply_to: reply_subject.map(str::to_owned),
         })
     }
@@ -239,6 +335,9 @@ impl WolverineNatsCodec {
             }
         }
 
+        // Broker identity remains on the original delivery. Never turn a received
+        // publication key into an instruction when forwarding the decoded sidecar.
+        pairs.retain(|(key, _)| !key.eq_ignore_ascii_case("Nats-Msg-Id"));
         let mut meta = WolverineMetadata::from_wire_headers(
             pairs,
             WireTimestampMode::Broker,
@@ -525,7 +624,8 @@ impl WolverineNatsPeer {
             .await
     }
 
-    /// Publishes one Wolverine message to JetStream with explicit raw `Nats-Msg-Id`.
+    /// Publishes with the original UUID unless the caller supplies a canonical
+    /// `Nats-Msg-Id` in outbound metadata. Only direct JetStream sends opt in.
     pub async fn send_jetstream(
         &self,
         js: &JetStream,
@@ -534,12 +634,19 @@ impl WolverineNatsPeer {
         meta: &WolverineMetadata,
         reply_subject: Option<&str>,
     ) -> Result<Receipt, Error> {
+        let mut outbound = meta.clone();
+        let explicit = outbound.foreign_headers.remove("Nats-Msg-Id");
         let msg = self
             .codec
-            .encode(envelope, meta, reply_subject)
+            .encode(envelope, &outbound, reply_subject)
             .map_err(|_| Error::Invalid("wolverine encode"))?;
-        js.send_wolverine(alias, msg.headers, Some(msg.msg_id), msg.body)
-            .await
+        js.send_wolverine(
+            alias,
+            msg.headers,
+            Some(explicit.unwrap_or(msg.msg_id)),
+            msg.body,
+        )
+        .await
     }
 
     /// Schedules one Wolverine message natively on JetStream (`@at <rfc3339>`).

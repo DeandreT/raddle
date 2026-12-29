@@ -326,7 +326,7 @@ impl<T: Transport + 'static> RemoteResponder<T> {
         })
     }
 
-    async fn run_rabbitmq(
+    pub(crate) async fn run_rabbitmq(
         &self,
         mut receiver: Receiver,
         origin: TrustedOrigin,

@@ -65,7 +65,7 @@ async fn enqueue(store: &Store) -> uuid::Uuid {
     ids[0]
 }
 
-async fn assert_pool_usable(pool: &SqlitePool) {
+async fn assert_pool_usable(pool: &SqlitePool, expected_status: &str) {
     let mut stage = "pool acquisition";
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut connection = pool.acquire().await.unwrap();
@@ -99,7 +99,11 @@ async fn assert_pool_usable(pool: &SqlitePool) {
         transaction.commit().await.unwrap();
     })
     .await
-    .unwrap_or_else(|error| panic!("pool usability timed out at {stage}: {error}"));
+    .unwrap_or_else(|error| {
+        panic!(
+            "pool usability timed out at {stage} (expected job status: {expected_status}): {error}"
+        )
+    });
 }
 
 #[tokio::test]
@@ -135,7 +139,7 @@ async fn deadline_interrupts_sqlite_and_reuses_the_clean_connection() {
     let job = store.inspect("tenant", id).await.unwrap().unwrap();
     assert_eq!(job.status, "ready");
     assert_eq!(job.attempts, 1);
-    assert_pool_usable(&pool).await;
+    assert_pool_usable(&pool, "ready").await;
     sqlx::query("SELECT * FROM connection_marker")
         .execute(&pool)
         .await
@@ -174,7 +178,7 @@ async fn dropping_execution_interrupts_running_sqlite_and_preserves_recovery() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_pool_usable(&pool).await;
+    assert_pool_usable(&pool, "active").await;
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM sqlite_temp_master WHERE name='connection_marker'"
@@ -227,7 +231,7 @@ async fn successful_and_failed_handlers_remove_the_progress_callback() {
             expected
         );
         tokio::time::sleep(Duration::from_millis(120)).await;
-        assert_pool_usable(&pool).await;
+        assert_pool_usable(&pool, expected).await;
         sqlx::query("SELECT * FROM connection_marker")
             .execute(&pool)
             .await
@@ -257,7 +261,7 @@ async fn rust_future_timeout_also_removes_the_progress_callback() {
         store.inspect("tenant", id).await.unwrap().unwrap().status,
         "ready"
     );
-    assert_pool_usable(&pool).await;
+    assert_pool_usable(&pool, "ready").await;
     sqlx::query("SELECT * FROM connection_marker")
         .execute(&pool)
         .await
@@ -301,6 +305,6 @@ async fn interrupted_write_and_swallowed_query_error_cannot_commit() {
         store.inspect("tenant", id).await.unwrap().unwrap().status,
         "ready"
     );
-    assert_pool_usable(&pool).await;
+    assert_pool_usable(&pool, "ready").await;
     store.close().await;
 }

@@ -154,8 +154,7 @@ must be fenced across this gap.
 `native_queue::QueueShards` declares numbered queue bindings (`orders1`,
 `orders2`, …) over the native transport tables. Its send-only `publisher`
 uses a configured grouping rule, the trusted tenant and Raddle's stable slot
-selection. Every send goes through a physical queue, including sends from a
-host that happens to own the slot. Use disjoint bindings for independently
+selection. This send-only publisher always uses the physical queue. Use disjoint bindings for independently
 configured topologies and drain before changing a shard count.
 
 Register `QueueShard::agent_spec` with the usual PostgreSQL cluster and pass
@@ -165,6 +164,19 @@ transport rows into the assigned exclusive inbox and uses its ordinary
 worker. An older unfinished job can hold back its slot's followers. These
 bindings require direct or session-affine connections and enough pool
 capacity for the dedicated slot and worker connections.
+
+For a durable receiver, `topology.assigned_publisher(&receiver, group)` uses
+the receiver's tenant, pool and live provider session. It checks the assignment
+again inside the transaction before admitting a message directly to that
+slot's exclusive inbox. The original ID, source and predecessor key match
+ordinary queue intake. The handler still runs during `poll`.
+
+Other slots, closed or stale assignments, and slots with ready or due transport
+work use the physical queue. Earlier unfinished inbox jobs keep their place.
+Concurrent producers have no total ordering guarantee. Publication confirms
+custody; if a local commit fails or its outcome is unknown, the publisher
+returns an error without sending a second copy. Reconcile by original ID
+before retrying. This shortcut applies only to PostgreSQL durable inboxes.
 
 Stop scheduling polls on shutdown, join the accepted poll, then await
 `AssignedShard::close` before allowing the existing placement path to

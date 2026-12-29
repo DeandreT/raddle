@@ -3,6 +3,10 @@
 //! Invoked by `runners/run-tier1-brokers.sh` (`--profile nats-jetstream --broker-uri
 //! <nats://127.0.0.1:port> --tenant <tenant>`) or standalone (`--mode verify|send|receive`).
 //! Core `--mode request` supplies a correlation ID; `respond` uses the delivered request.
+//! JetStream `--mode application` uses two independent typed messages.
+
+#[path = "jetstream/application.rs"]
+mod application;
 
 use std::convert::Infallible;
 use std::io::{self, Write};
@@ -213,12 +217,17 @@ fn build_peer(args: &Args) -> Result<WolverineNatsPeer, Box<dyn std::error::Erro
         prefix: "wolverine.response.".to_owned(),
     })?;
 
-    let binding = Arc::new(WolverineEndpointBinding::new(
+    let mut binding = WolverineEndpointBinding::new(
         Arc::new(aliases),
         codecs,
         WolverineLimits::default(),
         Arc::new(allowlist),
-    )?);
+    )?;
+    if args.mode == "application" {
+        for marker in application::RPC_HEADERS {
+            binding = binding.with_allowlisted_native_header(marker)?;
+        }
+    }
     let scope = WolverineJetStreamIdentityScope {
         transport: "nats".to_owned(),
         tenant_id: Some(args.tenant.clone()),
@@ -227,7 +236,7 @@ fn build_peer(args: &Args) -> Result<WolverineNatsPeer, Box<dyn std::error::Erro
         consumer: args.consumer.clone(),
     };
     Ok(WolverineNatsPeer::new(
-        WolverineNatsCodec::new(binding),
+        WolverineNatsCodec::new(Arc::new(binding)),
         Some(scope),
     ))
 }
@@ -455,6 +464,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         alias: "outbound".to_owned(),
         subject: args.outbound.clone(),
     }];
+    if args.mode == "application" {
+        return application::run(&args, &peer, routes).await;
+    }
     let core = Core::connect(
         &args.broker_uri,
         ConnectOptions::new(),

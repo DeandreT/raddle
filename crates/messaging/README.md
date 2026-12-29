@@ -26,6 +26,20 @@ Set `BusBuilder::sender_service` to label ordinary remote sends and publications
 `context.sender_service()` reads that diagnostic label. Use `context.origin()`
 for the identity authenticated by the receiving application.
 
+## Starting a PostgreSQL agent over RabbitMQ
+
+Enable `rabbitmq-agent-control` and register `RabbitAgentStart::attach` on a
+Balanced Host with its `PostgresAgentStart` routes. Reserve the control queue
+for one authenticated leader incarnation. Bind its UUID and cluster namespace
+through `TrustedOrigin` and restrict broker access to that identity. Configure
+the reply publisher and allowed return addresses separately.
+
+Route `RabbitAgentStart` to `raddle.control.<destination UUID>` in the same
+broker prefix and invoke it with a hosted reply queue. PostgreSQL checks the
+leader epoch when claiming the assignment. `queued` confirms admission to
+the factory mailbox; observe the Host for readiness. A timeout does not undo
+a committed assignment.
+
 ## Waiting for command completion
 
 For a `WireMessage` command with no business result, register a request

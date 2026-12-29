@@ -9,11 +9,48 @@ Explicit Core NATS and JetStream messaging. Core socket flushing is unconfirmed;
 JetStream publishing waits for the broker's correlated PubAck. Neither attests
 business completion or application database custody.
 
+With `wolverine-interop`, register `wolverine::WolverinePublisher::new(js, codec)`
+as a remote MessageBus destination for confirmed Wolverine-framed JetStream
+sends. This one-way adapter rejects native RPC headers and carries envelope
+correlation and causation as `correlation-id` and `parent-id`.
+The `phase2_wolverine_nats_peer` example's `application` mode also
+dispatches the opposite original through a bound inline ingress before
+double-acknowledging its pull delivery.
+
+For direct `WolverineNatsPeer::send_jetstream` calls, the default broker key is
+the envelope UUID. To override it, set `Nats-Msg-Id` in trusted outbound
+`WolverineMetadata::foreign_headers` (1–256 bytes, no surrounding whitespace
+or ASCII controls). This raw key is not namespaced. Other `Nats-` controls
+and spelling variants are rejected. NATS decoding leaves the broker key on
+the original delivery, out of forwarded metadata. Scheduled publications
+use their own control subjects and do not accept this override.
+
 Configure trusted client/tenant namespaces separately from envelope headers.
 Broker deduplication is scoped and opt-in, with the broker's finite window.
 Consumers retain native receipts across decoding failures and require explicit
 settlement after handling or inbox commit. For caller-polled consumers, the
 application owns lease renewal and the receiving lifecycle.
+
+`NativeAck::attach` always uses the configured `Source`. For a shared application
+endpoint whose publishers are authorized for **every** mapped tenant, opt into
+`attach_with_tenants` with explicit `(tenant-id value, application tenant)` pairs.
+Both use the same name rules as `Source`. Use the handler's second argument for
+application tenancy, never the original envelope's `tenant` or `tenant-id` data.
+The native header name is matched ASCII case-insensitively across all values;
+values match exactly after the NATS client trims surrounding whitespace.
+An absent header falls back to the source tenant. Unknown, empty or repeated
+claims skip the handler and take the configured DLQ path, including its existing
+failed-copy retry. Supply a separate DLQ stream in the same account. At startup
+the listener verifies both streams, refusing a worker stream with sources or a
+mirror and a DLQ stream that mirrors or republishes. Keep that topology in place
+while the listener runs. Each copy requires the named DLQ stream at the broker,
+so a subject rewrite into the worker stream fails the copy and keeps the original
+eligible for retry. The receiving connection, source, lane identity and
+settlement stay fixed. A mapping grants no access to another broker account.
+
+Unlike Wolverine's default `TrustTenantIdHeader`, this is an endpoint opt-in
+for hosted JetStream pull only, with no automatic subject-prefix extraction or
+arbitrary tenant selection. Keep dedicated single-tenant listeners on `attach`.
 
 With `host-native-ack`, use `JetStream::native_ack(...).attach(...)` to register
 an external pull service on a Host using a caller-opened connection.
