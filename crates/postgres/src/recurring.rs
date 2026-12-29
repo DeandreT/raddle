@@ -21,6 +21,11 @@ pub use timer::RecurringTimer;
 
 const SCHEDULE_HEADER: &str = "raddle-recurring-schedule";
 
+// 9999-12-31 UTC is outside Croner's calendar but remains finite and readable
+// by old pollers. Only unbound cron rows use it; interval dates are real.
+const EXHAUSTED_CRON: DateTime<Utc> =
+    DateTime::from_timestamp(253_402_214_400, 0).expect("valid dormant cron timestamp");
+
 /// Attribution carried by an opted-in recurring occurrence. This is
 /// application metadata, not proof of custody or authorization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -518,6 +523,7 @@ impl RecurringScheduler {
                 CROSS JOIN LATERAL (
                     SELECT CASE
                         WHEN timer_after IS NOT NULL THEN NULL
+                        WHEN cron_expression IS NOT NULL AND next_due=$3 THEN NULL
                         WHEN preschedule AND (cardinality(pending_jobs)=0 OR pending_needs_repair OR inventory.missing)
                             THEN LEAST(next_due,pending_work_at,$1)
                         WHEN next_due <= $1 THEN next_due
@@ -530,7 +536,7 @@ impl RecurringScheduler {
                  AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset($2) AS seen(tenant text,source text,name text)
                     WHERE seen.tenant=r.tenant AND seen.source=r.source AND seen.name=r.name)
                  ORDER BY LEAST(work.cadence_at,work.manual_at),tenant,source,name LIMIT 1 FOR UPDATE OF r SKIP LOCKED")
-                .bind(now).bind(seen).fetch_optional(scope.connection()).await?;
+                .bind(now).bind(seen).bind(EXHAUSTED_CRON).fetch_optional(scope.connection()).await?;
             let Some(row) = row else {
                 scope.rollback().await?;
                 break;
@@ -667,7 +673,13 @@ async fn dispatch(
         // A due, already materialized occurrence can be picked up by ordinary
         // workers. The next poll tracks its successor, not its terminal tombstone.
         if due <= now && !pending.is_empty() && !repair {
-            due = cadence.next_after(due, now)?;
+            let Some(next) = cadence.next_after(due, now)? else {
+                // Delivery already owns the final firing. Retire only its
+                // scheduler tracking, without cancelling any job or retry.
+                exhaust_cron(scope, key).await?;
+                return Ok(0);
+            };
+            due = next;
         }
         let ids = dispatch_occurrence(
             scope,
@@ -678,6 +690,15 @@ async fn dispatch(
             occurrence_id(incarnation, due),
         )
         .await?;
+        if due <= now
+            && matches!(cadence, Cadence::Cron(_))
+            && cadence.next_after(due, now)?.is_none()
+        {
+            // A late first booking or a repair must enter custody before
+            // the terminal cursor is committed in this same transaction.
+            exhaust_cron(scope, key).await?;
+            return Ok(1);
+        }
         sqlx::query("UPDATE raddle_recurring SET next_due=$4,pending_jobs=$5,pending_needs_repair=false,pending_work_at=NULL,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
             .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).bind(ids)
             .execute(scope.connection()).await?;
@@ -701,11 +722,30 @@ async fn dispatch(
         )
         .await?;
         count += 1;
+        let Some(next) = next else {
+            exhaust_cron(scope, key).await?;
+            return Ok(count);
+        };
         due = next;
     }
     sqlx::query("UPDATE raddle_recurring SET next_due=$4,retry_after=NULL,last_error=NULL WHERE tenant=$1 AND source=$2 AND name=$3")
         .bind(&key.tenant).bind(&key.source).bind(&key.name).bind(due).execute(scope.connection()).await?;
     Ok(count)
+}
+
+async fn exhaust_cron(scope: &mut Scope<'_>, key: &ScheduleKey) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE raddle_recurring SET next_due=$4,preschedule=false,pending_jobs='{}', \
+                 pending_needs_repair=false,pending_work_at=NULL,retry_after=NULL,last_error=NULL \
+                 WHERE tenant=$1 AND source=$2 AND name=$3",
+    )
+    .bind(&key.tenant)
+    .bind(&key.source)
+    .bind(&key.name)
+    .bind(EXHAUSTED_CRON)
+    .execute(scope.connection())
+    .await?;
+    Ok(())
 }
 
 enum Cadence {
@@ -729,13 +769,20 @@ impl Cadence {
         )?)))
     }
 
-    fn next_after(&self, due: DateTime<Utc>, now: DateTime<Utc>) -> Result<DateTime<Utc>, Error> {
+    fn next_after(
+        &self,
+        due: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, Error> {
+        if matches!(self, Self::Cron(_)) && due == EXHAUSTED_CRON {
+            return Ok(None);
+        }
         if due > now {
-            return Ok(due);
+            return Ok(Some(due));
         }
         match self {
-            Self::Interval(interval) => next_interval_after(due, *interval, now),
-            Self::Cron(schedule) => cron::require_next(schedule, now),
+            Self::Interval(interval) => next_interval_after(due, *interval, now).map(Some),
+            Self::Cron(schedule) => schedule.advance(due, now),
         }
     }
 }
