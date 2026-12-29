@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
     sync::{
         Arc,
@@ -11,7 +11,11 @@ use std::{
     time::Duration,
 };
 
-use raddle::{RuntimeBuilder, wire::Envelope};
+use raddle::{
+    RuntimeBuilder,
+    transport::{Transport, TransportError},
+    wire::Envelope,
+};
 use raddle_host::{Host, RuntimeMode};
 use raddle_messaging::{ApplicationHeartbeat, BusBuilder, HeartbeatPolicy, TrustedOrigin};
 use raddle_tcp::{Consumer, Delivery, Endpoint, Limits, Peer, Publisher, Receiver};
@@ -40,6 +44,62 @@ impl Consumer for Monitor {
 
 fn origin() -> TrustedOrigin {
     TrustedOrigin::authenticated("monitoring", "orders", None).unwrap()
+}
+
+struct Capture(mpsc::UnboundedSender<(Uuid, ApplicationHeartbeat)>);
+
+impl Transport for Capture {
+    async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
+        assert_eq!(destination, "monitor");
+        self.0
+            .send((envelope.id(), envelope.decode().unwrap()))
+            .map_err(|_| TransportError::Transient)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn routed_heartbeats_stop_and_reset_uptime_on_same_node_restart() {
+    let (capture, mut received) = mpsc::unbounded_channel();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.remote("monitor", Capture(capture)).unwrap();
+    builder.route::<ApplicationHeartbeat>("monitor").unwrap();
+    let bus = builder.build();
+    let policy = HeartbeatPolicy::default();
+    let interval = Duration::from_secs(30);
+    let mut ids = BTreeSet::new();
+
+    for (nodes, periods) in [(&[29, 30][..], 3), (&[29][..], 1)] {
+        let started = tokio::time::Instant::now();
+        let mut hosts = Vec::new();
+        for &node in nodes {
+            let mut host = Host::new(WAIT).unwrap();
+            bus.attach_heartbeats(&mut host, "orders", node, origin(), policy)
+                .unwrap();
+            hosts.push((host.handle(), tokio::spawn(host.run())));
+        }
+        for period in 1..=periods {
+            let before = chrono::Utc::now();
+            let mut pending: BTreeSet<_> = nodes.iter().copied().collect();
+            for _ in nodes {
+                // Paused Tokio time advances to the next timer while we wait.
+                let (id, beat) = timeout(interval * 2, received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(started.elapsed(), interval * period);
+                assert_eq!(beat.uptime, interval * period);
+                assert_eq!(beat.service_name, "orders");
+                assert!((before..=chrono::Utc::now()).contains(&beat.sent_at));
+                assert!(ids.insert(id));
+                assert!(pending.remove(&beat.node_number));
+            }
+        }
+        for (handle, run) in hosts {
+            handle.shutdown();
+            timeout(WAIT, run).await.unwrap().unwrap().unwrap();
+        }
+        assert!(timeout(interval * 3, received.recv()).await.is_err());
+    }
 }
 
 #[tokio::test]
