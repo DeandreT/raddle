@@ -1,5 +1,5 @@
 use super::*;
-use raddle_postgres::cluster::{ClusterError, MovePhase, NodeIdentity};
+use raddle_postgres::cluster::{ClusterError, DatabaseAgentGroup, MovePhase, NodeIdentity};
 use sqlx::ConnectOptions;
 use std::process::Stdio;
 use tokio::{
@@ -8,6 +8,10 @@ use tokio::{
 };
 
 const DB: &str = "RADDLE_DIRECTED_LISTENER_DB";
+
+fn group() -> DatabaseAgentGroup {
+    DatabaseAgentGroup::new("orders", "db", "workers").unwrap()
+}
 
 async fn connect(pool: &PgPool) -> Cluster {
     let options = ClusterOptions::new(
@@ -18,6 +22,7 @@ async fn connect(pool: &PgPool) -> Cluster {
             AgentSpec::new(SHARD, "worker").unwrap(),
             AgentSpec::new("sibling", "worker").unwrap(),
             AgentSpec::new("extra", "worker").unwrap(),
+            AgentSpec::database_group(&group(), "worker").unwrap(),
         ],
     )
     .unwrap()
@@ -132,13 +137,84 @@ async fn only_excess_work_can_move(pool: PgPool) {
         .direct_listener(&row, &member, WAIT)
         .await
         .unwrap();
-    let plan = cluster
-        .listener_moves(&target)
+    // Neither participant has ticked: both assignments still read 2:0.
+    let second = cluster
+        .assignments(8)
         .await
         .unwrap()
-        .pop()
+        .into_iter()
+        .find(|a| a.agent == "sibling")
         .unwrap();
-    assert_eq!(plan.phase(), MovePhase::Offered);
+    assert!(matches!(
+        placement.direct_listener(&second, &member, WAIT).await,
+        Err(ClusterError::StaleLease)
+    ));
+    let plans = cluster.listener_moves(&target).await.unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        (plans[0].agent(), plans[0].phase()),
+        (SHARD, MovePhase::Offered)
+    );
+    cluster
+        .reserve_listener_move(&plans[0], &target)
+        .await
+        .unwrap();
+    cluster.acquire(&target, "extra").await.unwrap().unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL"]
+async fn group_workers_count_toward_surplus(pool: PgPool) {
+    Store::new(pool.clone()).migrate().await.unwrap();
+    let cluster = connect(&pool).await;
+    let source = cluster
+        .register("source", &["leader", "worker"])
+        .await
+        .unwrap();
+    let target = cluster.register("target", &["worker"]).await.unwrap();
+    let group = group();
+    let mut host = Host::new(WAIT).unwrap();
+    let route = host
+        .postgres_startable_agent(
+            cluster.clone(),
+            source.clone(),
+            group.agent(),
+            |_, _| async { Ok(()) },
+        )
+        .unwrap();
+    cluster
+        .acquire(&source, group.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    cluster.acquire(&source, SHARD).await.unwrap().unwrap();
+    cluster.acquire(&target, "sibling").await.unwrap().unwrap();
+    let mut placement = PostgresAgentPlacement::new(cluster.clone(), source, vec![route]);
+    assert!(placement.tick().await.unwrap().leader);
+    let row = cluster
+        .assignments(8)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| a.agent == SHARD)
+        .unwrap();
+    let member = cluster
+        .members(8)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.instance == target.instance())
+        .unwrap();
+    // Same live assignments, first 2:1, then 3:1 with the group weight.
+    assert!(matches!(
+        placement.direct_listener(&row, &member, WAIT).await,
+        Err(ClusterError::Invalid(_))
+    ));
+    placement.register_database_group(&group, 2).unwrap();
+    placement
+        .direct_listener(&row, &member, WAIT)
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(migrations = false)]

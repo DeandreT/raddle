@@ -71,10 +71,22 @@ impl Step<'_> {
         target: &Node,
     ) -> Result<(), ClusterError> {
         let result = match self {
+            // Under the namespace lock, don't spend the same surplus or
+            // destination capacity twice. Same-agent redirects use the
+            // conflict predicate below, including a departed reservation.
             Self::Offer(ttl) => sqlx::query(
                 "INSERT INTO raddle_listener_moves AS m
                  (namespace,name,plan,leader,leader_epoch,source,source_epoch,destination,expires_at,phase)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+$9::bigint*interval '1 millisecond','offered')
+                 SELECT $1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+$9::bigint*interval '1 millisecond','offered'
+                 WHERE NOT EXISTS (
+                    SELECT 1 FROM raddle_listener_moves p
+                    JOIN raddle_cluster_agents a USING(namespace,name)
+                    JOIN raddle_cluster_members s ON s.namespace=p.namespace AND s.instance=p.source
+                    JOIN raddle_cluster_members d ON d.namespace=p.namespace AND d.instance=p.destination
+                    WHERE p.namespace=$1 AND p.name<>$2 AND p.leader=$4 AND p.leader_epoch=$5
+                      AND (p.source=$6 OR p.destination=$8)
+                      AND a.owner=p.source AND a.epoch=p.source_epoch AND NOT a.paused
+                      AND least(p.expires_at,a.lease_until,s.expires_at,d.expires_at)>clock_timestamp())
                  ON CONFLICT (namespace,name) DO UPDATE SET
                     plan=excluded.plan,leader=excluded.leader,leader_epoch=excluded.leader_epoch,
                     source=excluded.source,source_epoch=excluded.source_epoch,destination=excluded.destination,

@@ -184,7 +184,9 @@ The elected evaluator can call `direct_listener(&assignment, &destination, ttl)`
 with current `Cluster::assignments` and `Cluster::members` observations.
 The caller selects the destination. The evaluator offers only an unpinned
 ordinary listener whose owner has at least two more live units of work than
-the destination, using the same group weights as local balancing. A monitored
+the destination, using the same group weights as local balancing. While a
+move is pending, another offer from the same source or to the same destination
+must wait for a fresh placement decision. Other dispatch continues. A monitored
 leader requires a local route to measure that destination; missing readings
 block admission. A monitored destination also checks its own capacity.
 Allow time for multiple passes and the drain within the database-clock TTL.
