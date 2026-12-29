@@ -1,10 +1,81 @@
-//! Public cron selection samples a week and enforces the durable cadence floor.
+//! Public cron calendar and execution-path contracts.
 #![allow(clippy::unwrap_used)]
 
 use std::time::Duration;
 
 use CronExecutionPath::{ScheduledMessages, Timer};
 use raddle_postgres::{CronExecutionOptions, CronExecutionPath, CronSchedule};
+
+#[test]
+fn yearly_and_leap_dates_roll_over_in_the_configured_zone() {
+    for (expression, zone, start, first, second) in [
+        (
+            "@yearly",
+            "Pacific/Auckland",
+            "2025-12-31T10:59:59Z",
+            "2025-12-31T11:00:00Z",
+            "2026-12-31T11:00:00Z",
+        ),
+        (
+            "30 23 31 DEC *",
+            "America/Chicago",
+            "2026-01-01T05:29:59Z",
+            "2026-01-01T05:30:00Z",
+            "2027-01-01T05:30:00Z",
+        ),
+        (
+            "15 0 0 29 FEB *",
+            "Asia/Tokyo",
+            "2026-01-01T00:00:00Z",
+            "2028-02-28T15:00:15Z",
+            "2032-02-28T15:00:15Z",
+        ),
+        (
+            "0 9 29 2 *",
+            "UTC",
+            "2096-02-29T08:59:59Z",
+            "2096-02-29T09:00:00Z",
+            "2104-02-29T09:00:00Z",
+        ),
+    ] {
+        let schedule = CronSchedule::new(expression, Some(zone)).unwrap();
+        let due = schedule
+            .next_after(start.parse().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            due,
+            first.parse::<chrono::DateTime<chrono::Utc>>().unwrap(),
+            "{expression} in {zone}"
+        );
+        assert_eq!(
+            schedule.next_after(due).unwrap(),
+            Some(second.parse().unwrap()),
+            "{expression} in {zone}"
+        );
+    }
+}
+
+#[test]
+fn a_last_representable_occurrence_differs_from_an_impossible_date() {
+    let yearly = CronSchedule::new("0 0 1 1 *", None).unwrap();
+    let last = "5000-01-01T00:00:00Z".parse().unwrap();
+    assert_eq!(
+        yearly
+            .next_after("4999-12-31T23:59:59Z".parse().unwrap())
+            .unwrap(),
+        Some(last)
+    );
+    assert_eq!(yearly.next_after(last).unwrap(), None);
+    let impossible = CronSchedule::new("0 0 30 FEB *", None).unwrap();
+    assert_eq!(
+        impossible
+            .next_after("2026-01-01T00:00:00Z".parse().unwrap())
+            .unwrap(),
+        None
+    );
+    assert!(CronSchedule::new("0 0 0 1 JAN * 2026", None).is_err());
+}
 
 #[test]
 fn automatic_path_uses_the_weekly_gap_and_the_scheduled_worker_floor() {
