@@ -142,6 +142,8 @@ impl HostHandle {
 /// Owns at most 256 service factories. No tasks start during registration.
 pub struct Host {
     mode: RuntimeMode,
+    #[cfg(test)]
+    pub(crate) initial_cron_cursor: Option<chrono::DateTime<chrono::Utc>>,
     solo_retirement: Option<Cluster>,
     services: Vec<Service>,
     suppress_external: watch::Sender<bool>,
@@ -164,6 +166,8 @@ impl Host {
         }
         Ok(Self {
             mode,
+            #[cfg(test)]
+            initial_cron_cursor: None,
             solo_retirement: None,
             services: Vec::new(),
             suppress_external: watch::channel(false).0,
