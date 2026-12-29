@@ -3,6 +3,7 @@
 pub mod cluster;
 mod conversation;
 mod dead_letter_archive;
+mod dead_letter_diagnostics;
 mod dead_letter_history;
 mod dead_letter_selection;
 mod dead_letters;
@@ -43,6 +44,9 @@ mod worker;
 
 pub use conversation::{
     Cancellation, Conversation, ConversationStatus, ReplyDisposition, RequestOptions,
+};
+pub use dead_letter_diagnostics::{
+    DeadLetterDiagnostic, DiagnosticFilter, DiagnosticText, FailureFingerprint,
 };
 pub use dead_letter_history::{DeadLetterFailure, DeadLetterHistoryPage, DeadLetterHistoryQuery};
 pub use dead_letter_selection::{

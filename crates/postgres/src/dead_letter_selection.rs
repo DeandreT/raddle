@@ -9,7 +9,7 @@ use crate::dead_letter_archive::change_archive_locked;
 use crate::dead_letter_history::{classifier, valid_group};
 use crate::dead_letters::{bounded, discard_locked, readable_envelope};
 use crate::store::{lock_replay_quota, pending_count, replay_locked};
-use crate::{Error, Store};
+use crate::{DiagnosticFilter, Error, FailureFingerprint, Store};
 
 /// Time field used by the half-open summary window.
 #[derive(Clone, Copy, Default)]
@@ -134,7 +134,8 @@ pub struct DeadLetterSummaryCount {
     pub destination: String,
     /// Canonical contract, when the retained envelope was readable.
     pub contract: Option<String>,
-    /// Native terminal code or unclassified; not an exception fingerprint.
+    /// Native terminal code or unclassified. Diagnostic summaries instead
+    /// prefix keys with `fingerprint:` or `code:` for legacy failures.
     pub failure_group: String,
     /// Matching jobs in this page.
     pub count: u32,
@@ -220,6 +221,33 @@ impl Store {
         filter: &DeadLetterSelection<'_>,
         archive: DeadLetterArchiveFilter,
     ) -> Result<DeadLetterSummaryPage, Error> {
+        self.summary_page(tenant, filter, archive, None).await
+    }
+
+    /// Groups by diagnostic fingerprint, falling back to the terminal code.
+    /// `filter.failure_group` still tests the original terminal code. The
+    /// diagnostic predicates apply to the latest episode inside each bounded
+    /// candidate page; follow `next_after` even when the page is empty.
+    /// The summary never returns diagnostic messages.
+    pub async fn summarize_dead_letters_with_diagnostics(
+        &self,
+        tenant: &str,
+        filter: &DeadLetterSelection<'_>,
+        archive: DeadLetterArchiveFilter,
+        diagnostics: DiagnosticFilter<'_>,
+    ) -> Result<DeadLetterSummaryPage, Error> {
+        diagnostics.validate()?;
+        self.summary_page(tenant, filter, archive, Some(diagnostics))
+            .await
+    }
+
+    async fn summary_page(
+        &self,
+        tenant: &str,
+        filter: &DeadLetterSelection<'_>,
+        archive: DeadLetterArchiveFilter,
+        diagnostics: Option<DiagnosticFilter<'_>>,
+    ) -> Result<DeadLetterSummaryPage, Error> {
         filter.validate(tenant)?;
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -233,9 +261,20 @@ impl Store {
                     j.last_error,history.sequence AS episode,history.failed_at,history.failure_group AS recorded_group,
                     (j.archived_at IS NULL AND (j.expires_at IS NULL OR j.expires_at>statement_timestamp()) AND NOT EXISTS (
                          SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id AND p.uncertain
-                    )) AS replayable
-             FROM raddle_jobs j LEFT JOIN LATERAL (
-                 SELECT h.sequence,h.failed_at,h.failure_group FROM raddle_dead_letter_history h
+                    )) AS replayable",
+        );
+        if diagnostics.is_some() {
+            candidates.push(",history.failure_fingerprint,history.diagnostic_message");
+        }
+        candidates.push(
+            " FROM raddle_jobs j LEFT JOIN LATERAL (
+                 SELECT h.sequence,h.failed_at,h.failure_group",
+        );
+        if diagnostics.is_some() {
+            candidates.push(",h.failure_fingerprint,h.diagnostic_message");
+        }
+        candidates.push(
+            " FROM raddle_dead_letter_history h
                  WHERE h.tenant=j.tenant AND h.job_id=j.id ORDER BY h.sequence DESC LIMIT 1
              ) history ON TRUE
              WHERE j.status='dead' AND j.tenant=",
@@ -283,6 +322,23 @@ impl Store {
             {
                 continue;
             }
+            let summary_key = if let Some(diagnostics) = diagnostics {
+                let fingerprint = row
+                    .try_get::<Option<&[u8]>, _>("failure_fingerprint")?
+                    .map(|bytes| {
+                        bytes
+                            .try_into()
+                            .map(FailureFingerprint)
+                            .map_err(|_| Error::Invalid("invalid stored failure fingerprint"))
+                    })
+                    .transpose()?;
+                if !diagnostics.matches(fingerprint, row.try_get("diagnostic_message")?) {
+                    continue;
+                }
+                fingerprint.map_or_else(|| format!("code:{group}"), |key| key.to_string())
+            } else {
+                group.to_owned()
+            };
             let envelope = readable_envelope(row.try_get("envelope")?, row.try_get("message_id")?);
             unreadable += u32::from(envelope.is_none());
             let name = envelope.as_ref().map(|envelope| envelope.contract());
@@ -316,7 +372,7 @@ impl Store {
             }
             let destination: String = row.try_get("destination")?;
             *groups
-                .entry((destination, name.map(str::to_owned), group.to_owned()))
+                .entry((destination, name.map(str::to_owned), summary_key))
                 .or_insert(0) += 1;
             if envelope.is_some() {
                 selected.push(SelectedJob {
@@ -362,7 +418,8 @@ impl Store {
             next_after: more.then_some(last),
             store: self.clone(),
             tenant: tenant.into(),
-            targeted: filter.narrowed(),
+            targeted: filter.narrowed()
+                || diagnostics.is_some_and(|d| d.fingerprint.is_some() || d.message.is_some()),
             replayable: filter.replayable,
             selected,
         })

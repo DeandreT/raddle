@@ -58,6 +58,27 @@ The notification carries the Rust error type, with no error text or stack trace.
 and original envelope. A confirmation can be observed even if PostgreSQL
 outbox completion loses its claim; recovery can publish the same bytes again.
 
+### Opt-in dead-letter diagnostics
+
+After migration, claim owners can call `Store::fail_with_diagnostic` with a
+`DeadLetterDiagnostic`. Choose stable category and site names and, optionally,
+an operator-approved message (up to 512 bytes, no controls). PostgreSQL retains
+that text verbatim with the terminal failure. Never pass raw errors, credentials
+or payloads. Scheduled retries retain no diagnostic.
+
+`Store::summarize_dead_letters_with_diagnostics` combines the existing tenant,
+archive and selection filters with `DiagnosticFilter`. Use
+`diagnostic.fingerprint()` to match the category and site across changing
+messages. `DiagnosticText::Exact` and `Contains` compare literal, case-sensitive
+text on the latest failure; `%` and `_` are ordinary characters. Summary keys
+use `fingerprint:` or, for failures without diagnostics, `code:`. The original
+`failure_group` filter still takes a terminal code.
+
+Follow `next_after` through empty pages and sum `matched` for a live scan.
+Each page reads at most ten candidates. A replay or discard requires separate
+authorization and a narrowed preview of the same failure episode. Summaries
+and ordinary history never expose the diagnostic text.
+
 ### Logical deduplication for local handlers
 
 Logical deduplication is opt-in for the store and for each registered handler.
