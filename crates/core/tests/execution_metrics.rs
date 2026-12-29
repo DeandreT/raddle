@@ -64,6 +64,11 @@ fn assert_duration(snapshot: &ResourceMetrics, expected_count: u64) {
     let point = points.next().unwrap();
     assert!(points.next().is_none());
     assert_eq!(point.count(), expected_count);
+    assert!(point.bounds().eq([
+        1., 2., 5., 10., 25., 50., 100., 250., 500., 1000., 2500., 5000., 10000., 30000., 60000.,
+    ]));
+    assert_eq!(point.bucket_counts().count(), 16);
+    assert_eq!(point.bucket_counts().sum::<u64>(), expected_count);
     assert!(point.sum().is_finite() && point.sum() >= 0.0);
     assert_attributes(
         point.attributes(),
