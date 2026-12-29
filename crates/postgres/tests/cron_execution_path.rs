@@ -36,6 +36,57 @@ fn automatic_path_uses_the_weekly_gap_and_the_scheduled_worker_floor() {
 }
 
 #[test]
+fn elapsed_gaps_include_clock_changes_and_adjusted_missing_times() {
+    for (expression, zone, before, seconds) in [
+        (
+            "0,59 0,59 1,3 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T07:59:59Z",
+            1,
+        ),
+        (
+            "59 0,59 1,2 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T07:59:59Z",
+            1,
+        ),
+        (
+            "2 0 2,3 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T08:00:00Z",
+            2,
+        ),
+        (
+            "0,59 30,59 1,2 * OCT SUN",
+            "Australia/Lord_Howe",
+            "2026-10-03T15:29:59Z",
+            1,
+        ),
+        (
+            "0,55 0,59 1,3 * MAR SUN",
+            "America/Chicago",
+            "2026-03-08T07:59:55Z",
+            5,
+        ),
+    ] {
+        let schedule = CronSchedule::new(expression, Some(zone)).unwrap();
+        let first = before.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        assert_eq!(
+            schedule
+                .next_after(first - chrono::TimeDelta::seconds(1))
+                .unwrap(),
+            Some(first),
+            "{expression}"
+        );
+        assert_eq!(
+            schedule.next_after(first).unwrap(),
+            Some(first + chrono::TimeDelta::seconds(seconds)),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
 fn sparse_bursts_below_five_seconds_always_require_timers() {
     let disabled = CronExecutionOptions {
         timer_threshold: Duration::ZERO,
