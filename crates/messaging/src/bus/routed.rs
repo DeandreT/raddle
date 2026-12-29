@@ -30,6 +30,7 @@ pub use native_ack::{AssignedNativeAck, NativeAckIngress, NativeAckProvider};
 #[derive(Clone, Copy)]
 pub(super) enum RemoteDispatch {
     Refuse,
+    ConfiguredSend,
     ExplicitSend,
 }
 
@@ -252,9 +253,12 @@ impl BusBuilder {
     pub(crate) fn validate_routing(&self, resolver: &Resolver) -> Result<(), BusError> {
         for (key, targets) in &resolver.targets {
             for target in targets {
-                if resolver.grouping_active(key) && !self.is_partitioned(target) {
+                if resolver.grouping_active(key)
+                    && !self.is_partitioned(target)
+                    && !self.grouped_remotes.contains(target)
+                {
                     return Err(BusError::Invalid(
-                        "native grouping requires partitioned buffered receivers",
+                        "native grouping requires a partitioned receiver or grouped publisher",
                     ));
                 }
                 if let Some((_, contracts)) = self.grouped_durable.get(target)
@@ -571,6 +575,11 @@ impl MessageBus {
         expires_at: SystemTime,
     ) -> Result<(), BusError> {
         self.0.require_messaging()?;
+        if self.0.grouped_remotes.contains(endpoint) {
+            return Err(BusError::Invalid(
+                "direct expiration lacks trusted grouping context",
+            ));
+        }
         if matches!(self.0.mode, BusMode::ServerlessWithOutbox { .. }) {
             return Err(BusError::Invalid(
                 "direct expiration is unsupported by the serverless outbox",
@@ -713,7 +722,8 @@ impl MessageBus {
         // unsupported profile must not leave an earlier buffer acknowledging it.
         let mut grouped_paths = BTreeMap::new();
         for route in routes {
-            let grouped = self.0.is_partitioned(&route.destination);
+            let grouped = self.0.is_partitioned(&route.destination)
+                || self.0.grouped_remotes.contains(&route.destination);
             *grouped_paths.entry(route.path_key()).or_insert(false) |= grouped;
         }
         let mut failure = None;
@@ -778,6 +788,12 @@ impl MessageBus {
                     }
                 }
                 (other, _, _) => other,
+            };
+            let envelope = match envelope {
+                Err(error) if self.0.grouped_remotes.contains(&route.destination) => {
+                    return Err(error);
+                }
+                other => other,
             };
             if let Ok(envelope) = &envelope {
                 self.check_dispatch_destination(&route.destination, envelope, remote_dispatch)?;
@@ -884,8 +900,10 @@ impl MessageBus {
             return Ok(());
         }
         let unsupported = BusError::Invalid("native dispatch unsupported by destination");
-        if let (Endpoint::Remote(transport), RemoteDispatch::ExplicitSend) =
-            (&self.0.endpoints[destination], remote_dispatch)
+        if let Endpoint::Remote(transport) = &self.0.endpoints[destination]
+            && (matches!(remote_dispatch, RemoteDispatch::ExplicitSend)
+                || matches!(remote_dispatch, RemoteDispatch::ConfiguredSend)
+                    && self.0.grouped_remotes.contains(destination))
         {
             transport
                 .preflight_dispatch(destination, envelope)
