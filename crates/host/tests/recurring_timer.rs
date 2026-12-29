@@ -5,7 +5,7 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::{Request, RuntimeBuilder};
-use raddle_host::{Host, HostError, RuntimeMode};
+use raddle_host::{Host, HostError, RestartPolicy, RuntimeMode};
 use raddle_postgres::CronSchedule;
 use tokio::sync::{Notify, mpsc};
 
@@ -16,14 +16,48 @@ impl Request for Rollup {
 }
 
 #[test]
-fn local_cron_timer_is_refused_in_projection_warmup_mode() {
-    let mode = RuntimeMode::ProjectionWarmup;
-    let mut host = Host::with_mode(mode, Duration::from_secs(1)).unwrap();
+fn local_cron_timers_require_a_messaging_mode_before_registration() {
     let schedule = CronSchedule::new("* * * * * *", None).unwrap();
-    assert!(matches!(
-        host.cron_timer_skip_while_running("rollup", schedule, |_| async {}),
-        Err(HostError::ModeDisallows { mode: refused, .. }) if refused == mode
-    ));
+    for mode in [
+        RuntimeMode::MediatorOnly,
+        RuntimeMode::Serverless,
+        RuntimeMode::ServerlessWithOutbox,
+        RuntimeMode::ProjectionWarmup,
+        RuntimeMode::Balanced,
+        RuntimeMode::Solo,
+    ] {
+        let mut host = Host::with_mode(mode, Duration::from_secs(1)).unwrap();
+        let allowed = matches!(mode, RuntimeMode::Balanced | RuntimeMode::Solo);
+        let publish = |_| async { Ok::<_, Infallible>(()) };
+        for registration in [
+            host.cron_timer_publish("publish", schedule.clone(), publish),
+            host.cron_timer_skip_while_running("skip", schedule.clone(), |_| async {}),
+            host.cron_timer_with_control("control", schedule.clone(), |_| async {}, publish)
+                .map(|_| ()),
+        ] {
+            if allowed {
+                registration.unwrap();
+            } else {
+                assert!(
+                    matches!(
+                        registration,
+                        Err(HostError::ModeDisallows { mode: refused, service_kind: "recurring timer" })
+                            if refused == mode
+                    ),
+                    "{mode:?}"
+                );
+            }
+        }
+        let count = if allowed { 3 } else { 0 };
+        assert_eq!(host.handle().snapshot().services.len(), count, "{mode:?}");
+        host.service("app", RestartPolicy::NEVER, |_| async { Ok(()) })
+            .unwrap();
+        assert_eq!(
+            host.handle().snapshot().services.len(),
+            count + 1,
+            "{mode:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use raddle_postgres::CronSchedule;
 use tokio::sync::watch;
 use tracing::Instrument;
 
-use crate::{Host, HostError, RestartPolicy, RuntimeMode, ServiceFailure};
+use crate::{Host, HostError, RestartPolicy, ServiceFailure};
 
 mod postgres;
 
@@ -65,6 +65,7 @@ where
 
 impl Host {
     /// Runs a local cron timer that publishes each occurrence directly.
+    /// Requires Balanced or Solo mode.
     ///
     /// The callback waits only for normal publication admission. Subscribers run
     /// on their configured queues and can overlap later firings. A publication
@@ -98,7 +99,7 @@ impl Host {
     ///
     /// This timer has no message store or cluster lease. Shutdown joins any
     /// invocation already in progress under the host's usual grace period.
-    /// A projection-only warm-up host cannot register a local cron timer.
+    /// Requires Balanced or Solo mode.
     pub fn cron_timer_skip_while_running<F, Fut>(
         &mut self,
         name: &str,
@@ -113,6 +114,7 @@ impl Host {
     }
 
     /// Registers a storeless cron timer with pause, resume and manual trigger.
+    /// Requires Balanced or Solo mode.
     ///
     /// `dispatch` runs at automatic cron instants; the timer skips elapsed
     /// instants while it runs. `publish` is the separate outgoing path for a
@@ -146,7 +148,7 @@ impl Host {
         F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        if self.mode() == RuntimeMode::ProjectionWarmup {
+        if !self.mode().starts_messaging_services() {
             return Err(HostError::ModeDisallows {
                 mode: self.mode(),
                 service_kind: "recurring timer",
