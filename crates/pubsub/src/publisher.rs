@@ -225,6 +225,15 @@ impl Publisher {
         &self.topic
     }
 
+    pub(crate) async fn publish_shard(
+        &self,
+        envelope: &Envelope,
+        key: &str,
+    ) -> Result<(), PublishError> {
+        let message = self.envelope_message(envelope, key.to_owned())?;
+        self.confirm_messages(vec![message]).await.map(|_| ())
+    }
+
     pub(crate) async fn publish_diagnostic(
         &self,
         tenant: &str,
