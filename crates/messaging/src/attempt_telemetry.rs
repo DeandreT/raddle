@@ -67,11 +67,11 @@ impl AttemptFailureTrace {
             Self::Off => (),
             Self::TypeOnly => tracing::error!(
                 target: "raddle_messaging::attempt_failure", parent: None,
-                exception.type = kind,
+                "exception.type" = kind,
             ),
             Self::Redacted => tracing::error!(
                 target: "raddle_messaging::attempt_failure", parent: None,
-                exception.type = kind, stage, category,
+                "exception.type" = kind, stage, category,
             ),
         }
     }
