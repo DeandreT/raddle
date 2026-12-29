@@ -126,8 +126,12 @@ impl DurableEndpoint {
         else {
             // Unknown input bypasses ordinary error policies and handler counters.
             let mut unknown = self.unknown.lock().await;
-            let original = if unknown.tracking_limits().is_some() {
-                match self.store.unknown_json(&claim).await {
+            let original = if let Some(limits) = unknown.tracking_limits() {
+                match self
+                    .store
+                    .unknown_json(&claim, limits.max_bytes, Utc::now())
+                    .await
+                {
                     Ok(bytes) => bytes,
                     Err(Error::StaleClaim) => return Ok(ClaimOutcome::OwnershipLost),
                     Err(error) => return Err(error),
