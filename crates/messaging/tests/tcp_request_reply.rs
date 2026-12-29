@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+#[path = "tcp_request_reply/recurring.rs"]
+mod recurring;
+
 #[derive(Deserialize, Serialize)]
 struct Double(u32);
 impl WireMessage for Double {
