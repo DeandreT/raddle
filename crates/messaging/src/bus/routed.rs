@@ -731,7 +731,12 @@ impl MessageBus {
                 (Ok(envelope), Some(name), Endpoint::Remote(transport))
                     if !transport.discards() =>
                 {
-                    Ok(envelope.with_header("raddle-sender-service".into(), name.clone())?)
+                    let grouped = envelope.dispatch().is_some();
+                    match envelope.with_header("raddle-sender-service".into(), name.clone()) {
+                        Err(error) if grouped => return Err(error.into()),
+                        // Ordinary fanout reports this branch's error after trying siblings.
+                        result => result.map_err(BusError::Wire),
+                    }
                 }
                 (other, _, _) => other,
             };

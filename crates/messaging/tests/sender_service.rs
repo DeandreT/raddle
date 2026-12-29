@@ -192,6 +192,51 @@ async fn grouped_fanout_checks_the_final_sender_label_before_any_delivery() {
 
 struct Capture(mpsc::UnboundedSender<Envelope>);
 
+#[tokio::test]
+async fn ordinary_label_overflow_still_delivers_to_the_local_sibling_once() {
+    use raddle::wire::{EnvelopeLimits, WireError};
+    use raddle_messaging::BusError;
+
+    let (remote, mut sent) = mpsc::unbounded_channel();
+    let (local, mut handled) = mpsc::unbounded_channel();
+    let (queue, _runner) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.sender_service("orders").unwrap();
+    builder.remote("full", Capture(remote)).unwrap();
+    builder
+        .subscriber_header_rule("full", |_| {
+            Ok((0..EnvelopeLimits::default().max_headers)
+                .map(|i| (format!("h-{i}"), Some("value".into())))
+                .collect())
+        })
+        .unwrap();
+    builder.local("local", queue).unwrap();
+    builder
+        .handle("local", move |Executed(value), ctx| {
+            assert_eq!(ctx.origin().tenant(), "tenant");
+            assert!(ctx.envelope().headers().is_empty());
+            local.send(value).unwrap();
+            async { Ok(()) }
+        })
+        .unwrap();
+    builder.route::<Executed>("full").unwrap();
+    builder.route::<Executed>("local").unwrap();
+    let bus = builder.build();
+    let origin = TrustedOrigin::authenticated("tenant", "caller", None).unwrap();
+    assert!(matches!(
+        bus.publish(&Executed(9), origin).await,
+        Err(BusError::Wire(WireError::Invalid("too many headers")))
+    ));
+    assert_eq!(handled.try_recv().unwrap(), 9);
+    assert!(handled.try_recv().is_err());
+    assert!(sent.try_recv().is_err());
+}
+
 impl Transport for Capture {
     async fn publish(&self, _: &str, envelope: &Envelope) -> Result<(), TransportError> {
         self.0
