@@ -46,6 +46,26 @@ SQL Server loopback installation and disposable `raddle_native_storage_test`
 database. Compiling that fixture does not qualify SQL execution, recovery or
 the live upgrade.
 
+## Grouped queue routing
+
+`store.into_sharded_queue_publisher("north", "sender", "orders", 4)` owns
+the store. Register it with `BusBuilder::remote` under `orders` for explicit
+scoped sends. Configure the same trusted tenant, base and count on every
+publisher. Reserve `orders1` through `orders4` as distinct `Lane::Queue`
+destinations in the existing shared custody table. Keep these names disjoint
+from other routes and drain outstanding work before changing the mapping.
+
+`queues()` lists the numbered destinations. `queue_for` selects one offline
+using Raddle's `SlotSet`, the configured tenant and the resolved logical
+group. A matched empty group is valid. A separate partition key travels in
+the original envelope without changing the selection. The publisher rejects
+unscoped sends, other tenants and aliases, protected payloads and missing or
+unresolved groups before requesting a connection.
+
+Offline coverage checks routing and refusal only. This adapter adds no
+tables, listeners, ownership protocol or recovery guarantees. It does not
+establish SQL execution, cross-runtime slot compatibility or delivery order.
+
 ## External tables
 
 `storage::external_tables::ExternalTableListener` reads an existing user table
