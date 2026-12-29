@@ -7,6 +7,8 @@ mod fragments;
 mod postgres_recovery;
 mod publisher;
 mod receiver;
+#[cfg(feature = "assigned-shards")]
+pub mod shards;
 mod standard;
 #[cfg(feature = "system-queues")]
 pub mod system;
