@@ -10,6 +10,28 @@ impl WireMessage for Notice {
     const VERSION: u32 = 1;
 }
 
+#[derive(Serialize, Deserialize)]
+struct LargeNotice(String);
+impl WireMessage for LargeNotice {
+    const NAME: &'static str = "test.large-buffered-notice";
+    const VERSION: u32 = 1;
+}
+
+fn at_wire_limit() -> Envelope {
+    use raddle::wire::{EnvelopeLimits, WireError};
+    let limit = EnvelopeLimits::default().max_bytes;
+    let id = Uuid::new_v4();
+    let now = Utc::now();
+    let encode = |size| Envelope::with_identity(id, now, &LargeNotice("x".repeat(size))).unwrap();
+    let child = encode(limit - encode(0).to_vec().unwrap().len());
+    assert_eq!(child.to_vec().unwrap().len(), limit);
+    assert!(matches!(
+        child.clone().correlated(Uuid::new_v4(), Uuid::new_v4()),
+        Err(WireError::Invalid("envelope exceeds byte limit"))
+    ));
+    child
+}
+
 fn notice(context: &MessageContext, value: i32) -> Result<Effect<()>, EffectError> {
     context
         .returned(&Notice(value), true)
@@ -55,6 +77,8 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
             let mut last = context.returned(&Notice(103), true).unwrap();
             if context.origin().source() == "stage" {
                 last.deliveries[0].destination = "invalid alias".into();
+            } else if context.origin().source() == "wire" {
+                last.envelope = at_wire_limit();
             }
             Ok(Some(vec![notice(context, 102)?, Effect::Outgoing(last)]))
         })
@@ -88,6 +112,7 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
         "first",
         "second",
         "stage",
+        "wire",
         "healthy",
     ] {
         let value = if source == "healthy" { 7 } else { 42 };
@@ -106,7 +131,7 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let states = queue.deliveries().unwrap();
-            if states.len() == 6
+            if states.len() == 7
                 && states.iter().all(|s| {
                     matches!(
                         s.status,
@@ -138,11 +163,11 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
         let expected: &[i32] = match index {
             0 => &[1, 2],
             2 => &[1, 1],
-            5 => &[],
+            6 => &[],
             _ => &[1, 2, 1, 2],
         };
         assert_eq!(trace, expected);
-        if matches!(index, 0 | 5) {
+        if matches!(index, 0 | 6) {
             assert_eq!(state.status, MemoryStatus::Completed);
             assert_eq!(state.attempts.handling, 1);
         } else {
@@ -151,8 +176,8 @@ async fn only_matched_buffered_failures_commit_children_after_cleanup(pool: PgPo
         }
     }
     drop(calls);
-    assert_eq!(handler.calls.load(Ordering::SeqCst), 10);
-    assert_eq!(handler.exceptions.load(Ordering::SeqCst), 9);
+    assert_eq!(handler.calls.load(Ordering::SeqCst), 12);
+    assert_eq!(handler.exceptions.load(Ordering::SeqCst), 11);
     assert_eq!(handler.after_commit.load(Ordering::SeqCst), 1);
     assert_eq!(
         sqlx::query_scalar::<_, i32>("SELECT id FROM business")

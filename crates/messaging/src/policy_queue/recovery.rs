@@ -46,6 +46,11 @@ pub(super) async fn handle<E: std::error::Error + Send + Sync + 'static>(
     .await;
     if let Err(failure) = staged {
         scope.rollback().await.map_err(AttemptFailure::Uncertain)?;
+        // Correlation can push a valid child over the wire limit. The
+        // incoming parent already decoded and its typed failure still applies.
+        if matches!(failure, Failure::Wire(_)) {
+            return Ok(false);
+        }
         return rejected(failure);
     }
     // Join COMMIT even if shutdown arrives. A failed flush leaves durable jobs.
