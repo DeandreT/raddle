@@ -30,8 +30,11 @@ Use focused issues and conventional commit subjects. Pull request descriptions
 summarize implemented changes and link their issues. Keep qualification results
 in issue updates rather than pull request descriptions.
 
-Run the local checks in the README on the exact commit being merged. GitHub
-Actions also checks formatting, Clippy, workspace tests, doctests and docs on
+Qualify ordinary pull requests locally with the relevant README checks. Merge
+only with an exact-head guard against the commit that passed local verification.
+Do not wait for hosted CI to merge ordinary pull requests.
+
+GitHub Actions checks formatting, Clippy, workspace tests, doctests and docs on
 pull requests and pushes to `main`. The test job uses disposable PostgreSQL 18.
 For local runs, follow the [database setup](docs/qualification.md).
 
