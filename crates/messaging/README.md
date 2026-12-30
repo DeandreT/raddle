@@ -14,6 +14,37 @@ Opt-in [buffered native grouping](../../docs/native-grouping.md) adds logical
 group resolution and finite process-local slots over the same publication
 resolver. Unsupported custody and codec profiles are explicitly refused.
 
+## Durable RabbitMQ companions
+
+Enable `rabbitmq-durable-shards` for the durable global partitioning path.
+Use `NativeAckShards` for its numbered single-active queues and confirmed
+publisher. Give each `RabbitCompanion` a zero-based slot, trusted tenant and
+stable source, and a pure verifier for the permitted producers, contracts and
+resolved groups. Restrict publication to trusted writers. A group selects
+`<base>N` even when a separate transport key is present. Use disjoint queue
+names and `global-<base>N` destinations across topologies, matching counts
+and an unprefixed connection. Drain before changing those bindings.
+
+Register `AgentSpec::exclusive_inbox` and the transactional `Worker` handler
+with `destination()`. Call `listen` from `Host::postgres_startable_listener`
+using its lease, a dedicated connection and the same PostgreSQL database,
+schema and cluster namespace on every owner. The application drives placement,
+heartbeats and renewal. The owner can call `admit_local` with its live lease;
+other publishers send through the numbered broker route. Select the path
+before sending. Reconcile uncertain commits by original identity. A busy
+local admission can return SQLSTATE `55P03`; retry outside the handler.
+
+Broker intake commits the same exclusive inbox job before ACK. Redelivery
+can therefore reuse the committed job. The listener joins each assigned
+poll and closes its receiver on withdrawal. Invalid input stops the listener
+without ACK; resolve the offending delivery before restarting. A failed
+close needs independent confirmation of withdrawal and task exit before
+handoff. The database fence protects the execution transaction while it
+holds the assignment. It cannot revoke arbitrary external effects or stop
+application code after loss of the database session. Keep effects in the
+transaction. Broker-only listeners can still overlap after a disconnect;
+keep them and assigned NativeAck consumers off these companion queues.
+
 ## Assigned native acknowledgements
 
 `MessageBus::bind_native_ack` binds a registered inline handler endpoint to
