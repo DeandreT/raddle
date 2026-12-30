@@ -91,6 +91,29 @@ jobs:
           test(=separated_bus_retains_siblings_and_saga_across_first_middle_last_failed_only_retry))) |
           (binary(=scoped_selection) & test(=selected_reply_and_stream_commit_only_their_own_effects)))'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Run ordered handler copies beside PostgreSQL
+        shell: bash
+        env:
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          binary=$(cargo nextest list --workspace --locked --features "$TEST_FEATURES" \
+            --test ordered_copies --list-type binaries-only --message-format json |
+            jq -er '.["rust-binaries"]["raddle-messaging::ordered_copies"]["binary-path"]')
+          # The restart witness needs the server's Unix socket and its PID namespace.
+          docker exec -i --user postgres \
+            -e 'DATABASE_URL=postgresql://postgres@localhost/postgres?host=%2Fvar%2Frun%2Fpostgresql' \
+            "$PG_SERVICE" bash -ec '
+              dir=$(mktemp -d)
+              trap "rm -f \"$dir/ordered_copies\"; rmdir \"$dir\"" EXIT
+              cat > "$dir/ordered_copies"
+              chmod 500 "$dir/ordered_copies"
+              "$dir/ordered_copies" --ignored --exact --test-threads 1 --nocapture \
+                two_workers_recover_frozen_originals_once_in_each_group \
+                declaration_order_survives_competing_aliases_and_deferred_retry \
+                only_failed_copy_is_dead_and_successors_advance \
+                quota_reserves_every_copy_and_uncertain_commit_blocks_the_group \
+                restart_recovers_ordered_copies
+            ' < "$binary" | tee /dev/stderr | grep -F 'test result: ok. 5 passed;'
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 
