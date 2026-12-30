@@ -139,6 +139,16 @@ original. Durable drivers must preserve this ordering and independently define
 their post-settlement publication hook. Expiry eligibility exists in
 `FaultOptions`; the memory queue does not implement message deadlines.
 
+For an ordinary PostgreSQL policy endpoint registered with faults, a decoded
+handler failure can expire during an inline retry. After rollback, retry
+admission checks the live owner, generation, handling count and cleared
+uncertainty under lock. Only a committed expiry sends `Expired` with the
+previous typed error and count. Rust's `FaultOptions::enabled` includes expiry;
+`include_discard` controls deliberate discard. Wolverine V6.62.0 routes expiry
+through its discard option. Cancellation before admission, lost ownership,
+uncertain commits and later expiry sweeps do not authorize a send. Initial
+expiry stays silent and grouped claims retain their separate admission rules.
+
 `UnknownMessageHandler` executes ordered missing-handler observers even when
 one observer fails, then settles through the active driver. Default is discard;
 DLQ is configurable. Tracking is bounded, redacted in Debug and retains exact

@@ -99,6 +99,13 @@ jobs:
           test(=separated_bus_retains_siblings_and_saga_across_first_middle_last_failed_only_retry))) |
           (binary(=scoped_selection) & test(=selected_reply_and_stream_commit_only_their_own_effects)))'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Run PostgreSQL decoded retry expiry tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test durable_policies --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+          -E 'package(=raddle-messaging) & (
+          test(=terminal_faults::decoded_cooldown_expiry_publishes_only_after_commit)
+          | test(=terminal_faults::retry_expiry_requires_the_live_rolled_back_attempt))'
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 

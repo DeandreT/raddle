@@ -2,17 +2,17 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use raddle_policies::{
-    AttemptCounters, Direction, DriverError, Execution, ExecutionMode, PolicyExecutorDriver,
-    Transition,
+    AttemptCounters, Direction, DriverError, Execution, ExecutionMode, FailureDisposition,
+    PolicyError, PolicyExecutorDriver, Transition,
 };
-use raddle_postgres::endpoint_policies::PolicySettlement;
+use raddle_postgres::endpoint_policies::{PolicyRetry, PolicySettlement};
 use raddle_postgres::{Claim, Error, Store};
 use tokio::sync::watch;
 use tracing::Instrument;
 
-use crate::durable::ClaimOutcome;
+use crate::durable::{ClaimOutcome, PolicyRegistration, SettledFailure};
 use crate::policy::{AttemptFailure, Permit};
-use crate::tracking::ActivityKind;
+use crate::tracking::{ActivityKind, ObservedHandler};
 use crate::{Cancellation, DurableEndpoint, EndpointPolicies, MessageContext, TrustedOrigin};
 
 struct Driver<'a> {
@@ -105,6 +105,19 @@ impl PolicyExecutorDriver for Driver<'_> {
     }
 }
 
+impl PolicyRegistration {
+    async fn notify_settled(&self, failure: SettledFailure<'_>, timeout: Duration) {
+        use futures_util::FutureExt;
+        if let Some(notify) = &self.fault {
+            let id = failure.envelope.id();
+            let send = std::panic::AssertUnwindSafe((notify.publish)(failure)).catch_unwind();
+            if !matches!(tokio::time::timeout(timeout, send).await, Ok(Ok(()))) {
+                tracing::warn!(message_id = %id, "terminal policy fault interrupted");
+            }
+        }
+    }
+}
+
 impl DurableEndpoint {
     pub(crate) async fn process_policy_claim(
         &self,
@@ -160,6 +173,7 @@ impl DurableEndpoint {
             Ok(origin) => origin,
             Err(_) => return terminal(&mut driver).await,
         };
+        let mut retry: Option<(u64, PolicyError, Option<ObservedHandler>)> = None;
         loop {
             if shutdown.is_cancelled() {
                 policies.cancel_probe().await;
@@ -200,15 +214,50 @@ impl DurableEndpoint {
             };
             let deadline = tokio::time::Instant::now() + self.lease_timeout;
             driver.deadline = deadline;
-            let attempts = match self
-                .store
-                .begin_policy_attempt(
-                    &claim,
-                    self.lease_timeout + Duration::from_secs(5),
-                    Utc::now(),
-                )
-                .await
-            {
+            let lease = self.lease_timeout + Duration::from_secs(5);
+            let admission = if let Some((handling, error, observation)) = retry.take() {
+                match self
+                    .store
+                    .begin_policy_retry(&claim, handling, lease, Utc::now(), || {
+                        shutdown.is_cancelled()
+                    })
+                    .await
+                {
+                    Ok(PolicyRetry::Expired) => {
+                        drop(permit);
+                        if let Some(observation) = observation {
+                            observation.outcome(ActivityKind::Failed);
+                        }
+                        policies.cancel_probe().await;
+                        registration
+                            .notify_settled(
+                                SettledFailure {
+                                    envelope: &envelope,
+                                    tenant: claim.tenant(),
+                                    source: &self.name,
+                                    handling,
+                                    disposition: FailureDisposition::Expired,
+                                    error: &*error,
+                                },
+                                self.lease_timeout,
+                            )
+                            .await;
+                        return Ok(ClaimOutcome::FailureRecorded);
+                    }
+                    Ok(PolicyRetry::Cancelled) => {
+                        policies.cancel_probe().await;
+                        return Ok(ClaimOutcome::Recoverable);
+                    }
+                    Ok(PolicyRetry::Started(count)) => Ok(count),
+                    Ok(_) => Err(Error::Invalid("unsupported policy retry result")),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.store
+                    .begin_policy_attempt(&claim, lease, Utc::now())
+                    .await
+            };
+            let attempts = match admission {
                 Ok(attempts) => attempts,
                 Err(error) => {
                     policies.cancel_probe().await;
@@ -350,6 +399,15 @@ impl DurableEndpoint {
                     };
                     match transition {
                         Ok(Transition::RetryInline) => {
+                            // RetryInline has joined rollback and cleared uncertainty.
+                            // Keep the typed failure and its observation until admission.
+                            if self.grouping.is_none()
+                                && let Some(fault) = &registration.fault
+                                && fault.enabled
+                                && (fault.is_handler_error)(&*error)
+                            {
+                                retry = Some((attempts, error, observation));
+                            }
                             tokio::task::yield_now().await;
                         }
                         Ok(Transition::Retain) => return Ok(ClaimOutcome::Recoverable),
@@ -365,30 +423,23 @@ impl DurableEndpoint {
                             }
                             // The fenced terminal transaction has committed. Keep the
                             // notification outside both the policy and business retries.
-                            if let Some(notify) = &registration.fault {
-                                use futures_util::FutureExt;
-                                use raddle_policies::FailureDisposition;
-
-                                let send = notify(crate::durable::SettledFailure {
-                                    envelope: &envelope,
-                                    tenant: claim.tenant(),
-                                    source: &self.name,
-                                    handling: attempts,
-                                    disposition: if terminal == Transition::Discard {
-                                        FailureDisposition::Discard
-                                    } else {
-                                        FailureDisposition::DeadLetter
+                            registration
+                                .notify_settled(
+                                    SettledFailure {
+                                        envelope: &envelope,
+                                        tenant: claim.tenant(),
+                                        source: &self.name,
+                                        handling: attempts,
+                                        disposition: if terminal == Transition::Discard {
+                                            FailureDisposition::Discard
+                                        } else {
+                                            FailureDisposition::DeadLetter
+                                        },
+                                        error: &*error,
                                     },
-                                    error: &*error,
-                                });
-                                let send = std::panic::AssertUnwindSafe(send).catch_unwind();
-                                if !matches!(
-                                    tokio::time::timeout(self.lease_timeout, send).await,
-                                    Ok(Ok(()))
-                                ) {
-                                    tracing::warn!(message_id = %envelope.id(), "terminal policy fault interrupted");
-                                }
-                            }
+                                    self.lease_timeout,
+                                )
+                                .await;
                             return Ok(ClaimOutcome::FailureRecorded);
                         }
                         Ok(_) => return Ok(ClaimOutcome::FailureRecorded),

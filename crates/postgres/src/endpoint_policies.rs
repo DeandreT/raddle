@@ -33,6 +33,18 @@ async fn authority_time(
     }
 }
 
+/// Result of re-entering an ordinary local policy claim after rollback.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PolicyRetry {
+    /// Committed entry into the next handling attempt.
+    Started(u64),
+    /// Committed expiry of the supplied attempt without starting another.
+    Expired,
+    /// The caller stopped before admission; custody is unchanged.
+    Cancelled,
+}
+
 /// Fenced post-rollback custody disposition.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -178,6 +190,83 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         let now = fence(&mut tx, claim, &clock, Fence::Execution).await?;
+        Self::start_attempt(tx, claim, lease, now).await
+    }
+
+    /// Retry a decoded ordinary handler failure only after its rollback was
+    /// acknowledged. Check cancellation and time after both row locks. Only
+    /// `Expired` authorizes a notification; errors (including commit errors)
+    /// give the caller no such evidence. Grouped claims use their own admission.
+    pub async fn begin_policy_retry(
+        &self,
+        claim: &Claim,
+        previous: u64,
+        lease: Duration,
+        now: DateTime<Utc>,
+        cancelled: impl FnOnce() -> bool,
+    ) -> Result<PolicyRetry, Error> {
+        if claim.grouping_mode.is_some() || previous == 0 {
+            return Err(Error::Invalid("expected ordinary policy retry"));
+        }
+        let clock = EffectiveNow::new(now);
+        until(now, lease)?;
+        let mut tx = self.pool.begin().await?;
+        // Policy claim acquisition snapshots attempts without incrementing it.
+        // A successor cannot adopt its predecessor's cleared handling marker.
+        let held = sqlx::query(
+            "SELECT j.lease_until,j.expires_at FROM raddle_jobs j
+             JOIN raddle_policy_attempts p ON p.job_id=j.id
+             WHERE j.id=$1 AND j.owner=$2 AND j.generation=$3 AND j.status='active'
+               AND j.kind='local' AND j.grouping_domain IS NULL
+               AND p.handling=$4 AND NOT p.uncertain AND j.attempts>$5 FOR UPDATE OF j,p",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .bind(i64::try_from(previous).map_err(|_| Error::Invalid("invalid handling count"))?)
+        .bind(claim.attempts)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::StaleClaim)?;
+        if cancelled() {
+            tx.rollback().await?;
+            return Ok(PolicyRetry::Cancelled);
+        }
+        let now = clock.current()?;
+        let expiry: Option<DateTime<Utc>> = held.try_get("expires_at")?;
+        let lease_until: Option<DateTime<Utc>> = held.try_get("lease_until")?;
+        if lease_until.is_none_or(|end| end <= now) {
+            return Err(Error::StaleClaim);
+        }
+        if expiry.is_some_and(|end| end <= now) {
+            let changed = sqlx::query(
+                "UPDATE raddle_jobs SET status='dead',last_error='expired',owner=NULL,lease_until=NULL
+                 WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active'
+                   AND lease_until>$4 AND expires_at<=$4",
+            )
+            .bind(claim.id)
+            .bind(claim.owner)
+            .bind(claim.generation)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::StaleClaim);
+            }
+            tx.commit().await?;
+            return Ok(PolicyRetry::Expired);
+        }
+        Self::start_attempt(tx, claim, lease, now)
+            .await
+            .map(PolicyRetry::Started)
+    }
+
+    async fn start_attempt(
+        mut tx: Transaction<'_, Postgres>,
+        claim: &Claim,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<u64, Error> {
         let lease_until = until(now, lease)?;
         let changed = sqlx::query("UPDATE raddle_jobs SET lease_until=$5,attempts=LEAST(attempts::bigint+1,2147483647)::integer WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until>$4 AND (expires_at IS NULL OR expires_at>$4) AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=raddle_jobs.id AND p.uncertain)")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).bind(lease_until).execute(&mut *tx).await?;

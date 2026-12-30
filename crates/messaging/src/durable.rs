@@ -52,7 +52,13 @@ pub(crate) struct SettledFailure<'a> {
     pub(crate) error: &'a (dyn std::error::Error + Send + Sync + 'static),
 }
 
-type NotifyFault = Box<dyn for<'a> Fn(SettledFailure<'a>) -> BoxFuture<'a, ()> + Send + Sync>;
+type PublishFault = Box<dyn for<'a> Fn(SettledFailure<'a>) -> BoxFuture<'a, ()> + Send + Sync>;
+
+pub(crate) struct NotifyFault {
+    pub(crate) enabled: bool,
+    pub(crate) is_handler_error: fn(&(dyn std::error::Error + 'static)) -> bool,
+    pub(crate) publish: PublishFault,
+}
 
 pub(crate) struct PolicyRegistration {
     pub(crate) handler: PolicyHandler,
@@ -286,7 +292,9 @@ impl DurableEndpoint {
     }
 
     /// Opts a typed handler into one best-effort `Fault<M>` send after committed
-    /// dead-letter or selected discard. No error text is copied. Publication
+    /// dead-letter, selected discard, or committed ordinary inline retry expiry.
+    /// `enabled` includes expiry even when `include_discard` is false.
+    /// No error text is copied. Publication
     /// failure or timeout cannot reopen custody; delivery is not guaranteed.
     /// `Fault::source` identifies this receiving endpoint, not the original sender.
     pub fn handle_policy_with_faults<M, H, T>(
@@ -349,7 +357,7 @@ impl DurableEndpoint {
         let destination = destination.to_owned();
         let transport = Arc::new(transport);
         let labels = Arc::new(labels);
-        let notify: NotifyFault = Box::new(move |failure| {
+        let publish: PublishFault = Box::new(move |failure| {
             let labels = Arc::clone(&labels);
             let transport = transport.clone();
             let destination = destination.clone();
@@ -391,6 +399,11 @@ impl DurableEndpoint {
                 tracing::warn!(message_id = %failure.envelope.id(), "terminal policy fault failed");
             })
         });
+        let notify = NotifyFault {
+            enabled: options.enabled,
+            is_handler_error: |error| error.is::<H::Error>(),
+            publish,
+        };
         self.register_policy::<M, H>(handler, flush, replay, None, Some(notify))
     }
 
