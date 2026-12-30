@@ -9,10 +9,70 @@ use sqlx::Row;
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::{Claim, Error, Scope, Store};
+use crate::{Claim, Delivery, DeliveryKind, Error, Scope, Store};
 
 mod clock;
 use clock::EffectiveNow;
+
+/// One encoded typed fault and its configured remote outbox aliases.
+/// The caller authorizes destinations; the claim supplies source and tenant.
+pub struct PolicyFault {
+    envelope: raddle::wire::Envelope,
+    destinations: Vec<String>,
+}
+
+impl PolicyFault {
+    /// Publish once per distinct alias, sharing a single message identity.
+    pub fn new(
+        envelope: raddle::wire::Envelope,
+        publication: &str,
+        reply: Option<&str>,
+    ) -> Result<Self, Error> {
+        if envelope.contract() != "raddle.fault" {
+            return Err(Error::Invalid("expected typed policy fault"));
+        }
+        let mut destinations = vec![publication.to_owned()];
+        if let Some(alias) = reply.filter(|alias| *alias != publication) {
+            destinations.push(alias.to_owned());
+        }
+        for alias in &destinations {
+            raddle::SubscriptionName::try_new(alias.as_str())
+                .map_err(|_| Error::Invalid("invalid policy fault alias"))?;
+        }
+        Ok(Self {
+            envelope,
+            destinations,
+        })
+    }
+
+    async fn commit(
+        self,
+        tx: Transaction<'_, Postgres>,
+        claim: &Claim,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        // Never attach the claim: Scope::commit would complete the dead job.
+        let mut scope = Scope::enroll(tx);
+        let deliveries: Vec<_> = self
+            .destinations
+            .into_iter()
+            .map(|alias| Delivery::new(DeliveryKind::Remote, alias, now))
+            .collect();
+        if let Err(error) = scope
+            .stage(
+                claim.destination(),
+                claim.tenant(),
+                &self.envelope,
+                &deliveries,
+            )
+            .await
+        {
+            scope.rollback().await?;
+            return Err(error);
+        }
+        scope.commit(now).await
+    }
+}
 
 enum Fence {
     Custody,
@@ -205,6 +265,21 @@ impl Store {
         now: DateTime<Utc>,
         cancelled: impl FnOnce() -> bool,
     ) -> Result<PolicyRetry, Error> {
+        self.begin_policy_retry_with_fault(claim, previous, lease, now, cancelled, || Ok(None))
+            .await
+    }
+
+    /// As [`Self::begin_policy_retry`], preparing an optional outbox fault only
+    /// on fenced expiry. Preparation must be synchronous and side-effect free.
+    pub async fn begin_policy_retry_with_fault(
+        &self,
+        claim: &Claim,
+        previous: u64,
+        lease: Duration,
+        now: DateTime<Utc>,
+        cancelled: impl FnOnce() -> bool,
+        prepare: impl FnOnce() -> Result<Option<PolicyFault>, Error>,
+    ) -> Result<PolicyRetry, Error> {
         if claim.grouping_mode.is_some() || previous == 0 {
             return Err(Error::Invalid("expected ordinary policy retry"));
         }
@@ -253,7 +328,14 @@ impl Store {
             if changed.rows_affected() != 1 {
                 return Err(Error::StaleClaim);
             }
-            tx.commit().await?;
+            match prepare() {
+                Ok(Some(fault)) => fault.commit(tx, claim, now).await?,
+                Ok(None) => tx.commit().await?,
+                Err(error) => {
+                    tx.rollback().await?;
+                    return Err(error);
+                }
+            }
             return Ok(PolicyRetry::Expired);
         }
         Self::start_attempt(tx, claim, lease, now)
@@ -404,6 +486,28 @@ impl Store {
         settlement: PolicySettlement,
         now: DateTime<Utc>,
     ) -> Result<(), Error> {
+        self.settle_policy_with_fault(claim, settlement, now, None)
+            .await
+    }
+
+    /// Commit a prepared fault only with an ordinary fenced dead letter.
+    /// Reconcile an ambiguous commit before attempting any further action.
+    pub async fn settle_policy_with_fault(
+        &self,
+        claim: &Claim,
+        settlement: PolicySettlement,
+        now: DateTime<Utc>,
+        fault: Option<PolicyFault>,
+    ) -> Result<(), Error> {
+        if fault.is_some()
+            && (claim.grouping_mode.is_some()
+                || !matches!(
+                    settlement,
+                    PolicySettlement::DeadLetter | PolicySettlement::ReplayDenied
+                ))
+        {
+            return Err(Error::Invalid("fault requires ordinary dead letter"));
+        }
         let clock = EffectiveNow::new(now);
         let (status, due, code, tail) = match settlement {
             PolicySettlement::QueueAt(due) => ("ready", due, "policy-retry", true),
@@ -424,12 +528,32 @@ impl Store {
         if changed.rows_affected() == 1 {
             // Authorizing recovery and changing custody are one transaction.
             // A lost terminal transition cannot open an unauthorized retry gap.
-            sqlx::query("UPDATE raddle_policy_attempts SET uncertain=false WHERE job_id=$1")
+            if let Some(fault) = fault {
+                // Require an actual handling attempt in this claim generation.
+                // The policy claim snapshots attempts before handler admission.
+                let cleared = sqlx::query(
+                    "UPDATE raddle_policy_attempts p SET uncertain=false
+                     FROM raddle_jobs j WHERE p.job_id=j.id AND j.id=$1
+                       AND j.kind='local' AND j.grouping_domain IS NULL
+                       AND j.attempts>$2 AND p.uncertain",
+                )
                 .bind(claim.id)
+                .bind(claim.attempts)
                 .execute(&mut *tx)
                 .await?;
-            tx.commit().await?;
-            Ok(())
+                if cleared.rows_affected() != 1 {
+                    tx.rollback().await?;
+                    return Err(Error::StaleClaim);
+                }
+                fault.commit(tx, claim, now).await
+            } else {
+                sqlx::query("UPDATE raddle_policy_attempts SET uncertain=false WHERE job_id=$1")
+                    .bind(claim.id)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(())
+            }
         } else {
             Err(Error::StaleClaim)
         }

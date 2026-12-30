@@ -5,12 +5,12 @@ use raddle_policies::{
     AttemptCounters, Direction, DriverError, Execution, ExecutionMode, FailureDisposition,
     PolicyError, PolicyExecutorDriver, Transition,
 };
-use raddle_postgres::endpoint_policies::{PolicyRetry, PolicySettlement};
+use raddle_postgres::endpoint_policies::{PolicyFault, PolicyRetry, PolicySettlement};
 use raddle_postgres::{Claim, Error, Store};
 use tokio::sync::watch;
 use tracing::Instrument;
 
-use crate::durable::{ClaimOutcome, PolicyRegistration, SettledFailure};
+use crate::durable::{ClaimOutcome, FaultDelivery, PolicyRegistration, SettledFailure};
 use crate::policy::{AttemptFailure, Permit};
 use crate::tracking::{ActivityKind, ObservedHandler};
 use crate::{Cancellation, DurableEndpoint, EndpointPolicies, MessageContext, TrustedOrigin};
@@ -22,6 +22,7 @@ struct Driver<'a> {
     clock: tokio::time::Instant,
     deadline: tokio::time::Instant,
     error: Option<Error>,
+    failure: Option<(&'a PolicyRegistration, SettledFailure<'a>)>,
 }
 impl Driver<'_> {
     async fn defer(&mut self, settlement: PolicySettlement) -> Result<ClaimOutcome, Error> {
@@ -43,7 +44,7 @@ impl Driver<'_> {
             )
             .ok_or(DriverError::Invalid)
     }
-    fn result(&mut self, result: Result<(), Error>) -> Result<(), DriverError> {
+    fn result<T>(&mut self, result: Result<T, Error>) -> Result<T, DriverError> {
         result.map_err(|error| {
             self.error = Some(error);
             DriverError::Custody
@@ -89,9 +90,16 @@ impl PolicyExecutorDriver for Driver<'_> {
             Transition::Retain => return Ok(()),
             _ => return Err(DriverError::Invalid),
         };
+        let fault = if matches!(transition, Transition::DeadLetter { .. })
+            && let Some((registration, failure)) = self.failure
+        {
+            self.result(registration.prepare_fault(failure, self.claim.source()))?
+        } else {
+            None
+        };
         let result = self
             .store
-            .settle_policy(self.claim, settlement, Utc::now())
+            .settle_policy_with_fault(self.claim, settlement, Utc::now(), fault)
             .await;
         self.result(result)
     }
@@ -106,11 +114,31 @@ impl PolicyExecutorDriver for Driver<'_> {
 }
 
 impl PolicyRegistration {
+    fn prepare_fault(
+        &self,
+        failure: SettledFailure<'_>,
+        sender: &str,
+    ) -> Result<Option<PolicyFault>, Error> {
+        if let Some(notify) = &self.fault
+            && let FaultDelivery::Durable(prepare) = &notify.delivery
+            && (notify.is_handler_error)(failure.error)
+        {
+            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare(failure, sender)
+            }))
+            .map_err(|_| Error::Invalid("policy fault preparation panicked"))?
+            .map(Some);
+        }
+        Ok(None)
+    }
+
     async fn notify_settled(&self, failure: SettledFailure<'_>, timeout: Duration) {
         use futures_util::FutureExt;
-        if let Some(notify) = &self.fault {
+        if let Some(notify) = &self.fault
+            && let FaultDelivery::BestEffort(publish) = &notify.delivery
+        {
             let id = failure.envelope.id();
-            let send = std::panic::AssertUnwindSafe((notify.publish)(failure)).catch_unwind();
+            let send = std::panic::AssertUnwindSafe(publish(failure)).catch_unwind();
             if !matches!(tokio::time::timeout(timeout, send).await, Ok(Ok(()))) {
                 tracing::warn!(message_id = %id, "terminal policy fault interrupted");
             }
@@ -135,6 +163,7 @@ impl DurableEndpoint {
             clock: self.started,
             deadline: self.started,
             error: None,
+            failure: None,
         };
         let envelope = match claim.envelope() {
             Ok(envelope) => envelope,
@@ -216,11 +245,24 @@ impl DurableEndpoint {
             driver.deadline = deadline;
             let lease = self.lease_timeout + Duration::from_secs(5);
             let admission = if let Some((handling, error, observation)) = retry.take() {
+                let expired = SettledFailure {
+                    envelope: &envelope,
+                    tenant: claim.tenant(),
+                    source: &self.name,
+                    handling,
+                    disposition: FailureDisposition::Expired,
+                    error: &*error,
+                };
                 match self
                     .store
-                    .begin_policy_retry(&claim, handling, lease, Utc::now(), || {
-                        shutdown.is_cancelled()
-                    })
+                    .begin_policy_retry_with_fault(
+                        &claim,
+                        handling,
+                        lease,
+                        Utc::now(),
+                        || shutdown.is_cancelled(),
+                        || registration.prepare_fault(expired, claim.source()),
+                    )
                     .await
                 {
                     Ok(PolicyRetry::Expired) => {
@@ -230,17 +272,7 @@ impl DurableEndpoint {
                         }
                         policies.cancel_probe().await;
                         registration
-                            .notify_settled(
-                                SettledFailure {
-                                    envelope: &envelope,
-                                    tenant: claim.tenant(),
-                                    source: &self.name,
-                                    handling,
-                                    disposition: FailureDisposition::Expired,
-                                    error: &*error,
-                                },
-                                self.lease_timeout,
-                            )
+                            .notify_settled(expired, self.lease_timeout)
                             .await;
                         return Ok(ClaimOutcome::FailureRecorded);
                     }
@@ -386,16 +418,39 @@ impl DurableEndpoint {
                         jitter_sample: jitter(&claim, attempts),
                     };
                     let transition = {
-                        let failed =
-                            policies
-                                .executor
-                                .failed(&mut driver, execution, &*error, &mut stop);
-                        tokio::pin!(failed);
-                        tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => { sender.send_replace(true); failed.await }
-                        result = &mut failed => result,
-                        }
+                        // Borrow the decoded failure only while the executor selects
+                        // and settles this attempt. Retries never prepare a DLQ body.
+                        let mut attempt = Driver {
+                            failure: Some((
+                                registration,
+                                SettledFailure {
+                                    envelope: &envelope,
+                                    tenant: claim.tenant(),
+                                    source: &self.name,
+                                    handling: attempts,
+                                    disposition: FailureDisposition::DeadLetter,
+                                    error: &*error,
+                                },
+                            )),
+                            error: None,
+                            ..driver
+                        };
+                        let result = {
+                            let failed = policies.executor.failed(
+                                &mut attempt,
+                                execution,
+                                &*error,
+                                &mut stop,
+                            );
+                            tokio::pin!(failed);
+                            tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => { sender.send_replace(true); failed.await }
+                            result = &mut failed => result,
+                            }
+                        };
+                        driver.error = attempt.error;
+                        result
                     };
                     match transition {
                         Ok(Transition::RetryInline) => {

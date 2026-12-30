@@ -63,7 +63,7 @@ pub use codec_rpc::SelectedRpc;
 pub use context::{
     Cancellation, HeaderError, MessageContext, TenantCase, TenantPolicy, TrustedOrigin,
 };
-pub use durable::{DurableControl, DurableEndpoint};
+pub use durable::{DurableControl, DurableEndpoint, DurableFaultRoutes};
 pub use early_response::{EarlyReply, EarlyResponse, with_early_response};
 #[cfg(feature = "endpoint-metrics")]
 pub use endpoint_metrics::EndpointMetrics;

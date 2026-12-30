@@ -16,6 +16,9 @@ use crate::scoped::{self, Failure, Flush, ScopedHandler};
 use crate::tracking::ActivityKind;
 use crate::{BoxFuture, Cancellation, ExceptionHooks, MessageContext, TrustedOrigin};
 
+mod faults;
+pub use faults::DurableFaultRoutes;
+
 type Handler = Box<
     dyn for<'a> Fn(
             Scope<'static>,
@@ -43,6 +46,7 @@ type PolicyHandler = Box<
         + Sync,
 >;
 
+#[derive(Clone, Copy)]
 pub(crate) struct SettledFailure<'a> {
     pub(crate) envelope: &'a raddle::wire::Envelope,
     pub(crate) tenant: &'a str,
@@ -54,10 +58,15 @@ pub(crate) struct SettledFailure<'a> {
 
 type PublishFault = Box<dyn for<'a> Fn(SettledFailure<'a>) -> BoxFuture<'a, ()> + Send + Sync>;
 
+pub(crate) enum FaultDelivery {
+    BestEffort(PublishFault),
+    Durable(faults::PrepareFault),
+}
+
 pub(crate) struct NotifyFault {
     pub(crate) enabled: bool,
     pub(crate) is_handler_error: fn(&(dyn std::error::Error + 'static)) -> bool,
-    pub(crate) publish: PublishFault,
+    pub(crate) delivery: FaultDelivery,
 }
 
 pub(crate) struct PolicyRegistration {
@@ -184,6 +193,14 @@ impl DurableEndpoint {
         }
         if self.grouping.is_some() {
             return Err(Error::Invalid("duplicate durable grouping"));
+        }
+        if self.policy_handlers.values().any(|entry| {
+            matches!(
+                entry.fault.as_ref().map(|fault| &fault.delivery),
+                Some(FaultDelivery::Durable(_))
+            )
+        }) {
+            return Err(Error::Invalid("durable faults require ordinary custody"));
         }
         if self
             .policy_handlers
@@ -402,7 +419,7 @@ impl DurableEndpoint {
         let notify = NotifyFault {
             enabled: options.enabled,
             is_handler_error: |error| error.is::<H::Error>(),
-            publish,
+            delivery: FaultDelivery::BestEffort(publish),
         };
         self.register_policy::<M, H>(handler, flush, replay, None, Some(notify))
     }
