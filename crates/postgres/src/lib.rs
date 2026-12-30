@@ -1,6 +1,7 @@
 //! SQLx transaction participation and durable at-least-once execution.
 
 pub mod cluster;
+pub mod companion;
 mod conversation;
 mod dead_letter_archive;
 mod dead_letter_diagnostics;
