@@ -74,6 +74,18 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.cargo/bin" cargo-nextest
       - name: Run unit and integration tests
         run: cargo nextest run --workspace --lib --tests --locked --features "$TEST_FEATURES"
+      - name: Run PostgreSQL actor tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test actors
+          -E 'package(=raddle-messaging) & (
+          (binary(=actors) & (
+          test(=same_slot_siblings_progress_while_followers_wait) |
+          test(=rollback_stale_revision_and_passivation_reload_committed_state) |
+          test(=joined_restart_recovers_the_original_once_before_its_follower) |
+          test(=registration_and_stamped_placement_are_exclusive) |
+          test(=stale_slot_cannot_commit_or_consume_the_head))))'
+          --run-ignored only --test-threads 1 --retries 0 --no-tests fail --no-fail-fast
       - name: Run PostgreSQL scheduled booking and promotion tests
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"

@@ -5,6 +5,7 @@
 
 mod attempt_telemetry;
 mod bus;
+pub use bus::actors;
 pub use bus::diagnostics;
 #[cfg(feature = "serialization-rpc")]
 mod codec_rpc;

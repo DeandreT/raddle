@@ -143,6 +143,7 @@ impl MessageBus {
         if let Some((correlation, causation)) = options.correlation {
             envelope = envelope.correlated(correlation, causation)?;
         }
+        self.require_non_actor(&envelope)?;
         transport.preflight_topic(endpoint, &topic, &envelope, options.expires_at)?;
         transport.preflight_publish(endpoint, origin.tenant())?;
         let result = self
