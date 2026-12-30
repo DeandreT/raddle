@@ -25,6 +25,8 @@ pub struct Saga<S> {
     revision: i64,
     state: S,
     completed: bool,
+    last_modified: Option<DateTime<Utc>>,
+    completed_at: Option<DateTime<Utc>>,
     timeout_generation: i64,
     timeout_due: Option<DateTime<Utc>>,
 }
@@ -46,6 +48,19 @@ impl<S: SagaState> Saga<S> {
     /// Whether this saga already completed.
     pub fn is_completed(&self) -> bool {
         self.completed
+    }
+
+    /// PostgreSQL time of insertion or the latest staged business save.
+    /// Older rows have no timestamp until saved. Discard snapshots on rollback.
+    pub fn last_modified(&self) -> Option<DateTime<Utc>> {
+        self.last_modified
+    }
+
+    /// PostgreSQL time when completion was saved. Open sagas and historical
+    /// completions of unknown age return `None`. Calling `finish` alone does
+    /// not assign a timestamp.
+    pub fn completed_at(&self) -> Option<DateTime<Utc>> {
+        self.completed_at
     }
 
     /// Invalidates the current timeout without removing already queued messages.
@@ -126,13 +141,13 @@ impl Scope<'_> {
             .bind(tenant).bind(S::NAME).bind(correlation).fetch_one(self.connection()).await?;
         if !exists {
             let state = serde_json::to_value(initial()).map_err(raddle::wire::WireError::from)?;
-            let inserted = sqlx::query("INSERT INTO raddle_sagas(tenant,kind,correlation,schema_version,state) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+            let inserted = sqlx::query("INSERT INTO raddle_sagas(tenant,kind,correlation,schema_version,state,last_modified) VALUES($1,$2,$3,$4,$5,clock_timestamp()) ON CONFLICT DO NOTHING")
                 .bind(tenant).bind(S::NAME).bind(correlation).bind(S::VERSION as i32).bind(state).execute(self.connection()).await?;
             if create_only && inserted.rows_affected() == 0 {
                 return Err(Error::IdentityConflict);
             }
         }
-        let row = sqlx::query("SELECT schema_version,revision,state,completed,timeout_generation,timeout_due FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3 FOR UPDATE")
+        let row = sqlx::query("SELECT schema_version,revision,state,completed,last_modified,completed_at,timeout_generation,timeout_due FROM raddle_sagas WHERE tenant=$1 AND kind=$2 AND correlation=$3 FOR UPDATE")
             .bind(tenant).bind(S::NAME).bind(correlation).fetch_one(self.connection()).await?;
         if row.try_get::<i32, _>("schema_version")? != S::VERSION as i32 {
             return Err(Error::Invalid("saga state needs explicit migration"));
@@ -144,6 +159,8 @@ impl Scope<'_> {
             state: serde_json::from_value(row.try_get("state")?)
                 .map_err(raddle::wire::WireError::from)?,
             completed: row.try_get("completed")?,
+            last_modified: row.try_get("last_modified")?,
+            completed_at: row.try_get("completed_at")?,
             timeout_generation: row.try_get("timeout_generation")?,
             timeout_due: row.try_get("timeout_due")?,
         })
@@ -158,14 +175,42 @@ impl Scope<'_> {
                 return Err(Error::Wire(error.into()));
             }
         };
-        let result = sqlx::query("UPDATE raddle_sagas SET state=$4,completed=$5,timeout_generation=$6,timeout_due=$7,revision=revision+1 WHERE tenant=$1 AND kind=$2 AND correlation=$3 AND revision=$8 AND schema_version=$9 AND completed=false")
-            .bind(&saga.tenant).bind(S::NAME).bind(&saga.correlation).bind(state).bind(saga.completed).bind(saga.timeout_generation).bind(saga.timeout_due).bind(saga.revision).bind(S::VERSION as i32).execute(self.connection()).await;
+        // A snapshot can outlive its loading transaction. Lock the expected
+        // revision before sampling one instant for both fields.
+        let result = sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+            "WITH held AS MATERIALIZED (
+                 SELECT tenant,kind,correlation FROM raddle_sagas
+                 WHERE tenant=$1 AND kind=$2 AND correlation=$3 AND revision=$8
+                   AND schema_version=$9 AND completed=false FOR UPDATE
+             ), saved AS MATERIALIZED (
+                 SELECT held.*,clock_timestamp() AS stamp FROM held
+             )
+             UPDATE raddle_sagas s SET state=$4,completed=$5,timeout_generation=$6,
+                 timeout_due=$7,revision=s.revision+1,last_modified=saved.stamp,
+                 completed_at=CASE WHEN $5 THEN saved.stamp ELSE NULL END
+             FROM saved WHERE s.tenant=saved.tenant AND s.kind=saved.kind
+                 AND s.correlation=saved.correlation
+             RETURNING s.last_modified,s.completed_at",
+        )
+        .bind(&saga.tenant)
+        .bind(S::NAME)
+        .bind(&saga.correlation)
+        .bind(state)
+        .bind(saga.completed)
+        .bind(saga.timeout_generation)
+        .bind(saga.timeout_due)
+        .bind(saga.revision)
+        .bind(S::VERSION as i32)
+        .fetch_optional(self.connection())
+        .await;
         match result {
-            Ok(result) if result.rows_affected() == 1 => {
+            Ok(Some((modified, completed))) => {
                 saga.revision += 1;
+                saga.last_modified = Some(modified);
+                saga.completed_at = completed;
                 Ok(())
             }
-            Ok(_) => {
+            Ok(None) => {
                 self.mark_rollback_only();
                 Err(Error::StaleClaim)
             }
@@ -207,7 +252,8 @@ impl Scope<'_> {
         self.save_saga(saga).await
     }
 
-    /// Explicitly migrates one locked state schema. Does not execute business transitions.
+    /// Explicitly migrates one locked state schema. Advances the revision but
+    /// preserves business modification and completion times, including unknowns.
     pub async fn migrate_saga<S: SagaState>(
         &mut self,
         tenant: &str,

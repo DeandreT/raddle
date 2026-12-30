@@ -9,8 +9,21 @@ state rather than losing updates. `save_saga` additionally verifies its revision
 Keep transitions short; do not call external services while holding their locks.
 
 State, emitted messages, timeout jobs, and inbox completion share the same
-transaction. Dropping the scope rolls all of them back. `finish` saves a terminal
-tombstone; completed states cannot be modified or restarted by later messages.
+transaction. Dropping the scope rolls all of them back. `finish` marks the saga
+for completion on save. Later messages cannot modify or restart the tombstone.
+
+`Saga::last_modified` reports PostgreSQL time at insertion or the latest
+business save. Each save advances the revision, including a timeout save
+followed by the worker's final save in the same transaction. Use the revision
+for concurrency: two saves can share a clock tick. `Saga::completed_at` records
+the same instant as the finishing save. Neither timestamp comes from the
+application's JSON, an inbox job or the time passed to `Scope::commit`.
+Discard staged snapshots after rollback.
+
+An upgrade leaves historical timestamps unknown. An older open saga gets a
+modification time on its next save. Use `is_completed` to distinguish an open
+saga from a historical completion with no known date. State schema migrations
+preserve both timestamps. Tombstones remain retained.
 
 `schedule_saga_timeout` persists a new generation and due time. A timeout handler
 loads the state and checks `accepts_timeout` with the current time before acting.

@@ -1,8 +1,12 @@
 //! Typed saga dispatch on the worker's existing transaction and trusted tenant.
 #![allow(clippy::unwrap_used)]
 
+#[path = "saga_dispatch/clocks.rs"]
+mod clocks;
 #[path = "saga_dispatch/lifecycle.rs"]
 mod lifecycle;
+#[path = "saga_dispatch/revisions.rs"]
+mod revisions;
 
 use std::time::Duration;
 
