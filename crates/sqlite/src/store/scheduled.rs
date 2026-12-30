@@ -6,6 +6,9 @@ use super::Store;
 use super::state::validate_tenant;
 use crate::{DeliveryKind, Error};
 
+mod changes;
+pub use changes::{ScheduleChange, ScheduleChangeResult, ScheduleFilter};
+
 /// Exact filter for scheduled jobs. A job ID identifies a delivery, so another
 /// destination for the same message has a different job ID.
 #[derive(Clone, Copy)]
@@ -30,6 +33,8 @@ pub struct ScheduledJob {
     pub contract: String,
     /// Original saga identity, if present.
     pub saga: Option<String>,
+    group_id: Option<String>,
+    cancellable: bool,
     due_ms: i64,
 }
 
@@ -49,12 +54,24 @@ impl FromRow<'_, SqliteRow> for ScheduledJob {
             tenant: row.try_get("tenant")?,
             contract: row.try_get("contract")?,
             saga: row.try_get("saga")?,
+            group_id: row.try_get("scheduled_group")?,
+            cancellable: row.try_get("cancellable")?,
             due_ms: row.try_get("available_at")?,
         })
     }
 }
 
 impl ScheduledJob {
+    /// Exact booking group, absent for legacy and oversized groups.
+    pub fn group_id(&self) -> Option<&str> {
+        self.group_id.as_deref()
+    }
+
+    /// Future at the page snapshot. A subsequent filtered change rechecks this.
+    pub fn cancellable(&self) -> bool {
+        self.cancellable
+    }
+
     /// Unique delivery ID.
     pub fn id(&self) -> Uuid {
         self.id
@@ -127,19 +144,45 @@ impl Schedule<'_> {
         cursor: Option<ScheduledCursor>,
         limit: u16,
     ) -> Result<ScheduledPage, Error> {
+        self.read_page(selector, &ScheduleFilter::default(), cursor, limit)
+            .await
+    }
+
+    /// Intersects all criteria before counting and paging in this trusted binding.
+    pub async fn page_matching(
+        &self,
+        filter: &ScheduleFilter<'_>,
+        cursor: Option<ScheduledCursor>,
+        limit: u16,
+    ) -> Result<ScheduledPage, Error> {
+        filter.validate()?;
+        self.read_page(None, filter, cursor, limit).await
+    }
+
+    async fn read_page(
+        &self,
+        selector: Option<ScheduledSelector<'_>>,
+        filter: &ScheduleFilter<'_>,
+        cursor: Option<ScheduledCursor>,
+        limit: u16,
+    ) -> Result<ScheduledPage, Error> {
         if !(1..=256).contains(&limit) {
             return Err(Error::Invalid("invalid schedule page size"));
         }
         let mut tx = self.store.pool.begin().await?;
         let mut count = QueryBuilder::new("SELECT COUNT(*) FROM raddle_jobs");
         self.restrict(&mut count, selector);
+        filter.apply(&mut count);
         let total = count.build_query_scalar().fetch_one(&mut *tx).await?;
 
         let mut page = QueryBuilder::new(
-            "SELECT sequence,id,message_id,tenant,scheduled_contract AS contract,scheduled_saga AS saga,available_at
-             FROM raddle_jobs",
+            "SELECT sequence,id,message_id,tenant,scheduled_contract AS contract,scheduled_saga AS saga,
+             scheduled_group,available_at,available_at > ",
         );
+        page.push_bind(Utc::now().timestamp_millis())
+            .push(" AS cancellable FROM raddle_jobs");
         self.restrict(&mut page, selector);
+        filter.apply(&mut page);
         if let Some(cursor) = cursor {
             page.push(" AND (available_at,sequence) > (")
                 .push_bind(cursor.due_ms)

@@ -6,12 +6,15 @@ use std::{borrow::Cow, time::Duration};
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_sqlite::{
-    Delivery, DeliveryKind, ScheduledSelector, Store, Worker,
+    Delivery, DeliveryKind, ScheduleChange, ScheduleFilter, ScheduledSelector, Store, Worker,
     events::{EventStream, ExpectedRevision},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqliteConnectOptions};
 use uuid::Uuid;
+
+#[path = "scheduled/groups.rs"]
+mod groups;
 
 #[derive(Serialize, Deserialize)]
 struct Timeout(u32);
@@ -366,13 +369,31 @@ async fn scheduling_and_event_histories_merge_without_rewriting_applied_migratio
                 .await
                 .unwrap();
         let store = Store::new(pool);
-        let envelope = Envelope::encode(&Timeout(42)).unwrap();
+        let envelope = Envelope::encode(&Timeout(42))
+            .unwrap()
+            .with_header("group-id".into(), "booking/1".into())
+            .unwrap();
         let now = Utc::now();
         let stream = EventStream::new("north", envelope.id(), "booking.history", 1).unwrap();
         let bookings = if history.contains(&SCHEDULED) {
             let due = now + TimeDelta::days(1);
             let north = book(&store, "north", "orders", &envelope, due).await;
             let south = book(&store, "south", "orders", &envelope, due).await;
+            // Pin the old byte recipe independently of replay through today's producer.
+            use sha2::{Digest, Sha256};
+            let mut legacy = Sha256::new();
+            legacy.update(envelope.to_vec().unwrap());
+            legacy.update(serde_json::to_vec(&(due, (), (), 5)).unwrap());
+            legacy.update(b"\0raddle.sqlite.scheduled");
+            let mut scope = store.begin().await.unwrap();
+            let fingerprint: Vec<u8> =
+                sqlx::query_scalar("SELECT fingerprint FROM raddle_jobs WHERE id=?")
+                    .bind(north.to_string())
+                    .fetch_one(scope.connection())
+                    .await
+                    .unwrap();
+            assert_eq!(fingerprint, legacy.finalize().to_vec());
+            scope.rollback().await.unwrap();
             Some([("north", north), ("south", south)])
         } else {
             let mut scope = store.begin().await.unwrap();
@@ -393,7 +414,7 @@ async fn scheduling_and_event_histories_merge_without_rewriting_applied_migratio
                 .fetch_all(scope.connection())
                 .await
                 .unwrap();
-        for version in [INITIAL, SCHEDULED, EVENTS, BOUNDARIES] {
+        for version in [INITIAL, SCHEDULED, EVENTS, BOUNDARIES, 202612300001] {
             assert_eq!(after.iter().filter(|row| row.0 == version).count(), 1);
         }
         assert!(before.iter().all(|row| after.contains(row)));
@@ -407,6 +428,43 @@ async fn scheduling_and_event_histories_merge_without_rewriting_applied_migratio
                 assert_eq!(page.total, 1);
                 assert_eq!(page.jobs[0].id(), id);
                 assert_eq!(page.jobs[0].message_id(), envelope.id());
+                assert_eq!(page.jobs[0].group_id(), None);
+                assert_eq!(
+                    book(
+                        &reopened,
+                        tenant,
+                        "orders",
+                        &envelope,
+                        now + TimeDelta::days(1)
+                    )
+                    .await,
+                    id
+                );
+                let grouped = ScheduleFilter {
+                    group_id: Some("booking/1"),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    schedule
+                        .change_matching(&grouped, ScheduleChange::Cancel, 1)
+                        .await
+                        .unwrap()
+                        .changed,
+                    0
+                );
+                let ids = [envelope.id()];
+                let named = ScheduleFilter {
+                    message_ids: &ids,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    schedule
+                        .change_matching(&named, ScheduleChange::Cancel, 1)
+                        .await
+                        .unwrap()
+                        .changed,
+                    1
+                );
             }
         } else {
             let page = reopened.load_events(&stream, 0, 2).await.unwrap().unwrap();

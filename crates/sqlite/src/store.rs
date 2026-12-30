@@ -19,7 +19,10 @@ mod clear;
 mod scheduled;
 mod state;
 pub use clear::ClearedCustody;
-pub use scheduled::{Schedule, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector};
+pub use scheduled::{
+    Schedule, ScheduleChange, ScheduleChangeResult, ScheduleFilter, ScheduledCursor, ScheduledJob,
+    ScheduledPage, ScheduledSelector,
+};
 pub use state::{CustodyCounts, DeliveryStatus};
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();

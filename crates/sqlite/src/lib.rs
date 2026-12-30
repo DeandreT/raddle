@@ -38,7 +38,7 @@ pub use saga_handler::{SagaHandlerFuture, SagaStartFuture};
 pub use scope::{Documents, Scope};
 pub use sender::LocalSender;
 pub use store::{
-    ClearedCustody, CustodyCounts, DeliveryStatus, Schedule, ScheduledCursor, ScheduledJob,
-    ScheduledPage, ScheduledSelector, Store,
+    ClearedCustody, CustodyCounts, DeliveryStatus, Schedule, ScheduleChange, ScheduleChangeResult,
+    ScheduleFilter, ScheduledCursor, ScheduledJob, ScheduledPage, ScheduledSelector, Store,
 };
 pub use worker::{HandlerFuture, OutboxWorker, Worker};
