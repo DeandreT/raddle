@@ -1,6 +1,9 @@
 //! The mounted native binder distinguishes empty, omitted and malformed values.
 #![allow(clippy::unwrap_used)]
 
+#[path = "native_binding_policies/collections.rs"]
+mod collections;
+
 use std::convert::Infallible;
 use std::str::FromStr;
 use std::sync::Arc;

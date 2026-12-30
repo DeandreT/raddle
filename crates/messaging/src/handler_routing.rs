@@ -1,5 +1,11 @@
 //! Opt-in classic, separated and sticky registration on the real application bus.
 
+mod ordered;
+pub use ordered::{
+    GroupCommit, InvokeAllError, OrderedDispatch, OrderedRegistration, ScopedStream, Selected,
+    SelectionError, StreamFailure,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -188,6 +194,16 @@ where
         self.options.insert(endpoint.to_owned(), options);
         Ok(self)
     }
+    fn endpoint_for<'a>(&'a self, id: &'a str, default: &'a str) -> &'a str {
+        if let Some(endpoint) = self.sticky.get(id) {
+            endpoint
+        } else if self.behavior == MultipleHandlerBehavior::Separated {
+            id
+        } else {
+            default
+        }
+    }
+
     /// Registers routes, selected chains and owners atomically in the builder.
     /// Existing named local/durable endpoints win over fallback creation. Remote
     /// producer aliases cannot host handlers and are rejected, not provisioned.
@@ -221,13 +237,7 @@ where
             .collect();
         let mut selected: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for id in &ids {
-            let endpoint = if let Some(endpoint) = self.sticky.get(id) {
-                endpoint.as_str()
-            } else if self.behavior == MultipleHandlerBehavior::Separated {
-                id.as_str()
-            } else {
-                default
-            };
+            let endpoint = self.endpoint_for(id, default);
             if !self.sticky.contains_key(id) && self.sticky.values().any(|name| name == endpoint) {
                 return Err(BusError::Invalid(
                     "leftover endpoint collides with sticky selection",

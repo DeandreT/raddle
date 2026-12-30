@@ -12,7 +12,7 @@ use crate::{BoxFuture, MessageContext};
 
 mod postgres_documents;
 mod postgres_events;
-pub use postgres_documents::PostgresDocuments;
+pub use postgres_documents::{PostgresDocuments, RevisionedDocument, RevisionedDocuments};
 pub use postgres_events::{EventIntent, PostgresEvents};
 
 /// An outgoing intent resolved before commit. Every delivery must use durable custody.
@@ -81,6 +81,9 @@ impl PreparedOutgoing {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum EffectError {
+    /// The detached document was replaced, changed or removed since it was read.
+    #[error("document revision conflict")]
+    DocumentConflict,
     /// A SQL/staging operation failed; the root transaction is rolled back.
     #[error("transactional effect failed")]
     Storage(#[from] raddle_postgres::Error),

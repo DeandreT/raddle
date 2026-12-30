@@ -78,11 +78,15 @@ impl IntoResponse for Problem {
         // Normalize public mutable fields so the wire status cannot disagree.
         let mut problem = self;
         problem.status = status.as_u16();
-        problem.extensions.retain(|name, _| {
-            !matches!(
-                name.as_str(),
-                "type" | "title" | "status" | "detail" | "errors"
-            )
+        // Patch application errors are a list, distinct from named validation errors.
+        let patch = problem.kind.as_ref() == super::json_patch::APPLICATION_PROBLEM
+            && status == StatusCode::UNPROCESSABLE_ENTITY
+            && problem.errors.is_empty();
+        problem.extensions.retain(|name, value| {
+            if name == "errors" {
+                return patch && value.is_array();
+            }
+            !matches!(name.as_str(), "type" | "title" | "status" | "detail")
         });
         let body = serde_json::to_vec(&problem).unwrap_or_default();
         let mut response = (

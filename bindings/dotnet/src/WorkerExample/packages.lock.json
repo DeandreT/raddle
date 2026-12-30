@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "raddle": {
+        "type": "Project"
+      },
+      "raddle.hosting": {
+        "type": "Project",
+        "dependencies": {
+          "Raddle": "[1.0.0, )"
+        }
+      }
+    }
+  }
+}

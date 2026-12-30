@@ -74,10 +74,30 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.cargo/bin" cargo-nextest
       - name: Run unit and integration tests
         run: cargo nextest run --workspace --lib --tests --locked --features "$TEST_FEATURES"
+      - name: Run PostgreSQL document revision regressions
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test storage -E 'package(=raddle-messaging) & (
+          test(=revisions::upgraded_detached_updates_reject_stale_values_and_preserve_the_winner) |
+          test(=revisions::detached_scope_and_key_reuse_cannot_redirect_a_write) |
+          test(=revisions::returned_update_and_nothing_preserve_revision_and_rollback_on_conflict))'
+          --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run PostgreSQL scheduled booking and promotion tests
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
           --test scheduled_messages --test scheduled_promotion -E 'package(=raddle-postgres)'
+          --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Run PostgreSQL inline handler tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test handler_dispatch --test scoped_selection
+          -E 'package(=raddle-messaging) & (
+          (binary(=handler_dispatch) & (
+          test(=ordered::ordered_invocation_commits_only_the_declared_prefix) |
+          test(=ordered::ordered_cancellation_joins_committed_cleanup_without_starting_next) |
+          test(=classic_bus_rolls_back_earlier_sql_inline_and_outgoing_then_runs_healthy_work) |
+          test(=separated_bus_retains_siblings_and_saga_across_first_middle_last_failed_only_retry))) |
+          (binary(=scoped_selection) & test(=selected_reply_and_stream_commit_only_their_own_effects)))'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Check Wolverine broker timestamp codecs
         run: |
@@ -112,21 +132,31 @@ jobs:
           cargo clippy --manifest-path "$manifest" --locked --offline --all-targets -- -D warnings
           cargo nextest run --manifest-path "$manifest" --locked --offline --lib --retries 0 --no-tests fail
           cargo build --manifest-path "$manifest" --locked --offline --release
-      - name: Run the managed consumer against this build
+      - name: Build the package-free apps and run the consumer and hosting controls
         working-directory: bindings/dotnet
         shell: bash
         run: |
           test "$(dotnet --version)" = 10.0.114
           mkdir "$RUNNER_TEMP/empty-feed"
-          project=src/Consumer/Consumer.csproj
-          dotnet restore "$project" --locked-mode --source "$RUNNER_TEMP/empty-feed"
-          dotnet build "$project" -c Release --no-restore
-          out=src/Consumer/bin/Release/net10.0
-          cp native/target/release/libraddle_native.so "$out/"
-          cd "$out"
-          timeout --kill-after=10s 90s dotnet Consumer.dll | tee "$RUNNER_TEMP/consumer.log"
-          grep -Fx 'Pre-cancelled admission preserved the only slot.' "$RUNNER_TEMP/consumer.log"
-          grep -Fx 'Raddle managed consumer passed.' "$RUNNER_TEMP/consumer.log"
+          for app in Consumer HostingControls WorkerExample WebControls WebExample; do
+            project="src/$app/$app.csproj"
+            dotnet restore "$project" --locked-mode --source "$RUNNER_TEMP/empty-feed"
+            dotnet build "$project" -c Release --no-restore
+            cp native/target/release/libraddle_native.so "src/$app/bin/Release/net10.0/"
+          done
+
+          run_app() {
+            local log="$RUNNER_TEMP/$1.log"
+            (cd "src/$1/bin/Release/net10.0" && timeout --kill-after=10s 90s dotnet "$1.dll") | tee "$log"
+            grep -Fx "$2" "$log"
+          }
+          run_app Consumer 'Raddle managed consumer passed.'
+          grep -Fx 'Pre-cancelled admission preserved the only slot.' "$RUNNER_TEMP/Consumer.log"
+          run_app HostingControls 'Raddle hosting controls passed.'
+          run_app WorkerExample 'Greeting completed.'
+          grep -Fx 'Greeting admitted.' "$RUNNER_TEMP/WorkerExample.log"
+          grep -Fx 'Hello, Ada!' "$RUNNER_TEMP/WorkerExample.log"
+          run_app WebControls 'Raddle web controls passed.'
       - name: Reject an incomplete v1 library before native host creation
         working-directory: bindings/dotnet
         shell: bash
@@ -137,3 +167,95 @@ jobs:
           cd "$probe"
           timeout --kill-after=5s 15s dotnet Consumer.dll --expect-incomplete-abi | tee probe.log
           grep -Fx 'Raddle ABI v1 missing raddle_v1_close.' probe.log
+      - name: Exercise the web example and join its shutdown
+        working-directory: bindings/dotnet/src/WebExample/bin/Release/net10.0
+        shell: python
+        run: |
+          import asyncio
+          import http.client
+          import re
+
+          async def exercise():
+              app = await asyncio.create_subprocess_exec(
+                  "dotnet", "WebExample.dll", "--urls", "http://127.0.0.1:0",
+                  stdout=asyncio.subprocess.PIPE,
+              )
+              try:
+                  async with asyncio.timeout(30):
+                      async for line in app.stdout:
+                          print(line.decode(), end="")
+                          if address := re.search(rb"Now listening on: http://127\.0\.0\.1:(\d+)", line):
+                              break
+                      else:
+                          raise RuntimeError("WebExample exited before startup")
+                  client = http.client.HTTPConnection("127.0.0.1", int(address[1]), timeout=15)
+                  try:
+                      client.request("POST", "/greet/Ada")
+                      status = client.getresponse().status
+                      if status != 204:
+                          raise RuntimeError(f"Expected HTTP 204, got {status}")
+                  finally:
+                      client.close()
+              finally:
+                  if app.returncode is None:
+                      app.terminate()
+                  try:
+                      output, _ = await asyncio.wait_for(app.communicate(), 30)
+                  except TimeoutError:
+                      app.kill()
+                      await app.wait()
+                      raise
+                  print(output.decode())
+              if app.returncode != 0 or b"Hello, Ada!" not in output.splitlines():
+                  raise RuntimeError(f"WebExample failed (exit {app.returncode})")
+
+          asyncio.run(exercise())
+      - name: Pack the Linux x64 binding and run an independent local-feed consumer
+        working-directory: bindings/dotnet/packaging
+        shell: bash
+        run: |
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/raddle-package.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          sdk=$(realpath "$(command -v dotnet)")
+          native="$PWD/../native/target/release/libraddle_native.so"
+          project=Raddle/Raddle.csproj
+          managed=Raddle/bin/Release/net10.0/Raddle.dll
+          package="$work/stage/Raddle.0.1.0-local.1.nupkg"
+          test ! -e Raddle/bin
+          test ! -e Raddle/obj
+          mkdir "$work"/{home,packages,tmp,stage}
+          cat > "$work/NuGet.Config" <<'XML'
+          <configuration>
+            <packageSources><clear /></packageSources>
+            <fallbackPackageFolders><clear /></fallbackPackageFolders>
+          </configuration>
+          XML
+          producer() {
+            env -i HOME="$work/home" DOTNET_CLI_HOME="$work/home" TMPDIR="$work/tmp" \
+              PATH="${sdk%/*}" DOTNET_ROOT="${sdk%/*}" LANG=C.UTF-8 \
+              NUGET_PACKAGES="$work/packages" NUGET_HTTP_CACHE_PATH="$work/http" \
+              DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1 \
+              DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1 DOTNET_NOLOGO=1 "$sdk" "$@"
+          }
+          test "$(producer --version)" = 10.0.114
+          producer --info
+          getconf GNU_LIBC_VERSION
+          native_sha=$(sha256sum "$native" | cut -d' ' -f1)
+          producer restore "$project" --locked-mode --configfile "$work/NuGet.Config" \
+            --no-http-cache -p:NuGetAudit=false
+          producer build "$project" -c Release --no-restore --disable-build-servers \
+            -p:RaddleNativeSha256="$native_sha"
+          managed_sha=$(sha256sum "$managed" | cut -d' ' -f1)
+          producer pack "$project" -c Release --no-build --no-restore -o "$work/stage" \
+            -p:RaddleNativePath="$native" -p:RaddleNativeSha256="$native_sha" \
+            -p:RaddleManagedSha256="$managed_sha"
+          package_sha=$(sha256sum "$package" | cut -d' ' -f1)
+          sha256sum "$native" "$managed" "$package"
+          python3 -ISB verify_package.py "$package" "$native" "$managed_sha" "$native_sha" "$work/feed"
+
+          # smoke.py gives the app only the SDK directory on PATH and its own empty cache.
+          for tool in cargo rustc rustup; do
+            test ! -x "${sdk%/*}/$tool"
+          done
+          python3 -ISB smoke.py "$sdk" "$work/feed" "$package_sha" "$work/consumer"

@@ -43,6 +43,30 @@ When idempotence is enabled, `Publisher::connect` refuses explicit settings
 that disable all-ISR acknowledgments or retries, or allow more than five
 in-flight requests. Both native names and their aliases are validated.
 
+### Wolverine 7.4.4 producer defaults
+
+Use `Publisher::connect_wolverine_v7(native, limits, routes)` with an
+application-owned `rdkafka::ClientConfig`. `Publisher::connect` keeps its
+existing defaults. The V7 constructor enables idempotence, five in-flight
+requests, all-ISR acknowledgements, zero linger and a 1 MiB `batch.size`.
+Raddle's record, queue and admission limits still apply. The native request
+and socket timeouts default to 15 seconds and delivery to 120 seconds.
+`Limits::deadline` still bounds the caller's wait (60 seconds by default);
+native delivery can finish after that wait expires.
+
+Compatible explicit producer options take precedence, including
+`enable.idempotence=false` and `topic.partitioner=consistent_random`.
+Conflicting aliases, incompatible idempotence settings and a delivery window
+shorter than request timeout plus linger fail configuration. Both constructors
+require all-ISR confirmation; the V7 constructor rejects weaker acknowledgements
+even with idempotence disabled.
+
+The V7 default `murmur2_random` uses Java Murmur2 for nonempty keys.
+It hashes the exact supplied bytes without changing how a mapper chooses
+or encodes a key. Keep `consistent_random` when migrating a CRC32 producer
+if existing keys must stay on their partitions. Null and empty key handling
+follows librdkafka; Dekaf's adaptive sticky routing is not reproduced.
+
 ## Explicit wire mappings
 
 `Publisher::publish_schema` and `Received::schema_frame` handle the version-zero
