@@ -191,6 +191,38 @@ impl Publisher {
 }
 
 impl Transport for Publisher {
+    fn preflight_rpc_codec(
+        &self,
+        destination: &str,
+        request: &Envelope,
+        selected_media: Option<&str>,
+    ) -> Result<(), TransportError> {
+        if !self.endpoints.contains_key(destination) {
+            return Err(TransportError::Rejected);
+        }
+        #[cfg(feature = "serialization")]
+        if let Some(codecs) = self
+            .codecs
+            .get(destination)
+            .and_then(|c| c.selected.as_ref())
+        {
+            let media = codecs.default_media();
+            return if selected_media == Some(media)
+                && codecs.supports(media, request.contract(), request.version())
+            {
+                Ok(())
+            } else {
+                Err(TransportError::Rejected)
+            };
+        }
+        #[cfg(not(feature = "serialization"))]
+        let _ = request;
+        if selected_media.is_some() {
+            return Err(TransportError::Rejected);
+        }
+        Ok(())
+    }
+
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
         match self
             .publish_batch(destination, std::slice::from_ref(envelope))

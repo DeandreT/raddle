@@ -256,6 +256,35 @@ impl<T: Transport> ReplyHubInvoker<T> {
 }
 
 impl<T: Transport + 'static> RemoteInvoker for ReplyHubInvoker<T> {
+    fn preflight_invocation(
+        &self,
+        destination: &str,
+        request: &Envelope,
+        reply: &raddle::routing::WireMessageType,
+    ) -> Result<(), BusError> {
+        if !self.responders.contains_key(destination) {
+            return Err(BusError::RemoteDisabled);
+        }
+        #[cfg(feature = "serialization-rpc")]
+        let media = if let Some(selected) = &self.selected {
+            let pair = selected.pair(request)?;
+            if pair.name != reply.name() || pair.version != reply.version().get() {
+                return Err(BusError::Invalid("selected RPC reply contract mismatch"));
+            }
+            Some(selected.media())
+        } else {
+            None
+        };
+        #[cfg(not(feature = "serialization-rpc"))]
+        let media = {
+            let _ = reply;
+            None
+        };
+        self.transport
+            .preflight_rpc_codec(destination, request, media)?;
+        Ok(())
+    }
+
     fn request<'a>(
         &'a self,
         destination: &'a str,

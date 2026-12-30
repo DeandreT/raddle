@@ -108,6 +108,19 @@ pub trait Transport: Send + Sync {
         Ok(())
     }
 
+    /// Checks the request publisher's per-alias codec for explicit native RPC.
+    /// `None` means legacy framing. Transports without selectable body codecs
+    /// have no additional check. Wrappers should delegate to their publisher.
+    /// This must not encode, reserve capacity or perform I/O.
+    fn preflight_rpc_codec(
+        &self,
+        _destination: &str,
+        _request: &Envelope,
+        _selected_media: Option<&str>,
+    ) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     /// Checks the alias, concrete topic and requested overrides without I/O.
     /// Topic support is independent of ordinary named publication.
     fn preflight_topic(

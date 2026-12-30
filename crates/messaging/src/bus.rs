@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use raddle::routing::WireMessageType;
+use raddle::routing::{EndpointAlias, WireMessageType};
 use raddle::transport::{
     ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError, Topic,
     TopicError, Transport, TransportError,
@@ -203,6 +203,17 @@ type HeaderRule = Arc<dyn Fn(&Envelope) -> Result<HeaderChanges, WireError> + Se
 /// late replies, authenticate responders, and return `RemoteFailure` for a negative
 /// acknowledgement. Dropping this future must release its response registration.
 pub trait RemoteInvoker: Send + Sync + 'static {
+    /// Check any configured codecs for an explicit invocation before allocating
+    /// a waiter. Adapters without a selected profile use ordinary wire decoding.
+    fn preflight_invocation(
+        &self,
+        _destination: &str,
+        _request: &Envelope,
+        _reply: &WireMessageType,
+    ) -> Result<(), BusError> {
+        Ok(())
+    }
+
     /// True only if the request receives its reply directly without a separate
     /// listener, for example as part of one HTTP exchange.
     fn replies_inline(&self) -> bool {
@@ -1431,6 +1442,64 @@ impl MessageBus {
         M: Request + WireMessage,
         M::Reply: WireMessage,
     {
+        self.invoke_target(None, message, context, options).await
+    }
+
+    /// Invokes one registered remote alias, even when a local handler or a
+    /// different automatic route exists. Never falls back to another target.
+    pub async fn invoke_at<M>(
+        &self,
+        endpoint: &EndpointAlias,
+        message: M,
+        origin: TrustedOrigin,
+    ) -> Result<M::Reply, InvokeError<M::Error>>
+    where
+        M: Request + WireMessage,
+        M::Reply: WireMessage,
+    {
+        let context = MessageContext::new(
+            origin,
+            Envelope::encode(&message).map_err(BusError::from)?,
+            Utc::now(),
+        );
+        self.invoke_target(Some(endpoint), message, context, InvokeOptions::default())
+            .await
+    }
+
+    /// Explicit remote invocation with caller deadlines and cancellation.
+    /// Only origin, envelope, time and cancellation reach the adapter.
+    pub async fn invoke_at_context<M>(
+        &self,
+        endpoint: &EndpointAlias,
+        message: M,
+        context: MessageContext,
+        options: InvokeOptions,
+    ) -> Result<M::Reply, InvokeError<M::Error>>
+    where
+        M: Request + WireMessage,
+        M::Reply: WireMessage,
+    {
+        let remote = MessageContext::new(
+            context.origin().clone(),
+            context.envelope().clone(),
+            context.now(),
+        )
+        .with_cancellation(context.cancellation().clone());
+        self.invoke_target(Some(endpoint), message, remote, options)
+            .await
+    }
+
+    async fn invoke_target<M>(
+        &self,
+        endpoint: Option<&EndpointAlias>,
+        message: M,
+        context: MessageContext,
+        options: InvokeOptions,
+    ) -> Result<M::Reply, InvokeError<M::Error>>
+    where
+        M: Request + WireMessage,
+        M::Reply: WireMessage,
+    {
         self.require_unpartitioned_execution(context.envelope())?;
         // Compare typed application content only: ingress owns metadata, not a
         // newly encoded envelope. This also validates the exact declared contract.
@@ -1451,7 +1520,7 @@ impl MessageBus {
         validate_timeout(options.remote_timeout)?;
         let deadline = tokio::time::Instant::now() + timeout;
         let execution = async {
-            if self.0.runtime.has_request::<M>() {
+            if endpoint.is_none() && self.0.runtime.has_request::<M>() {
                 return self
                     .invoke_local(message, context.envelope(), deadline)
                     .await;
@@ -1459,20 +1528,31 @@ impl MessageBus {
             if !options.allow_remote || !self.0.allow_remote {
                 return Err(BusError::RemoteDisabled.into());
             }
-            let routes = self.0.resolver.invocation(&key::<M>()?);
-            if routes.is_empty() {
-                return Err(BusError::NoRoute.into());
-            }
-            if routes.len() != 1 {
-                return Err(BusError::Ambiguous.into());
-            }
+            let destination = match endpoint {
+                Some(alias) => alias.as_str(),
+                None => match self.0.resolver.invocation(&key::<M>()?) {
+                    [] => return Err(BusError::NoRoute.into()),
+                    [only] => only.as_str(),
+                    _ => return Err(BusError::Ambiguous.into()),
+                },
+            };
             let remote = self.0.remote.as_ref().ok_or(BusError::RemoteDisabled)?;
-            if !matches!(self.0.endpoints.get(&routes[0]), Some(Endpoint::Remote(_))) {
-                return Err(BusError::RemoteDisabled.into());
+            let publisher = match self.0.endpoints.get(destination) {
+                Some(Endpoint::Remote(publisher)) => publisher,
+                None if endpoint.is_some() => return Err(BusError::NoRoute.into()),
+                _ => return Err(BusError::RemoteDisabled.into()),
+            };
+            if endpoint.is_some() {
+                publisher
+                    .preflight_publish(destination, context.origin().tenant())
+                    .map_err(BusError::from)?;
+                let reply = WireMessageType::of::<M::Reply>()
+                    .map_err(|_| BusError::Invalid("invalid reply contract"))?;
+                remote.preflight_invocation(destination, context.envelope(), &reply)?;
             }
             let reply = tokio::time::timeout(
                 options.remote_timeout,
-                remote.request(&routes[0], &context, M::Reply::NAME),
+                remote.request(destination, &context, M::Reply::NAME),
             )
             .await
             .map_err(|_| InvokeError::TimedOut)??;
