@@ -311,13 +311,7 @@ async fn completed(pool: &PgPool, expected: &[(Uuid, i64)]) {
     .unwrap();
 }
 
-#[sqlx::test(migrations = false)]
-#[ignore = "requires disposable RabbitMQ and PostgreSQL"]
-async fn lost_delivery_before_commit_recovers_one_local_and_broker_job(pool: PgPool) {
-    let (f, mut events) = fixture(&pool).await;
-    let first = message(1, "hot");
-    let slot = usize::from(!binding(&f.shards, 0).accepts(&first));
-    let shard = binding(&f.shards, slot);
+async fn stall_commit(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
     // Stall COMMIT after the INSERT has returned, while custody is still invisible.
     sqlx::raw_sql(
         "CREATE FUNCTION stall() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -325,7 +319,7 @@ async fn lost_delivery_before_commit_recovers_one_local_and_broker_job(pool: PgP
         CREATE CONSTRAINT TRIGGER stall AFTER INSERT ON raddle_jobs
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION stall();",
     )
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
     let mut block = pool.begin().await.unwrap();
@@ -333,15 +327,17 @@ async fn lost_delivery_before_commit_recovers_one_local_and_broker_job(pool: PgP
         .execute(&mut *block)
         .await
         .unwrap();
-    let old = f.start(slot, 0, false).await;
-    f.send(&first).await;
+    block
+}
+
+async fn wait_for_commit(pool: &PgPool) {
     timeout(WAIT, async {
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory'
             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
             AND classid=0 AND objid=751604 AND NOT granted)",
         )
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap()
         {
@@ -350,6 +346,83 @@ async fn lost_delivery_before_commit_recovers_one_local_and_broker_job(pool: PgP
     })
     .await
     .unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable RabbitMQ and PostgreSQL"]
+async fn poll_waits_for_local_admission_then_completes_once(pool: PgPool) {
+    let (f, mut events) = fixture(&pool).await;
+    let first = message(1, "hot");
+    let slot = usize::from(!binding(&f.shards, 0).accepts(&first));
+    let shard = binding(&f.shards, slot);
+    let block = stall_commit(&pool).await;
+    let owner = f.start(slot, 0, false).await;
+    let admit = async {
+        loop {
+            match shard
+                .admit_local(&f.store, &f.cluster, &owner.lease, &first)
+                .await
+            {
+                Err(raddle_postgres::Error::Cluster(ClusterError::Database(
+                    sqlx::Error::Database(e),
+                ))) if e.code().as_deref() == Some("55P03") => {
+                    sleep(Duration::from_millis(10)).await
+                }
+                result => break result.unwrap(),
+            }
+        }
+    };
+    let observe = async {
+        wait_for_commit(&pool).await;
+        // Observe an actual failed fence while admission owns the assignment.
+        // Only this listener holds the endpoint advisory lock in this database.
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM pg_stat_activity a JOIN pg_locks l USING(pid)
+             WHERE a.datname=current_database() AND a.state='idle in transaction'
+               AND a.query LIKE 'ROLLBACK TO SAVEPOINT %'
+               AND l.locktype='advisory' AND l.granted AND l.objid<>751604)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            assert!(!owner.task.is_finished());
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(owner.stop.snapshot().ready && events.try_recv().is_err());
+        block.commit().await.unwrap();
+    };
+    let (job, ()) = timeout(WAIT, async { tokio::join!(admit, observe) })
+        .await
+        .unwrap();
+    let expected = (first.id(), owner.lease.epoch());
+    assert_eq!(timeout(WAIT, events.recv()).await.unwrap(), Some(expected));
+    completed(&pool, &[expected]).await;
+    f.send(&first).await;
+    f.counts(slot, [0, 0, 1]).await;
+    owner.finish().await;
+    f.counts(slot, [0, 0, 0]).await;
+    let rows: Vec<(Uuid, Uuid, i32, String)> =
+        sqlx::query_as("SELECT id,message_id,attempts,status FROM raddle_jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [(job, first.id(), 1, "completed".into())]);
+    assert!(events.try_recv().is_err());
+    f.direct.close().await.unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable RabbitMQ and PostgreSQL"]
+async fn lost_delivery_before_commit_recovers_one_local_and_broker_job(pool: PgPool) {
+    let (f, mut events) = fixture(&pool).await;
+    let first = message(1, "hot");
+    let slot = usize::from(!binding(&f.shards, 0).accepts(&first));
+    let shard = binding(&f.shards, slot);
+    let block = stall_commit(&pool).await;
+    let old = f.start(slot, 0, false).await;
+    f.send(&first).await;
+    wait_for_commit(&pool).await;
     f.counts(slot, [0, 1, 1]).await;
     old.session.close().await.unwrap();
     block.commit().await.unwrap();

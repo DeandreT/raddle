@@ -161,6 +161,7 @@ struct Listener {
 
 impl PostgresAgentListener for Listener {
     async fn run(&mut self, mut stopping: watch::Receiver<bool>) -> Result<(), ServiceFailure> {
+        self.inbox.wait_on_assignment_contention(stopping.clone());
         while !*stopping.borrow() {
             // Join each transaction before observing stop. A broker session
             // ending cannot release a running SQL callback to another owner.
@@ -194,7 +195,11 @@ impl PostgresAgentListener for Listener {
                     Err(raddle_postgres::Error::Cluster(ClusterError::Database(
                         sqlx::Error::Database(e),
                     ))) if e.code().as_deref() == Some("55P03") => {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        tokio::select! {
+                            biased;
+                            _ = stopping.wait_for(|stop| *stop) => return Ok(()),
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        }
                     }
                     Err(_) => return Err(ServiceFailure::Permanent),
                 }

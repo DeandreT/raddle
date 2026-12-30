@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use sqlx::{PgConnection, Row, Transaction, postgres::PgRow};
+use sqlx::{Acquire, PgConnection, Postgres, Row, Transaction, postgres::PgRow};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -22,6 +22,7 @@ pub struct ExclusiveInbox {
     tenant: String,
     destination: String,
     accepting: bool,
+    contention_stop: Option<watch::Receiver<bool>>,
     kind: DeliveryKind,
 }
 
@@ -193,12 +194,55 @@ impl Worker {
             tenant: tenant.into(),
             destination: destination.into(),
             accepting: true,
+            contention_stop: None,
             kind: DeliveryKind::ExclusiveInbox,
         })
     }
 }
 
 impl ExclusiveInbox {
+    /// Opt into waiting for a busy shard assignment during `poll_assigned`.
+    /// Only the pre-handler fences retry. A stop during backoff ends the poll
+    /// with `false`; an already committed claim then follows abandoned recovery.
+    /// Handler, settlement and commit errors keep their usual meaning.
+    pub fn wait_on_assignment_contention(&mut self, stopping: watch::Receiver<bool>) {
+        self.contention_stop = Some(stopping);
+    }
+
+    async fn before_work(
+        &self,
+        assignment: Assignment<'_>,
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<bool, Error> {
+        let (Assignment::Shard(..), Some(mut stop)) = (assignment, self.contention_stop.clone())
+        else {
+            assignment.fence(tx).await?;
+            return Ok(true);
+        };
+        loop {
+            // NOWAIT aborts the SQL statement's transaction. Roll back just the
+            // fence, retaining the endpoint lock and any already-issued claim.
+            let mut fence = tx.begin().await?;
+            match assignment.fence(&mut fence).await {
+                Ok(()) => {
+                    fence.commit().await?;
+                    return Ok(true);
+                }
+                Err(ClusterError::Database(sqlx::Error::Database(e)))
+                    if e.code().as_deref() == Some("55P03") =>
+                {
+                    fence.rollback().await?
+                }
+                Err(error) => return Err(error.into()),
+            }
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => return Ok(false),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+        }
+    }
+
     /// Assignment name used by [`crate::cluster::AgentSpec::exclusive_inbox`].
     pub fn agent_name(destination: &str) -> Result<String, ClusterError> {
         exclusive_inbox_agent(destination)
@@ -331,8 +375,11 @@ impl ExclusiveInbox {
             tx.rollback().await?;
             return Ok(None);
         }
-        if let Some(assignment) = assignment {
-            assignment.fence(&mut tx).await?;
+        if let Some(assignment) = assignment
+            && !self.before_work(assignment, &mut tx).await?
+        {
+            tx.rollback().await?;
+            return Ok(None);
         }
 
         let released = sqlx::query(
@@ -423,7 +470,10 @@ impl ExclusiveInbox {
 
         let row = if let Some(assignment) = assignment {
             let mut tx = Transaction::begin(&mut *connection, assignment.begin_statement()).await?;
-            assignment.fence(&mut tx).await?;
+            if !self.before_work(assignment, &mut tx).await? {
+                tx.rollback().await?;
+                return Ok(false);
+            }
             let row = self.claim_one(&mut tx).await?;
             tx.commit().await?;
             row
@@ -458,8 +508,11 @@ impl ExclusiveInbox {
         }
         // The assignment can change after the claim commits. Verify again
         // before the handler, holding the same fence through its transaction.
-        if let Some(assignment) = assignment {
-            assignment.fence(&mut transaction).await?;
+        if let Some(assignment) = assignment
+            && !self.before_work(assignment, &mut transaction).await?
+        {
+            transaction.rollback().await?;
+            return Ok(false);
         }
         let result = self
             .worker
