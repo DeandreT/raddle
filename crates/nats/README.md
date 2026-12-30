@@ -26,6 +26,10 @@ the original delivery, out of forwarded metadata. Scheduled publications
 use their own control subjects and do not accept this override.
 
 Configure trusted client/tenant namespaces separately from envelope headers.
+Subject prefixes provide soft isolation within a shared account. They organize
+routes but do not restrict who can publish or subscribe. For broker-enforced
+tenant isolation, use separate NATS accounts with their own credentials and
+bind each tenant to its authorized connection.
 Broker deduplication is scoped and opt-in, with the broker's finite window.
 Consumers retain native receipts across decoding failures and require explicit
 settlement after handling or inbox commit. For caller-polled consumers, the
