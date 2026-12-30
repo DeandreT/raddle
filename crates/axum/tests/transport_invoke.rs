@@ -360,6 +360,175 @@ mod scoped {
     use sqlx::PgPool;
     use tokio::sync::Notify;
 
+    struct Member {
+        name: &'static str,
+        starts: Arc<AtomicUsize>,
+    }
+
+    impl ScopedHandler<Command> for Member {
+        type Resources = ();
+        type Reply = Reply;
+        type Error = Refusal;
+
+        fn create<'a>(
+            &'a self,
+            _: &'a mut Scope<'static>,
+            _: &'a MessageContext,
+        ) -> BoxFuture<'a, Result<(), Refusal>> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn handle<'a>(
+            &'a self,
+            command: &'a Command,
+            _: &'a mut (),
+            scope: &'a mut Scope<'static>,
+            context: &'a MessageContext,
+        ) -> BoxFuture<'a, Result<HandlerOutput<Reply, ()>, Refusal>> {
+            Box::pin(async move {
+                assert_eq!(context.origin().tenant(), "tenant-one");
+                assert_eq!(context.origin().source(), "operator");
+                let child = context.envelope();
+                assert_ne!(child.causation_id(), Some(child.id()));
+                sqlx::query("INSERT INTO selected_http VALUES ($1, $2)")
+                    .bind(child.causation_id().unwrap())
+                    .bind(self.name)
+                    .execute(scope.connection())
+                    .await
+                    .unwrap();
+                if command.0 == "reject" {
+                    return Err(Refusal);
+                }
+                Ok(HandlerOutput::reply(Reply(format!(
+                    "{}:{}",
+                    self.name, command.0
+                ))))
+            })
+        }
+    }
+
+    #[sqlx::test(migrations = "../postgres/migrations")]
+    #[ignore = "requires loopback and disposable local PostgreSQL via DATABASE_URL"]
+    async fn socket_returns_only_the_selected_group_reply(pool: PgPool) {
+        use raddle_messaging::composition::{Group, Then};
+        use raddle_messaging::handler_routing::HandlerSet;
+
+        sqlx::query(
+            "CREATE TABLE selected_http(request_id uuid PRIMARY KEY, member text NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for producers in [0, 2, 1] {
+            let starts = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+            let member = |index: usize, name: &'static str, projects| {
+                let group = Group::new(
+                    name,
+                    Arc::new(Member {
+                        name,
+                        starts: starts[index].clone(),
+                    }),
+                );
+                if projects {
+                    group
+                        .project_reply::<Command, Reply>(|answer| answer)
+                        .unwrap()
+                } else {
+                    group
+                }
+            };
+            let chain = Then::new(
+                member(0, "audit", producers == 2),
+                member(1, "answer", producers != 0),
+            );
+            let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+            let mut host = Host::new(WAIT).unwrap();
+            let (queue, runner) = LocalQueue::new(QueueSettings {
+                mode: QueueMode::Buffered,
+                capacity: 4,
+                parallelism: 1,
+            })
+            .unwrap();
+            builder.execution_queue(queue).unwrap();
+            runner.attach(&mut host, "http-execution").unwrap();
+            let (dispatch, plan) = HandlerSet::<Command, _>::new(chain)
+                .register_ordered(
+                    &mut builder,
+                    "orders",
+                    Store::new(pool.clone()),
+                    Arc::new(LocalOnlyFlush),
+                )
+                .unwrap();
+            for (name, _, runner) in dispatch.owners.local {
+                runner.attach(&mut host, &name).unwrap();
+            }
+            let mut ingress = InvokeIngress::new(authenticate);
+            ingress
+                .scoped_reply::<Command, Reply, _>(builder.build(), plan, |p| {
+                    p.subject() == "operator"
+                })
+                .unwrap();
+            let shutdown = host.handle();
+            let task = tokio::spawn(host.run());
+            let (origin, stop, server) = serve(ingress.build().unwrap()).await;
+            let invoker = client(&origin, "operations", WAIT);
+            let request = envelope("question");
+            assert!(matches!(
+                client(&origin, "guest", WAIT)
+                    .invoke::<Reply>("orders", "tenant-one", &request)
+                    .await,
+                Err(InvokeError::Refused)
+            ));
+            assert!(matches!(
+                invoker
+                    .invoke::<Command>("orders", "tenant-one", &request)
+                    .await,
+                Err(InvokeError::Refused)
+            ));
+            assert_eq!(starts[1].load(Ordering::SeqCst), 0);
+            let result = invoker
+                .invoke::<Reply>("orders", "tenant-one", &request)
+                .await;
+            if producers == 1 {
+                assert_eq!(result.unwrap().0, "answer:question");
+                assert!(matches!(
+                    invoker
+                        .invoke::<Reply>("orders", "tenant-one", &envelope("reject"))
+                        .await,
+                    Err(InvokeError::Handler)
+                ));
+                assert_eq!(starts[1].load(Ordering::SeqCst), 2);
+            } else {
+                assert!(matches!(result, Err(InvokeError::Handler)));
+                assert_eq!(starts[1].load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(starts[0].load(Ordering::SeqCst), 0);
+            let rows = sqlx::query_as::<_, (uuid::Uuid, String)>("SELECT * FROM selected_http")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            if producers == 1 {
+                assert_eq!(rows, [(request.id(), "answer".to_owned())]);
+            } else {
+                assert!(rows.is_empty());
+            }
+            stop.send(()).unwrap();
+            tokio::time::timeout(WAIT, server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            shutdown.shutdown();
+            tokio::time::timeout(WAIT, task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        pool.close().await;
+    }
+
     #[derive(Deserialize, Serialize)]
     struct Notice;
 

@@ -175,23 +175,68 @@ impl InvokeIngress {
         H::Reply: WireMessage,
     {
         use raddle_messaging::scoped::Failure;
-        use raddle_messaging::{MessageContext, TrustedOrigin};
-
         let registration = Arc::new(registration);
         self.register::<M, H::Reply>(authorize, move |principal, envelope| {
             let bus = bus.clone();
             let registration = Arc::clone(&registration);
             Box::pin(async move {
-                envelope.decode::<M>().map_err(|_| ApiError::invalid())?;
                 let id = envelope.id();
-                let origin =
-                    TrustedOrigin::authenticated(principal.tenant(), principal.subject(), None)
-                        .map_err(|_| ApiError::invalid())?;
-                let context = MessageContext::new(origin, envelope, chrono::Utc::now());
+                let context = scoped_context::<M>(principal, envelope)?;
                 match bus.invoke_scoped(&registration, context).await {
                     Ok(committed) => reply_envelope(id, &committed.reply),
                     Err(Failure::Handler(_)) => handler_failure(id),
                     Err(Failure::TimedOut) => Err(deadline_error()),
+                    Err(_) => Err(ApiError::unavailable()),
+                }
+            })
+        })
+    }
+
+    /// Registers one authorized reply contract for an ordered set of scoped groups.
+    /// Only the unique group projecting `R` runs. Missing or ambiguous projections
+    /// produce a correlated failure without invoking any group.
+    #[cfg(feature = "transport-messaging")]
+    pub fn scoped_reply<M, R, C>(
+        &mut self,
+        bus: raddle_messaging::MessageBus,
+        plan: raddle_messaging::handler_routing::OrderedRegistration<M, C>,
+        authorize: impl Fn(&Principal) -> bool + Send + Sync + 'static,
+    ) -> Result<&mut Self, ApiError>
+    where
+        M: WireMessage,
+        R: WireMessage,
+        C: raddle_messaging::composition::Chain<M>,
+    {
+        use raddle_messaging::handler_routing::SelectionError;
+        use raddle_messaging::scoped::Failure;
+
+        let plan = Arc::new(plan);
+        self.register::<M, R>(authorize, move |principal, envelope| {
+            let bus = bus.clone();
+            let plan = Arc::clone(&plan);
+            Box::pin(async move {
+                let id = envelope.id();
+                let context = scoped_context::<M>(principal, envelope)?;
+                match bus.invoke_for_scoped::<R, _, _>(&plan, context).await {
+                    Ok(selected) => {
+                        selected
+                            .commit
+                            .post_commit
+                            .map_err(|_| ApiError::unavailable())?;
+                        reply_envelope(id, &selected.reply)
+                    }
+                    Err(
+                        SelectionError::Missing { .. }
+                        | SelectionError::Ambiguous { .. }
+                        | SelectionError::Execution {
+                            cause: Failure::Handler(_),
+                            ..
+                        },
+                    ) => handler_failure(id),
+                    Err(SelectionError::Execution {
+                        cause: Failure::TimedOut,
+                        ..
+                    }) => Err(deadline_error()),
                     Err(_) => Err(ApiError::unavailable()),
                 }
             })
@@ -239,6 +284,19 @@ impl InvokeIngress {
             .route(INVOKE_PATH, post(invoke))
             .with_state(Arc::new((self, slots))))
     }
+}
+
+#[cfg(feature = "transport-messaging")]
+fn scoped_context<M: WireMessage>(
+    principal: Principal,
+    envelope: Envelope,
+) -> Result<raddle_messaging::MessageContext, ApiError> {
+    use raddle_messaging::{MessageContext, TrustedOrigin};
+
+    envelope.decode::<M>().map_err(|_| ApiError::invalid())?;
+    let origin = TrustedOrigin::authenticated(principal.tenant(), principal.subject(), None)
+        .map_err(|_| ApiError::invalid())?;
+    Ok(MessageContext::new(origin, envelope, chrono::Utc::now()))
 }
 
 async fn invoke(
