@@ -1136,6 +1136,29 @@ impl Cluster {
         retain: u32,
         limit: u32,
     ) -> Result<u64, ClusterError> {
+        self.prune_event_page(retain, limit, None).await
+    }
+
+    /// Applies the same count floor and namespace lock as [`Self::prune_old_node_events`].
+    /// Only events strictly older than `age` on PostgreSQL's clock qualify.
+    /// Supply a positive whole number of microseconds. Zero retain disables cleanup.
+    pub async fn prune_node_events_older_than(
+        &self,
+        age: Duration,
+        retain: u32,
+        limit: u32,
+    ) -> Result<u64, ClusterError> {
+        let interval =
+            crate::store::retention_interval(age).ok_or(ClusterError::Invalid("retention age"))?;
+        self.prune_event_page(retain, limit, Some(interval)).await
+    }
+
+    async fn prune_event_page(
+        &self,
+        retain: u32,
+        limit: u32,
+        age: Option<sqlx::postgres::types::PgInterval>,
+    ) -> Result<u64, ClusterError> {
         if retain == 0 {
             return Ok(0);
         }
@@ -1151,6 +1174,7 @@ impl Cluster {
                         SELECT id FROM raddle_cluster_node_events
                         WHERE namespace=$1 ORDER BY id DESC LIMIT 1 OFFSET $2
                     )
+                    AND ($4::interval IS NULL OR recorded_at < statement_timestamp() - $4)
                     ORDER BY id LIMIT $3
                  )
                  DELETE FROM raddle_cluster_node_events e USING oldest o
@@ -1159,6 +1183,7 @@ impl Cluster {
             .bind(&self.options.namespace)
             .bind(i64::from(retain) - 1)
             .bind(i64::from(limit))
+            .bind(age)
             .execute(&mut *tx)
             .await?
             .rows_affected();

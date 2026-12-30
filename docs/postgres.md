@@ -143,6 +143,19 @@ a bounded tenant-scoped page older than an explicitly supplied cutoff, excluding
 records with retained replay audit. Deleting tombstones also ends their
 duplicate-detection window; select retention according to broker retry horizons.
 
+For elapsed retention, call `Store::prune_completed_older_than` or
+`Store::prune_idempotency_older_than` with a tenant, positive whole-microsecond
+`Duration` and page limit. PostgreSQL subtracts the interval from
+`statement_timestamp()` in the delete statement. Equality survives. These
+methods measure age from the stored completion or creation time; they cannot
+correct a timestamp written with a skewed clock. `PassRetention` and the
+absolute pruning methods still use the supplied administrative instants.
+
+`Store::recover_stale_inbox` checks ordinary leases against PostgreSQL time;
+an expired lease is eligible at equality. `Cluster::prune_node_events_older_than`
+applies a strict database age in addition to the namespace's retained event
+count. A zero count disables cleanup. `prune_old_node_events` remains count-only.
+
 ## Logical deduplication
 
 `Store::enable_logical_deduplication` provisions the selected claim table in the

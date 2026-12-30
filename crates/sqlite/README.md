@@ -341,4 +341,13 @@ cannot choose a file.
 store's `clear_tenant_custody` has a separate scope and leaves those
 transport tables alone.
 
+## Completed delivery retention
+
+`Store::prune_completed_older_than` subtracts a positive whole-millisecond
+duration from SQLite's UTC clock in the delete statement. It measures from
+the stored completion timestamp and keeps records exactly at the cutoff.
+Use `prune_completed` for an absolute administrative instant. Both preserve
+the tenant, page limit and replay audit checks. SQLite uses the host clock;
+this does not compensate for an incorrect host clock or stored timestamp.
+
 MIT licensed. Source versions are not evidence of a registry release.
