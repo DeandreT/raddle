@@ -106,21 +106,31 @@ jobs:
           cargo clippy --manifest-path "$manifest" --locked --offline --all-targets -- -D warnings
           cargo nextest run --manifest-path "$manifest" --locked --offline --lib --retries 0 --no-tests fail
           cargo build --manifest-path "$manifest" --locked --offline --release
-      - name: Run the managed consumer against this build
+      - name: Build the package-free apps and run the consumer and hosting controls
         working-directory: bindings/dotnet
         shell: bash
         run: |
           test "$(dotnet --version)" = 10.0.114
           mkdir "$RUNNER_TEMP/empty-feed"
-          project=src/Consumer/Consumer.csproj
-          dotnet restore "$project" --locked-mode --source "$RUNNER_TEMP/empty-feed"
-          dotnet build "$project" -c Release --no-restore
-          out=src/Consumer/bin/Release/net10.0
-          cp native/target/release/libraddle_native.so "$out/"
-          cd "$out"
-          timeout --kill-after=10s 90s dotnet Consumer.dll | tee "$RUNNER_TEMP/consumer.log"
-          grep -Fx 'Pre-cancelled admission preserved the only slot.' "$RUNNER_TEMP/consumer.log"
-          grep -Fx 'Raddle managed consumer passed.' "$RUNNER_TEMP/consumer.log"
+          for app in Consumer HostingControls WorkerExample WebControls WebExample; do
+            project="src/$app/$app.csproj"
+            dotnet restore "$project" --locked-mode --source "$RUNNER_TEMP/empty-feed"
+            dotnet build "$project" -c Release --no-restore
+            cp native/target/release/libraddle_native.so "src/$app/bin/Release/net10.0/"
+          done
+
+          run_app() {
+            local log="$RUNNER_TEMP/$1.log"
+            (cd "src/$1/bin/Release/net10.0" && timeout --kill-after=10s 90s dotnet "$1.dll") | tee "$log"
+            grep -Fx "$2" "$log"
+          }
+          run_app Consumer 'Raddle managed consumer passed.'
+          grep -Fx 'Pre-cancelled admission preserved the only slot.' "$RUNNER_TEMP/Consumer.log"
+          run_app HostingControls 'Raddle hosting controls passed.'
+          run_app WorkerExample 'Greeting completed.'
+          grep -Fx 'Greeting admitted.' "$RUNNER_TEMP/WorkerExample.log"
+          grep -Fx 'Hello, Ada!' "$RUNNER_TEMP/WorkerExample.log"
+          run_app WebControls 'Raddle web controls passed.'
       - name: Reject an incomplete v1 library before native host creation
         working-directory: bindings/dotnet
         shell: bash
@@ -131,3 +141,46 @@ jobs:
           cd "$probe"
           timeout --kill-after=5s 15s dotnet Consumer.dll --expect-incomplete-abi | tee probe.log
           grep -Fx 'Raddle ABI v1 missing raddle_v1_close.' probe.log
+      - name: Exercise the web example and join its shutdown
+        working-directory: bindings/dotnet/src/WebExample/bin/Release/net10.0
+        shell: python
+        run: |
+          import asyncio
+          import http.client
+          import re
+
+          async def exercise():
+              app = await asyncio.create_subprocess_exec(
+                  "dotnet", "WebExample.dll", "--urls", "http://127.0.0.1:0",
+                  stdout=asyncio.subprocess.PIPE,
+              )
+              try:
+                  async with asyncio.timeout(30):
+                      async for line in app.stdout:
+                          print(line.decode(), end="")
+                          if address := re.search(rb"Now listening on: http://127\.0\.0\.1:(\d+)", line):
+                              break
+                      else:
+                          raise RuntimeError("WebExample exited before startup")
+                  client = http.client.HTTPConnection("127.0.0.1", int(address[1]), timeout=15)
+                  try:
+                      client.request("POST", "/greet/Ada")
+                      status = client.getresponse().status
+                      if status != 204:
+                          raise RuntimeError(f"Expected HTTP 204, got {status}")
+                  finally:
+                      client.close()
+              finally:
+                  if app.returncode is None:
+                      app.terminate()
+                  try:
+                      output, _ = await asyncio.wait_for(app.communicate(), 30)
+                  except TimeoutError:
+                      app.kill()
+                      await app.wait()
+                      raise
+                  print(output.decode())
+              if app.returncode != 0 or b"Hello, Ada!" not in output.splitlines():
+                  raise RuntimeError(f"WebExample failed (exit {app.returncode})")
+
+          asyncio.run(exercise())
