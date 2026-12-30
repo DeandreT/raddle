@@ -1788,6 +1788,23 @@ impl MessageBus {
         M: WireMessage,
         H: ScopedHandler<M>,
     {
+        self.execute_root::<M, H>(handler, context, store, flush, false, None)
+            .await
+    }
+
+    pub(crate) async fn execute_root<M, H>(
+        &self,
+        handler: Arc<H>,
+        context: MessageContext,
+        store: Store,
+        flush: Arc<dyn Flush>,
+        strict: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Committed<H::Reply>, Failure<H::Error>>
+    where
+        M: WireMessage,
+        H: ScopedHandler<M>,
+    {
         self.require_unpartitioned_execution(context.envelope())
             .map_err(|_| {
                 Failure::Wire(WireError::Invalid(
@@ -1801,7 +1818,7 @@ impl MessageBus {
             .with_cancellation(execution_cancellation)
             .with_bus(self.clone());
         let queue = self.0.execution.as_ref().ok_or(Failure::Closed)?;
-        let timeout = self.deadline::<M>().map_err(|_| Failure::Closed)?;
+        let timeout = timeout.unwrap_or(self.deadline::<M>().map_err(|_| Failure::Closed)?);
         let deadline = tokio::time::Instant::now() + timeout;
         let (sender, receiver) = oneshot::channel();
         let mut guard = CancelOnDrop(Some(context.cancellation().clone()));
@@ -1813,6 +1830,10 @@ impl MessageBus {
                 return Err(QueueError::Cancelled);
             }
             let result = match store.begin().await {
+                Ok(scope) if strict => {
+                    scoped::run_strict::<M, H>(handler, scope, context, deadline, flush, |_| ())
+                        .await
+                }
                 Ok(scope) => {
                     scoped::run::<M, H>(handler, scope, context, deadline, flush, |_| ()).await
                 }

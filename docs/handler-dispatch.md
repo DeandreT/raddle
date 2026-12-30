@@ -130,6 +130,66 @@ runner closes that receiver instead of creating an invisible background owner.
 Use the same Store for an adopted durable alias and the global registration;
 there is no cross-store transaction.
 
+## Ordered inline invocation
+
+Use `let (dispatch, plan) = set.register_ordered(&mut builder, "orders", store, flush)?;`
+to keep the usual receiving owners and freeze a second, typed selection for
+`bus.invoke_all_scoped(&plan, context).await`. Attach `dispatch.owners` as
+usual and configure the managed execution queue before building the bus.
+`plan.selections()` lists group IDs and endpoint aliases in declaration order.
+Sticky groups participate; separately registered endpoint overrides do not.
+
+Each group gets a fresh child envelope and SQL transaction, with the original
+trusted origin, the input ID as parent and the same conversation ID. The bus
+waits for commit and cleanup before starting the next group. The configured
+endpoint timeout or inherited bus budget applies per group. This call discards
+replies and returns `GroupCommit` receipts, including separate post-commit
+errors. A failed callback cannot undo a committed root.
+
+On a root failure, `InvokeAllError` identifies the stopped group, its concrete
+cause, the committed prefix and the remaining groups. Reconcile uncertain
+completion before retrying. Calling invoke-all again starts from the beginning
+with new identities and can repeat committed effects. Use classic
+`invoke_scoped` with `dispatch.global` when the unassigned groups must commit
+together. Queued retries and ordinary request and stream selection are unchanged.
+
+## Selecting a reply or stream
+
+Declare capabilities on individual groups before `register_ordered`. For
+example, if one handler returns `(Answer, Receipt)` and another returns an
+owned fallible stream, the declarations can look like this:
+
+```rust,ignore
+let answer = Group::new("answer", answer_handler)
+    .project_reply::<Question, Answer>(|pair| pair.0)?
+    .project_reply::<Question, Receipt>(|pair| pair.1)?;
+let events = Group::new("events", event_handler)
+    .project_stream::<Question, Event, _>(|source| source)?;
+let set = HandlerSet::<Question, _>::new(Then::new(answer, events));
+let (dispatch, plan) = set.register_ordered(&mut builder, "questions", store, flush)?;
+// After building the bus and attaching its managed execution queue and owners:
+let answer = bus.invoke_for_scoped::<Answer, _, _>(&plan, context).await?;
+let opened = bus.stream_for_scoped::<Event, _, _>(&plan, other_context).await?;
+```
+
+Each call requires exactly one group declaring the requested Rust type and
+kind. Reply `T` and stream item `T` are independent. A missing or ambiguous
+selection returns `SelectionError` before admission or SQL. Group IDs identify
+the candidates even if several use one classic alias. A projection runs inside
+the selected root; keep it a pure extraction. Only that group creates resources,
+runs phases and emits effects. Existing queued delivery and invoke-all ignore
+these projections.
+
+`Selected` exposes `endpoint`, `commit` and `reply`. Check `commit.post_commit`
+for flush or callback failures before using the result. Awaiting stream setup
+joins commit, flush and handler cleanup before returning. The stream owns its
+execution context until completion, cancellation, source error or drop. It
+pulls on demand and holds no SQL transaction or admission slot between items.
+Return a `Send + 'static` source of `Result<T, HandlerError>` that owns its
+dependencies and tolerates drop. The setup deadline ends with setup. Caller
+cancellation also interrupts a pending pull. A terminal item error preserves
+the original error and never rolls back or replays the committed setup.
+
 ## Example and scope
 
 The runnable `handler_dispatch` example sends an order through the bus and

@@ -314,6 +314,26 @@ using `Effect::storage`; document writes share the scope and trusted tenant
 with the handler and its outgoing messages. Use `Upsert` explicitly when a
 document may not exist. Documents are limited to 1 MiB of serialized JSON.
 
+`PostgresDocuments::load` and `require` lock the row through the enrolled
+transaction. For edits across transactions, use `documents.revisioned()`.
+Its `load` reads without locking. Edit the snapshot's `value` and pass the
+snapshot to `update` or return `StorageAction::Update` or `Store` through
+`Effect::storage` with the revisioned repository. Keep the original tenant,
+collection and document ID. `Nothing` skips storage. A missing or superseded
+version returns `EffectError::DocumentConflict` at Read Committed. Stronger
+isolation can instead report a PostgreSQL serialization failure. Reload in
+a fresh transaction before deciding whether to retry.
+
+Migration starts existing documents at revision one with a UUID shared by
+that table's existing rows. Each independent upgrade generates its own UUID.
+Updates check it alongside the tenant, collection, document ID and revision.
+The constant defaults preserve the heap. PostgreSQL still takes an
+`ACCESS EXCLUSIVE` lock and can scan rows to validate the revision check.
+New inserts receive individual UUIDs. Every update, including an ordinary
+unconditional write, advances the revision and replaces the UUID. Recreating
+a deleted key starts at one with a fresh UUID. The direct update result is
+provisional until commit. Use the ordinary repository for inserts and deletes.
+
 ## Serverless with a PostgreSQL outbox
 
 Pair a `ServerlessWithOutbox` host with `BusBuilder::serverless_with_outbox`.

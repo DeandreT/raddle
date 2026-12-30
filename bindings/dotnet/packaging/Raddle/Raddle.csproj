@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- An isolated SDK build can carry just the reviewed digest as a source input. -->
+  <Import Project="NativeBinding.props" Condition="Exists('NativeBinding.props')" />
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <PackageId>Raddle</PackageId>
+    <Version>0.1.0-local.1</Version>
+    <Authors>Raddle contributors</Authors>
+    <Description>In-process Raddle messaging for .NET 10 on Linux x64.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Raddle/Contracts.cs" />
+    <Compile Include="../../src/Raddle/DeliveryPump.cs" />
+    <Compile Include="../../src/Raddle/RaddleHost.cs" />
+    <Compile Include="../../src/Raddle/Interop/NativeMethods.cs" />
+    <Compile Include="NativeAsset.cs" />
+    <AssemblyMetadata Include="Raddle.Native.linux-x64.v1" Value="$(RaddleNativeSha256)" />
+    <None Condition="'$(RaddleNativePath)' != ''" Include="$(RaddleNativePath)"
+          Pack="true" PackagePath="runtimes/linux-x64/native/libraddle_native.so" />
+  </ItemGroup>
+  <Target Name="ValidateRelease" BeforeTargets="CoreCompile;GenerateNuspec">
+    <Error Condition="'$(Configuration)' != 'Release' Or '$(TargetFramework)' != 'net10.0'"
+           Text="Use the net10.0 Release managed build." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(RaddleNativeSha256)', '^[0-9a-f]{64}$'))"
+           Text="Supply the approved linux-x64 v1 SHA-256 in RaddleNativeSha256." />
+  </Target>
+  <Target Name="VerifyPackageInputs" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(NoBuild)' != 'true' Or !Exists('$(RaddleNativePath)') Or !Exists('$(TargetPath)')"
+           Text="Pack --no-build requires both reviewed Release products." />
+    <GetFileHash Files="$(RaddleNativePath)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="ActualNativeHash" />
+    </GetFileHash>
+    <GetFileHash Files="$(TargetPath)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="ActualManagedHash" />
+    </GetFileHash>
+    <Error Condition="'$(ActualNativeHash)' != '$(RaddleNativeSha256)' Or '$(ActualManagedHash)' != '$(RaddleManagedSha256)'"
+           Text="Raddle Release input digest mismatch." />
+  </Target>
+</Project>
