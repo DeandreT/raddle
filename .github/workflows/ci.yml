@@ -98,6 +98,9 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           global-json-file: bindings/dotnet/global.json
+      - name: Generate and independently verify durable project locks
+        working-directory: bindings/dotnet
+        run: python3 -ISB durable/check_projects.py --generate
       - name: Test the independent ABI workspace and build the shared library
         run: |
           manifest=bindings/dotnet/native/Cargo.toml
