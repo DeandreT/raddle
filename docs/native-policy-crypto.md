@@ -21,6 +21,13 @@ apply. A matching exhausted rule does not fall through. Filters match exact Rust
 error types, predicates, bounded source chains and Boolean combinations. No
 Display-string type matching is implied.
 
+`PolicySet::terminal` and `terminal_for_message` add handling-only error
+filters. Any match vetoes a selected retry, including its repair and pause.
+The queue dead-letters that failure without counting it as a replay refusal.
+An already selected discard or dead letter still applies. Inline invocation
+returns the original error without running recovery. Queue descriptions list
+the applicable terminal filter scopes without evaluating predicates.
+
 Finite `Plan` slots follow the original failed attempt: two recovery slots allow
 at most three actual executions. `Tail::Terminal` is discard or dead-letter;
 `Tail::Repeat` explicitly opts into indefinite recovery. Pauses decorate the

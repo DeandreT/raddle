@@ -134,9 +134,16 @@ impl PolicyExecutor {
             driver.transition(Transition::Retain).await?;
             return Ok(Transition::Retain);
         }
-        let plan =
+        let terminal = || {
+            context.direction == Direction::Handling
+                && self.policies.is_terminal(context.contract, error)
+        };
+        let plan = if context.mode == ExecutionMode::Inline && terminal() {
+            None
+        } else {
             self.policies
-                .select(context.direction, context.endpoint, context.contract, error);
+                .select(context.direction, context.endpoint, context.contract, error)
+        };
         let attempt = context.attempts.get(context.direction);
         let authorized = context.replay.permits(context.direction);
         if context.mode == ExecutionMode::Inline {
@@ -179,13 +186,19 @@ impl PolicyExecutor {
             step.action,
             Action::Immediate | Action::Cooldown(_) | Action::Requeue | Action::Schedule(_)
         );
-        if repeats && !authorized {
+        // Replace the entire retry step, including its repair and pause. A
+        // selected discard or dead letter keeps its own settlement behavior.
+        let (step, plan) = if repeats && terminal() {
+            (Step::new(Action::DeadLetter), None)
+        } else if repeats && !authorized {
             let transition = Transition::DeadLetter {
                 replay_denied: true,
             };
             driver.transition(transition).await?;
             return Ok(transition);
-        }
+        } else {
+            (step, plan)
+        };
         if let Some(recovery) = plan.and_then(|plan| plan.recovery(attempt)) {
             let deadline = driver.recovery_deadline();
             let repair = async {

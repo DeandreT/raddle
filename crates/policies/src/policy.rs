@@ -392,8 +392,42 @@ pub struct PolicySet {
     global: Vec<Rule>,
     endpoints: BTreeMap<String, Vec<Rule>>,
     messages: BTreeMap<String, Vec<Rule>>,
+    terminal: Vec<ErrorFilter>,
+    message_terminal: BTreeMap<String, Vec<ErrorFilter>>,
 }
 impl PolicySet {
+    /// Vetoes handling retries for matching errors across all contracts.
+    /// Queued terminal decisions still apply. Sending is unaffected.
+    pub fn terminal(&mut self, filter: ErrorFilter) {
+        self.terminal.push(filter);
+    }
+
+    /// Adds a handling retry veto for this wire contract only.
+    pub fn terminal_for_message(&mut self, contract: impl Into<String>, filter: ErrorFilter) {
+        self.message_terminal
+            .entry(contract.into())
+            .or_default()
+            .push(filter);
+    }
+
+    /// Applicable terminal filters in evaluation order, without invoking them.
+    pub fn terminal_filters(
+        &self,
+        contract: &str,
+    ) -> impl Iterator<Item = (&'static str, &ErrorFilter)> {
+        self.message_terminal
+            .get(contract)
+            .into_iter()
+            .flatten()
+            .map(|filter| ("message", filter))
+            .chain(self.terminal.iter().map(|filter| ("global", filter)))
+    }
+
+    pub(crate) fn is_terminal(&self, contract: &str, error: &(dyn Error + 'static)) -> bool {
+        self.terminal_filters(contract)
+            .any(|(_, filter)| filter.matches(error))
+    }
+
     /// Configured handling rules in selection order without invoking filters.
     /// Only plans applicable to this exact endpoint and wire contract are returned.
     pub fn handling_rules(
@@ -471,6 +505,8 @@ impl PolicySet {
     }
     /// Sending ignores handler/message rules. A matched exhausted rule stays
     /// selected rather than falling through to a less specific rule.
+    /// This returns the configured plan; the executor checks terminal filters
+    /// against a retrying handling step after selection.
     pub fn select(
         &self,
         direction: Direction,
@@ -501,9 +537,7 @@ impl PolicySet {
         attempt: u64,
         jitter_sample: u64,
     ) -> Result<Option<Duration>, PolicyErrorCode> {
-        let Some(plan) =
-            self.first_match(self.messages.get(contract).map(Vec::as_slice), None, error)
-        else {
+        let Some(plan) = self.inline_plan(contract, error) else {
             return Ok(None);
         };
         if plan.recovery(attempt).is_some() {
@@ -523,9 +557,7 @@ impl PolicySet {
         jitter_sample: u64,
         replay: crate::ReplaySafety,
     ) -> Result<Option<Duration>, DriverError> {
-        let Some(plan) =
-            self.first_match(self.messages.get(contract).map(Vec::as_slice), None, error)
-        else {
+        let Some(plan) = self.inline_plan(contract, error) else {
             return Ok(None);
         };
         plan.apply_inline(
@@ -535,6 +567,13 @@ impl PolicySet {
             replay.permits(Direction::Handling),
         )
         .await
+    }
+
+    fn inline_plan(&self, contract: &str, error: &(dyn Error + 'static)) -> Option<&Plan> {
+        if self.is_terminal(contract, error) {
+            return None;
+        }
+        self.first_match(self.messages.get(contract).map(Vec::as_slice), None, error)
     }
 
     fn first_match<'a>(

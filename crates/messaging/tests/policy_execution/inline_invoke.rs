@@ -373,6 +373,62 @@ async fn record_handler(work: Work, trace: RecoveryTrace) -> Result<Work, Failed
 }
 
 #[tokio::test]
+async fn terminal_invocation_returns_the_original_error_before_recovery() {
+    let calls = RecoveryTrace::default();
+    let mut policies = custom_rules(&calls);
+    policies.terminal_for_message(
+        Work::NAME,
+        ErrorFilter::predicate(|error| {
+            error
+                .downcast_ref::<FailedWork>()
+                .is_some_and(|failure| failure.0 != 3)
+        }),
+    );
+    policies.global(Rule {
+        filter: ErrorFilter::any(),
+        plan: Plan::new(
+            vec![Step::new(Action::Immediate)],
+            Tail::Terminal(Action::DeadLetter),
+            Jitter::None,
+        )
+        .unwrap(),
+    });
+    assert_eq!(
+        policies.inline_retry_delay(Work::NAME, &FailedWork(4), 1, 0),
+        Ok(None)
+    );
+    let mut runtime = RuntimeBuilder::default();
+    let observed = calls.clone();
+    runtime
+        .handle(move |work| record_handler(work, observed.clone()))
+        .unwrap();
+    let mut builder = BusBuilder::new(runtime.build());
+    builder
+        .local_invoke_policy::<Work>(policies, ReplaySafety::Idempotent)
+        .unwrap();
+    let bus = builder.build();
+    // Do-then-retry, an inline stop callback, and a plain immediate retry.
+    for value in [0, 2, 4] {
+        assert!(matches!(
+            bus.invoke(Work(value), origin()).await,
+            Err(InvokeError::Local(ExecutionError::Handler(FailedWork(failed)))) if failed == value
+        ));
+    }
+    assert_eq!(bus.invoke(Work(3), origin()).await.unwrap().0, 3);
+    assert_eq!(
+        calls.lock().await.as_slice(),
+        [
+            (0, "handler"),
+            (2, "handler"),
+            (4, "handler"),
+            (3, "handler"),
+            (3, "recovery"),
+            (3, "handler"),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn custom_actions_require_inline_opt_in_and_do_then_retry_is_bounded_on_both_paths() {
     let inline = RecoveryTrace::default();
     let queued = RecoveryTrace::default();

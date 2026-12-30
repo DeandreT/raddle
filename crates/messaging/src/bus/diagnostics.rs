@@ -129,6 +129,8 @@ pub struct PolicyQueueDescription {
 struct PolicyHandlerDescription {
     identity: ContractIdentity,
     rules: Vec<AppliedRule>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    terminal_filters: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -157,6 +159,10 @@ impl PolicyQueueDescription {
                             scope,
                             plan: rule.plan.clone(),
                         })
+                        .collect(),
+                    terminal_filters: policies
+                        .terminal_filters(&key.0)
+                        .map(|(scope, _)| scope)
                         .collect(),
                 })
                 .collect(),
