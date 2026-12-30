@@ -478,6 +478,18 @@ impl ReplyUriPrefix {
 pub struct ReplyUriAllowlist {
     exact: BTreeSet<WolverineEndpointUri>,
     prefixes: BTreeSet<ReplyUriPrefix>,
+    temporary_redis: TemporaryRedisDestinations,
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+struct TemporaryRedisDestinations(BTreeSet<WolverineEndpointUri>);
+
+impl std::fmt::Debug for TemporaryRedisDestinations {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TemporaryRedisDestinations")
+            .field(&self.0.len())
+            .finish()
+    }
 }
 
 impl ReplyUriAllowlist {
@@ -488,12 +500,42 @@ impl ReplyUriAllowlist {
 
     /// Returns `true` when no exact URI or prefix rule is registered.
     pub fn is_empty(&self) -> bool {
-        self.exact.is_empty() && self.prefixes.is_empty()
+        self.exact.is_empty() && self.prefixes.is_empty() && self.temporary_redis.0.is_empty()
+    }
+
+    /// Grant an exact invocation-owned Redis URI. Never infer ownership from
+    /// a wire header or key prefix, or silently reclassify an application key.
+    pub fn allow_temporary_redis(
+        &mut self,
+        db: i32,
+        stream_key: &str,
+    ) -> Result<(), WolverineError> {
+        let uri = WolverineEndpointUri::RedisStream {
+            db,
+            stream_key: stream_key.to_owned(),
+        };
+        if self.exact.contains(&uri)
+            || WolverineEndpointUri::parse(&uri.to_string()).as_ref() != Ok(&uri)
+        {
+            return Err(WolverineError::Configuration);
+        }
+        self.temporary_redis.0.insert(uri);
+        Ok(())
+    }
+
+    /// Whether this exact destination requires an active invocation lease.
+    pub fn is_temporary_redis(&self, db: i32, stream_key: &str) -> bool {
+        self.temporary_redis
+            .0
+            .contains(&WolverineEndpointUri::RedisStream {
+                db,
+                stream_key: stream_key.to_owned(),
+            })
     }
 
     /// Adds one exact reply-capable endpoint URI.
     pub fn allow_exact(&mut self, uri: WolverineEndpointUri) -> Result<(), WolverineError> {
-        if !uri.is_reply_capable() {
+        if !uri.is_reply_capable() || self.temporary_redis.0.contains(&uri) {
             return Err(WolverineError::Configuration);
         }
         self.exact.insert(uri);
@@ -518,7 +560,10 @@ impl ReplyUriAllowlist {
         if !uri.is_reply_capable() {
             return Err(WolverineError::UnallowlistedReplyUri);
         }
-        if self.exact.contains(uri) || self.prefixes.iter().any(|rule| rule.matches(uri)) {
+        if self.exact.contains(uri)
+            || self.temporary_redis.0.contains(uri)
+            || self.prefixes.iter().any(|rule| rule.matches(uri))
+        {
             return Ok(());
         }
         Err(WolverineError::UnallowlistedReplyUri)

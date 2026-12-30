@@ -23,7 +23,7 @@ pub struct Capabilities {
 /// Confirmed XADD result; acceptance does not mean replica/fsync or consumer completion.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Receipt {
-    /// Physical stream key.
+    /// Physical stream key, redacted for invocation-owned replies.
     pub stream: String,
     /// Stable Redis stream entry ID.
     pub id: String,
@@ -184,7 +184,7 @@ impl Broker {
             .routes
             .get(alias)
             .ok_or(Error::Invalid("unknown alias"))?;
-        self.send_wolverine_stream_fields(stream, body_field, fields)
+        self.send_wolverine_stream_fields(stream, body_field, fields, None)
             .await
     }
 
@@ -196,6 +196,7 @@ impl Broker {
         stream: &str,
         body_field: &str,
         fields: &[(&str, &[u8])],
+        temporary_owner: Option<&str>,
     ) -> Result<Receipt, Error> {
         config::key(stream)?;
         if fields.len() > native::INTEROP_MAX_FIELDS {
@@ -213,6 +214,9 @@ impl Broker {
         }
         if !names.contains(body_field) {
             return Err(Error::Invalid("missing stream body"));
+        }
+        if let Some(owner) = temporary_owner {
+            return crate::wolverine::temporary::append(self, stream, owner, fields).await;
         }
         let mut command = redis::cmd("XADD");
         command.arg(stream).arg("*");

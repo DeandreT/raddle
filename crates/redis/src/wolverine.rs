@@ -23,6 +23,9 @@ use uuid::Uuid;
 
 use crate::{Broker, Error, HeldMessage, Receipt, Receiver};
 
+pub(crate) mod temporary;
+pub use temporary::{PendingReply, TemporaryReply};
+
 /// Wolverine Redis Streams raw payload field name (never Raddle's `"body"`).
 pub const BODY_FIELD: &str = "payload";
 
@@ -552,6 +555,21 @@ impl WolverineRedisPeer {
             .codec
             .validate_reply_stream(request_meta, expected_db)
             .map_err(|_| Error::Invalid("unallowlisted reply stream"))?;
+        let owner = if self
+            .codec
+            .binding
+            .reply_allowlist()
+            .is_temporary_redis(expected_db, &stream)
+        {
+            Some(temporary::reply_owner(
+                broker,
+                expected_db,
+                request_meta,
+                request_id,
+            )?)
+        } else {
+            None
+        };
         let reply_meta = WolverineMetadata::for_response(
             request_meta,
             request_id,
@@ -564,7 +582,7 @@ impl WolverineRedisPeer {
             .map_err(|_| Error::Invalid("wolverine reply encode"))?;
         let slices = entry.as_slices();
         broker
-            .send_wolverine_stream_fields(&stream, entry.body_field, &slices)
+            .send_wolverine_stream_fields(&stream, entry.body_field, &slices, owner.as_deref())
             .await
     }
 
