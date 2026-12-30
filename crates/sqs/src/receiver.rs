@@ -107,6 +107,7 @@ pub struct Delivery {
     owner: Uuid,
     envelope: Result<Envelope, Error>,
     raw: Result<Message, Error>,
+    projected: bool,
     receipts: Vec<Receipt>,
     forwarded_to: Option<Queue>,
 }
@@ -117,7 +118,7 @@ impl Delivery {
         self.envelope.as_ref().map_err(|error| *error)
     }
 
-    /// Native body and attributes before envelope mapping (after fragment assembly).
+    /// Native body and requested attributes before envelope mapping (after fragment assembly).
     pub fn message(&self) -> Result<&Message, Error> {
         self.raw.as_ref().map_err(|error| *error)
     }
@@ -228,6 +229,8 @@ pub struct Receiver {
     client: Client,
     queue: Queue,
     settings: ReceiveSettings,
+    // None requests All; an empty list omits the user attribute selector.
+    attribute_names: Option<Vec<String>>,
     mapper: Option<Arc<dyn EnvelopeMapper>>,
     dispatch_verifier: Option<Box<DispatchVerifier>>,
     #[cfg(feature = "assigned-shards")]
@@ -268,6 +271,7 @@ impl Receiver {
         let identity = Uuid::new_v5(&scope, queue.name().as_str().as_bytes());
         Ok(Self {
             client: client_without_retries(&client),
+            attribute_names: None,
             queue,
             mapper: None,
             dispatch_verifier: None,
@@ -283,6 +287,40 @@ impl Receiver {
             settings,
             partials: Default::default(),
         })
+    }
+
+    /// Select exact, case-sensitive user attributes for ordinary inline Standard polls.
+    /// The default `["All"]` requests every attribute. `[]` requests none except
+    /// framing required by fragment reassembly. System metadata is always requested.
+    /// Include every attribute your mapper needs. Projected deliveries cannot be
+    /// forwarded opaquely to quarantine, even after restoring `["All"]`.
+    pub fn with_message_attribute_names(mut self, names: &[&str]) -> Result<Self, Error> {
+        if self.settings.mode != ListenMode::Inline
+            || self.queue.name().is_fifo()
+            || self.settings.wrapped_sns_topic.is_some()
+        {
+            return Err(Error::Configuration);
+        }
+        if names == ["All"] {
+            self.attribute_names = None;
+            return Ok(self);
+        }
+        let framing = if self.settings.reassemble_fragments {
+            &fragments::KEYS[..]
+        } else {
+            &[]
+        };
+        let mut selected = Vec::<String>::new();
+        for &name in names.iter().chain(framing) {
+            if name == "All" || !crate::wire::valid_attribute_name(name) {
+                return Err(Error::Configuration);
+            }
+            if !selected.iter().any(|item| item == name) {
+                selected.push(name.to_owned());
+            }
+        }
+        self.attribute_names = Some(selected);
+        Ok(self)
     }
 
     /// Selects the same endpoint mapping as senders, or a receive-only mapping.
@@ -350,7 +388,11 @@ impl Receiver {
                 .max_number_of_messages(amount as i32)
                 .wait_time_seconds(i32::from(self.settings.wait_seconds))
                 .visibility_timeout(self.settings.visibility_seconds as i32)
-                .message_attribute_names("All")
+                .set_message_attribute_names(match &self.attribute_names {
+                    None => Some(vec!["All".to_owned()]),
+                    Some(names) if names.is_empty() => None,
+                    Some(names) => Some(names.clone()),
+                })
                 .message_system_attribute_names(MessageSystemAttributeName::All)
                 .send(),
         )
@@ -439,6 +481,7 @@ impl Receiver {
         });
         Delivery {
             owner: self.owner,
+            projected: self.attribute_names.is_some(),
             envelope,
             raw,
             receipts,
@@ -747,14 +790,16 @@ impl Receiver {
     /// This is not replay: a raw body gets a new broker identity at the target.
     /// A lost send response can duplicate the copy. No identity or tenant
     /// authority is inferred from preserved attributes. Assembled deliveries
-    /// cannot be copied as one original native message.
+    /// cannot be copied as one original native message. A projected delivery
+    /// may lack original user attributes and cannot be copied either.
     pub async fn forward_to_quarantine(
         &self,
         delivery: &mut Delivery,
         destination: &Queue,
     ) -> Result<(), Error> {
         self.check_owner(delivery)?;
-        if destination == &self.queue
+        if delivery.projected
+            || destination == &self.queue
             || destination.name().is_fifo()
             || delivery.receipts.len() != 1
         {

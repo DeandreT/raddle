@@ -73,6 +73,20 @@ pub struct Message {
     pub attributes: BTreeMap<String, Attribute>,
 }
 
+pub(crate) fn valid_attribute_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !lower.starts_with("aws.")
+        && !lower.starts_with("amazon.")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 impl Message {
     /// Validates character constraints and measures the AWS payload, including attributes.
     pub fn size(&self) -> Result<usize, Error> {
@@ -88,7 +102,6 @@ impl Message {
         self.attributes
             .iter()
             .try_fold(self.body.len(), |size, (name, value)| {
-                let lower_name = name.to_ascii_lowercase();
                 let (base, _) = value
                     .data_type()
                     .split_once('.')
@@ -99,16 +112,7 @@ impl Message {
                     }
                     Attribute::Binary { .. } => base == "Binary",
                 };
-                if name.is_empty()
-                    || name.len() > 256
-                    || name.starts_with('.')
-                    || name.ends_with('.')
-                    || name.contains("..")
-                    || lower_name.starts_with("aws.")
-                    || lower_name.starts_with("amazon.")
-                    || !name.bytes().all(|byte| {
-                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                    })
+                if !valid_attribute_name(name)
                     || !valid_value
                     || value.value_len() == 0
                     || value.data_type().len() > 256
