@@ -1016,7 +1016,7 @@ impl MessageBus {
                 };
                 let pending = handler
                     .trackable
-                    .then(|| self.1.dispatched(destination, context.envelope()))
+                    .then(|| self.1.dispatched(destination, &context))
                     .flatten();
                 let execute = Arc::clone(&handler.execute);
                 let timeout = self
@@ -1193,7 +1193,7 @@ impl MessageBus {
                 if transport.discards() {
                     if let Some(record) = self.1.observe_tracked_publication(
                         destination,
-                        context.envelope(),
+                        &context,
                         crate::tracking::ActivityKind::Discarded,
                     ) {
                         record();
@@ -1203,7 +1203,7 @@ impl MessageBus {
                 let envelope = context.envelope();
                 let acknowledgement = self.1.observe_tracked_publication(
                     destination,
-                    envelope,
+                    &context,
                     crate::tracking::ActivityKind::Acknowledged,
                 );
                 let result = transport

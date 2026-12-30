@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
-use raddle::wire::{Envelope, WireMessage};
+use raddle::wire::WireMessage;
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
@@ -25,9 +25,18 @@ pub(crate) type ActivityFilter = Arc<dyn Fn(&str, &MessageContext) -> bool + Sen
 pub struct TrackingOptions {
     ignores: Vec<ActivityFilter>,
     include_bus_ignored: bool,
+    completion_tenant: Option<String>,
 }
 
 impl TrackingOptions {
+    /// Restrict [`Completion::wait_for_at`] to the exact trusted origin tenant.
+    /// This does not filter history, typed session waits, or automatic delivery
+    /// accounting. It neither authenticates callers nor reads wire headers.
+    pub fn completion_tenant(mut self, tenant: impl Into<String>) -> Self {
+        self.completion_tenant = Some(tenant.into());
+        self
+    }
+
     /// Skip an observation when the predicate matches its endpoint or context.
     /// Use a synchronous, side-effect-free predicate. A panic is treated as no
     /// match, without changing the handler result.
@@ -136,6 +145,7 @@ pub struct Activity {
     pub correlation_id: Option<Uuid>,
     /// Envelope causation, if present.
     pub causation_id: Option<Uuid>,
+    matches_tenant: bool,
     bus_id: Uuid,
 }
 
@@ -382,7 +392,8 @@ impl Completion<'_> {
     }
 
     /// Waits for the exact activity, message contract, version, and correlation
-    /// at an enrolled bus. The same shared operation deadline applies here.
+    /// at an enrolled bus, respecting [`TrackingOptions::completion_tenant`].
+    /// The same shared operation deadline applies here.
     pub async fn wait_for_at<M: WireMessage>(
         &self,
         bus: &MessageBus,
@@ -396,7 +407,9 @@ impl Completion<'_> {
         let wait = self
             .session
             .wait::<M>(tracker.id, self.history_start, |record| {
-                record.kind == kind && record.correlation_id == Some(correlation_id)
+                record.matches_tenant
+                    && record.kind == kind
+                    && record.correlation_id == Some(correlation_id)
             });
         timeout_at(self.deadline, wait)
             .await
@@ -468,12 +481,7 @@ impl ActivityTracker {
         delivery_id: Option<Uuid>,
     ) -> Option<ObservedHandler> {
         let session = self.observation_session(endpoint, context)?;
-        let mut activity = Activity::new(
-            ActivityKind::Received,
-            endpoint,
-            context.envelope(),
-            self.id,
-        );
+        let mut activity = session.activity(ActivityKind::Received, endpoint, context, self.id);
         activity.delivery_id = delivery_id;
         session.record(activity.clone());
         Some(ObservedHandler {
@@ -484,19 +492,14 @@ impl ActivityTracker {
 
     pub(crate) fn no_handler(&self, endpoint: &str, context: &MessageContext) {
         if let Some(session) = self.observation_session(endpoint, context) {
-            session.record(Activity::new(
-                ActivityKind::NoHandler,
-                endpoint,
-                context.envelope(),
-                self.id,
-            ));
+            session.record(session.activity(ActivityKind::NoHandler, endpoint, context, self.id));
         }
     }
 
     pub(crate) fn observe_tracked_publication(
         &self,
         endpoint: &str,
-        envelope: &Envelope,
+        context: &MessageContext,
         kind: ActivityKind,
     ) -> Option<impl FnOnce()> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
@@ -505,7 +508,7 @@ impl ActivityTracker {
             .as_ref()
             .filter(|execution| !execution.track_deliveries)?
             .generation;
-        let activity = Activity::new(kind, endpoint, envelope, self.id);
+        let activity = session.activity(kind, endpoint, context, self.id);
         Some(move || {
             let mut progress = lock(&session.progress);
             if progress
@@ -541,14 +544,14 @@ impl ActivityTracker {
     pub(crate) fn dispatched(
         &self,
         endpoint: &str,
-        envelope: &Envelope,
+        context: &MessageContext,
     ) -> Option<PendingDelivery> {
         let session = Arc::clone(lock(self.active.get()?).as_ref()?);
         let mut progress = lock(&session.progress);
         let execution = progress.execution.as_mut().filter(|e| e.track_deliveries)?;
         execution.pending += 1;
         let generation = execution.generation;
-        let activity = Activity::new(ActivityKind::Dispatched, endpoint, envelope, self.id);
+        let activity = session.activity(ActivityKind::Dispatched, endpoint, context, self.id);
         progress.history.record(activity.clone());
         drop(progress);
         session.changed.notify_waiters();
@@ -561,9 +564,21 @@ impl ActivityTracker {
     }
 }
 
-impl Activity {
-    fn new(kind: ActivityKind, endpoint: &str, envelope: &Envelope, bus_id: Uuid) -> Self {
-        Self {
+impl SessionState {
+    fn activity(
+        &self,
+        kind: ActivityKind,
+        endpoint: &str,
+        context: &MessageContext,
+        bus_id: Uuid,
+    ) -> Activity {
+        let envelope = context.envelope();
+        Activity {
+            matches_tenant: self
+                .options
+                .completion_tenant
+                .as_deref()
+                .is_none_or(|tenant| tenant == context.origin().tenant()),
             kind,
             endpoint: endpoint.to_owned(),
             message_id: envelope.id(),

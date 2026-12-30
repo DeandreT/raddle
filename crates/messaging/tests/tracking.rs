@@ -811,6 +811,122 @@ async fn explicit_condition_uses_only_new_matches_and_shares_the_action_deadline
     assert_eq!(started.elapsed(), BUDGET);
 }
 
+#[tokio::test(start_paused = true)]
+async fn same_correlation_other_tenant_cannot_complete_selected_wait() {
+    let bus = inline_child_bus();
+    let correlation = Uuid::new_v4();
+    let send = |tenant: &'static str| {
+        let message = Envelope::encode(&Child(42))
+            .unwrap()
+            .correlated(correlation, correlation)
+            .unwrap();
+        let id = message.id();
+        let dispatch = bus.dispatch(
+            MessageContext::new(origin(tenant), message, Utc::now()),
+            true,
+        );
+        async move { dispatch.await.map(|_| id) }
+    };
+    let session = bus
+        .track_activity_with(TrackingOptions::default().completion_tenant("selected"))
+        .unwrap();
+    let ((peer, selected), matched) = session
+        .execute_with_condition(
+            BUDGET,
+            async { Ok::<_, BusError>((send("peer").await?, send("selected").await?)) },
+            async |condition| {
+                condition
+                    .wait_for_at::<Child>(&bus, correlation, ActivityKind::Succeeded)
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(matched.message_id, selected);
+    assert_eq!(
+        session
+            .wait_for_message::<Child>(BUDGET)
+            .await
+            .unwrap()
+            .message_id,
+        peer
+    );
+    let missing = session
+        .execute_with_condition(BUDGET, send("peer"), async |condition| {
+            condition
+                .wait_for_at::<Child>(&bus, correlation, ActivityKind::Succeeded)
+                .await
+        })
+        .await;
+    assert!(matches!(
+        missing,
+        Err(ExecuteError::ActivityTimedOut
+            | ExecuteError::Condition(WaitError::ActivityTimedOut { .. }))
+    ));
+    drop(session);
+    let (peer, matched) = bus
+        .track_activity()
+        .unwrap()
+        .execute_with_condition(BUDGET, send("peer"), async |condition| {
+            condition
+                .wait_for_at::<Child>(&bus, correlation, ActivityKind::Succeeded)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(matched.message_id, peer);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tenant_completion_keeps_peer_acknowledgements_in_history() {
+    struct PublisherAck;
+    impl Transport for PublisherAck {
+        async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.remote("publisher", PublisherAck).unwrap();
+    builder.route::<Child>("publisher").unwrap();
+    let bus = builder.build();
+    let session = bus
+        .track_activity_with(
+            TrackingOptions::default()
+                .completion_tenant("selected")
+                .ignore_message::<Child>(),
+        )
+        .unwrap();
+    let correlation = Uuid::new_v4();
+    let (_, matched) = session
+        .execute_with_condition(
+            BUDGET,
+            async {
+                for tenant in ["peer", "selected"] {
+                    let message =
+                        Envelope::encode(&Child(42))?.correlated(correlation, correlation)?;
+                    bus.dispatch(
+                        MessageContext::new(origin(tenant), message, Utc::now()),
+                        true,
+                    )
+                    .await?;
+                }
+                Ok::<_, BusError>(())
+            },
+            async |condition| {
+                condition
+                    .wait_for_at::<Child>(&bus, correlation, ActivityKind::Acknowledged)
+                    .await
+            },
+        )
+        .await
+        .unwrap();
+    let history = session.history();
+    assert_eq!(history.records.len(), 2);
+    assert_eq!(history.records[0].kind, ActivityKind::Acknowledged);
+    assert_ne!(history.records[0].message_id, matched.message_id);
+    assert_eq!(history.records[1], matched);
+}
+
 fn inline_child_bus() -> MessageBus {
     let (inline, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
     let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
