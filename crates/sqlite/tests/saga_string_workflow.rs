@@ -545,7 +545,7 @@ async fn string_workflow_resolves_updates_refuses_missing_state_and_removes_only
 
 #[tokio::test]
 async fn migrated_saga_snapshot_cannot_modify_a_recreated_key_at_the_same_revision() {
-    const UPGRADES: [i64; 2] = [202612030002, 202612300003];
+    const UPGRADES: [i64; 3] = [202612030002, 202612300003, 202612300004];
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("legacy-orders.sqlite");
     let store = Store::open(&path).await.unwrap();

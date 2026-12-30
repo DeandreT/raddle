@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 const DESTINATION: &str = "orders";
 const ID: &str = "same-order";
-const SAGA_MIGRATIONS: [i64; 3] = [202612030001, 202612030002, 202612300003];
+const SAGA_MIGRATIONS: [i64; 4] = [202612030001, 202612030002, 202612300003, 202612300004];
 const DOCUMENT_MIGRATIONS: [i64; 2] = [202612060004, 202612300002];
 
 #[path = "saga_persistence/clock.rs"]

@@ -21,7 +21,7 @@ use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 mod revisions;
 
 // The historical document predecessor also predates the saga clock.
-const PREDECESSOR_UPGRADES: [i64; 3] = [202612060004, 202612300002, 202612300003];
+const PREDECESSOR_UPGRADES: [i64; 4] = [202612060004, 202612300002, 202612300003, 202612300004];
 
 #[derive(Deserialize, Serialize)]
 struct Document {

@@ -111,6 +111,10 @@ impl<'connection> Scope<'connection> {
         self.claim.as_ref().map(Claim::tenant)
     }
 
+    pub(super) fn inbox_job_id(&self) -> Option<&str> {
+        self.claim.as_ref().map(|claim| claim.id.as_str())
+    }
+
     /// Whether this handler received an explicitly scheduled delivery on its
     /// initial promotion. Producer scopes and recovered attempts return false.
     pub fn promoted_schedule(&self) -> bool {
