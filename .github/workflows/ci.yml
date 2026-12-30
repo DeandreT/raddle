@@ -74,6 +74,26 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.cargo/bin" cargo-nextest
       - name: Run unit and integration tests
         run: cargo nextest run --workspace --lib --tests --locked --features "$TEST_FEATURES"
+      - name: Check managed Core NATS replies and subscription withdrawal
+        shell: bash
+        run: |
+          set -euo pipefail
+          checks=(cargo nextest run --locked -p raddle-nats --features wolverine-interop --retries 0 --no-tests fail)
+          "${checks[@]}" --lib -E 'test(wolverine::replies::tests::)'
+          "${checks[@]}" --test core_replies -E 'test(=caller_owned_targets_remain_literal_and_allowlisted)'
+
+          # Bypass the image configuration: Core only, with the HTTP subscription monitor.
+          cid=$(docker create -p 127.0.0.1::4222 -p 127.0.0.1::8222 \
+            --entrypoint /usr/local/bin/nats-server nats:2.14.7-alpine -p 4222 -m 8222)
+          trap 'docker rm -f "$cid"' EXIT
+          docker start "$cid"
+          client=$(docker port "$cid" 4222/tcp)
+          monitor=$(docker port "$cid" 8222/tcp)
+          export RADDLE_NATS_PORT="${client##*:}" RADDLE_NATS_MONITOR_PORT="${monitor##*:}"
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 --max-time 2 \
+            "http://$monitor/healthz" -o /dev/null
+          "${checks[@]}" --test core_replies --run-ignored only --test-threads 1 \
+            -E 'test(=managed_core_reuses_correlates_and_withdraws_only_its_own_subscriptions)'
       - name: Run PostgreSQL scheduled booking and promotion tests
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
