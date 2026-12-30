@@ -29,6 +29,10 @@ pub enum ListenerError {
     /// The configured ingress format did not yield a valid application message.
     #[error("Kafka listener could not decode the record in its configured format")]
     Decode(#[source] WireError),
+    /// The configured foreign JSON codec or header policy refused the record.
+    #[cfg(feature = "raw-json")]
+    #[error("Kafka listener could not map the foreign JSON record")]
+    Mapping(#[source] raddle_serialization::Error),
     /// Normal endpoint dispatch failed.
     #[error("Kafka listener dispatch failed")]
     Dispatch(#[source] BusError),

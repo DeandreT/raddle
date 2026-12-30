@@ -44,6 +44,8 @@ pub use observer::{Observer, ObserverSettings};
 pub use publisher::{Publication, Publisher};
 #[cfg(feature = "raw-json")]
 pub use raw_json::{ForeignScope, RawJson};
+#[cfg(all(feature = "listener", feature = "raw-json"))]
+pub use receiver::durable_json::DurableJsonListener;
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
 #[cfg(feature = "replay")]

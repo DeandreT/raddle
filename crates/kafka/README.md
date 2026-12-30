@@ -271,8 +271,9 @@ cannot set the identity, type, destination or tenant. The key, topic, partition
 and offset remain available separately on `Received::message()`; they are not
 inserted into application headers.
 
-Raw JSON is limited to inline handlers. Each mapping assigns a fresh message
-ID; redelivery does not give the application a repeatable durable identity.
+`Listener::with_raw_json` is limited to inline handlers. Each mapping assigns
+a fresh message ID; redelivery does not give the application a repeatable
+durable identity.
 A missing raw-JSON binding leaves the native envelope decoder in place.
 Format, typed decode and dispatch errors return without settling the record.
 Leave it unfinished unless custody is established separately, for example by
@@ -283,6 +284,45 @@ This follows the configured-type path in Wolverine V6.62.0
 and its [`JsonOnlyMapper`](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/IKafkaEnvelopeMapper.cs#L54-L114).
 Wolverine's [position-derived identity](https://github.com/JasperFx/wolverine/blob/3653e7a0d8f5eaa2f35b9d4589c1ba22f441549e/src/Transports/Kafka/Wolverine.Kafka/Internals/KafkaListener.cs#L80-L82)
 is specific to durable listeners and is outside this inline binding.
+
+### Durable plain JSON
+
+Enable both `listener` and `raw-json`. Register a PostgreSQL inbox with
+`BusBuilder::durable` and the decoded contract's handler on a `DurableEndpoint`
+for the same store and destination. Use the existing `RawJson` codec and its
+explicit header allowlist. Register the contract with `Registry::json`.
+Durable admission validates the typed contract and retains the original JSON
+value, including array order and repeated elements. Custom codec projections,
+endpoint canonicalizers, tombstones, malformed bodies and invalid selected
+headers fail admission.
+
+```rust
+let endpoint = bus.receiving_endpoint("orders", origin)?;
+let mapper = raddle_kafka::RawJson::new::<Order>(codecs, ["label".to_owned()])?;
+let listener = raddle_kafka::DurableJsonListener::new(
+    &receiver, "supplier", topic, endpoint, mapper,
+)?;
+if let Some(record) = receiver.receive().await? {
+    listener.dispatch_current(&record).await?;
+    receiver.complete(&record).await?;
+}
+```
+
+Rebind after reconnecting. The listener checks the receiver owner and current
+local partition assignment before admission. Live-tail groups are temporary
+and cannot bind. `ForeignScope` uses the configured cluster name, authenticated
+endpoint tenant, effective subscription group and native topic, partition and
+offset. Choose a new cluster label if recreated logs can reuse positions.
+The envelope uses the Kafka timestamp or the Unix epoch when absent. The
+listener never supplies a trusted ID override. This is Raddle's foreign
+record identity; Wolverine IDs can differ.
+
+PostgreSQL stores the native coordinates with the job. Replaying the same
+position under the same scope, source and destination reuses equivalent
+retained custody. Changed canonical content conflicts while retained. Leave
+the offset unfinished on refusal. The application controls Kafka settlement;
+the worker executes separately. Neither admission nor the assignment check
+guarantees exactly-once external effects.
 
 The opt-in `tests/crc_wire.rs` requires the run-owned Kafka 4 wire proxy selected
 by `python3 conformance/kafka/run.py test --mode crc` in the source checkout. It

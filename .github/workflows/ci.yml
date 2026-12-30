@@ -81,6 +81,15 @@ jobs:
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
+      - name: Kafka JSON receiver contracts
+        run: >-
+          cargo nextest run --locked -p raddle-kafka --features listener,raw-json
+          --lib --retries 0 --no-tests fail -E 'test(/^receiver::contracts::durable_json_/)'
+      - name: Kafka JSON inbox on PostgreSQL 18 with controlled records
+        run: >-
+          cargo nextest run --locked -p raddle-kafka --features listener,raw-json
+          --lib --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+          -E 'test(=receiver::contracts::inbox::retains_json_across_completed_redelivery)'
 
   dotnet:
     name: .NET binding (Linux x64)
