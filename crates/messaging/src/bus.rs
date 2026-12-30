@@ -23,6 +23,7 @@ use crate::{
     ObservedOperation, QueueError, QueueMode, TrustedOrigin,
 };
 
+pub mod actors;
 mod batch;
 mod destinations;
 pub mod diagnostics;
@@ -420,6 +421,7 @@ pub struct ScopedRegistration<M, H> {
 #[derive(Clone)]
 pub struct BusBuilder {
     runtime: Runtime,
+    actors: BTreeMap<Key, actors::Route>,
     mode: BusMode,
     pub(crate) endpoints: BTreeMap<String, Endpoint>,
     unknown_json: BTreeMap<String, (raddle::wire::EnvelopeLimits, BTreeSet<Key>)>,
@@ -474,6 +476,7 @@ impl BusBuilder {
     pub fn new(runtime: Runtime) -> Self {
         Self {
             runtime,
+            actors: BTreeMap::new(),
             mode: BusMode::Managed,
             endpoints: BTreeMap::new(),
             unknown_json: BTreeMap::new(),

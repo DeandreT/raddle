@@ -1,5 +1,6 @@
 //! SQLx transaction participation and durable at-least-once execution.
 
+pub mod actors;
 pub mod cluster;
 pub mod companion;
 mod conversation;

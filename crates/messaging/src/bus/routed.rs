@@ -145,6 +145,7 @@ impl ReceivingEndpoint {
         envelope: Envelope,
         attach: impl FnOnce(MessageContext) -> MessageContext,
     ) -> Result<ReceiveAdmission, BusError> {
+        self.bus.require_non_actor(&envelope)?;
         envelope.require_legacy_dispatch()?;
         self.bus
             .require_durable_for_rate_limited_ingress(&self.destination, envelope.contract())?;
@@ -307,6 +308,7 @@ impl MessageBus {
             handled == &key
                 && matches!(&self.0.endpoints[endpoint], Endpoint::Local(queue) if queue.is_partitioned())
         });
+        self.require_non_actor(envelope)?;
         if partitioned_handler
             || self.0.resolver.grouping_active(&key)
             || self
@@ -506,6 +508,9 @@ impl MessageBus {
         prepare: impl FnOnce(&M) -> Result<MessageContext, BusError>,
     ) -> Result<LocalBroadcast<M::Error>, BusError> {
         let key = key::<M>()?;
+        if self.0.actors.contains_key(&key) {
+            return Err(BusError::Invalid("actor messages require their mailbox"));
+        }
         if !matches!(self.0.mode, BusMode::Serverless) {
             let local: Vec<_> = self
                 .0
@@ -595,6 +600,7 @@ impl MessageBus {
             ));
         };
         let envelope = Envelope::encode(message)?;
+        self.require_non_actor(&envelope)?;
         self.with_endpoint_deadline(
             endpoint,
             transport.publish_expiring(endpoint, &envelope, expires_at),
@@ -633,6 +639,9 @@ impl MessageBus {
     ) -> Result<(), BusError> {
         let envelope = context.envelope();
         let key = (envelope.contract().to_owned(), envelope.version());
+        if let Some(actor) = self.0.actors.get(&key) {
+            return actor.admit(&context).await;
+        }
         self.0.resolver.check_grouping(&key)?;
         self.dispatch_routes(
             context,
@@ -652,6 +661,7 @@ impl MessageBus {
         remote_dispatch: RemoteDispatch,
         buffered_parent: Option<&LocalQueue>,
     ) -> Result<(), BusError> {
+        self.require_non_actor(context.envelope())?;
         if required && routes.is_empty() {
             return Err(BusError::NoRoute);
         }
@@ -995,6 +1005,7 @@ impl MessageBus {
         route_plan: Option<&[u8; 32]>,
         native_slot: Option<&raddle_postgres::cluster::NativeSlotGrant>,
     ) -> Result<(), BusError> {
+        self.require_non_actor(context.envelope())?;
         let key = (
             context.envelope().contract().to_owned(),
             context.envelope().version(),
@@ -1419,6 +1430,7 @@ impl MessageBus {
         required: bool,
         options: &DeliveryOptions,
     ) -> Result<Vec<Outgoing>, BusError> {
+        self.require_non_actor(envelope)?;
         envelope.require_legacy_dispatch()?;
         context.envelope().require_legacy_dispatch()?;
         if self
