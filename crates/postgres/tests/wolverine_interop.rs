@@ -1,24 +1,232 @@
-//! Offline unit and contract tests for the opt-in PostgreSQL Wolverine V6.62.0
+//! Unit and contract tests for the opt-in PostgreSQL Wolverine
 //! SQL-transport and durability-table interop adapter (`PG-Q1..Q4`, `PG-EXT1`).
 #![cfg(feature = "wolverine-interop")]
 #![allow(clippy::unwrap_used)]
 
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
+use raddle_postgres::Store;
 use raddle_postgres::wolverine_interop::{
     WOLVERINE_PG_ENGINE_TAG, WOLVERINE_PG_MAX_IDENTIFIER_BYTES, WOLVERINE_PG_ORACLE_MYSQL_CREDIT,
     WOLVERINE_PG_WAKEUP_CHANNEL, WolverinePgConfig, WolverinePgError, WolverinePgExternalConfig,
-    WolverinePgExternalTable, WolverinePgPutReading, WolverinePgPutReadingAckOnly,
-    WolverinePgPutReadingFail, WolverinePgQueue, WolverinePgReadingReceipt, WolverinePgTables,
-    wolverine_pg_control_uri, wolverine_pg_default_binding, wolverine_pg_queue_table_name,
-    wolverine_pg_queue_uri, wolverine_pg_scheduled_table_name, wolverine_pg_shorten_identifier,
+    WolverinePgExternalTable, WolverinePgMalformedPolicy, WolverinePgPutReading,
+    WolverinePgPutReadingAckOnly, WolverinePgPutReadingFail, WolverinePgQueue,
+    WolverinePgReadingReceipt, WolverinePgTables, wolverine_pg_control_uri,
+    wolverine_pg_default_binding, wolverine_pg_queue_table_name, wolverine_pg_queue_uri,
+    wolverine_pg_scheduled_table_name, wolverine_pg_shorten_identifier,
     wolverine_pg_wakeup_payload,
 };
 use raddle_serialization::wolverine::{WolverineDecoded, WolverineError, WolverineMetadata};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 fn sample_utc() -> DateTime<Utc> {
     DateTime::from_timestamp(1_796_826_605, 123_456_700).unwrap()
+}
+
+fn config(name: &str) -> WolverinePgConfig {
+    WolverinePgConfig::new(name, "wolverine-pg", "tenant-a", "interop.readings").with_schemas(
+        "wolverine_app",
+        "wolverine_queues",
+        "public",
+    )
+}
+
+fn paired(config: WolverinePgConfig) -> WolverinePgQueue {
+    WolverinePgQueue::new(config, wolverine_pg_default_binding(None).unwrap()).unwrap()
+}
+
+fn reading(sequence: u32) -> Envelope {
+    Envelope::encode(&WolverinePgPutReading {
+        sensor: "sensor-7".to_owned(),
+        sequence,
+        note: None,
+    })
+    .unwrap()
+}
+
+async fn receive(queue: &WolverinePgQueue, pool: &PgPool) -> Vec<Uuid> {
+    let report = queue
+        .poll_into_raddle_inbox(
+            &Store::new(pool.clone()),
+            Utc::now(),
+            10,
+            WolverinePgMalformedPolicy::RollbackBatch,
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.scanned, report.accepted.len());
+    for item in &report.accepted {
+        assert_eq!(item.row_id, item.envelope.id());
+        assert_eq!(item.staged_job_ids.len(), 1);
+        let stored: Uuid = sqlx::query_scalar(
+            "SELECT message_id FROM raddle_jobs WHERE id=$1 AND tenant='tenant-a'
+             AND source='wolverine-pg' AND destination='interop.readings'",
+        )
+        .bind(item.staged_job_ids[0])
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, item.row_id);
+    }
+    report.accepted.iter().map(|item| item.row_id).collect()
+}
+
+async fn identities(pool: &PgPool, queue: &WolverinePgQueue) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.columns
+         WHERE table_schema='wolverine_queues' AND table_name IN ($1,$2)
+           AND column_name='queue_order' AND identity_generation='ALWAYS' ORDER BY table_name",
+    )
+    .bind(queue.ready_table())
+    .bind(queue.scheduled_table())
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn paired_fresh_ties_reach_inbox_in_identity_order_with_legacy_senders(pool: PgPool) {
+    let queue = paired(config("orders"));
+    queue.provision_transport_tables(&pool).await.unwrap();
+    let legacy = paired(config("orders").with_deterministic_ordering(false));
+    legacy.provision_transport_tables(&pool).await.unwrap();
+    assert_eq!(identities(&pool, &queue).await.len(), 2);
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE schemaname='wolverine_queues'
+         AND indexname LIKE 'idx_%' ORDER BY indexname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexes,
+        [
+            "idx_wolverine_queue_orders_scheduled_execution_time",
+            "idx_wolverine_queue_orders_scheduled_execution_time_queue_order",
+            "idx_wolverine_queue_orders_timestamp",
+            "idx_wolverine_queue_orders_timestamp_queue_order",
+        ]
+    );
+    let meta = WolverineMetadata::default();
+    let [a, b, c, d] = [1, 2, 3, 4].map(reading);
+    for item in [&a, &b] {
+        legacy.send(&pool, item, &meta, None).await.unwrap();
+    }
+    let due = Utc::now() - chrono::TimeDelta::minutes(1);
+    for item in [&c, &d] {
+        legacy
+            .schedule(&pool, item, &meta, due, None)
+            .await
+            .unwrap();
+    }
+    // Force equal timestamps and reverse heap order for both physical tables.
+    sqlx::raw_sql(
+        "UPDATE wolverine_queues.wolverine_queue_orders SET timestamp=now();
+         CREATE INDEX reversed_ready ON wolverine_queues.wolverine_queue_orders (queue_order DESC);
+         CLUSTER wolverine_queues.wolverine_queue_orders USING reversed_ready;
+         CREATE INDEX reversed_due ON wolverine_queues.wolverine_queue_orders_scheduled (queue_order DESC);
+         CLUSTER wolverine_queues.wolverine_queue_orders_scheduled USING reversed_due;"
+    ).execute(&pool).await.unwrap();
+    // The paired application uses a separate pool for its local inbox.
+    let inbox = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let reader = queue.clone();
+    assert_eq!(receive(&reader, &inbox).await, [a.id(), b.id()]);
+    assert_eq!(queue.promote_due_scheduled(&pool, 2).await.unwrap(), 2);
+    assert_eq!(receive(&reader, &inbox).await, [c.id(), d.id()]);
+    let last = reading(5);
+    queue.send(&pool, &last, &meta, None).await.unwrap();
+    assert_eq!(receive(&legacy, &inbox).await, [last.id()]);
+    assert!(receive(&reader, &inbox).await.is_empty());
+    inbox.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn paired_adoption_preserves_populated_tables_until_explicit_migration(pool: PgPool) {
+    let old = paired(config("legacy").with_deterministic_ordering(false));
+    old.provision_transport_tables(&pool).await.unwrap();
+    let meta = WolverineMetadata::default();
+    let [a, b] = [1, 2].map(reading);
+    old.send(&pool, &a, &meta, None).await.unwrap();
+    old.schedule(
+        &pool,
+        &b,
+        &meta,
+        Utc::now() - chrono::TimeDelta::minutes(1),
+        None,
+    )
+    .await
+    .unwrap();
+    let snapshot = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT to_jsonb(r)::text AS row_data FROM wolverine_queues.wolverine_queue_legacy r
+         UNION ALL SELECT to_jsonb(s)::text FROM wolverine_queues.wolverine_queue_legacy_scheduled s
+         UNION ALL SELECT indexdef FROM pg_indexes WHERE schemaname='wolverine_queues'
+           AND tablename IN ('wolverine_queue_legacy','wolverine_queue_legacy_scheduled')
+         ORDER BY row_data",
+        )
+        .fetch_all(&pool)
+    };
+    let before = snapshot().await.unwrap();
+    paired(config("fresh"))
+        .provision_transport_tables(&pool)
+        .await
+        .unwrap();
+    let reader = paired(config("legacy"));
+    reader.provision_transport_tables(&pool).await.unwrap();
+    assert_eq!(snapshot().await.unwrap(), before);
+    assert!(identities(&pool, &reader).await.is_empty());
+    let upgrade = paired(config("legacy").with_deterministic_ordering(true));
+    upgrade.provision_transport_tables(&pool).await.unwrap();
+    assert_eq!(identities(&pool, &upgrade).await.len(), 2);
+    assert_eq!(receive(&old, &pool).await, [a.id()]);
+    assert_eq!(upgrade.promote_due_scheduled(&pool, 1).await.unwrap(), 1);
+    assert_eq!(receive(&upgrade, &pool).await, [b.id()]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn paired_repair_keeps_either_legacy_partner_and_its_message(pool: PgPool) {
+    for (name, drop_ready) in [("keep_due", true), ("keep_ready", false)] {
+        let old = paired(config(name).with_deterministic_ordering(false));
+        old.provision_transport_tables(&pool).await.unwrap();
+        let meta = WolverineMetadata::default();
+        let due = Utc::now() - chrono::TimeDelta::minutes(1);
+        let kept = reading(1);
+        let missing = if drop_ready {
+            old.schedule(&pool, &kept, &meta, due, None).await.unwrap();
+            old.ready_table()
+        } else {
+            old.send(&pool, &kept, &meta, None).await.unwrap();
+            old.scheduled_table()
+        };
+        sqlx::query(&format!("DROP TABLE wolverine_queues.{missing}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let queue = paired(config(name));
+        queue.provision_transport_tables(&pool).await.unwrap();
+        assert_eq!(identities(&pool, &queue).await, [missing]);
+        if !drop_ready {
+            assert_eq!(receive(&queue, &pool).await, [kept.id()]);
+            queue
+                .schedule(&pool, &reading(2), &meta, due, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(queue.promote_due_scheduled(&pool, 1).await.unwrap(), 1);
+        let ids = receive(&queue, &pool).await;
+        assert_eq!(ids.len(), 1);
+        if drop_ready {
+            assert_eq!(ids, [kept.id()]);
+        }
+    }
 }
 
 #[test]
@@ -26,6 +234,12 @@ fn pg_config_enforces_distinct_schemas_and_valid_identifiers() {
     assert_eq!(WOLVERINE_PG_ENGINE_TAG, "postgresql-18.7");
     assert_eq!(WOLVERINE_PG_ORACLE_MYSQL_CREDIT, "n/a");
     assert_eq!(WOLVERINE_PG_WAKEUP_CHANNEL, "wolverine_queue_wakeup");
+    let auto = config("orders");
+    assert!(auto.deterministic_ordering && !auto.migrate_legacy_queues);
+    let upgraded = auto.with_deterministic_ordering(true);
+    assert!(upgraded.deterministic_ordering && upgraded.migrate_legacy_queues);
+    let legacy = upgraded.with_deterministic_ordering(false);
+    assert!(!legacy.deterministic_ordering && !legacy.migrate_legacy_queues);
 
     let valid = WolverinePgConfig::new("orders", "wolverine-pg", "tenant-a", "interop.readings")
         .with_deterministic_ordering(true)

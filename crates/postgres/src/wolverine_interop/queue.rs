@@ -4,8 +4,13 @@
 //! `wolverine_queue_<name>_scheduled` tables with `EnvelopeSerializer` binary
 //! `bytea` payloads, `FOR UPDATE SKIP LOCKED` dequeue, `queue_order`
 //! deterministic tie ordering, and `pg_notify('wolverine_queue_wakeup', ...)`.
+//!
+//! The V7.4.4 layout default applies to newly provisioned tables. Readers
+//! use timestamp order for both tables if either table is legacy. Each queue
+//! shares the detected layout with its clones, keyed by SQLx pool options.
+//! A separate application pool resolves its own layout on first use.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -22,7 +27,8 @@ use crate::{Delivery, DeliveryKind, Store};
 use super::{
     WOLVERINE_PG_ENGINE_TAG, WOLVERINE_PG_ORACLE_MYSQL_CREDIT, WOLVERINE_PG_WAKEUP_CHANNEL,
     WolverinePgConfig, WolverinePgError, quote_pg_ident, wolverine_pg_queue_table_name,
-    wolverine_pg_queue_uri, wolverine_pg_scheduled_table_name, wolverine_pg_wakeup_payload,
+    wolverine_pg_queue_uri, wolverine_pg_scheduled_table_name, wolverine_pg_shorten_identifier,
+    wolverine_pg_wakeup_payload,
 };
 
 /// Handling policy when a dequeued queue row fails binary decoding, alias
@@ -166,6 +172,12 @@ pub struct WolverinePgQueue {
     ready_table: String,
     scheduled_table: String,
     wakeup_payload: String,
+    layouts: Arc<Mutex<Vec<PoolLayout>>>,
+}
+
+struct PoolLayout {
+    options: Weak<PgConnectOptions>,
+    ordered: bool,
 }
 
 impl WolverinePgQueue {
@@ -185,6 +197,7 @@ impl WolverinePgQueue {
             ready_table,
             scheduled_table,
             wakeup_payload,
+            layouts: Arc::default(),
         })
     }
 
@@ -215,52 +228,133 @@ impl WolverinePgQueue {
 
     /// Explicitly provisions ONLY Wolverine's transport queue tables inside
     /// `transport_schema`, never touching `raddle_*` tables or SQLx migrations.
+    /// Reprovision or rebind readers after out-of-band layout changes.
     pub async fn provision_transport_tables(&self, pool: &PgPool) -> Result<(), WolverinePgError> {
         let schema_q = quote_pg_ident(&self.config.transport_schema)?;
         let ready_q = self.qualified_ready()?;
         let scheduled_q = self.qualified_scheduled()?;
 
         let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("raddle.wolverine_queue:{schema_q}"))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS {schema_q}"))
             .execute(&mut *tx)
             .await?;
-        sqlx::query(&format!(
-            "CREATE TABLE IF NOT EXISTS {ready_q} (
-                id uuid PRIMARY KEY,
-                body bytea NOT NULL,
-                message_type text NOT NULL,
-                keep_until timestamptz NULL,
-                timestamp timestamptz DEFAULT now()
-            )"
-        ))
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(&format!(
-            "CREATE TABLE IF NOT EXISTS {scheduled_q} (
-                id uuid PRIMARY KEY,
-                body bytea NOT NULL,
-                message_type text NOT NULL,
-                execution_time timestamptz NOT NULL,
-                keep_until timestamptz NULL,
-                timestamp timestamptz DEFAULT now()
-            )"
-        ))
-        .execute(&mut *tx)
-        .await?;
-        if self.config.deterministic_ordering {
-            sqlx::query(&format!(
-                "ALTER TABLE {ready_q} ADD COLUMN IF NOT EXISTS queue_order bigint GENERATED ALWAYS AS IDENTITY"
-            ))
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(&format!(
-                "ALTER TABLE {scheduled_q} ADD COLUMN IF NOT EXISTS queue_order bigint GENERATED ALWAYS AS IDENTITY"
-            ))
-            .execute(&mut *tx)
-            .await?;
+        let ordered = self.config.deterministic_ordering;
+        for (name, table, time, extra) in [
+            (&self.ready_table, &ready_q, "timestamp", ""),
+            (
+                &self.scheduled_table,
+                &scheduled_q,
+                "execution_time",
+                "execution_time timestamptz NOT NULL,",
+            ),
+        ] {
+            let exists =
+                sqlx::query_scalar::<_, bool>("SELECT pg_catalog.to_regclass($1) IS NOT NULL")
+                    .bind(table)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if exists {
+                if !ordered || !self.config.migrate_legacy_queues {
+                    continue;
+                }
+                sqlx::query(&format!(
+                    "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS queue_order bigint GENERATED ALWAYS AS IDENTITY"
+                ))
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let identity = if ordered {
+                    ", queue_order bigint GENERATED ALWAYS AS IDENTITY"
+                } else {
+                    ""
+                };
+                sqlx::query(&format!(
+                    "CREATE TABLE {table} (
+                        id uuid PRIMARY KEY, body bytea NOT NULL, message_type text NOT NULL,
+                        {extra} keep_until timestamptz NULL, timestamp timestamptz DEFAULT now(){identity}
+                    )"
+                ))
+                .execute(&mut *tx)
+                .await?;
+            }
+            for (suffix, tie) in [("", ""), ("_queue_order", ", queue_order")] {
+                if !ordered && !tie.is_empty() {
+                    continue;
+                }
+                let index = quote_pg_ident(&wolverine_pg_shorten_identifier(&format!(
+                    "idx_{name}_{time}{suffix}"
+                )))?;
+                sqlx::query(&format!(
+                    "CREATE INDEX IF NOT EXISTS {index} ON {table} ({time}{tie})"
+                ))
+                .execute(&mut *tx)
+                .await?;
+            }
         }
+        let use_order = ordered
+            && (self.config.migrate_legacy_queues || self.detect_ordering(&mut tx).await?.0);
         tx.commit().await?;
+        if ordered {
+            // A custody pool may see this same database through a different search path.
+            self.layouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.remember_layout(pool, use_order);
+        }
         Ok(())
+    }
+
+    // Wolverine selects a single reader mode for the pair. A newly rebuilt
+    // partner cannot confer its identity column on the surviving legacy table.
+    async fn detect_ordering(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<(bool, bool), WolverinePgError> {
+        Ok(sqlx::query_as(
+            "SELECT count(a.attname) = count(*), count(*) = 2
+             FROM pg_catalog.pg_class c
+             LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid
+                 AND a.attname='queue_order' AND NOT a.attisdropped
+             WHERE c.oid IN (pg_catalog.to_regclass($1), pg_catalog.to_regclass($2))",
+        )
+        .bind(self.qualified_ready()?)
+        .bind(self.qualified_scheduled()?)
+        .fetch_one(conn)
+        .await?)
+    }
+
+    fn remember_layout(&self, pool: &PgPool, ordered: bool) {
+        let options = Arc::downgrade(&pool.connect_options());
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        layouts.retain(|l| l.options.strong_count() > 0 && !l.options.ptr_eq(&options));
+        layouts.push(PoolLayout { options, ordered });
+    }
+
+    async fn uses_ordering(
+        &self,
+        pool: &PgPool,
+        conn: &mut PgConnection,
+    ) -> Result<bool, WolverinePgError> {
+        if !self.config.deterministic_ordering {
+            return Ok(false);
+        }
+        let options = Arc::downgrade(&pool.connect_options());
+        {
+            let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(layout) = layouts.iter().find(|l| l.options.ptr_eq(&options)) {
+                return Ok(layout.ordered);
+            }
+        }
+        let (ordered, complete) = self.detect_ordering(conn).await?;
+        if complete {
+            self.remember_layout(pool, ordered);
+        }
+        Ok(ordered)
     }
 
     /// Encodes `envelope` in Wolverine V6.62.0 `EnvelopeSerializer` binary format
@@ -435,13 +529,13 @@ impl WolverinePgQueue {
         }
         let ready_q = self.qualified_ready()?;
         let scheduled_q = self.qualified_scheduled()?;
-        let (order_clause, returning_extra) = if self.config.deterministic_ordering {
+        let mut tx = pool.begin().await?;
+        let (order_clause, returning_extra) = if self.uses_ordering(pool, &mut tx).await? {
             ("execution_time, queue_order", ", queue_order")
         } else {
             ("execution_time", "")
         };
 
-        let mut tx = pool.begin().await?;
         let res = sqlx::query(&format!(
             "WITH due AS (
                 DELETE FROM {scheduled_q}
@@ -501,14 +595,14 @@ impl WolverinePgQueue {
             ));
         }
         let ready_q = self.qualified_ready()?;
-        let order_clause = if self.config.deterministic_ordering {
+        let mut scope = store.begin().await?;
+        let order_clause = if self.uses_ordering(&store.pool, scope.connection()).await? {
             "timestamp, queue_order"
         } else {
             "timestamp"
         };
 
         type RawQueueRow = (Uuid, Vec<u8>, String, Option<DateTime<Utc>>);
-        let mut scope = store.begin().await?;
         let rows: Vec<RawQueueRow> = sqlx::query_as(&format!(
             "SELECT id, body, message_type, keep_until
              FROM {ready_q}
