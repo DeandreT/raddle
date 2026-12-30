@@ -9,6 +9,40 @@ Rejected routing candidates and ambiguous names have structured output.
 The `describe_application` example shows how to collect that report without
 starting listeners or connecting to providers.
 
+### Find stored messages after a handler rename
+
+With `application-diagnostics`, explicitly inspect each authorized PostgreSQL
+store and local subscription before starting workers. Use the same `Store`
+and fully registered `Worker` or `DurableEndpoint` as the application.
+Offline commands and ordinary startup never run this check.
+
+```rust,ignore
+use raddle_admin::stored_messages::{Inspection, Registry, Scope};
+
+let report = Inspection::Postgres(&store, Registry::Worker(&worker))
+    .describe(Scope {
+        store_name: "main", tenant: "north", source: "orders", destination: "fulfillment",
+    }).await;
+// For a durable endpoint, use Registry::Durable(&endpoint).
+serde_json::to_writer_pretty(std::io::stdout(), &report)?;
+// Optional at startup: one warning for unknown types, silent for known types.
+report.warn_if_unknown(std::io::stderr())?;
+```
+
+Use a public store alias, never a connection string. `postgresql://main`
+identifies that alias. Only `checked` with no findings means the slice is
+clean. `absent` means no store or visible jobs table, `unsupported` means
+the provider or schema lacks support, `unchecked` includes a disabled check
+or mismatched registry, and `failed` includes timeouts and unreadable metadata.
+Inspect status even when no warning was written.
+
+The read-only query groups local jobs by contract, version and location.
+Pending explicit bookings count once as scheduled, retries and leased work
+as incoming, and current unarchived dead letters as dead letters. It excludes
+finished work and outgoing deliveries. `Worker` looks up names before codec
+migration; `DurableEndpoint` matches exact versions. This check does not
+validate payload compatibility, claim work or run handlers.
+
 Payload-free PostgreSQL diagnostics and maintenance for raddle. Supply connection
 URLs through an authorized child-process environment; never put credentials in
 command arguments.

@@ -72,6 +72,14 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/$archive" -o "$RUNNER_TEMP/$archive"
           echo "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.cargo/bin" cargo-nextest
+      - name: Check stored message diagnostics and read-only PostgreSQL inspection
+        run: |
+          cargo nextest run --locked -p raddle-admin --features application-diagnostics \
+            --test stored_messages -E 'test(=disabled_and_unavailable_stores_never_report_a_clean_scan)' \
+            --retries 0 --no-tests fail
+          cargo nextest run --locked -p raddle-admin --features application-diagnostics \
+            --test stored_messages -E 'test(=renamed_handlers_are_reported_once_per_location_without_delivery)' \
+            --run-ignored only --retries 0 --no-tests fail
       - name: Run unit and integration tests
         run: cargo nextest run --workspace --lib --tests --locked --features "$TEST_FEATURES"
       - name: Run PostgreSQL scheduled booking and promotion tests
