@@ -38,6 +38,63 @@ a dropped dispatch at its deadline produces `TimeoutException`. Dispose from
 outside handlers and cancellation callbacks: awaiting shutdown inside one would
 wait for itself. The pump releases operations even when callers stop awaiting.
 
+## ASP.NET Core and Worker hosts
+
+Reference [Raddle.Hosting](src/Raddle.Hosting/Raddle.Hosting.csproj) for
+`IServiceCollection` integration. It uses the .NET 10 `Microsoft.AspNetCore.App`
+shared framework, including for a generic Worker. The base `Raddle` library
+keeps its existing framework requirements and owns all native imports.
+
+```csharp
+var greet = new WireContract<string>("example.greet", 1);
+builder.Services.AddScoped<Greeting>();
+builder.Services.AddRaddle(routes => routes.Handle<string, Greeting>(greet));
+```
+
+Implement `IDeliveryHandler<string>` on `Greeting`. Register handlers and their
+dependencies as scoped services. Configure Raddle once, before hosted producers.
+Inject `RaddleBus` into the producer and call `Task completion = bus.Admit(greet,
+"Ada");`. The return means Rust accepted the send. Await `completion` to observe
+the outcome. Each destination gets a new async scope, independent of any HTTP
+request scope. The handler can await work inside that scope; the adapter awaits
+its disposal before reporting the handler result.
+
+`ApplicationStopping` closes intake. Calls before startup or after withdrawal
+throw `InvalidOperationException`. An admission already in progress is included
+in the drain. Stop waits for dispatch outcomes before invoking the underlying
+cancel-and-join operation. Caller cancellations and dispatch deadlines still
+apply: they can complete the caller's task while the handler unwinds. Shutdown
+also joins those handlers and their scope disposal. A host shutdown timeout
+does not detach them. Keep handlers cooperative, avoid awaiting host shutdown
+inside a handler, and await `StopAsync` before disposing the root provider.
+
+### Running the examples
+
+Use the SDK and matching native library described under [Mixed execution](#mixed-execution).
+From `bindings/dotnet`, choose `WorkerExample`, `WebExample` or `HostingControls`
+as `app`. The examples require the .NET 10 ASP.NET Core runtime. The following
+Linux commands assume `native_library` points to the matching `libraddle_native.so`.
+
+```sh
+app=WorkerExample
+project="src/$app/$app.csproj"
+dotnet restore "$project" --locked-mode
+dotnet build "$project" -c Release --no-restore
+out="src/$app/bin/Release/net10.0"
+cp "$native_library" "$out/libraddle_native.so"
+dotnet "$out/$app.dll"
+```
+
+- [WorkerExample](src/WorkerExample/Program.cs) sends once, reports admission
+  and completion separately, then asks the generic host to stop.
+- [WebExample](src/WebExample/Program.cs) accepts `POST /greet/Ada` at the
+  advertised address. It waits for handler completion before returning HTTP 204.
+  Stop it with Ctrl+C.
+- [HostingControls](src/HostingControls/Program.cs) runs without a listener.
+  It holds one send open while another completes, exercises failure and caller
+  cancellation, then holds async disposal open during shutdown. It exits with
+  an error on failed assertions, timeout or missing native library.
+
 ## Frames and ownership
 
 Pass length-delimited UTF-8 JSON. A host configuration looks like:
