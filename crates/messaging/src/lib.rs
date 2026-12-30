@@ -25,6 +25,8 @@ mod ingress;
 mod policy;
 mod policy_queue;
 mod queue;
+#[cfg(feature = "rabbitmq-durable-shards")]
+mod rabbit_companion;
 #[cfg(feature = "rabbitmq-agent-control")]
 mod rabbit_control;
 #[cfg(feature = "rabbitmq-postgres-recovery")]
@@ -73,6 +75,8 @@ pub use queue::{
     LocalQueue, PartitionWaitingDepth, QueueError, QueueMode, QueueRunner, QueueSettings,
     QueueSnapshot,
 };
+#[cfg(feature = "rabbitmq-durable-shards")]
+pub use rabbit_companion::{RabbitCompanion, RabbitCompanionError};
 #[cfg(feature = "rabbitmq-agent-control")]
 pub use rabbit_control::{RabbitAgentStart, RabbitAgentStartRefused, RabbitAgentStarted};
 #[cfg(feature = "rabbitmq-postgres-recovery")]
