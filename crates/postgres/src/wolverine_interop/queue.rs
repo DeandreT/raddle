@@ -172,12 +172,62 @@ pub struct WolverinePgQueue {
     ready_table: String,
     scheduled_table: String,
     wakeup_payload: String,
-    layouts: Arc<Mutex<Vec<PoolLayout>>>,
+    layouts: Arc<Mutex<Layouts>>,
+}
+
+#[derive(Default)]
+struct Layouts {
+    generation: u64,
+    pools: Vec<PoolLayout>,
+}
+
+impl Layouts {
+    fn publish(&mut self, generation: u64, layout: PoolLayout, provisioned: bool) {
+        let current = self.generation == generation;
+        if provisioned {
+            // Commits can resume out of order. Always invalidate, but if a
+            // competing commit published first, let the next reader resolve it.
+            self.generation = self.generation.wrapping_add(1);
+            self.pools.clear();
+        }
+        if current {
+            self.pools
+                .retain(|l| l.options.strong_count() > 0 && !l.options.ptr_eq(&layout.options));
+            self.pools.push(layout);
+        }
+    }
 }
 
 struct PoolLayout {
     options: Weak<PgConnectOptions>,
     ordered: bool,
+}
+
+#[test]
+fn late_legacy_detection_and_provision_cannot_restore_stale_layouts() {
+    let inbox = Arc::new(PgConnectOptions::new());
+    let base = Arc::new(PgConnectOptions::new());
+    let legacy = || PoolLayout {
+        options: Arc::downgrade(&inbox),
+        ordered: false,
+    };
+    let mut layouts = Layouts::default();
+    let before = layouts.generation;
+    layouts.publish(
+        before,
+        PoolLayout {
+            options: Arc::downgrade(&base),
+            ordered: true,
+        },
+        true,
+    );
+    layouts.publish(before, legacy(), false);
+    assert_eq!(layouts.pools.len(), 1);
+    assert!(layouts.pools[0].ordered);
+    let during = layouts.generation;
+    layouts.publish(before, legacy(), true);
+    layouts.publish(during, legacy(), false);
+    assert!(layouts.pools.is_empty());
 }
 
 impl WolverinePgQueue {
@@ -314,15 +364,15 @@ impl WolverinePgQueue {
                 .await?;
             }
         }
+        let generation = self
+            .layouts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
         let use_order = upgrade || (ordered && self.detect_ordering(&mut tx).await?.0);
         tx.commit().await?;
         if ordered {
-            // A custody pool may see this same database through a different search path.
-            self.layouts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            self.remember_layout(pool, use_order);
+            self.remember_layout(pool, use_order, generation, true);
         }
         Ok(())
     }
@@ -346,11 +396,10 @@ impl WolverinePgQueue {
         .await?)
     }
 
-    fn remember_layout(&self, pool: &PgPool, ordered: bool) {
+    fn remember_layout(&self, pool: &PgPool, ordered: bool, generation: u64, provisioned: bool) {
         let options = Arc::downgrade(&pool.connect_options());
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        layouts.retain(|l| l.options.strong_count() > 0 && !l.options.ptr_eq(&options));
-        layouts.push(PoolLayout { options, ordered });
+        layouts.publish(generation, PoolLayout { options, ordered }, provisioned);
     }
 
     async fn uses_ordering(
@@ -362,15 +411,16 @@ impl WolverinePgQueue {
             return Ok(false);
         }
         let options = Arc::downgrade(&pool.connect_options());
-        {
+        let generation = {
             let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(layout) = layouts.iter().find(|l| l.options.ptr_eq(&options)) {
+            if let Some(layout) = layouts.pools.iter().find(|l| l.options.ptr_eq(&options)) {
                 return Ok(layout.ordered);
             }
-        }
+            layouts.generation
+        };
         let (ordered, complete) = self.detect_ordering(conn).await?;
         if complete {
-            self.remember_layout(pool, ordered);
+            self.remember_layout(pool, ordered, generation, false);
         }
         Ok(ordered)
     }
