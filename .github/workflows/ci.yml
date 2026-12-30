@@ -85,11 +85,16 @@ jobs:
         run: >-
           cargo nextest run --locked -p raddle-kafka --features listener,raw-json
           --lib --retries 0 --no-tests fail -E 'test(/^receiver::contracts::durable_json_/)'
+      - name: Kafka JSON headers and keyed producer routing with the SDK mock
+        run: >-
+          cargo nextest run --locked -p raddle-kafka --features listener,raw-json
+          --test sdk_mock --retries 0 --no-tests fail -E 'test(/^json_headers::/)'
       - name: Kafka JSON inbox on PostgreSQL 18 with controlled records
         run: >-
           cargo nextest run --locked -p raddle-kafka --features listener,raw-json
           --lib --run-ignored only --test-threads 1 --retries 0 --no-tests fail
-          -E 'test(=receiver::contracts::inbox::retains_json_across_completed_redelivery)'
+          -E 'test(=receiver::contracts::inbox::retains_json_across_completed_redelivery)
+          | test(=receiver::contracts::inbox::retains_v7_key_across_completed_redelivery)'
 
   dotnet:
     name: .NET binding (Linux x64)

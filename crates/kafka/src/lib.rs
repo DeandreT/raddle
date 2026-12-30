@@ -11,6 +11,8 @@ mod consumer_config;
 mod context;
 mod error;
 mod failure;
+#[cfg(any(feature = "listener", feature = "raw-json"))]
+mod json_headers;
 #[cfg(feature = "listener")]
 mod listener;
 mod observer;

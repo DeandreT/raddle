@@ -20,6 +20,10 @@ use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 #[path = "sdk_mock/replay.rs"]
 mod replay;
 
+#[cfg(all(feature = "listener", feature = "raw-json"))]
+#[path = "sdk_mock/json_headers.rs"]
+mod json_headers;
+
 fn settings(servers: &str) -> ClientSettings {
     configured_settings(servers, |_| {})
 }

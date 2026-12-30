@@ -91,6 +91,29 @@ or topic recreation can reuse offsets. An application-verified ID can override
 the derived ID. Neither projection nor ID generation commits a Kafka offset
 or records the ID in durable storage.
 
+### Wolverine V7 raw JSON receive headers
+
+For an inline handler, use `Listener::with_wolverine_v7_raw_json::<Order>()`
+instead of `with_raw_json::<Order>()`. For the codec and durable listener,
+call `RawJson::with_wolverine_v7_headers()` on the configured mapper. Keep
+that choice and the allowlist stable across recovery: a different projection
+at the same position can conflict with retained inbox content.
+
+These options follow the [V7.4.4 JSON mapper](https://github.com/JasperFx/wolverine/blob/V7.4.4/src/Transports/Kafka/Wolverine.Kafka/IKafkaEnvelopeMapper.cs#L110-L125).
+The first exact application header wins. A first null suppresses later values
+and is omitted from Raddle's string map. An empty string stays present.
+Inline values use UTF-8 replacement; the codec requires UTF-8 for the first
+selected value and only copies allowlisted names. Both exclude reserved
+envelope and Raddle control names. Both add `wolverine-kafka-record-key`
+from the UTF-8 Kafka key, ignoring any header claiming that name. Missing
+and empty keys both produce an empty string; binary keys that are invalid
+UTF-8 fail mapping. The stamp counts toward normal envelope limits.
+
+The stamp is untrusted application metadata. It cannot select a tenant,
+handler, group, partition or message ID. Native records retain their original
+binary key and headers for failure handoff. This receive option does not
+implement Wolverine ping handling, outbound key selection or replay.
+
 ## Caller-polled receiving
 
 `Receiver` subscribes to configured topics with an explicit group and custody

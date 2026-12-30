@@ -67,10 +67,17 @@ impl ScopedHandler<Order> for Apply {
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn retains_json_across_completed_redelivery(pool: PgPool) {
-    exercise(pool).await;
+    exercise(pool, false).await;
 }
 
-async fn exercise(pool: PgPool) {
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn retains_v7_key_across_completed_redelivery(pool: PgPool) {
+    exercise(pool, true).await;
+}
+
+async fn exercise(pool: PgPool, v7: bool) {
+    const KEY: &str = "wolverine-kafka-record-key";
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
     sqlx::query("CREATE TABLE applied (id uuid NOT NULL)")
@@ -96,6 +103,19 @@ async fn exercise(pool: PgPool) {
             key: "label",
             value: Some("first"),
         });
+        let headers = if v7 {
+            headers
+                .insert(Header {
+                    key: "label",
+                    value: Some("last"),
+                })
+                .insert(Header {
+                    key: KEY,
+                    value: Some("forged"),
+                })
+        } else {
+            headers
+        };
         let record = rx
             .observe(OwnedMessage::new(
                 Some(b"[3,1,3]".to_vec()),
@@ -109,12 +129,17 @@ async fn exercise(pool: PgPool) {
             .unwrap();
         let bind = |names: Vec<String>| {
             let origin = TrustedOrigin::authenticated("north", "supplier", None).unwrap();
+            let mapper = RawJson::new::<Order>(codecs.clone(), names).unwrap();
             DurableJsonListener::new(
                 &rx,
                 "cluster",
                 Topic::try_new("controlled").unwrap(),
                 bus.receiving_endpoint("orders", origin).unwrap(),
-                RawJson::new::<Order>(codecs.clone(), names).unwrap(),
+                if v7 {
+                    mapper.with_wolverine_v7_headers()
+                } else {
+                    mapper
+                },
             )
             .unwrap()
         };
@@ -134,6 +159,10 @@ async fn exercise(pool: PgPool) {
         let envelope = Envelope::from_slice(bytes, Default::default()).unwrap();
         assert_eq!(envelope.id(), identity.id(&record));
         assert_eq!(envelope.headers()["label"], "first");
+        assert_eq!(
+            envelope.headers().get(KEY).map(String::as_str),
+            v7.then_some("actual")
+        );
         assert_eq!(
             envelope.plaintext_payload().unwrap(),
             &serde_json::json!([3, 1, 3])

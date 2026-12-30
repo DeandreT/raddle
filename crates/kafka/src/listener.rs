@@ -6,6 +6,7 @@ use raddle_messaging::{BusError, ReceivingEndpoint};
 use rdkafka::message::{Headers, Message, OwnedMessage};
 use uuid::Uuid;
 
+use crate::json_headers::{RESERVED_HEADERS, v7_headers};
 use crate::{Error, Received, Topic};
 
 /// A configured topic-to-endpoint binding for records polled by a [`crate::Receiver`].
@@ -54,7 +55,16 @@ impl Listener {
     /// provide durable inbox identity on broker redelivery.
     pub fn with_raw_json<M: WireMessage>(mut self) -> Result<Self, BusError> {
         self.endpoint.require_inline_handler::<M>()?;
-        self.decode = raw_json::<M>;
+        self.decode = raw_json::<M, false>;
+        Ok(self)
+    }
+
+    /// Like [`Self::with_raw_json`], with Wolverine V7 first-header semantics
+    /// and the received UTF-8 key in `wolverine-kafka-record-key`. A first null
+    /// suppresses the name. Neither headers nor the key authorize dispatch.
+    pub fn with_wolverine_v7_raw_json<M: WireMessage>(mut self) -> Result<Self, BusError> {
+        self.endpoint.require_inline_handler::<M>()?;
+        self.decode = raw_json::<M, true>;
         Ok(self)
     }
 
@@ -100,26 +110,28 @@ fn payload(message: &OwnedMessage) -> Result<&[u8], WireError> {
         .ok_or(WireError::Invalid("Kafka record has no payload"))
 }
 
-fn raw_json<M: WireMessage>(message: &OwnedMessage) -> Result<Envelope, WireError> {
+fn raw_json<M: WireMessage, const V7: bool>(message: &OwnedMessage) -> Result<Envelope, WireError> {
     let body: M = serde_json::from_slice(payload(message)?)?;
     let created_at = match message.timestamp().to_millis() {
         Some(millis) => DateTime::from_timestamp_millis(millis)
             .ok_or(WireError::Invalid("Kafka timestamp out of range"))?,
         None => Utc::now(),
     };
-    // Kafka allows duplicates and nulls; keep the last value per name, and omit
-    // nulls because the canonical application header map holds strings.
-    let headers = message.headers().into_iter().flat_map(Headers::iter);
-    let last_values: BTreeMap<_, _> = headers
-        .filter(|header| !RESERVED_HEADERS.contains(&header.key))
-        .map(|header| (header.key, header.value))
-        .collect();
-    let headers = last_values
-        .into_iter()
-        .filter_map(|(key, value)| {
-            value.map(|bytes| (key.to_owned(), String::from_utf8_lossy(bytes).into_owned()))
-        })
-        .collect();
+    let headers = if V7 {
+        v7_headers(message, None).map_err(|_| WireError::Invalid("Kafka key is not UTF-8"))?
+    } else {
+        let headers = message.headers().into_iter().flat_map(Headers::iter);
+        let last_values: BTreeMap<_, _> = headers
+            .filter(|header| !RESERVED_HEADERS.contains(&header.key))
+            .map(|header| (header.key, header.value))
+            .collect();
+        last_values
+            .into_iter()
+            .filter_map(|(key, value)| {
+                value.map(|bytes| (key.to_owned(), String::from_utf8_lossy(bytes).into_owned()))
+            })
+            .collect()
+    };
 
     Envelope::from_parts(
         EnvelopeMetadata {
@@ -135,33 +147,3 @@ fn raw_json<M: WireMessage>(message: &OwnedMessage) -> Result<Envelope, WireErro
         EnvelopeLimits::default(),
     )
 }
-
-// Wolverine V6.62.0 EnvelopeSerializer.ReservedHeaderKeys plus Raddle's
-// tenant spelling. These are never copied into raw JSON application headers.
-const RESERVED_HEADERS: &[&str] = &[
-    "source",
-    "message-type",
-    "reply-uri",
-    "content-type",
-    "correlation-id",
-    "saga-id",
-    "conversation-id",
-    "destination",
-    "accepted-content-types",
-    "id",
-    "parent-id",
-    "group-id",
-    "deduplication-id",
-    "reply-requested",
-    "ack-requested",
-    "is-response",
-    "time-to-send",
-    "keep-until",
-    "attempts",
-    "deliver-by",
-    "tenant-id",
-    "tenant",
-    "topic-name",
-    "user-name",
-    "partition-key",
-];
