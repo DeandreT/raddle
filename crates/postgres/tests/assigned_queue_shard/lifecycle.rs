@@ -318,6 +318,97 @@ async fn attach(
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn full_shard_retries_before_admitting_queued_followers(pool: PgPool) {
+    let topology = shards();
+    initialize(&pool, &topology).await;
+    Store::new(pool.clone())
+        .set_capacity(TENANT, 1)
+        .await
+        .unwrap();
+    let first = order(4, "same");
+    let second = order(5, "same");
+    let third = order(6, "same");
+    let slot = topology.slot_for(TENANT, order_group(&first).as_ref(), &first);
+    let shard = &topology.shards()[slot];
+    let (cluster, node) = member(&pool, &options(&topology, 90), "owner").await;
+    let lease = cluster
+        .acquire(&node, shard.agent())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut receiver = attach(
+        &pool,
+        &cluster,
+        shard,
+        &lease,
+        Handler::RetryOnce(Arc::new(AtomicBool::new(true))),
+    )
+    .await;
+    publish(&pool, &topology, &[&first]).await;
+    let one = ShardPoll {
+        admitted: 1,
+        processed: true,
+    };
+    assert_eq!(receiver.poll(Utc::now(), 8).await.unwrap(), one);
+
+    // Control eligibility independently of the handler's short retry delay.
+    sqlx::query("UPDATE raddle_jobs SET available_at=now()+interval '1 day' WHERE message_id=$1")
+        .bind(first.id())
+        .execute(&pool)
+        .await
+        .unwrap();
+    publish(&pool, &topology, &[&second, &third]).await;
+    let queued = [second.to_vec().unwrap(), third.to_vec().unwrap()];
+    let idle = ShardPoll {
+        admitted: 0,
+        processed: false,
+    };
+    assert_eq!(receiver.poll(Utc::now(), 8).await.unwrap(), idle);
+    assert_eq!(custody(&pool, first.id()).await, ("ready".into(), 1, 1));
+    assert_eq!(transport(&pool, shard).await, queued);
+    assert!(effects(&pool).await.is_empty());
+
+    sqlx::query("UPDATE raddle_jobs SET available_at=now() WHERE message_id=$1")
+        .bind(first.id())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        receiver.poll(Utc::now(), 8).await.unwrap(),
+        ShardPoll {
+            admitted: 0,
+            processed: true
+        }
+    );
+    assert_eq!(transport(&pool, shard).await, queued);
+    assert_eq!(custody(&pool, first.id()).await, ("completed".into(), 2, 2));
+
+    // Even the empty inbox cannot hold both followers in a single transaction.
+    assert_eq!(receiver.poll(Utc::now(), 8).await.unwrap(), one);
+    assert_eq!(transport(&pool, shard).await, queued[1..]);
+    assert_eq!(receiver.poll(Utc::now(), 8).await.unwrap(), one);
+    assert_eq!(receiver.poll(Utc::now(), 8).await.unwrap(), idle);
+    assert!(transport(&pool, shard).await.is_empty());
+    for follower in [&second, &third] {
+        assert_eq!(
+            custody(&pool, follower.id()).await,
+            ("completed".into(), 1, 1)
+        );
+    }
+    assert_eq!(
+        effects(&pool).await,
+        [
+            effect(4, &lease, &first),
+            effect(5, &lease, &second),
+            effect(6, &lease, &third)
+        ]
+    );
+    receiver.close().await.unwrap();
+    cluster.leave(&node).await.unwrap();
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn held_quota_before_first_insert_and_inside_handler_uses_transport(observer: PgPool) {
     let topology = shards();
     initialize(&observer, &topology).await;
