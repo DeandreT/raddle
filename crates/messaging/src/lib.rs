@@ -39,6 +39,7 @@ mod start_audit;
 pub mod tracking;
 mod wiretap;
 
+pub use attempt_telemetry::AttemptFailureTrace;
 #[cfg(feature = "rabbitmq-receive")]
 pub use bus::RabbitNativeAck;
 #[cfg(feature = "rabbitmq-native-ack")]
