@@ -76,6 +76,68 @@ fn binding(bus: &MessageBus, slot: usize) -> NativeAckIngress {
     topology(bus, "orders", 2, slot)
 }
 
+#[tokio::test]
+async fn native_ack_requires_supported_physical_slots_and_inline_handlers_at_binding() {
+    use raddle_messaging::BusError;
+    use raddle_postgres::cluster::{ClusterError, NativeSlot};
+
+    let slots = SlotSet::new("orders", 2).unwrap();
+    assert!(matches!(
+        NativeSlot::new("postgres", &slots, 0),
+        Err(ClusterError::Invalid(_))
+    ));
+    let register = |builder: &mut BusBuilder, name: &str, mode, handler: bool| {
+        let (queue, _) = LocalQueue::new(QueueSettings {
+            mode,
+            capacity: 2,
+            parallelism: 1,
+        })
+        .unwrap();
+        builder.local(name, queue).unwrap();
+        if handler {
+            builder
+                .handle(name, |_: Work, _| async {
+                    panic!("binding must not admit work")
+                })
+                .unwrap();
+        }
+    };
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    register(&mut builder, "inline", QueueMode::Inline, true);
+    register(&mut builder, "buffered", QueueMode::Buffered, true);
+    register(&mut builder, "unregistered", QueueMode::Inline, false);
+    let bus = builder.build();
+    let mut unmanaged = BusBuilder::serverless(RuntimeBuilder::default().build());
+    register(&mut unmanaged, "inline", QueueMode::Inline, true);
+    let unmanaged = unmanaged.build();
+    for provider in [
+        NativeAckProvider::RabbitMq,
+        NativeAckProvider::Pulsar,
+        NativeAckProvider::StandardSqs,
+    ] {
+        let bind = |bus: &MessageBus, name: &str, slot| {
+            bus.bind_native_ack(name, origin(), provider, slots.clone(), slot, |_| {
+                panic!("no delivery at startup")
+            })
+        };
+        assert_ne!(
+            bind(&bus, "inline", 0).unwrap().agent(),
+            bind(&bus, "inline", 1).unwrap().agent()
+        );
+        for (target, name, slot) in [
+            (&bus, "inline", 2),
+            (&bus, "buffered", 0),
+            (&bus, "unregistered", 0),
+            (&unmanaged, "inline", 0),
+        ] {
+            assert!(matches!(
+                bind(target, name, slot),
+                Err(BusError::Invalid(_))
+            ));
+        }
+    }
+}
+
 fn topology(bus: &MessageBus, base: &str, count: usize, slot: usize) -> NativeAckIngress {
     bus.bind_native_ack(
         "handler",

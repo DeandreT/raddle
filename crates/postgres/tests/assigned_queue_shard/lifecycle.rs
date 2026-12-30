@@ -60,11 +60,33 @@ fn order_group(envelope: &Envelope) -> Option<GroupId> {
 #[tokio::test]
 async fn shard_publication_refuses_untrusted_scope_before_selecting_a_slot() {
     use raddle::transport::TransportError;
-    let pool = PgPoolOptions::new().connect_lazy_with(Default::default());
-    let sender = shards()
-        .publisher(pool, TENANT, |_| panic!("unexpected routing"))
+    let pool = PgPoolOptions::new()
+        .connect_lazy_with(sqlx::postgres::PgConnectOptions::new_without_pgpass());
+    for count in [0, 257] {
+        assert!(matches!(
+            QueueShards::new("shard_transport", BASE, count),
+            Err(raddle_postgres::Error::Invalid("invalid slot count"))
+        ));
+    }
+    let topology = shards();
+    for invalid in ["", "bad\0tenant", &"x".repeat(129)] {
+        assert!(matches!(
+            topology.publisher(pool.clone(), invalid, order_group),
+            Err(raddle_postgres::Error::Invalid(_))
+        ));
+    }
+    let sender = topology
+        .publisher(pool.clone(), TENANT, |_| panic!("unexpected routing"))
         .unwrap();
-    let message = order(1, "same");
+    let message = order(1, "same")
+        .with_header("tenant".into(), TENANT.into())
+        .unwrap();
+    assert!(sender.preflight_publish(BASE, Some(TENANT)).is_ok());
+    assert!(sender.preflight_dispatch(BASE, &message).is_ok());
+    assert!(matches!(
+        sender.publish(BASE, &message).await,
+        Err(TransportError::Rejected)
+    ));
     for (alias, tenant) in [
         (BASE, None),
         (BASE, Some("other")),
@@ -75,6 +97,17 @@ async fn shard_publication_refuses_untrusted_scope_before_selecting_a_slot() {
             Err(TransportError::Rejected)
         ));
     }
+    let resolved = message
+        .with_dispatch(raddle::grouping::Dispatch::resolved(
+            Some(GroupId::new("same")),
+            None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        sender.publish_scoped(BASE, Some(TENANT), &resolved).await,
+        Err(TransportError::Rejected)
+    ));
+    assert_eq!(pool.size(), 0);
 }
 
 fn options(topology: &QueueShards, member_ttl: u64) -> ClusterOptions {
@@ -552,12 +585,20 @@ async fn assigned_publication_preserves_local_and_remote_custody(pool: PgPool) {
     let mut receiver = attach(&pool, &a, shard, &lease, Handler::Normal).await;
     let mut neighbor = attach(&b_pool, &b, other, &adjacent, Handler::Normal).await;
     let sender = topology.assigned_publisher(&receiver, order_group).unwrap();
-    assert!(
-        QueueShards::new("shard_transport", BASE, 3)
-            .unwrap()
-            .assigned_publisher(&receiver, order_group)
-            .is_err()
-    );
+    for (schema, base, count) in [
+        ("shard_transport", BASE, 3),
+        ("shard_transport", "returns", 2),
+        ("other_transport", BASE, 2),
+    ] {
+        assert!(matches!(
+            QueueShards::new(schema, base, count)
+                .unwrap()
+                .assigned_publisher(&receiver, order_group),
+            Err(raddle_postgres::Error::Invalid(
+                "different native shard topology"
+            ))
+        ));
+    }
     let second = order(2, "same");
     for msg in [&first, &first, &second, &remote] {
         sender
