@@ -74,6 +74,9 @@ async fn describe_reports_frozen_routes_and_declarative_plans_without_executing_
     policies.global(rule());
     policies.endpoint("orders", rule());
     policies.message(Inspectable::NAME, rule());
+    policies.terminal(rule().filter);
+    policies.terminal_for_message(Inspectable::NAME, rule().filter);
+    policies.terminal_for_message("other", rule().filter);
     let mut queue = PolicyQueueBuilder::new(
         "orders",
         4,
@@ -115,6 +118,10 @@ async fn describe_reports_frozen_routes_and_declarative_plans_without_executing_
         ("orders", "volatile_policy")
     );
     let described = serde_json::to_value(orders.policy.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        described["handlers"][0]["terminal_filters"],
+        serde_json::json!(["message", "global"])
+    );
     let rules = described["handlers"][0]["rules"].as_array().unwrap();
     let expected = serde_json::to_value(&plan).unwrap();
     assert_eq!(rules.len(), 3);

@@ -38,7 +38,26 @@ impl Transport for FaultTransport {
 }
 #[tokio::test]
 async fn failed_fault_publication_never_loses_dead_letter_or_replays_original() {
-    let executor = PolicyExecutor::new(PolicySet::default());
+    assert_terminal_publication(PolicySet::default()).await;
+}
+
+#[tokio::test]
+async fn terminal_veto_preserves_dead_letter_reporting_and_fault_publication() {
+    use raddle_policies::{ErrorFilter, Plan, Rule};
+
+    let mut policies = PolicySet::default();
+    policies.terminal(ErrorFilter::typed::<std::io::Error>());
+    policies.global(Rule {
+        filter: ErrorFilter::any(),
+        plan: Plan::do_then_retry(3, |_| panic!("terminal repair ran")).unwrap(),
+    });
+    // The default delivery refuses replay. A terminal veto must still report
+    // an ordinary dead letter and publish the fault for the original attempt.
+    assert_terminal_publication(policies).await;
+}
+
+async fn assert_terminal_publication(policies: PolicySet) {
+    let executor = PolicyExecutor::new(policies);
     let mut endpoint = InMemoryEndpoint::new("source", Direction::Handling, 1).unwrap();
     endpoint
         .enqueue(MemoryDelivery::new(Envelope::encode(&Work(1)).unwrap()))

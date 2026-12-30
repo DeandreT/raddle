@@ -140,6 +140,118 @@ fn filters_scopes_and_attempt_counters_are_explicit() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn terminal_handling_replaces_only_the_selected_retry_step() {
+    let delay = Duration::from_secs(5);
+    let mut policies = PolicySet::default();
+    policies.terminal_for_message("work", ErrorFilter::typed::<io::Error>());
+    policies.message(
+        "work",
+        Rule {
+            filter: ErrorFilter::any(),
+            plan: plan(
+                vec![
+                    Step::new(Action::Immediate).pausing(delay),
+                    Step::new(Action::Cooldown(delay)),
+                    Step::new(Action::Requeue),
+                    Step::new(Action::Schedule(delay)),
+                ],
+                Tail::Terminal(Action::Discard),
+            )
+            .with_recovery(1, |_| panic!("terminal repair ran"), None)
+            .unwrap(),
+        },
+    );
+    policies.global(terminal(Action::DeadLetter));
+    let executor = PolicyExecutor::new(policies);
+    let (_sender, mut stop) = watch::channel(false);
+    let mut recorder = Recorder::default();
+    let started = tokio::time::Instant::now();
+    let dead = Transition::DeadLetter {
+        replay_denied: false,
+    };
+    for attempt in 1..=5 {
+        executor
+            .failed(
+                &mut recorder,
+                context("a", "work", attempt),
+                &*error(),
+                &mut stop,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        recorder.transitions,
+        [dead, dead, dead, dead, Transition::Discard]
+    );
+    assert!(recorder.pauses.is_empty());
+    assert_eq!(tokio::time::Instant::now(), started);
+}
+
+#[tokio::test]
+async fn terminal_filters_respect_scope_direction_replay_and_shutdown() {
+    let mut policies = PolicySet::default();
+    policies.terminal_for_message("work", ErrorFilter::typed::<io::Error>());
+    policies.terminal(ErrorFilter::typed::<std::fmt::Error>());
+    policies.global(Rule {
+        filter: ErrorFilter::any(),
+        plan: plan(vec![], Tail::Repeat(Step::new(Action::Immediate))),
+    });
+    let executor = PolicyExecutor::new(policies);
+    let (sender, mut stop) = watch::channel(false);
+    let mut recorder = Recorder::default();
+    let mut sending = context("a", "work", 0);
+    sending.direction = Direction::Sending;
+    sending.attempts.sending = 1;
+    sending.replay = ReplaySafety::AtLeastOnceSend;
+    let mut refused = context("a", "other", 1);
+    refused.replay = ReplaySafety::Never;
+    let mut inline = context("a", "work", 1);
+    inline.mode = ExecutionMode::Inline;
+    for ctx in [
+        context("a", "work", 3),
+        context("a", "other", 1),
+        sending,
+        refused,
+        inline,
+    ] {
+        executor
+            .failed(&mut recorder, ctx, &*error(), &mut stop)
+            .await
+            .unwrap();
+    }
+    for stopping in [false, true] {
+        sender.send_replace(stopping);
+        executor
+            .failed(
+                &mut recorder,
+                context("a", "other", 1),
+                &std::fmt::Error,
+                &mut stop,
+            )
+            .await
+            .unwrap();
+    }
+    let dead = Transition::DeadLetter {
+        replay_denied: false,
+    };
+    assert_eq!(
+        recorder.transitions,
+        [
+            dead,
+            Transition::RetryInline,
+            Transition::RetryInline,
+            Transition::DeadLetter {
+                replay_denied: true
+            },
+            Transition::StopInline,
+            dead,
+            Transition::Retain,
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn every_action_is_executed_and_indefinite_tails_keep_pause() {
     let actions = [
         Action::Immediate,
