@@ -72,14 +72,18 @@ jobs:
           curl -fsSL --retry 3 "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/$archive" -o "$RUNNER_TEMP/$archive"
           echo "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.cargo/bin" cargo-nextest
-      - name: Run PostgreSQL saga clock regressions
+      - name: Run PostgreSQL saga clock and retention regressions
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
           --test saga_dispatch -E 'package(=raddle-postgres) & (
           test(=clocks::upgrade_preserves_unknown_dates_and_schema_changes_do_not_date_history) |
           test(=clocks::database_dates_ignore_user_fields_stale_writers_and_rollback) |
           test(=clocks::first_turn_stamps_each_save_and_late_messages_preserve_completion) |
-          test(=revisions::early_timeout_save_and_final_save_advance_together_or_roll_back))'
+          test(=revisions::early_timeout_save_and_final_save_advance_together_or_roll_back) |
+          test(=retention::upgrade_preserves_unknowns_and_pruning_is_strict_scoped_and_bounded) |
+          test(=retention::enrolled_recreation_retries_invisible_and_advanced_timer_floors) |
+          test(=retention::cancelled_recreation_cannot_reload_its_unverified_row_or_commit_a_timer) |
+          test(=retention::reused_keys_fence_equal_revisions_migrations_and_delayed_wakeups))'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run unit and integration tests
         run: cargo nextest run --workspace --lib --tests --locked --features "$TEST_FEATURES"

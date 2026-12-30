@@ -5,6 +5,8 @@
 mod clocks;
 #[path = "saga_dispatch/lifecycle.rs"]
 mod lifecycle;
+#[path = "saga_dispatch/retention.rs"]
+mod retention;
 #[path = "saga_dispatch/revisions.rs"]
 mod revisions;
 
