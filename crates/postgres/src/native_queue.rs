@@ -22,8 +22,15 @@ pub use shards::{AssignedShard, QueueShard, QueueShards, ShardPoll, ShardPublish
 pub struct Queue {
     schema: String,
     name: String,
-    ordered: bool,
+    ordering: Ordering,
     notify: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ordering {
+    Adopt,
+    Legacy,
+    Deterministic,
 }
 
 /// The backend connection mode of a notification URL.
@@ -49,7 +56,8 @@ pub struct Publisher {
 }
 
 impl Queue {
-    /// Configures legacy timestamp ordering and polling without notifications.
+    /// Creates ordered tables and adopts each existing table's layout.
+    /// Polling does not require this handle to have provisioned the tables.
     pub fn new(schema: &str, name: &str) -> Result<Self, Error> {
         if schema.is_empty()
             || schema.len() > 63
@@ -64,7 +72,7 @@ impl Queue {
         Ok(Self {
             schema: schema.into(),
             name: name.into(),
-            ordered: false,
+            ordering: Ordering::Adopt,
             notify: false,
         })
     }
@@ -72,7 +80,14 @@ impl Queue {
     /// Enables stable ties. Run `provision` once before using this option on
     /// a legacy schema. Old ties receive distinct values in unspecified order.
     pub fn deterministic(mut self) -> Self {
-        self.ordered = true;
+        self.ordering = Ordering::Deterministic;
+        self
+    }
+
+    /// Creates timestamp-only tables and ignores tie-breakers when polling.
+    /// Existing columns and indexes are left intact.
+    pub fn legacy_ordering(mut self) -> Self {
+        self.ordering = Ordering::Legacy;
         self
     }
 
@@ -95,10 +110,23 @@ impl Queue {
             .execute(&mut *tx)
             .await?;
         for (table, time) in [(self.ready(), "enqueued_at"), (self.scheduled(), "due_at")] {
+            if self.ordering != Ordering::Deterministic
+                && sqlx::query_scalar::<_, bool>("SELECT pg_catalog.to_regclass($1) IS NOT NULL")
+                    .bind(&table)
+                    .fetch_one(&mut *tx)
+                    .await?
+            {
+                continue;
+            }
+            let identity = if self.ordering == Ordering::Adopt {
+                ", queue_order BIGINT GENERATED ALWAYS AS IDENTITY"
+            } else {
+                ""
+            };
             sqlx::query(&format!(
                 "CREATE TABLE IF NOT EXISTS {table} (
                     id UUID PRIMARY KEY, queue TEXT NOT NULL, {time} TIMESTAMPTZ NOT NULL,
-                    envelope BYTEA NOT NULL)"
+                    envelope BYTEA NOT NULL{identity})"
             ))
             .execute(&mut *tx)
             .await?;
@@ -107,12 +135,14 @@ impl Queue {
             ))
             .execute(&mut *tx)
             .await?;
-            if self.ordered {
+            if self.ordering == Ordering::Deterministic {
                 sqlx::query(&format!(
                     "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS queue_order BIGINT GENERATED ALWAYS AS IDENTITY"
                 ))
                 .execute(&mut *tx)
                 .await?;
+            }
+            if self.ordering != Ordering::Legacy {
                 sqlx::query(&format!(
                     "CREATE INDEX IF NOT EXISTS raddle_native_{time}_order ON {table} (queue, {time}, queue_order)"
                 ))
@@ -316,7 +346,31 @@ impl Queue {
         }
         let ready = self.ready();
         let scheduled = self.scheduled();
-        let tie = if self.ordered { ", queue_order" } else { "" };
+        // A repair can leave one legacy table beside a newly ordered one.
+        // The polling handle need not have provisioned either table.
+        let (ready_ordered, scheduled_ordered) = match self.ordering {
+            Ordering::Legacy => (false, false),
+            Ordering::Deterministic => (true, true),
+            Ordering::Adopt => {
+                sqlx::query_as::<_, (bool, bool)>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                                    WHERE attrelid=pg_catalog.to_regclass($1)
+                                      AND attname='queue_order' AND NOT attisdropped),
+                            EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                                    WHERE attrelid=pg_catalog.to_regclass($2)
+                                      AND attname='queue_order' AND NOT attisdropped)",
+                )
+                .bind(&ready)
+                .bind(&scheduled)
+                .fetch_one(scope.connection())
+                .await?
+            }
+        };
+        let tie = if scheduled_ordered {
+            ", queue_order"
+        } else {
+            ""
+        };
         let due = sqlx::query_as::<_, (Uuid, Vec<u8>)>(&format!(
             "SELECT id, envelope FROM {scheduled} WHERE queue=$1 AND due_at <= $2
              ORDER BY due_at{tie} LIMIT $3 FOR UPDATE SKIP LOCKED"
@@ -344,6 +398,7 @@ impl Queue {
         if !due.is_empty() {
             self.signal(scope.connection()).await?;
         }
+        let tie = if ready_ordered { ", queue_order" } else { "" };
         let rows = sqlx::query_as::<_, (Uuid, Vec<u8>)>(&format!(
             "SELECT id, envelope FROM {ready} WHERE queue=$1
              ORDER BY enqueued_at{tie} LIMIT $2 FOR UPDATE SKIP LOCKED"

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
-use raddle_postgres::native_queue::{NotificationSession, Queue};
+use raddle_postgres::native_queue::{NotificationSession, Queue, QueueShards};
 use raddle_postgres::{
     Delivery, DeliveryKind, Error, HandlerFailure, OutboxWorker, RetryPolicy, Store, Worker,
 };
@@ -34,6 +34,150 @@ async fn application(pool: &PgPool, schema: &str) -> (PgPool, Store) {
     let store = Store::new(pool.clone());
     store.migrate().await.unwrap();
     (pool, store)
+}
+
+async fn ordered_tables(pool: &PgPool, schema: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.columns
+         WHERE table_schema = $1 AND column_name = 'queue_order'
+           AND identity_generation = 'ALWAYS' ORDER BY table_name",
+    )
+    .bind(schema)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn legacy_snapshot(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT to_jsonb(r)::text AS value FROM old_transport.raddle_native_ready r
+         UNION ALL SELECT to_jsonb(s)::text FROM old_transport.raddle_native_scheduled s
+         UNION ALL SELECT indexdef FROM pg_indexes WHERE schemaname = 'old_transport'
+         ORDER BY value",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn fresh_ties_follow_identity_without_upgrading_a_populated_legacy_pair(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let old = Queue::new("old_transport", "orders").unwrap();
+    old.clone()
+        .legacy_ordering()
+        .provision(&pool)
+        .await
+        .unwrap();
+    let due = Utc::now() + TimeDelta::minutes(1);
+    let a = Envelope::encode(&Order(1)).unwrap();
+    let b = Envelope::encode(&Order(2)).unwrap();
+    old.send(&pool, &a).await.unwrap();
+    old.schedule(&pool, &b, due).await.unwrap();
+    assert!(ordered_tables(&pool, "old_transport").await.is_empty());
+    let before = legacy_snapshot(&pool).await;
+
+    let fresh = Queue::new("fresh_transport", "orders").unwrap();
+    fresh.provision(&pool).await.unwrap();
+    old.provision(&pool).await.unwrap();
+    QueueShards::new("old_transport", "reports", 2)
+        .unwrap()
+        .provision(&pool)
+        .await
+        .unwrap();
+    assert_eq!(legacy_snapshot(&pool).await, before);
+    assert!(ordered_tables(&pool, "old_transport").await.is_empty());
+    assert_eq!(
+        ordered_tables(&pool, "fresh_transport").await,
+        ["raddle_native_ready", "raddle_native_scheduled"]
+    );
+    let indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE schemaname = 'fresh_transport'
+         AND indexdef LIKE '%queue_order)' ORDER BY indexname",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexes,
+        [
+            "raddle_native_due_at_order",
+            "raddle_native_enqueued_at_order"
+        ]
+    );
+    fresh
+        .send_batch(&pool, &[a.clone(), b.clone()])
+        .await
+        .unwrap();
+    fresh.schedule(&pool, &b, due).await.unwrap();
+    fresh.schedule(&pool, &a, due).await.unwrap();
+    // Reverse physical order so timestamp-only scans cannot rely on insertion order.
+    sqlx::raw_sql(
+        "CREATE INDEX reverse_ready ON fresh_transport.raddle_native_ready (queue_order DESC);
+         CLUSTER fresh_transport.raddle_native_ready USING reverse_ready;
+         CREATE INDEX reverse_due ON fresh_transport.raddle_native_scheduled (queue_order DESC);
+         CLUSTER fresh_transport.raddle_native_scheduled USING reverse_due;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let reader = Queue::new("fresh_transport", "orders").unwrap();
+    let ready = reader
+        .poll_buffered(&store, due - TimeDelta::seconds(1), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        ready.iter().map(Envelope::id).collect::<Vec<_>>(),
+        [a.id(), b.id()]
+    );
+    let promoted = reader.poll_buffered(&store, due, 2).await.unwrap();
+    assert_eq!(
+        promoted.iter().map(Envelope::id).collect::<Vec<_>>(),
+        [b.id(), a.id()]
+    );
+    assert_eq!(old.poll_buffered(&store, due, 2).await.unwrap().len(), 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn repair_orders_only_the_missing_table_until_explicit_upgrade(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let queue = Queue::new("repair_transport", "orders").unwrap();
+    let legacy = queue.clone().legacy_ordering();
+    legacy.provision(&pool).await.unwrap();
+    let due = Utc::now();
+    let message = Envelope::encode(&Order(3)).unwrap();
+    queue.schedule(&pool, &message, due).await.unwrap();
+    sqlx::query("DROP TABLE repair_transport.raddle_native_ready")
+        .execute(&pool)
+        .await
+        .unwrap();
+    queue.provision(&pool).await.unwrap();
+    assert_eq!(
+        ordered_tables(&pool, "repair_transport").await,
+        ["raddle_native_ready"]
+    );
+    assert_eq!(
+        queue.poll_buffered(&store, due, 1).await.unwrap()[0].id(),
+        message.id()
+    );
+    queue.send(&pool, &message).await.unwrap();
+    queue
+        .clone()
+        .deterministic()
+        .provision(&pool)
+        .await
+        .unwrap();
+    legacy.provision(&pool).await.unwrap();
+    assert_eq!(
+        ordered_tables(&pool, "repair_transport").await,
+        ["raddle_native_ready", "raddle_native_scheduled"]
+    );
+    assert_eq!(
+        queue.poll_buffered(&store, due, 1).await.unwrap()[0].id(),
+        message.id()
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -123,7 +267,9 @@ async fn independent_applications_use_native_transport_and_poll_through_notifica
     let (sender_pool, sender) = application(&pool, "queue_sender").await;
     let (receiver_pool, receiver) = application(&pool, "queue_receiver").await;
 
-    let legacy = Queue::new("transport_one", "orders").unwrap();
+    let legacy = Queue::new("transport_one", "orders")
+        .unwrap()
+        .legacy_ordering();
     let other_schema = Queue::new("transport_two", "orders")
         .unwrap()
         .notify_on_ready();

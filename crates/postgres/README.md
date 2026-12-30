@@ -142,9 +142,17 @@ The queue tables are separate from the ordinary job, inbox and outbox tables.
 - `poll_buffered` removes the batch before handing it to the caller, with no
   durable inbox. `purge` removes only the named queue's transport rows.
 
-Use `deterministic().provision(...)` to add sequence tie-breakers in place. Old
-ties cannot be reconstructed, but valid backlog survives with distinct values.
-Choose the same ordering setting on all consumers of a queue. Ordering is for
+All queue names and numbered shards in a transport schema share one ready and
+scheduled table pair. By default, `provision` creates each missing table with
+a `queue_order` identity and an ordered index. It leaves existing tables alone.
+Pollers check each table independently, so repairing a missing table also works
+beside a legacy table. Equal due times promote in identity order on an ordered
+table; promoted rows receive fresh ready identities.
+
+Use `legacy_ordering()` for timestamp-only creation and polling. It removes
+nothing. Use `deterministic().provision(...)` to explicitly upgrade the whole
+schema in place. Old ties cannot be reconstructed, but valid backlog survives
+with distinct values. Choose the same setting on all consumers. Ordering is for
 the rows visible and available to one poll, not global transaction commit or
 concurrent handler order.
 
