@@ -49,6 +49,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     services:
+      redis:
+        image: redis:8.2.9-alpine
+        ports:
+          - 127.0.0.1:6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
       postgres:
         image: postgres:18
         env:
@@ -78,6 +85,18 @@ jobs:
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
           --test scheduled_messages --test scheduled_promotion -E 'package(=raddle-postgres)'
+          --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Check Redis reply contracts
+        run: >-
+          cargo nextest run --locked -p raddle-redis --features wolverine-interop
+          --test wolverine_interop --retries 0 --no-tests fail
+      - name: Check Redis reply expiry after requester loss
+        env:
+          RADDLE_REDIS_URL: redis://127.0.0.1:6379/0
+        run: >-
+          cargo nextest run --locked -p raddle-redis --features wolverine-interop
+          --test wolverine_interop
+          -E 'test(=temporary::invocation_reply_expires_after_requester_loss_and_preserves_application_ttl)'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
