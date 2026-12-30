@@ -67,6 +67,37 @@ and delivery generation before and after handling, then checks that the ID
 has left the group's pending list after fenced `XACK`. Retained stream data
 is independent of acknowledgement.
 
+### Temporary invocation replies
+
+For an individual typed request, create `wolverine::TemporaryReply::new(prefix,
+db, ttl)` and call `allow_exact` on the trusted request and responder
+`ReplyUriAllowlist` configurations before freezing their codecs. Use a fresh
+plan and scope the grants to that invocation. Never authorize a URI learned
+from a message. The prefix controls key placement for ACLs; it grants no
+wildcard access. A normal `allow_exact` destination remains application-owned.
+
+Set `reply_requested` to the wire response alias and leave `reply_uri` unset.
+`start` consumes the plan, provisions a fresh stream and sends through the
+configured request alias. Preserve the received metadata for
+`send_allowlisted_reply`. Only configured temporary destinations require the
+invocation marker and a live owner entry. The response append neither creates
+nor renews a mailbox. Application streams keep their ordinary XADD behavior.
+Treat raw wire metadata and Redis keys as private; do not log them.
+
+`PendingReply::try_receive` examines one entry per call. A matching response
+must have the expected alias, conversation UUID and correlation string. It
+closes the stream on success. `close` abandons it explicitly. A dropped
+handle, cancelled send or lost process needs no cleanup worker: Redis expires
+the stream after the original 1 ms–30 minute deadline. Size that deadline for
+the round trip. Commands can have uncertain outcomes; do not replay a request
+automatically. This requires Redis 7+ scripting and command permissions for
+the stream, including expiry. A failure to create the mailbox stops dispatch.
+
+This adapts Wolverine 7.4.4's prefixed reply stream (GH-6797) to one
+invocation. It does not start a per-node listener, renew a lease or recreate
+an expired stream. Both peers must use the managed reply contract; an
+external writer issuing an unconditional XADD can create a new persistent key.
+
 ## Checking typed stores at startup
 
 `DocumentStore::from_connection` and `SagaStore::from_connection` still

@@ -1,5 +1,8 @@
-//! Offline unit tests for the opt-in Redis Streams Wolverine V6.62.0 wire adapter.
+//! Wire fixtures and opt-in real Redis invocation tests.
 #![cfg(feature = "wolverine-interop")]
+
+#[path = "wolverine_interop/temporary.rs"]
+mod temporary;
 
 use std::sync::Arc;
 
@@ -37,16 +40,22 @@ fn sample_utc() -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
 }
 
 fn sample_codec() -> Result<WolverineRedisCodec, Box<dyn std::error::Error>> {
-    let mut registry = Registry::default();
-    registry.json::<PutReading>()?;
-    let codecs = Arc::new(EndpointCodecs::new(Arc::new(registry), Limits::default())?);
-    let mut aliases = WolverineAliasRegistry::default();
-    aliases.register_identity::<PutReading>("interop.put-reading", 1)?;
     let mut allowlist = ReplyUriAllowlist::new();
     allowlist.allow_exact(WolverineEndpointUri::RedisStream {
         db: 0,
         stream_key: "wolverine-response-1".into(),
     })?;
+    codec_with(allowlist)
+}
+
+fn codec_with(
+    allowlist: ReplyUriAllowlist,
+) -> Result<WolverineRedisCodec, Box<dyn std::error::Error>> {
+    let mut registry = Registry::default();
+    registry.json::<PutReading>()?;
+    let codecs = Arc::new(EndpointCodecs::new(Arc::new(registry), Limits::default())?);
+    let mut aliases = WolverineAliasRegistry::default();
+    aliases.register_identity::<PutReading>("interop.put-reading", 1)?;
     let binding = Arc::new(WolverineEndpointBinding::new(
         Arc::new(aliases),
         codecs,
