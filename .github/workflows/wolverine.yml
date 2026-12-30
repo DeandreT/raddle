@@ -1,0 +1,26 @@
+name: Wolverine freshness
+
+on:
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  status:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check offline examples
+        run: python3 -B tools/test_wolverine.py
+      - name: Compare stable metadata and upstream main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 -B tools/wolverine.py --gh | tee -a "$GITHUB_STEP_SUMMARY"

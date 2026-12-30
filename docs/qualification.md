@@ -6,6 +6,51 @@ unification can hide missing production features. The optional Service Bus
 `emulator` feature and its separate conformance workspace are additional gates,
 not substitutes for default-feature builds or live Azure qualification.
 
+## Wolverine parity
+
+[Parity work](https://github.com/DeandreT/raddle/issues/34) follows the latest
+stable Wolverine release. [Track changes](https://github.com/DeandreT/raddle/issues/1031)
+against the exact tag, commit and WolverineFx version. V6.62.0 references in
+tests, guides and past results describe historical behavior only. No 7.x pass
+can be inferred from them.
+
+Run from the repository root with Python 3.10 or later:
+
+```sh
+python3 -B tools/test_wolverine.py  # offline fixtures
+python3 -B tools/wolverine.py       # public GitHub and NuGet metadata
+```
+
+For GitHub rate limits, add `--gh` to the live command to use an authenticated
+GitHub CLI. NuGet reads stay anonymous.
+The [read-only workflow](../.github/workflows/wolverine.yml) runs daily and on
+manual request. It never runs upstream code or writes back to the repository.
+The same live check is an advisory release preflight. It adds no PR or release
+gate. Read the assessment line even when the metadata matches.
+
+- **0 — current metadata.** GitHub's [latest stable release](https://github.com/JasperFx/wolverine/releases/latest),
+  its resolved tag and the highest stable [WolverineFx](https://www.nuget.org/packages/WolverineFx)
+  version and repository commit agree with the recorded target. Sorting all
+  Git tags would misclassify the historical [V3.6.1 release](https://github.com/JasperFx/wolverine/releases/tag/V7.36.1).
+- **1 — drift.** Review a changed release, moved tag or source/package mismatch.
+  Resolve discrepancies before using the new identity for comparisons.
+- **2 — unknown.** Missing metadata, a timeout or a failed request leaves
+  freshness unresolved. Retry without changing the recorded evidence.
+
+The report compares the release with upstream `main` in both directions.
+Follow the separate link from the previous observation to see changes between
+releases. Main can diverge from a maintenance branch. Its movement alone
+does not change the stable target.
+
+When refreshing [the record](../tools/wolverine.json), update `target` and
+`observed_main` independently. Review the linked changes for affected
+capabilities, backends and failure paths. Keep `last_assessed` unchanged until
+there is a new assessment. Record its scope, exact Raddle revision, upstream
+commit, package version, reproducible checks, results and gaps in #34.
+Link that evidence from `last_assessed.scope`. Separate Rust behavior from
+cross-runtime interoperability. Neither discovery nor assessment grants a
+blanket parity claim.
+
 ## Application framework checks
 
 Core tests cover middleware entry/exit order, typed validation, cancellation and
