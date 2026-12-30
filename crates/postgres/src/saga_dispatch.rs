@@ -79,7 +79,9 @@ impl Worker {
                         classify_create(error)
                     })
             })
-        })
+        })?;
+        self.saga_types.insert(std::any::TypeId::of::<S>());
+        Ok(())
     }
 
     /// Registers a store-neutral state transition for an existing saga.
@@ -291,7 +293,9 @@ impl Worker {
                 }
                 result
             })
-        })
+        })?;
+        self.saga_types.insert(std::any::TypeId::of::<S>());
+        Ok(())
     }
 }
 

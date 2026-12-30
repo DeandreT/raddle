@@ -125,6 +125,16 @@ impl Registration {
         scope: &mut Scope<'static>,
         mode: LogicalDeduplicationMode,
     ) -> Result<Result<(), AttemptFailure>, Error> {
+        if envelope.contract() == crate::SagaTimeout::NAME {
+            let Ok(timeout) = envelope.decode::<crate::SagaTimeout>() else {
+                return Ok(Err(AttemptFailure::Ordinary(HandlerFailure::Reject)));
+            };
+            match scope.current_timeout(&timeout).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(Ok(())),
+                Err(_) => return Ok(Err(AttemptFailure::Ordinary(HandlerFailure::Retry))),
+            }
+        }
         if let Some(claim) = &self.logical_claim {
             let Some(id) = envelope
                 .headers()
@@ -164,6 +174,7 @@ impl Registration {
 /// Registered transactional local handlers. No network effects belong in handlers.
 pub struct Worker {
     store: Store,
+    pub(crate) saga_types: BTreeSet<std::any::TypeId>,
     handlers: HashMap<(String, String), Registration>,
     policy: RetryPolicy,
 }
@@ -174,8 +185,56 @@ impl Worker {
         Self {
             store,
             handlers: HashMap::new(),
+            saga_types: BTreeSet::new(),
             policy,
         }
+    }
+
+    /// Explicitly remove a batch of completed rows for a registered saga
+    /// type and schema version. The limit must be 1–1000. The caller must
+    /// authorize the exact tenant.
+    /// Unknown dates, locked rows and completions at the cutoff are retained.
+    /// Upgrade all writers and timer consumers before allowing key reuse.
+    pub async fn prune_completed_sagas<S: crate::SagaState + 'static>(
+        &self,
+        tenant: &str,
+        before: DateTime<Utc>,
+        limit: u32,
+    ) -> Result<u64, Error> {
+        if !self.saga_types.contains(&std::any::TypeId::of::<S>())
+            || tenant.trim().is_empty()
+            || tenant.len() > 128
+            || !(1..=1000).contains(&limit)
+        {
+            return Err(Error::Invalid("invalid saga retention scope or limit"));
+        }
+        // Retire the entire allocated timer range in the deletion statement.
+        // A replacement cannot win the unique key until both changes commit.
+        let result = sqlx::query(
+            "WITH selected AS (
+                 SELECT tenant,kind,correlation,incarnation FROM raddle_sagas
+                 WHERE tenant=$1 AND kind=$2 AND schema_version=$3
+                   AND completed AND completed_at IS NOT NULL AND completed_at<$4
+                 ORDER BY completed_at,correlation LIMIT $5 FOR UPDATE SKIP LOCKED
+             ), removed AS (
+                 DELETE FROM raddle_sagas s USING selected x
+                 WHERE s.tenant=x.tenant AND s.kind=x.kind AND s.correlation=x.correlation
+                   AND s.incarnation=x.incarnation
+                 RETURNING s.tenant,s.kind,s.correlation,s.timeout_generation
+             )
+             INSERT INTO raddle_saga_retired_keys AS k (tenant,kind,correlation,timer_floor)
+             SELECT tenant,kind,correlation,timeout_generation FROM removed
+             ON CONFLICT (tenant,kind,correlation) DO UPDATE
+             SET timer_floor=k.timer_floor+excluded.timer_floor",
+        )
+        .bind(tenant)
+        .bind(S::NAME)
+        .bind(S::VERSION as i32)
+        .bind(before)
+        .bind(i64::from(limit))
+        .execute(&self.store.pool)
+        .await?;
+        Ok(result.rows_affected())
     }
 
     /// Registers a typed handler and its pure schema migrations.

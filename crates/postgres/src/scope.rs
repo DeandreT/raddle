@@ -66,12 +66,19 @@ pub struct Scope<'connection> {
 // A borrowed future can be dropped while SQLx still has a statement in flight.
 // Keep the surrounding transaction unusable unless the whole operation returns
 // success, rather than allowing its caller to commit a partially staged batch.
-struct StagingOperation<'scope, 'connection> {
-    scope: &'scope mut Scope<'connection>,
+pub(crate) struct StagingOperation<'scope, 'connection> {
+    pub(crate) scope: &'scope mut Scope<'connection>,
     success: bool,
 }
 
 impl<'scope, 'connection> StagingOperation<'scope, 'connection> {
+    pub(crate) fn try_new(scope: &'scope mut Scope<'connection>) -> Result<Self, Error> {
+        if scope.poisoned {
+            return Err(Error::RollbackOnly);
+        }
+        Ok(Self::new(scope))
+    }
+
     fn new(scope: &'scope mut Scope<'connection>) -> Self {
         Self {
             scope,
@@ -79,7 +86,7 @@ impl<'scope, 'connection> StagingOperation<'scope, 'connection> {
         }
     }
 
-    fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
+    pub(crate) fn finish<T>(mut self, result: Result<T, Error>) -> Result<T, Error> {
         self.success = result.is_ok();
         result
     }

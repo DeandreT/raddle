@@ -23,7 +23,41 @@ Discard staged snapshots after rollback.
 An upgrade leaves historical timestamps unknown. An older open saga gets a
 modification time on its next save. Use `is_completed` to distinguish an open
 saga from a historical completion with no known date. State schema migrations
-preserve both timestamps. Tombstones remain retained.
+preserve both timestamps. Tombstones remain retained by default.
+
+### Explicit PostgreSQL retention
+
+`Worker::prune_completed_sagas::<S>(tenant, before, limit)` removes one batch
+of 1–1000 eligible rows for a saga type registered on that worker. Authorize the
+tenant independently. The persisted type name and schema version must match
+`S`. Only known completion times strictly before the cutoff qualify. Locked
+rows are skipped, so a short batch can leave work for a later call. No
+background task invokes this operation.
+
+Upgrade every writer and timer consumer before pruning. Older binaries cannot
+check incarnation tokens. Ordinary business messages contain no incarnation;
+an old start or update can still target a reused business key. Keep tombstones
+where that would be unsafe, or route those messages with a distinct business
+identity for each lifetime.
+
+Pruning retains the tenant, type, correlation and highest allocated timeout
+number in `raddle_saga_retired_keys`. Preserve these records with the saga and
+job tables. This is state cleanup, not erasure of identifiers. New rows receive
+a fresh incarnation even if their revision starts at zero again. For a reused
+key, load the old schema's current snapshot and pass it to
+`Scope::migrate_current_saga::<NewState>`; version-only `migrate_saga` refuses
+reused keys. A stale snapshot cannot save or migrate its replacement.
+
+Under Repeatable Read or Serializable, a transaction may predate a retirement
+even when it sees no live saga. If creation reports PostgreSQL `40001`, retry
+the entire application transaction with a fresh snapshot so the next timer
+uses the committed generation range.
+
+The v1 timeout generation continues above the retired numbers even when the
+local count restarts. Workers lock the matching open row before dispatching
+the reserved timer contract. Missing or superseded timers settle without
+invoking a handler or saving a replacement row. Only route these timers to
+their original trusted tenant, saga type and correlation.
 
 `schedule_saga_timeout` persists a new generation and due time. A timeout handler
 loads the state and checks `accepts_timeout` with the current time before acting.
