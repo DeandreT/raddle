@@ -81,13 +81,13 @@ pub struct ShardPoll {
 }
 
 impl QueueShards {
-    /// Builds 1–256 numbered queues with stable ties and no listener side effects.
+    /// Builds 1–256 numbered queues using the transport schema's ordering layout.
     pub fn new(schema: &str, base: &str, count: usize) -> Result<Self, Error> {
         let slots = SlotSet::new(base, count).map_err(Error::Invalid)?;
         let shards = (1..=count)
             .map(|number| {
                 let name = format!("{base}{number}");
-                let queue = Queue::new(schema, &name)?.deterministic();
+                let queue = Queue::new(schema, &name)?;
                 let agent = exclusive_inbox_agent(&name)?;
                 let source = format!(
                     "postgres.native-shard.{:x}",

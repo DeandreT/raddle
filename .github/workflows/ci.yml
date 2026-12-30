@@ -82,6 +82,15 @@ jobs:
           test(=revisions::detached_scope_and_key_reuse_cannot_redirect_a_write) |
           test(=revisions::returned_update_and_nothing_preserve_revision_and_rollback_on_conflict))'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Run PostgreSQL native queue tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test native_queue -E 'package(=raddle-postgres) & (
+          test(=fresh_ties_follow_identity_without_upgrading_a_populated_legacy_pair) |
+          test(=repair_orders_only_the_missing_table_until_explicit_upgrade) |
+          test(=provisioning_rebuilds_a_missing_transport_table_without_clearing_surviving_custody) |
+          test(=independent_applications_use_native_transport_and_poll_through_notification_loss))'
+          --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run PostgreSQL scheduled booking and promotion tests
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
