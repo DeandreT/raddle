@@ -89,8 +89,8 @@ impl ExceptionNode {
 }
 
 /// Native typed terminal fault. This is not a .NET serializer identity claim.
-/// Fault publication is best-effort and must occur AFTER terminal custody is
-/// saved; its failure must never undo dead-lettering or retry the original.
+/// A driver can stage the fault with terminal custody or publish best-effort
+/// after commit. Transport failure never authorizes replay of the original.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Fault<M> {
     /// Original message, not an encrypted wire copy.
@@ -175,8 +175,8 @@ impl FaultOptions {
     }
 }
 impl<M: WireMessage> Fault<M> {
-    /// Builds a typed body from an original envelope. Caller first checks
-    /// `should_emit`, persists terminal state, then attempts publication once.
+    /// Builds a typed body from an original envelope. The caller selects an
+    /// eligible disposition and owns transactional staging or post-commit send.
     #[allow(clippy::too_many_arguments)]
     pub fn from_envelope(
         envelope: &Envelope,

@@ -40,6 +40,8 @@ mod completion_schema;
 mod cooldown;
 #[path = "durable_policies/custom_recovery.rs"]
 mod custom_recovery;
+#[path = "durable_policies/durable_faults.rs"]
+mod durable_faults;
 #[path = "durable_policies/exception_hooks.rs"]
 mod exception_hooks;
 #[path = "durable_policies/handler_outcomes.rs"]

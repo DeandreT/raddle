@@ -139,7 +139,7 @@ original. Durable drivers must preserve this ordering and independently define
 their post-settlement publication hook. Expiry eligibility exists in
 `FaultOptions`; the memory queue does not implement message deadlines.
 
-For an ordinary PostgreSQL policy endpoint registered with faults, a decoded
+For an ordinary PostgreSQL policy endpoint registered with best-effort faults, a decoded
 handler failure can expire during an inline retry. After rollback, retry
 admission checks the live owner, generation, handling count and cleared
 uncertainty under lock. Only a committed expiry sends `Expired` with the
@@ -148,6 +148,42 @@ previous typed error and count. Rust's `FaultOptions::enabled` includes expiry;
 through its discard option. Cancellation before admission, lost ownership,
 uncertain commits and later expiry sweeps do not authorize a send. Initial
 expiry stays silent and grouped claims retain their separate admission rules.
+
+### Transactional typed faults
+
+`DurableEndpoint::handle_policy_with_durable_faults` opts a single ordinary
+PostgreSQL policy handler into remote outbox delivery. Give it `FaultLabels`
+and `DurableFaultRoutes::new("alerts")`. Configure the outbox sender for every
+alias. `with_reply(&caller, "responses")` authorizes one additional alias for
+the authenticated `TrustedOrigin` tenant/source pair (up to 256 pairs).
+Only an exact `raddle-response-to` match for that persisted pair adds a
+reply. Missing, mismatched or unauthorized requests leave publication alone.
+The registration is independent of bus response routes and request tokens.
+It does not complete a request/reply waiter.
+
+After handler rollback and cleanup, the selected dead letter (including
+replay refusal) stages a single `Fault<M>` identity, once per distinct alias.
+The original ID is the cause and supplies correlation when none existed.
+The receiving endpoint and persisted tenant identify the fault. Subscribers
+can read the original message and headers inside the body; grant access
+accordingly. The outgoing envelope carries the automatic fault marker and
+does not inherit reply instructions. The typed error supplies bounded labels.
+For inline retry expiry the store first verifies the live, rolled-back
+attempt under lock and stages `Expired` with the previous handling count.
+Initial expiry, later sweeps, discard, scheduled retries, unknown input and
+non-handler failures produce no durable fault. Grouping and recursive fault
+registrations are rejected.
+
+The fenced dead letter and all outbox rows commit together. Preparation,
+quota or staging failure returns an error without a partial disposition.
+An unresolved handling marker still requires reconciliation. A failed
+expiry transaction leaves the previous rolled-back attempt unchanged;
+a later sweep cannot reconstruct its error. Reconcile uncertain commits
+before intervening. There is no post-commit best-effort copy. The sender
+retries each destination independently under normal outbox rules; consumers
+must tolerate duplicate transport deliveries. Sender failure cannot replay
+the original handler. Existing `handle_policy_with_faults` and
+`handle_policy_with_labeled_faults` retain their post-commit behavior.
 
 `UnknownMessageHandler` executes ordered missing-handler observers even when
 one observer fails, then settles through the active driver. Default is discard;

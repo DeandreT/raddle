@@ -86,6 +86,26 @@ jobs:
           -E 'package(=raddle-messaging) & (
           test(=terminal_faults::decoded_cooldown_expiry_publishes_only_after_commit)
           | test(=terminal_faults::retry_expiry_requires_the_live_rolled_back_attempt))'
+      - name: Run PostgreSQL terminal fault and reply tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test durable_policies --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+          -E 'package(=raddle-messaging) & (
+          test(=durable_faults::directed_fault_uses_authenticated_routes_and_one_identity)
+          | test(=durable_faults::outbox_capacity_rolls_back_dead_letter_and_both_copies)
+          | test(=durable_faults::only_terminal_attempts_stage_and_discard_stays_silent)
+          | test(=durable_faults::decoded_retry_expiry_stages_only_with_committed_expiry)
+          | test(=durable_faults::expiry_preparation_failure_preserves_the_rolled_back_attempt)
+          | test(=terminal_policy_fault_is_once_after_custody_even_when_publication_fails)
+          | test(=terminal_faults::durable_discard_fault_requires_explicit_opt_in)
+          | test(=terminal_faults::timed_out_durable_fault_send_does_not_reopen_custody)
+          | test(=labeled_faults::registered_fault_round_trips_only_after_exhaustion)
+          | test(=labeled_faults::serialized_expiry_invalid_input_and_disabled_faults_stay_silent)
+          | test(=refused_replay_and_lost_terminal_transition_never_open_automatic_retry_gap)
+          | test(=unsafe_replay_refusal_is_persisted_without_repeating_the_handler)
+          | test(=durable_faults::committed_fault_survives_restart_and_unconfirmed_delivery)
+          | test(=durable_faults::deferred_fault_commit_rejection_rolls_back_parent_and_outbox)
+          | test(=durable_faults::terminal_veto_settles_first_decoded_failure_only_with_its_fault))'
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 
