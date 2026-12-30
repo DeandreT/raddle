@@ -125,8 +125,24 @@ impl ClientSettings {
         rdkafka::util::get_rdkafka_version()
     }
 
+    fn confirmed_producer_options(&self) -> Result<ClientConfig, Error> {
+        // FutureProducer::send needs the delivery callback even on success.
+        const KEY: &str = "delivery.report.only.error";
+        if let Some(value) = self.native.get(KEY) {
+            let errors_only = ClientConfig::new()
+                .set(KEY, value)
+                .create_native_config()
+                .and_then(|config| config.get(KEY))
+                .map_err(|_| Error::Configuration)?;
+            if errors_only == "true" {
+                return Err(Error::Configuration);
+            }
+        }
+        Ok(self.native.clone())
+    }
+
     pub(crate) fn producer_config(&self) -> Result<ClientConfig, Error> {
-        let mut native = self.native.clone();
+        let mut native = self.confirmed_producer_options()?;
         let idempotent = native.get("enable.idempotence").is_some_and(|value| {
             value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("t")
         });
@@ -229,6 +245,34 @@ mod tests {
         assert_eq!(native.get("allow.auto.create.topics"), Some("false"));
         assert_eq!(native.get("acks"), Some("all"));
         assert_eq!(native.get("enable.idempotence"), Some("false"));
+    }
+
+    #[test]
+    fn ordinary_producer_requires_success_reports_before_creation() {
+        const KEY: &str = "delivery.report.only.error";
+        let settings = |value: &str| {
+            let mut native = ClientConfig::new();
+            native
+                .set("bootstrap.servers", "127.0.0.1:9092")
+                .set("security.protocol", "plaintext")
+                .set(KEY, value);
+            // Shared settings remain usable until a publisher is requested.
+            ClientSettings::try_new(native, Limits::default()).unwrap()
+        };
+        for value in ["true", "TrUe", "t", "T", "1"] {
+            assert!(matches!(
+                settings(value).producer_config(),
+                Err(Error::Configuration)
+            ));
+        }
+        for value in ["false", "FaLsE", "f", "F", "0"] {
+            let config = settings(value).producer_config().unwrap();
+            assert_eq!(
+                config.create_native_config().unwrap().get(KEY).unwrap(),
+                "false"
+            );
+            assert_eq!(config.get("enable.idempotence"), Some("false"));
+        }
     }
 
     #[test]
