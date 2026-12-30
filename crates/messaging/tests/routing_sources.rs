@@ -453,6 +453,78 @@ async fn explicit_local_additive_and_disabled_semantics() {
 }
 
 #[tokio::test]
+async fn grouped_send_and_publish_exclude_nested_module_before_inclusion() {
+    use raddle::grouping::GroupId;
+    use raddle_messaging::routing::{GroupingRule, RuleMatch};
+
+    struct Grouped(Recorder);
+    impl Transport for Grouped {
+        fn preflight_dispatch(&self, _: &str, envelope: &Envelope) -> Result<(), TransportError> {
+            assert!(envelope.dispatch().unwrap().is_resolved());
+            Ok(())
+        }
+
+        async fn publish(&self, name: &str, envelope: &Envelope) -> Result<(), TransportError> {
+            self.0.publish(name, envelope).await
+        }
+    }
+
+    let recorder = Recorder::default();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    for name in ["orders", "events"] {
+        builder
+            .grouped_remote(name, Grouped(recorder.clone()))
+            .unwrap();
+    }
+    let mut routing = config();
+    let events = MessageSelector::module("app::orders::events").unwrap();
+    routing
+        .topology(
+            "orders",
+            MessageSelector::predicate(|message| {
+                assert_ne!(message.module_name(), Some("app::orders::events"));
+                message.in_family("orders")
+            }),
+            vec![events.clone()],
+            vec![GroupingRule::custom(|envelope, _| {
+                assert_eq!(envelope.version(), V2::VERSION);
+                Ok(RuleMatch::Matched(GroupId::new("order-group")))
+            })],
+            vec![alias("orders")],
+        )
+        .unwrap();
+    routing
+        .topology(
+            "events",
+            events,
+            vec![],
+            vec![GroupingRule::tenant()],
+            vec![alias("events")],
+        )
+        .unwrap();
+    let bus = builder.build_routed(routing).unwrap();
+    bus.send(&Order(1), origin()).await.unwrap();
+    bus.publish(&Order(2), origin()).await.unwrap();
+    bus.send(&V2(3), origin()).await.unwrap();
+    bus.publish(&Other(4), origin()).await.unwrap();
+
+    let history = recorder.0.lock().unwrap();
+    assert_eq!(history.len(), 3);
+    for (index, expected) in [(0, 1), (1, 2)] {
+        let (name, envelope) = &history[index];
+        assert_eq!(name, "events");
+        assert_eq!(envelope.decode::<Order>().unwrap().0, expected);
+        let group = envelope.dispatch().unwrap().group().unwrap();
+        assert_eq!(group.as_str(), "tenant-a");
+    }
+    let (name, envelope) = &history[2];
+    assert_eq!(name, "orders");
+    assert_eq!(envelope.decode::<V2>().unwrap().0, 3);
+    let group = envelope.dispatch().unwrap().group().unwrap();
+    assert_eq!(group.as_str(), "order-group");
+}
+
+#[tokio::test]
 async fn selectors_are_finite_concrete_versioned_and_module_boundary_aware() {
     for selector in [
         MessageSelector::family("orders").unwrap(),
