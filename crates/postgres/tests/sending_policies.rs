@@ -396,6 +396,134 @@ async fn eligible_at(pool: &PgPool, id: Uuid) -> DateTime<Utc> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn sender_cooldown_releases_the_claim_and_retries_once_at_eligibility(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let (ids, original) = stage(
+        &store,
+        1,
+        &[
+            (DeliveryKind::Remote, "cooldown"),
+            (DeliveryKind::Local, "handler"),
+        ],
+    )
+    .await;
+    let mut inbox = Worker::new(store.clone(), RetryPolicy::default());
+    inbox
+        .handle("handler", Codecs::default(), |_: Message, _| {
+            Box::pin(async { Ok(()) })
+        })
+        .unwrap();
+    assert_eq!(inbox.run_once(1).await.unwrap(), 1);
+    assert_eq!(state(&store, ids[1]).await, (JobStatus::Completed, 1, None));
+
+    // Only the recovery worker sees this clock. Advance its cutoff and settlement
+    // time together without sleeping or editing the job's eligibility.
+    sqlx::raw_sql(
+        "CREATE SCHEMA fixture;
+         CREATE TABLE fixture.instant (at_utc timestamptz NOT NULL);
+         CREATE FUNCTION fixture.clock_timestamp() RETURNS timestamptz LANGUAGE SQL
+             AS 'SELECT at_utc FROM fixture.instant';",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let start = eligible_at(&pool, ids[0]).await + TimeDelta::hours(1);
+    sqlx::query("INSERT INTO fixture.instant VALUES ($1)")
+        .bind(start)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let controlled = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", "fixture,pg_catalog,public")]),
+        )
+        .await
+        .unwrap();
+    let mut rules = PolicySet::default();
+    rules.endpoint(
+        "cooldown",
+        rule(
+            TransportError::Transient,
+            vec![Step::new(Action::Cooldown(DELAY))],
+            Action::DeadLetter,
+        ),
+    );
+    let mut policies = SendingPolicies::new(rules);
+    policies.register("cooldown", None).unwrap();
+    let sender = Sender::default();
+    let outbox = OutboxWorker::new(
+        Store::new(controlled.clone()),
+        sender.clone(),
+        RetryPolicy::default(),
+    )
+    .with_sending_policies(policies);
+    let pass = || async {
+        let report = outbox
+            .run_recovery_pass(1, Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert!(!report.has_more_work());
+        report.claimed
+    };
+    assert_eq!(pass().await, 1);
+    let due = start + TimeDelta::from_std(DELAY).unwrap();
+    let waiting = (JobStatus::Ready, 1, Some("publish-transient".into()));
+    assert_eq!(state(&store, ids[0]).await, waiting);
+    let released: (DateTime<Utc>, bool) = sqlx::query_as(
+        "SELECT available_at, owner IS NULL AND lease_until IS NULL FROM raddle_jobs WHERE id=$1",
+    )
+    .bind(ids[0])
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(released, (due, true));
+
+    let (peer, sibling) = stage(&store, 0, &[(DeliveryKind::Remote, "cooldown")]).await;
+    let advance = |at: DateTime<Utc>| {
+        sqlx::query("UPDATE fixture.instant SET at_utc=$1")
+            .bind(at)
+            .execute(&pool)
+    };
+    advance(due - TimeDelta::microseconds(1)).await.unwrap();
+    assert_eq!(pass().await, 1);
+    assert_eq!(pass().await, 0);
+    assert_eq!(
+        state(&store, peer[0]).await,
+        (JobStatus::Completed, 1, None)
+    );
+    assert_eq!(state(&store, ids[0]).await, waiting);
+    assert_eq!(eligible_at(&pool, ids[0]).await, due);
+    assert_eq!(sender.0.lock().unwrap()[&original], 1);
+
+    advance(due).await.unwrap();
+    assert_eq!(pass().await, 1);
+    assert_eq!(pass().await, 0);
+    assert_eq!(state(&store, ids[0]).await, (JobStatus::Completed, 2, None));
+    let completed: DateTime<Utc> =
+        sqlx::query_scalar("SELECT completed_at FROM raddle_jobs WHERE id=$1")
+            .bind(ids[0])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(completed, due);
+    assert_eq!(state(&store, ids[1]).await, (JobStatus::Completed, 1, None));
+    assert_eq!(
+        state(&store, peer[0]).await,
+        (JobStatus::Completed, 1, None)
+    );
+    assert_eq!(
+        *sender.0.lock().unwrap(),
+        HashMap::from([(original, 2), (sibling, 1)])
+    );
+    controlled.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn sender_rules_fence_retry_terminal_pause_and_circuit_on_actual_outbox_claims(pool: PgPool) {
     let store = Store::new(pool.clone());
     let mut rules = PolicySet::default();
