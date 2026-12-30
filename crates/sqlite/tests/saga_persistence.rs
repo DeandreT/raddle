@@ -15,7 +15,7 @@ const DESTINATION: &str = "orders";
 const ID: &str = "same-order";
 const SAGA_MIGRATION: i64 = 202612030001;
 const INCARNATION_MIGRATION: i64 = 202612030002;
-const DOCUMENTS_MIGRATION: i64 = 202612060004;
+const DOCUMENT_MIGRATIONS: [i64; 2] = [202612060004, 202612300002];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Order(u32);
@@ -147,10 +147,13 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
         let store = Store::open(&path).await.unwrap();
         let baseline: Vec<_> = predecessor
             .iter()
-            .filter(|(version, ..)| *version != DOCUMENTS_MIGRATION)
+            .filter(|(version, ..)| !DOCUMENT_MIGRATIONS.contains(version))
             .cloned()
             .collect();
-        assert_eq!(baseline.len() + 1, predecessor.len());
+        assert_eq!(
+            baseline.len() + DOCUMENT_MIGRATIONS.len(),
+            predecessor.len()
+        );
         assert_eq!(journal(&store).await, baseline);
         let rows = predecessor_rows(&store).await;
         assert_eq!(rows.0, 25);

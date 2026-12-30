@@ -1,5 +1,6 @@
 use raddle::{SubscriptionName, storage::StorageAction};
 use serde::{Serialize, de::DeserializeOwned};
+use uuid::Uuid;
 
 use super::Scope;
 use crate::Error;
@@ -21,6 +22,37 @@ impl<T> Documents<T> {
 }
 
 impl<T: DeserializeOwned> Documents<T> {
+    /// Loads `(value, revision, write_token)` for use across transactions.
+    /// Keep both version fields unchanged when editing the value. The random
+    /// token distinguishes independent databases and reused keys at revision one.
+    pub async fn load_revisioned(
+        &self,
+        scope: &mut Scope<'_>,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<(T, i64, Uuid)>, Error> {
+        validate_tenant(scope, tenant)?;
+        validate_id(id)?;
+        let row = sqlx::query_as::<_, (Vec<u8>, i64, Vec<u8>)>(
+            "SELECT document, revision, write_token FROM raddle_documents
+             JOIN raddle_document_revisions USING (tenant, collection, document_id)
+             WHERE tenant=? AND collection=? AND document_id=?",
+        )
+        .bind(tenant)
+        .bind(self.collection.as_str())
+        .bind(id)
+        .fetch_optional(scope.connection())
+        .await?;
+        row.map(|(body, revision, token)| {
+            let value = serde_json::from_slice(&body)
+                .map_err(|_| Error::Invalid("invalid document bytes"))?;
+            let token =
+                Uuid::from_slice(&token).map_err(|_| Error::Invalid("invalid document token"))?;
+            Ok((value, revision, token))
+        })
+        .transpose()
+    }
+
     /// Loads an optional document in the authorized tenant and current scope.
     /// A handler scope requires the supplied tenant to equal its custody tenant.
     pub async fn load(
@@ -51,6 +83,79 @@ impl<T: DeserializeOwned> Documents<T> {
 }
 
 impl<T: Serialize> Documents<T> {
+    /// Compare and update a loaded value. The new revision is provisional
+    /// until commit. Reload before editing again. Conflicts poison the scope.
+    pub async fn update_revisioned(
+        &self,
+        scope: &mut Scope<'_>,
+        tenant: &str,
+        snapshot: &(T, i64, Uuid),
+    ) -> Result<i64, Error> {
+        let operation = scope.write_operation()?;
+        let result = self.compare_update(operation.scope, tenant, snapshot).await;
+        operation.finish(result)
+    }
+
+    /// Apply returned Update, Store or Nothing decisions in the caller's
+    /// transaction. A stale or deleted version rolls back the entire batch.
+    pub async fn apply_revisioned(
+        &self,
+        scope: &mut Scope<'_>,
+        tenant: &str,
+        actions: &[StorageAction<(T, i64, Uuid)>],
+    ) -> Result<(), Error> {
+        let operation = scope.write_operation()?;
+        let result = async {
+            validate_tenant(operation.scope, tenant)?;
+            if actions.len() > 256 {
+                return Err(Error::Invalid("too many document actions"));
+            }
+            for action in actions {
+                match action {
+                    StorageAction::Update(snapshot) | StorageAction::Store(snapshot) => {
+                        self.compare_update(operation.scope, tenant, snapshot)
+                            .await?;
+                    }
+                    StorageAction::Nothing => (),
+                    _ => return Err(Error::Invalid("unsupported revisioned document action")),
+                }
+            }
+            Ok(())
+        }
+        .await;
+        operation.finish(result)
+    }
+
+    async fn compare_update(
+        &self,
+        scope: &mut Scope<'_>,
+        tenant: &str,
+        (item, revision, token): &(T, i64, Uuid),
+    ) -> Result<i64, Error> {
+        validate_tenant(scope, tenant)?;
+        let id = (self.identity)(item);
+        validate_id(id)?;
+        let result = sqlx::query(
+            "UPDATE raddle_documents SET document=?4
+             WHERE tenant=?1 AND collection=?2 AND document_id=?3
+             AND EXISTS (SELECT 1 FROM raddle_document_revisions
+                         WHERE tenant=?1 AND collection=?2 AND document_id=?3
+                         AND revision=?5 AND write_token=?6)",
+        )
+        .bind(tenant)
+        .bind(self.collection.as_str())
+        .bind(id)
+        .bind(encode(item)?)
+        .bind(*revision)
+        .bind(token.as_bytes().as_slice())
+        .execute(scope.connection())
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(Error::DocumentConflict);
+        }
+        Ok(revision + 1)
+    }
+
     /// Applies a bounded ordered list of typed decisions on the caller's SQL
     /// transaction. A failure or a cancelled borrowed future makes the scope
     /// rollback-only, including prior decisions and staged outgoing deliveries.
@@ -105,11 +210,7 @@ impl<T: Serialize> Documents<T> {
         };
         let id = (self.identity)(item);
         validate_id(id)?;
-        let bytes =
-            serde_json::to_vec(item).map_err(|_| Error::Invalid("cannot encode document"))?;
-        if bytes.len() > 1_048_576 {
-            return Err(Error::Invalid("document exceeds the byte limit"));
-        }
+        let bytes = encode(item)?;
         let result = sqlx::query(sql)
             .bind(tenant)
             .bind(self.collection.as_str())
@@ -122,6 +223,14 @@ impl<T: Serialize> Documents<T> {
         }
         Ok(())
     }
+}
+
+fn encode(item: &impl Serialize) -> Result<Vec<u8>, Error> {
+    let bytes = serde_json::to_vec(item).map_err(|_| Error::Invalid("cannot encode document"))?;
+    if bytes.len() > 1_048_576 {
+        return Err(Error::Invalid("document exceeds the byte limit"));
+    }
+    Ok(bytes)
 }
 
 fn validate_tenant(scope: &Scope<'_>, tenant: &str) -> Result<(), Error> {
