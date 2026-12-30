@@ -1,7 +1,7 @@
 //! Unified timestamp, `.NET DateTime.ToBinary`, and boolean wire codecs for
-//! Wolverine V6.62.0.
+//! Wolverine interop.
 //!
-//! Wolverine emits five distinct UTC timestamp wire representations across its
+//! Wolverine emits distinct UTC timestamp wire representations across its
 //! binary serializer, broker mappers, SQLite queues, CloudEvents, and MQTT 5
 //! user properties. Centralizing them here avoids per-adapter drift and keeps
 //! formatting compatible with `chrono 0.4` (which does not support `%.7f`).
@@ -16,12 +16,14 @@ const TICKS_PER_SECOND: i128 = 10_000_000;
 const DOTNET_UTC_KIND_BIT: u64 = 0x4000_0000_0000_0000;
 const DOTNET_TICKS_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFF;
 
-/// Outgoing Wolverine V6.62.0 timestamp wire format selector.
+/// Outgoing Wolverine timestamp wire format selector.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TimestampWireFormat {
     /// Broker `EnvelopeMapper` header format: `yyyy-MM-dd HH:mm:ss:ffffff Z`.
     BrokerTransportHeader,
+    /// V7 broker `DateTimeOffset.ToUniversalTime().ToString("o")` with `+00:00`.
+    BrokerDateTimeOffset,
     /// RFC 3339 / `.NET` `"o"` round-trip UTC format: `yyyy-MM-ddTHH:mm:ss.fffffffZ`.
     Rfc3339RoundTrip,
     /// Binary `EnvelopeSerializer` `time-to-send` / `keep-until` format without
@@ -43,7 +45,7 @@ pub enum BooleanWireStyle {
     BrokerLowercase,
 }
 
-/// Formats a UTC timestamp in one of Wolverine V6.62.0's canonical wire shapes.
+/// Formats a UTC timestamp in the selected Wolverine wire shape.
 pub fn format_timestamp(dt: DateTime<Utc>, format: TimestampWireFormat) -> String {
     let clamped_nanos = dt.timestamp_subsec_nanos().min(999_999_999);
     let ticks_7 = clamped_nanos / 100;
@@ -51,6 +53,9 @@ pub fn format_timestamp(dt: DateTime<Utc>, format: TimestampWireFormat) -> Strin
     match format {
         TimestampWireFormat::BrokerTransportHeader => {
             format!("{}:{micros_6:06} Z", dt.format("%Y-%m-%d %H:%M:%S"))
+        }
+        TimestampWireFormat::BrokerDateTimeOffset => {
+            format!("{}.{ticks_7:07}+00:00", dt.format("%Y-%m-%dT%H:%M:%S"))
         }
         TimestampWireFormat::Rfc3339RoundTrip => {
             format!("{}.{ticks_7:07}Z", dt.format("%Y-%m-%dT%H:%M:%S"))

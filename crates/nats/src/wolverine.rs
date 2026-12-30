@@ -205,6 +205,7 @@ fn one_way_headers_do_not_replace_typed_metadata_or_enable_rpc()
 pub struct WolverineNatsCodec {
     binding: Arc<WolverineEndpointBinding>,
     protocol: String,
+    v7_timestamps: bool,
 }
 
 impl WolverineNatsCodec {
@@ -213,7 +214,16 @@ impl WolverineNatsCodec {
         Self {
             binding,
             protocol: "nats".to_owned(),
+            v7_timestamps: false,
         }
+    }
+
+    /// Write Wolverine V7 UTC round-trip timestamps for `sent-at`,
+    /// `time-to-send` and `deliver-by`. Both codecs read either wire format.
+    #[must_use]
+    pub fn with_v7_timestamps(mut self) -> Self {
+        self.v7_timestamps = true;
+        self
     }
 
     /// Overrides the scheme used for named NATS brokers (`{protocol}://subject/{s}`).
@@ -276,7 +286,11 @@ impl WolverineNatsCodec {
             }
         }
 
-        let raw_pairs = out_meta.to_broker_headers(true)?;
+        let raw_pairs = if self.v7_timestamps {
+            out_meta.to_broker_headers_v7(true)?
+        } else {
+            out_meta.to_broker_headers(true)?
+        };
         let mut headers = HeaderMap::new();
         for (key, value) in raw_pairs {
             if crate::jetstream::control_header(&key) {

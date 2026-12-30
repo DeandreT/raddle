@@ -17,6 +17,11 @@ The `phase2_wolverine_nats_peer` example's `application` mode also
 dispatches the opposite original through a bound inline ingress before
 double-acknowledging its pull delivery.
 
+For Wolverine V7 peers, use `WolverineNatsCodec::new(binding).with_v7_timestamps()`
+to write `sent-at`, `time-to-send` and `deliver-by` in UTC with seven fractional
+digits and `+00:00`. The default writer keeps the legacy six-digit format.
+Both configurations read either format and normalize explicit offsets to UTC.
+
 For direct `WolverineNatsPeer::send_jetstream` calls, the default broker key is
 the envelope UUID. To override it, set `Nats-Msg-Id` in trusted outbound
 `WolverineMetadata::foreign_headers` (1–256 bytes, no surrounding whitespace

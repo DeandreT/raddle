@@ -99,6 +99,12 @@ jobs:
           test(=separated_bus_retains_siblings_and_saga_across_first_middle_last_failed_only_retry))) |
           (binary(=scoped_selection) & test(=selected_reply_and_stream_commit_only_their_own_effects)))'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Check Wolverine broker timestamp codecs
+        run: |
+          cargo nextest run --locked -p raddle-nats --features wolverine-interop \
+            --test wolverine_interop --no-tests=fail -E 'test(=nats_v7_timestamps_preserve_ticks_and_read_legacy_headers)'
+          cargo nextest run --locked -p raddle-serialization --features wolverine-interop \
+            --test wolverine_interop --no-tests=fail -E 'test(=v7_broker_timestamp_round_trips_ticks_without_changing_legacy_or_binary)'
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 

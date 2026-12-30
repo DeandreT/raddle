@@ -365,6 +365,25 @@ fn binary_rejects_truncation_bad_varints_trailing_bytes_local_kind_and_duplicate
 }
 
 #[test]
+fn v7_broker_timestamp_round_trips_ticks_without_changing_legacy_or_binary() {
+    let dt = sample_utc();
+    let v7 = format_timestamp(dt, TimestampWireFormat::BrokerDateTimeOffset);
+    assert_eq!(v7, "2026-12-09T14:30:05.1234567+00:00");
+    assert_eq!(parse_broker_timestamp(&v7).unwrap(), dt);
+    let legacy = format_timestamp(dt, TimestampWireFormat::BrokerTransportHeader);
+    assert_eq!(legacy, "2026-12-09 14:30:05:123456 Z");
+    assert_eq!(
+        parse_broker_timestamp(&legacy)
+            .unwrap()
+            .timestamp_subsec_nanos(),
+        123_456_000
+    );
+    let binary = format_timestamp(dt, TimestampWireFormat::BinaryUtcNoOffset);
+    assert_eq!(binary, "2026-12-09T14:30:05.1234567");
+    assert_eq!(parse_binary_utc_timestamp(&binary).unwrap(), dt);
+}
+
+#[test]
 fn timestamps_and_booleans_cover_all_five_v662_wire_formats() {
     let dt = sample_utc();
 
