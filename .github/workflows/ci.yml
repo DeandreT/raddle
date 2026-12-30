@@ -79,6 +79,18 @@ jobs:
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
           --test scheduled_messages --test scheduled_promotion -E 'package(=raddle-postgres)'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Run PostgreSQL inline handler tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test handler_dispatch --test scoped_selection
+          -E 'package(=raddle-messaging) & (
+          (binary(=handler_dispatch) & (
+          test(=ordered::ordered_invocation_commits_only_the_declared_prefix) |
+          test(=ordered::ordered_cancellation_joins_committed_cleanup_without_starting_next) |
+          test(=classic_bus_rolls_back_earlier_sql_inline_and_outgoing_then_runs_healthy_work) |
+          test(=separated_bus_retains_siblings_and_saga_across_first_middle_last_failed_only_retry))) |
+          (binary(=scoped_selection) & test(=selected_reply_and_stream_commit_only_their_own_effects)))'
+          --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 
