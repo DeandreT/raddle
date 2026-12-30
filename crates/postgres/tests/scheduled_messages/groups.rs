@@ -5,6 +5,108 @@ use super::{
 
 const GROUP: &str = "booking/1";
 
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn promotion_fences_stale_group_changes_during_execution(pool: PgPool) {
+    use super::{DeliveryKind, Duration, JobStatus};
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    let store = Store::new(pool.clone());
+    sqlx::query("CREATE TABLE promotion_effects(job_id uuid PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let due = DateTime::from_timestamp(Utc::now().timestamp() + 600, 0).unwrap();
+    let later = due + TimeDelta::hours(1);
+    for change in [cancel(), ScheduleChange::Reschedule(later)] {
+        let wire = Envelope::encode(&Order(7)).unwrap();
+        let id = grouped(&store, "shop", &wire, &[local("race", due)], GROUP).await[0];
+        // The lazy pool opens its first connection for the selection. Pause
+        // its first reuse, after the read commits and before the mutation.
+        let (selected, selection) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let gate = Mutex::new(Some((selected, resumed)));
+        let management = PgPoolOptions::new()
+            .max_connections(1)
+            .before_acquire(move |_, _| {
+                let handoff = gate.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some((selected, resumed)) = handoff {
+                        selected.send(()).unwrap();
+                        resumed.await.unwrap();
+                    }
+                    Ok(true)
+                })
+            })
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let manager = Store::new(management.clone());
+        let query = ScheduledMessageQuery::default();
+        let change = manager.change_scheduled_bookings("shop", &query, Some(GROUP), change, 1);
+        let promote = async {
+            selection.await.unwrap();
+            // Advance only the public claim clock to the exact due instant.
+            // Management still sees a future row, so time alone cannot fence it.
+            let claims = store
+                .claim_for(DeliveryKind::Local, "race", 1, Duration::from_secs(30), due)
+                .await
+                .unwrap();
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].id(), id);
+            let mut execution = store.execution(&claims[0], due).await.unwrap();
+            sqlx::query("INSERT INTO promotion_effects VALUES ($1)")
+                .bind(id)
+                .execute(execution.connection())
+                .await
+                .unwrap();
+            resume.send(()).unwrap();
+            execution
+        };
+        // Keep the execution transaction and its lock alive through the result.
+        let (result, execution) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(change, promote)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap(),
+            ScheduleChangeResult {
+                unavailable: 1,
+                ..Default::default()
+            }
+        );
+        execution.commit(due).await.unwrap();
+        management.close().await;
+        let job = store.inspect("shop", id).await.unwrap().unwrap();
+        assert_eq!((job.status, job.attempts), (JobStatus::Completed, 1));
+        let custody: (DateTime<Utc>, i64, i64) = sqlx::query_as(
+            "SELECT available_at, (SELECT count(*) FROM promotion_effects WHERE job_id=$1),
+             (SELECT count(*) FROM raddle_discard_audit WHERE job_id=$1)
+             FROM raddle_jobs WHERE id=$1 AND tenant='shop' AND scheduled_group=$2",
+        )
+        .bind(id)
+        .bind(GROUP)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(custody, (due, 1, 0));
+        assert!(
+            store
+                .claim_for(
+                    DeliveryKind::Local,
+                    "race",
+                    1,
+                    Duration::from_secs(30),
+                    later
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 fn cancel() -> ScheduleChange<'static> {
     ScheduleChange::Cancel {
         actor: "operator",

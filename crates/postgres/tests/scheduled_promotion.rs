@@ -224,6 +224,7 @@ async fn booked_and_released_attempts_reach_handlers_without_rewriting_the_origi
             Some(Value::Null)
         );
         assert_eq!(fields.remove("activity_generation"), Some(Value::Null));
+        assert_eq!(fields.remove("unknown_json"), Some(Value::Null));
         assert_eq!(fields.remove("scheduled_group"), Some(Value::Null));
         assert_eq!(upgraded, original);
     }
