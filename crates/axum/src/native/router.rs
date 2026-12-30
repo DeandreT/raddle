@@ -26,6 +26,7 @@ type Action = Arc<
     dyn Fn(Request, Option<String>) -> BoxFuture<'static, Result<Response, Problem>> + Send + Sync,
 >;
 struct Entry {
+    json_patch: bool,
     contract: Arc<EndpointContract>,
     operation_id: String,
     version: Option<String>,
@@ -33,6 +34,13 @@ struct Entry {
     resource: Option<Arc<str>>,
     forwarding: Arc<[super::HttpForwarding]>,
     replay_mode: Option<super::ReplayMode>,
+}
+
+impl Entry {
+    fn accepts(&self, media: Option<&str>) -> bool {
+        self.contract.accepts.as_deref() == media
+            || (self.json_patch && media == Some("application/json"))
+    }
 }
 
 /// Native registration router and OpenAPI producer; never creates another runtime.
@@ -183,6 +191,7 @@ impl NativeApiBuilder {
             })
         });
         let EndpointRegistration {
+            json_patch,
             endpoint,
             mut contract,
             writers,
@@ -287,7 +296,8 @@ impl NativeApiBuilder {
                 if existing == path
                     && entries.iter().any(|entry| {
                         entry.contract.method == contract.method
-                            && ((entry.contract.accepts == contract.accepts
+                            && (((entry.accepts(contract.accepts.as_deref())
+                                || (json_patch && entry.accepts(Some("application/json"))))
                                 && (&entry.version == version
                                     || entry.version.is_none()
                                     || version.is_none()))
@@ -322,7 +332,7 @@ impl NativeApiBuilder {
             }
         }
         let mut schemas = self.schemas.clone();
-        let operation = operation(
+        let mut operation = operation(
             endpoint.as_ref(),
             &contract,
             self.cookie_auth,
@@ -331,6 +341,9 @@ impl NativeApiBuilder {
             writers.as_slice(),
             required_entity.as_ref().map(|required| required.on_missing),
         );
+        if json_patch {
+            super::json_patch::describe(&mut operation, &contract.name, &mut schemas);
+        }
         let runtime = self.runtime.clone();
         let auth = Arc::clone(&self.auth);
         let action_contract = Arc::clone(&contract);
@@ -425,6 +438,7 @@ impl NativeApiBuilder {
             self.operation_ids
                 .insert(operation_id.clone(), (path.clone(), contract.method));
             self.routes.entry(path).or_default().push(Entry {
+                json_patch,
                 contract: Arc::clone(&contract),
                 operation_id,
                 version,
@@ -643,7 +657,7 @@ async fn dispatch(entries: Arc<Vec<Entry>>, request: Request) -> Response {
             .any(|entry| entry.contract.accepts.is_some());
         if has_media {
             matching.retain(|entry| {
-                entry.contract.accepts.as_deref() == media
+                entry.accepts(media)
                     && !entry
                         .contract
                         .accepts

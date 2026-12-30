@@ -1,6 +1,9 @@
 //! Selected JSON conversion through an actual mounted endpoint.
 #![allow(clippy::unwrap_used)]
 
+#[path = "native_json_decoder/json_patch.rs"]
+mod json_patch;
+
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
