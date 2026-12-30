@@ -27,6 +27,9 @@ use crate::{
     ScheduleResult,
 };
 
+mod replies;
+pub use replies::{CoreReplyMode, CoreRequester};
+
 /// Case-sensitive prefix stripped when forwarding a failed JetStream message
 /// to a Wolverine dead-letter subject (lowercase `nats-*` diagnostics remain).
 pub const CONTROL_HEADER_PREFIX: &str = "Nats-";

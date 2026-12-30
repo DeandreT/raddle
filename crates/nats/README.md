@@ -9,6 +9,26 @@ Explicit Core NATS and JetStream messaging. Core socket flushing is unconfirmed;
 JetStream publishing waits for the broker's correlated PubAck. Neither attests
 business completion or application database custody.
 
+With `wolverine-interop`, call `wolverine::CoreReplyMode::Managed { service:
+"orders", prefix: Some("app.acme") }.open(core, codec)` once on the Core
+connection selected for that tenant. Allow `app.acme.wolverine.response.`
+in the codec's NATS reply allowlist and restrict broker permissions to the
+tenant namespace. `None` as the prefix starts the subject at `wolverine.response`.
+The requester subscribes to a private service/node subject and its `.>` wildcard.
+Each request advertises the base in `reply-uri` and appends the envelope ID
+to the wire reply subject. Use a fresh ID per call and set `reply_requested`
+to the expected wire alias or request an empty acknowledgement. A remote
+`FailureAck` is a correlated failure, never a successful application response.
+
+Share the requester across concurrent calls up to `Bounds::prefetch`.
+Cancellation and timeout release the waiter; the remote operation may still
+complete. Await `shutdown()` to withdraw both subscriptions and join the
+listener without draining the connection. Subscription permission errors
+can arrive asynchronously through the client's event callback.
+`CoreReplyMode::Disabled` (the default) opens no subscriptions and returns
+`None`. Keep using `WolverineNatsPeer::send_core` with your own reply listener
+in that mode. No application listener is selected implicitly.
+
 With `wolverine-interop`, register `wolverine::WolverinePublisher::new(js, codec)`
 as a remote MessageBus destination for confirmed Wolverine-framed JetStream
 sends. This one-way adapter rejects native RPC headers and carries envelope
