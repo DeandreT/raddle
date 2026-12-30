@@ -264,6 +264,32 @@ impl TrackedSession {
         Ok(value)
     }
 
+    /// Like [`Self::execute_and_wait`], with one positive budget shared by the
+    /// action and automatic local delivery drain. Timing out does not cancel
+    /// buffered work that was already admitted.
+    pub async fn execute_and_wait_with_deadline<T, E>(
+        &self,
+        timeout: Duration,
+        action: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, ExecuteError<E>> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .filter(|_| !timeout.is_zero())
+            .ok_or(ExecuteError::InvalidTimeout)?;
+        let execution = self.state.begin_execution(true)?;
+        let value = timeout_at(deadline, action)
+            .await
+            .map_err(|_| ExecuteError::ActionTimedOut)?
+            .map_err(ExecuteError::Action)?;
+        if Instant::now() >= deadline {
+            return Err(ExecuteError::ActivityTimedOut);
+        }
+        timeout_at(deadline, execution.wait_for_deliveries())
+            .await
+            .map_err(|_| ExecuteError::ActivityTimedOut)??;
+        Ok(value)
+    }
+
     /// Runs an action and an explicit completion condition under one deadline.
     ///
     /// The condition sees observations from the start of this action, including
