@@ -394,6 +394,56 @@ async fn failure_matches_only_on_the_selected_bus_and_history_is_session_local()
 }
 
 #[tokio::test(start_paused = true)]
+async fn action_and_automatic_drain_share_one_deadline() {
+    let (queue, runner) = LocalQueue::new(queue(QueueMode::Buffered)).unwrap();
+    let mut host = Host::new(BUDGET).unwrap();
+    runner.attach(&mut host, "children").unwrap();
+    let shutdown = host.handle();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.local("children", queue).unwrap();
+    builder.route::<Child>("children").unwrap();
+    builder
+        .handle("children", |_: Child, _| async { Ok(()) })
+        .unwrap();
+    let bus = builder.build();
+    let session = bus.track_activity().unwrap();
+    let action = async || {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        bus.send(&Child(1), origin("fixture")).await
+    };
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        session
+            .execute_and_wait_with_deadline(BUDGET, action())
+            .await,
+        Err(ExecuteError::ActivityTimedOut)
+    ));
+    assert_eq!(start.elapsed(), BUDGET);
+    let admitted = session.history().records[0].clone();
+    assert_eq!(admitted.kind, ActivityKind::Dispatched);
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        session.execute_and_wait(BUDGET, action()).await,
+        Err(ExecuteError::ActivityTimedOut)
+    ));
+    assert_eq!(start.elapsed(), BUDGET + Duration::from_secs(3));
+    let task = tokio::spawn(host.run());
+    let done = session.wait_for_message::<Child>(BUDGET).await.unwrap();
+    assert_eq!(done.message_id, admitted.message_id);
+    assert_eq!(done.kind, ActivityKind::Succeeded);
+    session
+        .execute_and_wait_with_deadline(BUDGET, bus.send(&Child(2), origin("fixture")))
+        .await
+        .unwrap();
+    shutdown.shutdown();
+    tokio::time::timeout(BUDGET, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn execute_and_wait_includes_queued_and_running_children_after_action_returns() {
     let (root_queue, _) = LocalQueue::new(queue(QueueMode::Inline)).unwrap();
     let (child_queue, runner) = LocalQueue::new(queue(QueueMode::Buffered)).unwrap();
