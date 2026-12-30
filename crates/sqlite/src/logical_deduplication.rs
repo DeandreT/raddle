@@ -90,6 +90,7 @@ impl LogicalDeduplicationMode {
         connection: &mut SqliteConnection,
         logical_id: &str,
         window: TimeDelta,
+        owner: Option<uuid::Uuid>,
     ) -> Result<bool, Error> {
         let expires_at = Utc::now()
             .checked_add_signed(window)
@@ -112,9 +113,18 @@ impl LogicalDeduplicationMode {
         let result = insert
             .bind(logical_id)
             .bind(expires_at.timestamp_micros())
-            .execute(connection)
+            .execute(&mut *connection)
             .await?;
-        Ok(result.rows_affected() == 1)
+        if result.rows_affected() == 1 {
+            return Ok(true);
+        }
+        match owner {
+            Some(envelope) => {
+                self.finish_reservation(connection, logical_id, envelope, expires_at)
+                    .await
+            }
+            None => Ok(false),
+        }
     }
 
     pub(crate) async fn delete_expired(

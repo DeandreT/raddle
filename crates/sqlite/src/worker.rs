@@ -52,8 +52,9 @@ impl Registration {
                 Some(suffix) => Cow::Owned(format!("{id}{suffix}")),
                 None => Cow::Borrowed(id.as_str()),
             };
+            let owner = logical.suffix.is_none().then(|| envelope.id());
             if !mode
-                .try_claim(scope.connection(), &id, logical.window)
+                .try_claim(scope.connection(), &id, logical.window, owner)
                 .await?
             {
                 // Consume this inbox delivery without executing business work.
@@ -122,6 +123,9 @@ impl Worker {
     /// stable name does not move claims made under its old configuration.
     ///
     /// The claim commits with this SQLite execution; failure rolls it back.
+    /// After [`Store::enable_logical_claim_recovery`], a file-wide registration
+    /// can finish its own envelope's reservation. Rollback restores ownership.
+    /// Chain-scoped registrations still claim only their suffixed keys.
     /// A duplicate completes its inbox job without invoking the handler.
     /// An expired claim still refuses repeats until explicitly reaped.
     pub fn handle_deduplicated<M, F>(

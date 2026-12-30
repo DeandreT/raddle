@@ -30,6 +30,36 @@ impl LogicalDeduplicationMode {
         .fetch_one(connection)
         .await?)
     }
+
+    // Called only on conflict inside the fenced business transaction. A NULL
+    // owner represents a retained key and never matches an envelope again.
+    pub(super) async fn finish_reservation(
+        self,
+        connection: &mut SqliteConnection,
+        id: &str,
+        envelope: Uuid,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool, Error> {
+        if !self.has_owner(connection).await? {
+            return Ok(false);
+        }
+        let sql = format!(
+            "UPDATE {} SET envelope_id=NULL,expires_at=max(expires_at,?)
+             WHERE {}=? AND envelope_id=?",
+            self.table(),
+            self.key()
+        );
+        let query = sqlx::query(&sql).bind(expires_at.timestamp_micros());
+        let query = match self {
+            Self::CompareByHash => query.bind(Sha256::digest(id.as_bytes()).to_vec()),
+            Self::CompareByString => query.bind(id),
+        };
+        let result = query
+            .bind(envelope.as_bytes().as_slice())
+            .execute(connection)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
 }
 
 fn validate(id: &str) -> Result<(), Error> {

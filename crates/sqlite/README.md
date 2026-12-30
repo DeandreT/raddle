@@ -160,6 +160,14 @@ can extend an owned reservation. `logical_claim_exists` leaves expiry intact.
 an ownerless claim, including one protecting a completed effect. Keep physical
 delivery exclusive even when renewing a reservation.
 
+Until reaped or explicitly released, even an expired reservation blocks
+other envelopes. The original envelope can still recover it after restart
+or replay. Its file-wide handler commits the effect, clears the owner and
+keeps the later of the existing expiry and a fresh window. The completed
+key then blocks even the original. Rollback restores the reservation.
+Physical job leases and generations still fence execution independently.
+Chain-scoped handlers claim only their suffixed keys.
+
 - [Backend guarantees and qualification](https://github.com/DeandreT/raddle/blob/main/docs/adapters.md)
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
