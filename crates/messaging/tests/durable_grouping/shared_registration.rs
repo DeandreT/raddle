@@ -308,3 +308,160 @@ async fn inherited_batch_holds_the_individual_slot_while_explicit_queue_progress
         settle(&batch, name, grouping, None).await;
     }
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn redelivery_fills_only_the_missing_batch_branch(pool: PgPool) {
+    // Keep unmatched jobs and receipts visible. Either missing side fails
+    // non-null decoding, including a batch job without its branch receipt.
+    async fn branches(
+        pool: &PgPool,
+        root: &Envelope,
+        expected: &[(&str, &str, i32)],
+    ) -> Vec<(uuid::Uuid, i16, Vec<u8>)> {
+        let rows = sqlx::query_as::<_, (String, String, i32, uuid::Uuid, i16, Vec<u8>)>(
+            "SELECT r.destination,j.status,j.attempts,j.id,j.grouping_slot,r.route_plan
+             FROM raddle_grouping_receipts r FULL JOIN raddle_jobs j
+               ON j.id=r.job_id AND j.destination=r.destination
+              AND j.source=r.source AND j.tenant=r.tenant AND j.message_id=r.root_id
+              AND r.source='fixture' AND r.tenant='trusted' AND r.root_id=$1
+               AND r.original=$2 AND r.path='[]'::jsonb
+               AND j.grouping_domain='updates' AND j.grouping_group='hot'::bytea
+             ORDER BY r.destination",
+        )
+        .bind(root.id())
+        .bind(root.to_vec().unwrap())
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), expected.len());
+        rows.into_iter()
+            .zip(expected)
+            .map(|((name, status, attempts, id, slot, plan), expected)| {
+                assert_eq!((name.as_str(), status.as_str(), attempts), *expected);
+                (id, slot, plan)
+            })
+            .collect()
+    }
+
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    store.set_capacity("trusted", 1).await.unwrap();
+    sqlx::query("CREATE TABLE business(id integer PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (direct, mut results) = receiver(store, false);
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.partitioned_durable(&direct).unwrap();
+    let shared = builder
+        .batch_for::<Individual>("updates-batch", "individual")
+        .unwrap();
+    builder.route::<Individual>("individual").unwrap();
+    builder.route::<Individual>("updates-batch").unwrap();
+    let mut routing = RoutingConfig::default();
+    routing
+        .declare(MessageDeclaration::of::<Individual>(MessageRole::Handled).unwrap())
+        .unwrap();
+    routing
+        .grouping()
+        .rule(GroupingRule::properties(vec!["group".into()]).unwrap())
+        .unwrap();
+    let bus = builder.build_routed(routing).unwrap();
+    let root = Envelope::encode(&Individual {
+        id: 42,
+        group: "hot".into(),
+    })
+    .unwrap();
+    // One real tenant budget: the ordinary branch commits admission first.
+    assert!(matches!(
+        bus.receive(
+            &JsonIngress::new(Default::default()),
+            &root.to_vec().unwrap(),
+            origin(),
+            Utc::now(),
+            true,
+        )
+        .await,
+        Err(raddle_messaging::IngressError::Admission(
+            raddle_messaging::BusError::Storage(raddle_postgres::Error::Capacity)
+        ))
+    ));
+    let first = branches(&pool, &root, &[("individual", "ready", 0)]).await;
+    assert_eq!(direct.run_once().await.unwrap(), 1);
+    assert_eq!(results.try_recv().unwrap(), 42);
+    assert_eq!(
+        branches(&pool, &root, &[("individual", "completed", 1)]).await,
+        first
+    );
+
+    // Only this recovery needs the quota freed by ordinary completion.
+    ingress(&bus, &root).await;
+    let recovered = branches(
+        &pool,
+        &root,
+        &[
+            ("individual", "completed", 1),
+            ("updates-batch", "ready", 0),
+        ],
+    )
+    .await;
+    assert_eq!(recovered[0], first[0]);
+    assert_ne!(recovered[0].0, recovered[1].0);
+    assert_eq!(recovered[0].1, recovered[1].1);
+    assert_eq!(recovered[0].2, recovered[1].2);
+    let batch = BatchStore::new(pool.clone());
+    batch
+        .assemble_grouped(
+            "updates-batch",
+            &shared,
+            Options::new(1, Duration::from_millis(50), 8).unwrap(),
+            Utc::now(),
+            |_| Ok(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let Some(claim) = batch
+                .claim_grouped("updates-batch", &shared, Utc::now(), TIMEOUT)
+                .await
+                .unwrap()
+            {
+                break claim;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut execution = batch.execution(&claim, Utc::now(), TIMEOUT).await.unwrap();
+    let (view, scope) = execution.parts();
+    assert_eq!(view.key().group(), Some("hot"));
+    assert_eq!(view.originals().len(), 1);
+    assert_eq!(view.originals()[0].context.delivery_id, recovered[1].0);
+    let value = view.originals()[0].value.decode::<Individual>().unwrap();
+    sqlx::query("INSERT INTO business(id) VALUES ($1)")
+        .bind(-value.id)
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    let resolution = Resolution::committed(view.originals());
+    execution
+        .settle(resolution, Utc::now(), Utc::now())
+        .await
+        .unwrap();
+    drop(claim);
+    let settled = [
+        ("individual", "completed", 1),
+        ("updates-batch", "completed", 1),
+    ];
+    assert_eq!(branches(&pool, &root, &settled).await, recovered);
+    let effects =
+        || sqlx::query_scalar::<_, i32>("SELECT id FROM business ORDER BY id").fetch_all(&pool);
+    assert_eq!(effects().await.unwrap(), [-42, 42]);
+    ingress(&bus, &root).await;
+    assert_eq!(branches(&pool, &root, &settled).await, recovered);
+    assert_eq!(effects().await.unwrap(), [-42, 42]);
+}
