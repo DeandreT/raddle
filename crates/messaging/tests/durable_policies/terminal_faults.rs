@@ -16,8 +16,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-#[path = "../support/failure_capture.rs"]
-mod failure_capture;
+use super::failure_capture;
 
 const BOUND: Duration = Duration::from_secs(30);
 const NOTIFICATION_BUDGET: Duration = Duration::from_secs(45);
