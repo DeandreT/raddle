@@ -95,6 +95,7 @@ public sealed partial class RaddleHost : IAsyncDisposable
         {
             ObjectDisposedException.ThrowIf(stopping, this);
             var operation = new Operation { Token = token };
+            token.ThrowIfCancellationRequested();
             long id = Check(NativeMethods.Submit(host, bytes));
             operation.Registration = token.Register(() => NativeMethods.Cancel(host, id));
             pending.Add(id, operation);
