@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use raddle::routing::WireMessageType;
 use raddle::transport::{
     ReceiveEndpointMode, ReceiveGuard, ReceiveIdempotency, ReceiveIdempotencyError, Topic,
     TopicError, Transport, TransportError,
@@ -919,7 +920,20 @@ impl BusBuilder {
     }
     /// Adds one exact contract-to-endpoint route, with at most 16 destinations.
     pub fn route<M: WireMessage>(&mut self, endpoint: &str) -> Result<(), BusError> {
-        let key = key::<M>()?;
+        self.route_key(key::<M>()?, endpoint)
+    }
+
+    /// Routes an exact runtime contract. Shares destinations, limits and duplicate
+    /// checks with [`Self::route`]; the endpoint must already be configured.
+    pub fn route_contract(
+        &mut self,
+        contract: &WireMessageType,
+        endpoint: &str,
+    ) -> Result<(), BusError> {
+        self.route_key(contract_key(contract), endpoint)
+    }
+
+    fn route_key(&mut self, key: Key, endpoint: &str) -> Result<(), BusError> {
         if !self.endpoints.contains_key(endpoint) {
             return Err(BusError::Invalid("unknown endpoint"));
         }
@@ -1012,6 +1026,33 @@ impl BusBuilder {
         })
     }
 
+    /// Registers one local handler for an exact runtime contract. A typed handler
+    /// for the same endpoint and contract is a duplicate. Configure routes separately.
+    ///
+    /// Protected framing fails before the handler starts. Read the JSON body with
+    /// [`Envelope::plaintext_payload`]. As with [`Self::handle`], cancellation or
+    /// timeout drops unfinished work, without reversing earlier effects.
+    pub fn handle_contract<F, Fut>(
+        &mut self,
+        endpoint: &str,
+        contract: &WireMessageType,
+        handler: F,
+    ) -> Result<(), BusError>
+    where
+        F: Fn(MessageContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), QueueError>> + Send + 'static,
+    {
+        self.register_local(
+            endpoint,
+            || Ok(contract_key(contract)),
+            Envelope::require_plaintext,
+            move |(), context| {
+                let handled = handler(context);
+                async move { handled.await.map(|()| Vec::new()) }
+            },
+        )
+    }
+
     /// Registers an ordinary local handler with opt-in business-member logging.
     ///
     /// The audit runs after decoding, when the admitted handler starts. It is
@@ -1047,10 +1088,25 @@ impl BusBuilder {
         F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<Vec<Envelope>, QueueError>> + Send + 'static,
     {
+        self.register_local(endpoint, key::<M>, Envelope::decode::<M>, handler)
+    }
+
+    fn register_local<M, F, Fut>(
+        &mut self,
+        endpoint: &str,
+        message_key: impl FnOnce() -> Result<Key, BusError>,
+        decode: impl Fn(&Envelope) -> Result<M, WireError> + Copy + Send + Sync + 'static,
+        handler: F,
+    ) -> Result<(), BusError>
+    where
+        M: Send + 'static,
+        F: Fn(M, MessageContext) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<Envelope>, QueueError>> + Send + 'static,
+    {
         if !matches!(self.endpoints.get(endpoint), Some(Endpoint::Local(_))) {
             return Err(BusError::Invalid("handler needs a local endpoint"));
         }
-        let key = (endpoint.to_owned(), key::<M>()?);
+        let key = (endpoint.to_owned(), message_key()?);
         if self.handlers.contains_key(&key) {
             return Err(BusError::Invalid("duplicate handler"));
         }
@@ -1060,10 +1116,7 @@ impl BusBuilder {
             let handler = Arc::clone(&handler);
             let endpoint = Arc::clone(&endpoint);
             Box::pin(async move {
-                let message = context
-                    .envelope()
-                    .decode::<M>()
-                    .map_err(|_| QueueError::Handler)?;
+                let message = decode(context.envelope()).map_err(|_| QueueError::Handler)?;
                 let observation = context
                     .bus()
                     .and_then(|bus| bus.1.received(&endpoint, &context, None));
@@ -1746,10 +1799,14 @@ impl Drop for CancelOnDrop {
     }
 }
 
+fn contract_key(contract: &WireMessageType) -> Key {
+    (contract.name().to_owned(), contract.version().get())
+}
+
 fn key<M: WireMessage>() -> Result<Key, BusError> {
-    raddle::routing::WireMessageType::of::<M>()
-        .map_err(|_| BusError::Invalid("invalid contract"))?;
-    Ok((M::NAME.to_owned(), M::VERSION))
+    WireMessageType::of::<M>()
+        .map(|contract| contract_key(&contract))
+        .map_err(|_| BusError::Invalid("invalid contract"))
 }
 pub(crate) fn validate_timeout(timeout: Duration) -> Result<(), BusError> {
     if timeout < Duration::from_millis(1) || timeout > Duration::from_secs(3600) {
