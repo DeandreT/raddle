@@ -94,6 +94,10 @@ impl SelectedRpc {
         format!("selected-v2:{}", self.codecs.default_media())
     }
 
+    pub(crate) fn media(&self) -> &str {
+        self.codecs.default_media()
+    }
+
     pub(crate) fn encode(&self, envelope: &Envelope) -> Result<Vec<u8>, BusError> {
         self.codecs
             .encode(envelope)

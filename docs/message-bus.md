@@ -223,6 +223,27 @@ there is no distributed transaction spanning independent stores.
 
 ## Native transport request/reply
 
+Use `bus.invoke_at(&alias, query, origin).await` when a particular service
+must answer. Construct an `EndpointAlias` from a trusted application choice
+or use `bus.resolve_endpoint_uri(uri)?` with a registered scheme. The alias
+must identify a registered remote endpoint accepted by the invoker. It needs
+no publication subscription. Explicit calls bypass local handlers and automatic
+routes, with no fallback on refusal, failure or timeout. Ordinary `invoke`
+remains local-first and requires a unique automatic destination for remote calls.
+
+`invoke_at_context(&alias, query, context, options)` preserves the authenticated
+origin, envelope, timestamp and cancellation signal. Process-local attachments
+stay with the caller. Both remote switches and deadlines apply. Cancelling the
+wait does not undo peer work.
+
+The bus checks the endpoint's tenant policy before calling the invoker.
+`ReplyHubInvoker` checks its responder map and the selected request and reply
+names and versions before registering a waiter. The TCP request publisher
+also checks the alias's framing, media and request codec. Custom transports
+with selectable codecs should implement or delegate `preflight_rpc_codec`;
+custom invokers can check typed pairs in `preflight_invocation`. Configure
+both peers consistently: these local checks cannot inspect a remote listener.
+
 `ReplyHubInvoker<T>` implements `RemoteInvoker` over the public confirmed
 `Transport` contract. Configure aliases, an expected authenticated responder per
 alias, a bounded waiter capacity and a reply endpoint. The application owns its
