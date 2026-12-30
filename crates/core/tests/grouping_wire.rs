@@ -145,6 +145,39 @@ fn finite_slots_cover_every_slot_are_stable_and_release_without_key_state() {
 }
 
 #[test]
+fn grouped_slot_v1_vectors_match_across_processes() {
+    const CHILD: &str = "RADDLE_GROUPED_SLOT_V1_CHILD";
+    let child = std::env::var_os(CHILD).is_some();
+    let id = Uuid::from_u128(if child { 2 } else { 1 });
+    let slots = SlotSet::new("orders", 7).unwrap();
+    for (group, expected) in [("order-42", 1), ("東京/☕", 4), ("", 3)] {
+        assert_eq!(
+            slots.slot("tenant", Some(&GroupId::new(group)), id),
+            expected,
+            "group {group:?}, message {id}"
+        );
+    }
+    if child {
+        println!("slot-v1:{id}");
+        return;
+    }
+
+    // An exact filter with no matching test also exits successfully.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "grouped_slot_v1_vectors_match_across_processes",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let marker = format!("slot-v1:{}", Uuid::from_u128(2));
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&marker));
+}
+
+#[test]
 fn dispatch_debug_does_not_disclose_group_or_transport_key() {
     let options = DispatchOptions {
         group: Some(GroupId::new("private-group")),
