@@ -114,4 +114,15 @@ jobs:
           cp native/target/release/libraddle_native.so "$out/"
           cd "$out"
           timeout --kill-after=10s 90s dotnet Consumer.dll | tee "$RUNNER_TEMP/consumer.log"
+          grep -Fx 'Pre-cancelled admission preserved the only slot.' "$RUNNER_TEMP/consumer.log"
           grep -Fx 'Raddle managed consumer passed.' "$RUNNER_TEMP/consumer.log"
+      - name: Reject an incomplete v1 library before native host creation
+        working-directory: bindings/dotnet
+        shell: bash
+        run: |
+          probe=$(mktemp -d "$RUNNER_TEMP/incomplete.XXXXXXXX")
+          cp src/Consumer/bin/Release/net10.0/{Consumer.dll,Consumer.deps.json,Consumer.runtimeconfig.json,Raddle.dll} "$probe/"
+          cc -shared -fPIC -I native/include src/Consumer/incomplete.c -o "$probe/libraddle_native.so"
+          cd "$probe"
+          timeout --kill-after=5s 15s dotnet Consumer.dll --expect-incomplete-abi | tee probe.log
+          grep -Fx 'Raddle ABI v1 missing raddle_v1_close.' probe.log

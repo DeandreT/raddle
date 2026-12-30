@@ -124,9 +124,15 @@ in locked mode, then build it in Release with `--no-restore`. The project
 reference compiles the library and its `LibraryImport` generator. Neither
 project has a NuGet package dependency. For Linux x64, put the matching
 `libraddle_native.so` beside `Consumer.dll`, then run `dotnet Consumer.dll`
-from that output directory. The consumer fails on a missing library, failed
-assertion or timeout. It checks managed delivery, reverse-order replies,
-fanout, cancellation, deadline expiry and joined shutdown.
+from that output directory. Before creating the first host, the client checks
+all ten v1 exports and binds every import to that same image. This checks the
+export surface only. The caller must supply a trusted, matching build.
+
+The consumer checks that a pre-cancelled admission leaves the only slot free,
+then exercises delivery, reverse-order replies, fanout, cancellation, deadline
+expiry and joined shutdown. Linux CI also runs a separate consumer process
+with `--expect-incomplete-abi` against a test library missing `raddle_v1_close`.
+It must report that missing export before calling any native operation.
 
 Use `csharpier check src` with an existing installation for formatting checks.
 For build diagnostics add `-bl:<private-path>` to the build. For a running

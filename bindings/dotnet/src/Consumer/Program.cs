@@ -1,8 +1,55 @@
 using Raddle;
 
-// Exercise only the public client. Missing exports or a missing shared library must fail.
+if (args is ["--expect-incomplete-abi"])
+{
+    try
+    {
+        await using var unexpected = new RaddleBuilder()
+            .Handle(new WireContract<int>("probe", 1), (_, _) => ValueTask.CompletedTask)
+            .Start();
+        throw new InvalidOperationException("Started a host with an incomplete ABI.");
+    }
+    catch (BadImageFormatException error) when (error.Message == "Raddle ABI v1 missing raddle_v1_close.")
+    {
+        Console.WriteLine(error.Message);
+        return;
+    }
+}
+
+await PreCancelledAsync().WaitAsync(TimeSpan.FromSeconds(10));
+Console.WriteLine("Pre-cancelled admission preserved the only slot.");
 await ExerciseAsync().WaitAsync(TimeSpan.FromSeconds(30));
 Console.WriteLine("Raddle managed consumer passed.");
+
+static async Task PreCancelledAsync()
+{
+    var route = new WireContract<int>("probe", 1);
+    int calls = 0;
+    await using var host = new RaddleBuilder()
+        .Handle(
+            route,
+            (value, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                Require(value == 2);
+                return ValueTask.CompletedTask;
+            }
+        )
+        .Start(new HostOptions { Concurrency = 1 });
+
+    var cancelled = new CancellationToken(canceled: true);
+    try
+    {
+        _ = host.Admit(route, 1, cancelled);
+        throw new InvalidOperationException("Pre-cancelled admission returned a task.");
+    }
+    catch (OperationCanceledException error) when (error.CancellationToken == cancelled) { }
+
+    Require(calls == 0);
+    await host.Admit(route, 2);
+    await host.StopAsync();
+    Require(calls == 1);
+}
 
 static async Task ExerciseAsync()
 {
