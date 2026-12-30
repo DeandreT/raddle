@@ -150,6 +150,8 @@ access. These checks do not claim live Azure identity or network qualification.
 `raddle-testkit` provides deterministic clocks, bounded transport fault scripts,
 and shared custody checks. See [qualification](docs/qualification.md) for fuzzing,
 database, feature-isolation, and native platform gates.
+See [Wolverine parity](docs/qualification.md#wolverine-parity) for the rolling
+stable target, unreleased changes and limits of historical comparisons.
 
 The repository pins Rust in `rust-toolchain.toml`. Run:
 
