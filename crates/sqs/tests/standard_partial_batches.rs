@@ -20,6 +20,9 @@ use sha2::{Digest, Sha256};
 #[path = "standard_partial_batches/attributes.rs"]
 mod attributes;
 
+#[cfg(feature = "assigned-native-ack")]
+#[path = "standard_partial_batches/native.rs"]
+mod native;
 #[cfg(feature = "assigned-shards")]
 #[path = "standard_partial_batches/shards.rs"]
 mod shards;
