@@ -5,6 +5,7 @@ use std::time::Duration;
 use raddle::SubscriptionName;
 use raddle::transport::{Transport, TransportError};
 use raddle::wire::{Envelope, EnvelopeLimits};
+use rdkafka::config::ClientConfig;
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{Header as NativeHeader, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
@@ -46,6 +47,28 @@ impl Publisher {
         settings: ClientSettings,
         routes: BTreeMap<String, Topic>,
     ) -> Result<Self, Error> {
+        Self::connect_configured(settings.limits, routes, move || settings.producer_config()).await
+    }
+
+    /// Apply Wolverine 7.4.4 producer defaults to application-owned native options.
+    /// Keys remain the exact bytes supplied by the caller. The application deadline
+    /// may expire before native delivery; a timed-out send is still uncertain.
+    pub async fn connect_wolverine_v7(
+        native: ClientConfig,
+        limits: Limits,
+        routes: BTreeMap<String, Topic>,
+    ) -> Result<Self, Error> {
+        Self::connect_configured(limits, routes, move || {
+            ClientSettings::v7_producer_config(native, limits)
+        })
+        .await
+    }
+
+    async fn connect_configured(
+        limits: Limits,
+        routes: BTreeMap<String, Topic>,
+        resolve: impl FnOnce() -> Result<ClientConfig, Error> + Send + 'static,
+    ) -> Result<Self, Error> {
         if routes.is_empty()
             || routes.len() > 1024
             || routes
@@ -55,15 +78,14 @@ impl Publisher {
             return Err(Error::Configuration);
         }
         tokio::task::spawn_blocking(move || {
-            let producer: FutureProducer<QuietContext> = settings
-                .producer_config()?
+            let producer: FutureProducer<QuietContext> = resolve()?
                 .create_with_context(QuietContext)
                 .map_err(|_| Error::Configuration)?;
             // A metadata request for all visible topics cannot accidentally
             // request creation of an unknown configured name.
             let metadata = producer
                 .client()
-                .fetch_metadata(None, Timeout::After(settings.limits.deadline))
+                .fetch_metadata(None, Timeout::After(limits.deadline))
                 .map_err(|_| Error::Uncertain)?;
             let known_topics = metadata
                 .topics()
@@ -77,8 +99,8 @@ impl Publisher {
             Ok(Self {
                 producer: Arc::new(producer),
                 routes,
-                limits: settings.limits,
-                admission: Semaphore::new(settings.limits.max_pending),
+                limits,
+                admission: Semaphore::new(limits.max_pending),
                 known_topics: RwLock::new(known_topics),
                 metadata_admission: Arc::new(Semaphore::new(1)),
                 tasks: TaskTracker::new(),

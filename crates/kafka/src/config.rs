@@ -4,6 +4,8 @@ use rdkafka::config::ClientConfig;
 
 use crate::Error;
 
+mod v7;
+
 /// An application-configured Kafka topic, not a URI selected by wire metadata.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Topic(String);
@@ -185,16 +187,7 @@ impl ClientSettings {
             native.set("enable.idempotence", "false");
         }
         native.set("message.timeout.ms", self.limits.milliseconds());
-        native.set(
-            "queue.buffering.max.messages",
-            (self.limits.max_pending * 2).to_string(),
-        );
-        native.set(
-            "queue.buffering.max.kbytes",
-            ((self.limits.max_record_bytes * self.limits.max_pending) / 1024)
-                .max(1)
-                .to_string(),
-        );
+        self.bound_producer_queue(&mut native);
         if native.get("linger.ms").is_none() {
             native.set("linger.ms", "250");
         }
@@ -209,6 +202,19 @@ impl ClientSettings {
             native.set("max.in.flight.requests.per.connection", "1");
         }
         Ok(native)
+    }
+
+    fn bound_producer_queue(&self, native: &mut ClientConfig) {
+        native.set(
+            "queue.buffering.max.messages",
+            (self.limits.max_pending * 2).to_string(),
+        );
+        native.set(
+            "queue.buffering.max.kbytes",
+            ((self.limits.max_record_bytes * self.limits.max_pending) / 1024)
+                .max(1)
+                .to_string(),
+        );
     }
 }
 
