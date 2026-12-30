@@ -26,6 +26,9 @@ pub enum Error {
     /// A required document did not exist in the authorized tenant and collection.
     #[error("required SQLite document not found")]
     MissingDocument,
+    /// A detached document no longer matches the stored version at this key.
+    #[error("SQLite document revision conflict")]
+    DocumentConflict,
     /// Transaction encountered a staging failure.
     #[error("transaction is rollback-only")]
     RollbackOnly,

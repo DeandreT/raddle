@@ -17,7 +17,10 @@ use raddle_sqlite::{Delivery, DeliveryKind, Documents, Error, FailureDisposition
 use serde::{Deserialize, Serialize};
 use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 
-const DOCUMENTS_MIGRATION: i64 = 202612060004;
+#[path = "documents/revisions.rs"]
+mod revisions;
+
+const DOCUMENT_MIGRATIONS: [i64; 2] = [202612060004, 202612300002];
 
 #[derive(Deserialize, Serialize)]
 struct Document {
@@ -218,7 +221,7 @@ async fn open_predecessor(path: &Path, template: Option<&Path>) -> Store {
         predecessor
             .migrations
             .to_mut()
-            .retain(|migration| migration.version != DOCUMENTS_MIGRATION);
+            .retain(|migration| !DOCUMENT_MIGRATIONS.contains(&migration.version));
         predecessor.run(&pool).await.unwrap();
         pool.close().await;
     }
@@ -282,10 +285,10 @@ async fn returned_document_decisions_follow_scope_tenant_and_rollback_across_fil
         .collect();
     let before: Vec<_> = expected
         .iter()
-        .filter(|(version, ..)| *version != DOCUMENTS_MIGRATION)
+        .filter(|(version, ..)| !DOCUMENT_MIGRATIONS.contains(version))
         .cloned()
         .collect();
-    assert_eq!(before.len() + 1, expected.len());
+    assert_eq!(before.len() + DOCUMENT_MIGRATIONS.len(), expected.len());
     assert_eq!(journal(&store).await, before);
     let retained = predecessor_jobs(&store).await;
     assert_eq!(retained.len(), 1 + usize::from(template.is_some()));
@@ -469,7 +472,7 @@ async fn returned_document_decisions_follow_scope_tenant_and_rollback_across_fil
         1
     );
     println!(
-        "preserved {} installed SQLite SQLx checksums and {} prior job rows; added only {DOCUMENTS_MIGRATION}",
+        "preserved {} installed SQLite SQLx checksums and {} prior job rows; added only {DOCUMENT_MIGRATIONS:?}",
         before.len(),
         retained.len()
     );

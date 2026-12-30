@@ -13,6 +13,21 @@ scope to include earlier, uncommitted writes in that transaction.
 SQLite has one active writer. Keep handlers short and free of network effects;
 use PostgreSQL when parallel writers or its saga-dispatch features are needed.
 
+## Editing documents across transactions
+
+Run `Store::migrate` before using `Documents::load_revisioned`. It returns
+an optional `(value, revision, write_token)`. Edit the value and keep both
+version fields together. In a later scope, call `update_revisioned` or pass
+the tuple in `StorageAction::Update` or `Store` to `apply_revisioned`.
+`Nothing` leaves both the document and its version unchanged.
+
+Each existing document starts at revision one without re-encoding its bytes.
+Ordinary `Documents::apply` writes also advance the version. Deleting and
+recreating a key gives it a fresh token. A stale or deleted version returns
+`Error::DocumentConflict` and makes the entire scope rollback-only. Reload
+after commit before editing again. Independent files generate their own
+tokens; a byte-for-byte copy carries its source's versions with it.
+
 ## Opt-in local grouping
 
 Migrate the file and upgrade **all** claimers before enabling grouped
