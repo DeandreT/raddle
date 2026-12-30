@@ -84,6 +84,24 @@ pub trait Transport: Send + Sync {
         std::future::ready(Err(TransportError::Rejected))
     }
 
+    /// Whether an expiring scoped send can distinguish confirmation from a
+    /// skipped send. Ordinary `publish_expiring` permits silent expiry.
+    fn supports_confirmed_expiration(&self) -> bool {
+        false
+    }
+
+    /// Honor the trusted tenant and absolute deadline. Only an actual
+    /// confirmation may return success, including when expiry races the send.
+    fn publish_scoped_expiring_confirmed(
+        &self,
+        _destination: &str,
+        _tenant: &str,
+        _envelope: &Envelope,
+        _expires_at: SystemTime,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send {
+        std::future::ready(Err(TransportError::Rejected))
+    }
+
     /// Checks whether this exact envelope's native dispatch metadata can be
     /// preserved and projected at the configured destination. This is a
     /// side-effect-free admission check, not a broker send or custody promise.

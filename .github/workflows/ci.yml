@@ -81,6 +81,17 @@ jobs:
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
+      - name: Check PostgreSQL claim clocks, ownership and expiry
+        run: |
+          check_pg() {
+            cargo nextest run --workspace --locked --features "$TEST_FEATURES" \
+              --test "$1" -E "package(=raddle-postgres) & test(=$2)" \
+              --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+          }
+          check_pg inbox_heartbeat scoped_inbox_fences_selection_expiry_and_both_late_settlements
+          check_pg same_store_queue publication_retries_use_the_claim_clock
+          check_pg same_store_queue exact_remote_rechecks_time_and_authority_after_waiting
+          check_pg same_store_queue exact_remote_expiry_prevents_start
 
   dotnet:
     name: .NET binding (Linux x64)
@@ -98,6 +109,9 @@ jobs:
       - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           global-json-file: bindings/dotnet/global.json
+      - name: Generate and independently verify durable project locks
+        working-directory: bindings/dotnet
+        run: python3 -ISB durable/check_projects.py --generate
       - name: Test the independent ABI workspace and build the shared library
         run: |
           manifest=bindings/dotnet/native/Cargo.toml
@@ -106,6 +120,32 @@ jobs:
           cargo clippy --manifest-path "$manifest" --locked --offline --all-targets -- -D warnings
           cargo nextest run --manifest-path "$manifest" --locked --offline --lib --retries 0 --no-tests fail
           cargo build --manifest-path "$manifest" --locked --offline --release
+      - name: Test the production durable ABI and verify its five exports
+        working-directory: bindings/dotnet/durable/native
+        run: |
+          cargo fetch --locked
+          cargo fmt --check
+          cargo clippy --locked --offline --no-default-features --all-targets -- -D warnings
+          cargo nextest run --locked --offline --no-default-features --lib --retries 0 --no-tests fail
+          cargo build --locked --offline --no-default-features --release --lib
+          python3 -ISB - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+
+          names = ("admit", "claim", "settle", "publish", "receive")
+          expected = {f"raddle_durable_v1_{name}" for name in names}
+          header = Path("include/raddle_durable.h").read_text()
+          declared = set(re.findall(r"\b(raddle_durable_v1_\w+)\(", header))
+          symbols = subprocess.check_output(
+              ["nm", "-D", "--defined-only", "--format=posix", "target/release/libraddle_durable.so"],
+              text=True,
+          )
+          print(symbols)
+          exports = sorted(row.split()[:2] for row in symbols.splitlines())
+          if declared != expected or exports != [[name, "T"] for name in sorted(expected)]:
+              raise SystemExit("Unexpected durable ABI declarations or exports")
+          PY
       - name: Build the package-free apps and run the consumer and hosting controls
         working-directory: bindings/dotnet
         shell: bash

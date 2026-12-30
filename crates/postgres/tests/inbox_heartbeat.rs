@@ -65,6 +65,118 @@ async fn jobs(pool: &PgPool) -> Vec<serde_json::Value> {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn scoped_inbox_fences_selection_expiry_and_both_late_settlements(pool: PgPool) {
+    use raddle_postgres::{FailureDisposition, RetryPolicy};
+    let store = Store::new(pool.clone());
+    let now = database_now(&pool).await;
+    let lease = Duration::from_secs(60);
+    let id = stage(&store, "north", DeliveryKind::Local, "orders", now).await;
+    stage(&store, "north", DeliveryKind::Remote, "orders", now).await;
+    let before = jobs(&pool).await;
+    for (tenant, source, queue) in [
+        ("south", "fixture", "orders"),
+        ("north", "other", "orders"),
+        ("north", "fixture", "audit"),
+    ] {
+        assert!(
+            store
+                .claim_scoped_inbox(tenant, source, queue, lease)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(before, jobs(&pool).await);
+    let take = || store.claim_scoped_inbox("north", "fixture", "orders", lease);
+    let old = take().await.unwrap().unwrap();
+    assert_eq!(old.id(), id);
+    assert!(take().await.unwrap().is_none());
+    sqlx::query(
+        "UPDATE raddle_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let policy = RetryPolicy::default();
+    assert!(matches!(
+        store
+            .settle_failed_inbox(&old, FailureDisposition::Retry, policy, "retry")
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    let current = take().await.unwrap().unwrap();
+    assert_eq!(current.id(), id);
+    assert_eq!(
+        current.envelope().unwrap().id(),
+        old.envelope().unwrap().id()
+    );
+    let active = snapshot(&pool, id).await;
+    assert!(matches!(
+        store.settle_handled_inbox(&[&old]).await,
+        Err(Error::StaleClaim)
+    ));
+    assert!(matches!(
+        store
+            .settle_failed_inbox(&old, FailureDisposition::Reject, policy, "late")
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    assert_eq!(snapshot(&pool, id).await, active);
+    sqlx::query("INSERT INTO raddle_policy_attempts(job_id) VALUES($1)")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .settle_failed_inbox(&current, FailureDisposition::Retry, policy, "retry")
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    sqlx::query("DELETE FROM raddle_policy_attempts WHERE job_id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .settle_failed_inbox(&current, FailureDisposition::Retry, policy, "retry")
+            .await
+            .unwrap(),
+        JobStatus::Ready
+    );
+    sqlx::query(
+        "UPDATE raddle_jobs SET available_at=clock_timestamp(),max_attempts=attempts+1 WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO raddle_endpoint_policy_pauses VALUES('orders',clock_timestamp()+interval '1 hour')")
+        .execute(&pool).await.unwrap();
+    assert!(take().await.unwrap().is_none());
+    sqlx::query("DELETE FROM raddle_endpoint_policy_pauses WHERE destination='orders'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let last = take().await.unwrap().unwrap();
+    assert_eq!(
+        store
+            .settle_failed_inbox(&last, FailureDisposition::Retry, policy, "retry")
+            .await
+            .unwrap(),
+        JobStatus::Dead
+    );
+    assert!(take().await.unwrap().is_none());
+    assert_eq!(
+        store.inspect("north", id).await.unwrap().unwrap().attempts,
+        3
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn settling_four_held_deliveries_leaves_the_same_message_at_another_address(pool: PgPool) {
     let store = Store::new(pool.clone());
     let at = database_now(&pool).await;

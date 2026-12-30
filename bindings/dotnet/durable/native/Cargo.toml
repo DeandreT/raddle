@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "raddle-durable"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+confirm-crash-witness = []
+ingress-before-commit-witness = []
+ingress-before-ack-witness = []
+
+[dependencies]
+raddle-rabbitmq = { path = "../../../../crates/rabbitmq" }
+raddle = { path = "../../../../crates/core" }
+raddle-postgres = { path = "../../../../crates/postgres" }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sqlx = { version = "=0.8.6", default-features = false, features = ["postgres", "runtime-tokio"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "time", "net"] }
+uuid = { version = "=1.29.0", features = ["serde", "v4"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

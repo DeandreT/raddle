@@ -22,7 +22,8 @@ pub mod wolverine;
 
 pub use brokers::{BrokerPublisher, BrokerRegistry, BrokerScope};
 pub use connection::{
-    Connection, Publisher, Receiver, Route, StoppedReceiver, SystemQueue, SystemReceiver,
+    Connection, PublishOutcome, Publisher, Receiver, Route, StoppedReceiver, SystemQueue,
+    SystemReceiver,
 };
 pub use delivery::{DeadLetterFailure, DeadLetterReport, HeldMessage, Requeue};
 pub use error::Error;

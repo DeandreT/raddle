@@ -735,6 +735,59 @@ impl<T: Transport> OutboxWorker<T> {
         self.publish_claims(claims, None, false).await
     }
 
+    /// Dispatches only the matching ordinary remote envelope, preserving the
+    /// current retry due time. Observe the committed claim before transport I/O.
+    /// `None` means no eligible match. Only `Completed` means confirmed AND
+    /// marked. A transport can have confirmed even when settlement fails.
+    /// Expiring jobs require scoped, confirmed native expiration. Unsupported
+    /// transports are refused before claiming. Expiry gates send start; after
+    /// a send the execution lease governs settlement.
+    pub async fn publish_exact_remote(
+        &self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        delivery: &Delivery,
+        claimed: impl FnOnce(Uuid),
+    ) -> Result<Option<crate::JobStatus>, Error> {
+        if self.sending.is_some() {
+            return Err(Error::Invalid(
+                "exact remote requires ordinary outbox policy",
+            ));
+        }
+        if delivery.expires_at.is_some() && !self.transport.supports_confirmed_expiration() {
+            return Err(Error::Invalid("confirmed expiration unsupported"));
+        }
+        let lease = self.policy.timeout() + Duration::from_secs(5);
+        let Some(claim) = self
+            .store
+            .claim_exact_remote(source, tenant, envelope, delivery, lease)
+            .await?
+        else {
+            return Ok(None);
+        };
+        claimed(claim.id());
+        // The claim observer and pool checkout can consume the start budget.
+        let live = sqlx::query(
+            "SELECT id FROM raddle_jobs WHERE id=$1 AND owner=$2
+            AND generation=$3 AND status='active' AND lease_until>clock_timestamp()
+            AND expires_at IS NOT DISTINCT FROM $4
+            AND (expires_at IS NULL OR expires_at>clock_timestamp())",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .bind(delivery.expires_at)
+        .fetch_optional(&self.store.pool)
+        .await?;
+        if live.is_none() {
+            return Err(Error::StaleClaim);
+        }
+        self.publish_ordinary(claim, None, true, delivery.expires_at)
+            .await
+            .map(Some)
+    }
+
     async fn run_once_inner(
         &self,
         destination: Option<&str>,
@@ -772,7 +825,7 @@ impl<T: Transport> OutboxWorker<T> {
     async fn publish_claim(
         &self,
         claim: Claim,
-        mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        shutdown: Option<tokio::sync::watch::Receiver<bool>>,
         database_clock: bool,
     ) -> Result<(), Error> {
         if !claim.same_store_queue
@@ -783,6 +836,19 @@ impl<T: Transport> OutboxWorker<T> {
                 .publish_with_policy(sending, endpoint, &claim, shutdown, database_clock)
                 .await;
         }
+        self.publish_ordinary(claim, shutdown, database_clock, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn publish_ordinary(
+        &self,
+        claim: Claim,
+        mut shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+        database_clock: bool,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<crate::JobStatus, Error> {
+        use crate::JobStatus;
         enum Completion {
             Published,
             Transferred,
@@ -810,7 +876,7 @@ impl<T: Transport> OutboxWorker<T> {
             }
             match tokio::time::timeout(
                 self.policy.timeout(),
-                self.publish_confirmed(&claim, &envelope),
+                self.publish_with_deadline(&claim, &envelope, expires_at),
             )
             .await
             {
@@ -838,20 +904,17 @@ impl<T: Transport> OutboxWorker<T> {
             Some(publish.await)
         };
         let Some(outcome) = outcome else {
-            return self.store.release_interrupted_send(&claim).await;
+            self.store.release_interrupted_send(&claim).await?;
+            return Ok(JobStatus::Ready);
         };
-        let (disposition, code) = match outcome {
-            Ok(Completion::Published) => {
-                let now = self.outbox_clock(database_clock).await?;
-                return self.store.complete(&claim, now).await;
-            }
-            Ok(Completion::Transferred) => return Ok(()),
+        let failure = match outcome {
+            Ok(Completion::Published) => None,
+            Ok(Completion::Transferred) => return Ok(JobStatus::Completed),
             Ok(Completion::StaleClaim) => return Err(Error::StaleClaim),
-            Err(failure) => failure,
+            Err(failure) => Some(failure),
         };
-        let now = self.outbox_clock(database_clock).await?;
         self.store
-            .fail(&claim, disposition, self.policy, code, now)
+            .settle_publication(&claim, failure, self.policy, database_clock)
             .await
     }
 
@@ -860,9 +923,34 @@ impl<T: Transport> OutboxWorker<T> {
         claim: &Claim,
         envelope: &Envelope,
     ) -> Result<(), TransportError> {
-        self.transport
-            .publish_scoped(claim.destination(), Some(claim.tenant()), envelope)
-            .await?;
+        self.publish_with_deadline(claim, envelope, None).await
+    }
+
+    async fn publish_with_deadline(
+        &self,
+        claim: &Claim,
+        envelope: &Envelope,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<(), TransportError> {
+        if let Some(deadline) = expires_at {
+            if deadline <= Utc::now() {
+                return Err(TransportError::Rejected);
+            }
+            self.transport
+                .preflight_publish(claim.destination(), Some(claim.tenant()))?;
+            self.transport
+                .publish_scoped_expiring_confirmed(
+                    claim.destination(),
+                    claim.tenant(),
+                    envelope,
+                    deadline.into(),
+                )
+                .await?;
+        } else {
+            self.transport
+                .publish_scoped(claim.destination(), Some(claim.tenant()), envelope)
+                .await?;
+        }
         if let Some(observer) = &self.fault_observer {
             observer.sent(claim.tenant(), envelope);
         }
