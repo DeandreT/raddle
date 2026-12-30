@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -8,6 +9,9 @@ use uuid::Uuid;
 
 use crate::scheduled::valid_discard_audit;
 use crate::{Error, Store};
+
+mod changes;
+pub use changes::{ScheduleChange, ScheduleChangeResult};
 
 /// Pending one-off bookings of a single canonical wire contract within a tenant.
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -78,6 +82,30 @@ pub struct ScheduledMessagePage {
     pub total_count: u64,
 }
 
+/// One explicit booking with its management metadata.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScheduledBooking {
+    /// The original delivery and envelope identities.
+    pub message: ScheduledMessage,
+    /// Exact booking group, absent for legacy and oversized groups.
+    pub group_id: Option<String>,
+    /// Future at the read snapshot. A subsequent change rechecks eligibility.
+    pub cancellable: bool,
+}
+
+/// Due-time/insertion ordered bookings including those already due.
+pub struct ScheduledBookingPage {
+    /// Matching rows on this page.
+    pub items: Vec<ScheduledBooking>,
+    /// Matching rows before pagination.
+    pub total_count: u64,
+}
+
+struct Selection {
+    page: ScheduledBookingPage,
+    too_late: u64,
+}
+
 enum CancelSelection<'a> {
     Contract(&'a str),
     Deliveries(&'a [Uuid]),
@@ -102,9 +130,37 @@ impl Store {
         tenant: &str,
         query: &ScheduledMessageQuery<'_>,
     ) -> Result<ScheduledMessagePage, Error> {
+        let page = self.scheduled_bookings(tenant, query, None).await?;
+        Ok(ScheduledMessagePage {
+            items: page.items.into_iter().map(|row| row.message).collect(),
+            total_count: page.total_count,
+        })
+    }
+
+    /// Intersects an optional exact management group with every query filter
+    /// before counting and paging. The caller must authorize the tenant.
+    pub async fn scheduled_bookings(
+        &self,
+        tenant: &str,
+        query: &ScheduledMessageQuery<'_>,
+        group_id: Option<&str>,
+    ) -> Result<ScheduledBookingPage, Error> {
+        Ok(self
+            .select_bookings(tenant, query, group_id, None)
+            .await?
+            .page)
+    }
+
+    async fn select_bookings(
+        &self,
+        tenant: &str,
+        query: &ScheduledMessageQuery<'_>,
+        group_id: Option<&str>,
+        change_limit: Option<u32>,
+    ) -> Result<Selection, Error> {
         validate_tenant(tenant)?;
-        if query.page == 0
-            || !(1..=100).contains(&query.page_size)
+        if (change_limit.is_none() && (query.page == 0 || !(1..=100).contains(&query.page_size)))
+            || group_id.is_some_and(|id| id.contains('\0'))
             || query
                 .contract
                 .is_some_and(|contract| raddle::SubscriptionName::try_new(contract).is_err())
@@ -122,7 +178,7 @@ impl Store {
         }
         tokio::time::timeout(
             Duration::from_secs(2),
-            self.scheduled_messages_inner(tenant, query),
+            self.scheduled_messages_inner(tenant, query, group_id, change_limit),
         )
         .await
         .map_err(|_| Error::Database(sqlx::Error::PoolTimedOut))?
@@ -132,7 +188,9 @@ impl Store {
         &self,
         tenant: &str,
         query: &ScheduledMessageQuery<'_>,
-    ) -> Result<ScheduledMessagePage, Error> {
+        group_id: Option<&str>,
+        change_limit: Option<u32>,
+    ) -> Result<Selection, Error> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION READ ONLY")
             .execute(&mut *transaction)
@@ -141,13 +199,15 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
         let mut rows = sqlx::query(
-            "SELECT id,message_id,scheduled_contract,destination,available_at,envelope FROM raddle_jobs
+            "SELECT id,message_id,scheduled_contract,destination,available_at,envelope,scheduled_group,
+                    available_at > statement_timestamp() AS waiting FROM raddle_jobs
              WHERE tenant=$1 AND scheduled_contract IS NOT NULL AND status='ready'
                AND generation=0 AND attempts=0 AND owner IS NULL AND lease_until IS NULL
                AND ($2::text IS NULL OR scheduled_contract=$2)
                AND ($3::timestamptz IS NULL OR available_at >= $3)
                AND ($4::timestamptz IS NULL OR available_at <= $4)
                AND (cardinality($5::uuid[]) = 0 OR message_id=ANY($5))
+               AND ($6::text IS NULL OR scheduled_group=$6)
              ORDER BY available_at,sequence",
         )
         .bind(tenant)
@@ -155,8 +215,17 @@ impl Store {
         .bind(query.from)
         .bind(query.through)
         .bind(query.message_ids)
+        .bind(group_id)
         .fetch(&mut *transaction);
-        let offset = u64::from(query.page - 1) * u64::from(query.page_size);
+        let (offset, limit) = match change_limit {
+            Some(limit) => (0, limit),
+            None => (
+                u64::from(query.page - 1) * u64::from(query.page_size),
+                query.page_size,
+            ),
+        };
+        let mut missing: HashSet<_> = query.message_ids.iter().copied().collect();
+        let mut too_late = 0;
         let mut total_count = 0;
         let mut items = Vec::new();
         while let Some(row) = rows.try_next().await? {
@@ -178,22 +247,35 @@ impl Store {
             {
                 continue;
             }
-            if total_count >= offset && items.len() < query.page_size as usize {
-                items.push(ScheduledMessage {
-                    id: row.try_get("id")?,
-                    message_id,
-                    tenant: tenant.to_owned(),
-                    contract,
-                    saga_id,
-                    destination: row.try_get("destination")?,
-                    due: row.try_get("available_at")?,
+            missing.remove(&message_id);
+            let cancellable: bool = row.try_get("waiting")?;
+            if change_limit.is_some() && !cancellable {
+                too_late += 1;
+                continue;
+            }
+            if total_count >= offset && items.len() < limit as usize {
+                items.push(ScheduledBooking {
+                    group_id: row.try_get("scheduled_group")?,
+                    cancellable,
+                    message: ScheduledMessage {
+                        id: row.try_get("id")?,
+                        message_id,
+                        tenant: tenant.to_owned(),
+                        contract,
+                        saga_id,
+                        destination: row.try_get("destination")?,
+                        due: row.try_get("available_at")?,
+                    },
                 });
             }
             total_count += 1;
         }
         drop(rows);
         transaction.commit().await?;
-        Ok(ScheduledMessagePage { items, total_count })
+        Ok(Selection {
+            page: ScheduledBookingPage { items, total_count },
+            too_late: too_late + missing.len() as u64,
+        })
     }
 
     /// Summarizes explicitly booked local deliveries in an authorized tenant.

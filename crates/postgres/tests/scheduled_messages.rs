@@ -6,8 +6,8 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
 use raddle_postgres::{
-    Delivery, DeliveryKind, Error, FailureDisposition, JobStatus, RetryPolicy,
-    ScheduledMessageCount, ScheduledMessageQuery, Store, Worker,
+    Delivery, DeliveryKind, Error, FailureDisposition, JobStatus, RetryPolicy, ScheduleChange,
+    ScheduleChangeResult, ScheduledMessageCount, ScheduledMessageQuery, Store, Worker,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -28,6 +28,9 @@ impl WireMessage for Receipt {
     const NAME: &'static str = "test.receipt";
     const VERSION: u32 = 1;
 }
+
+#[path = "scheduled_messages/groups.rs"]
+mod groups;
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]

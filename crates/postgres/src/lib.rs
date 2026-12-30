@@ -70,7 +70,8 @@ pub use saga::{Saga, SagaState, SagaTimeout};
 pub use saga_dispatch::{CorrelationKey, SagaInitialization, SagaTransitionFuture};
 pub use scheduled::{ScheduledSagaTimeout, ScheduledSagaTimeoutPage, ScheduledSagaTimeoutQuery};
 pub use scheduled_messages::{
-    ScheduledMessage, ScheduledMessageCount, ScheduledMessagePage, ScheduledMessageQuery,
+    ScheduleChange, ScheduleChangeResult, ScheduledBooking, ScheduledBookingPage, ScheduledMessage,
+    ScheduledMessageCount, ScheduledMessagePage, ScheduledMessageQuery,
 };
 pub use scope::Scope;
 pub use store::Store;
