@@ -27,6 +27,11 @@ pub use state::{CustodyCounts, DeliveryStatus};
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!();
 
+enum RetentionCutoff {
+    Before(i64),
+    AgeMillis(i64),
+}
+
 enum ClaimMode<'a> {
     Ordinary(Option<&'a crate::grouping::Grouping>),
     Pass(&'a crate::outbox_pass::Lease),
@@ -551,10 +556,63 @@ impl Store {
         before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, Error> {
+        self.prune_completed_page(
+            tenant,
+            RetentionCutoff::Before(before.timestamp_millis()),
+            limit,
+        )
+        .await
+    }
+
+    /// Like [`Self::prune_completed`], using SQLite's clock and a positive
+    /// whole-millisecond age. Records exactly at the cutoff are retained.
+    pub async fn prune_completed_older_than(
+        &self,
+        tenant: &str,
+        age: Duration,
+        limit: u32,
+    ) -> Result<u64, Error> {
+        if age.is_zero() || !age.subsec_nanos().is_multiple_of(1_000_000) {
+            return Err(Error::Invalid("retention age"));
+        }
+        let millis = i64::try_from(age.as_millis()).map_err(|_| Error::Invalid("retention age"))?;
+        self.prune_completed_page(tenant, RetentionCutoff::AgeMillis(millis), limit)
+            .await
+    }
+
+    async fn prune_completed_page(
+        &self,
+        tenant: &str,
+        cutoff: RetentionCutoff,
+        limit: u32,
+    ) -> Result<u64, Error> {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Invalid("invalid retention batch"));
         }
-        Ok(sqlx::query("DELETE FROM raddle_jobs WHERE id IN(SELECT j.id FROM raddle_jobs j WHERE j.tenant=? AND j.status='completed' AND j.completed_at<? AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id) ORDER BY j.sequence LIMIT ?)").bind(tenant).bind(before.timestamp_millis()).bind(i64::from(limit)).execute(&self.pool).await?.rows_affected())
+        let mut sql = QueryBuilder::<Sqlite>::new(
+            "DELETE FROM raddle_jobs WHERE id IN(SELECT j.id FROM raddle_jobs j WHERE j.tenant=",
+        );
+        sql.push_bind(tenant)
+            .push(" AND j.status='completed' AND j.completed_at < ");
+        match cutoff {
+            RetentionCutoff::Before(before) => {
+                sql.push_bind(before);
+            }
+            RetentionCutoff::AgeMillis(ms) => {
+                sql.push(
+                    "CAST(strftime('%s','now') AS INTEGER)*1000
+                          + CAST(substr(strftime('%f','now'),4,3) AS INTEGER) - ",
+                )
+                .push_bind(ms);
+            }
+        }
+        sql.push(
+            " AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id)
+                  ORDER BY j.sequence LIMIT ",
+        )
+        .push_bind(i64::from(limit))
+        .push(")");
+        Ok(sql.build().execute(&self.pool).await?.rows_affected())
     }
 }
 

@@ -42,6 +42,169 @@ async fn stage(store: &Store, tenant: &str, route: Delivery) -> Uuid {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn database_lease_sweep_ignores_three_hour_claim_clock_skew(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    for (destination, hours) in [("behind", -3), ("ahead", 3)] {
+        let db: DateTime<Utc> = sqlx::query_scalar("SELECT statement_timestamp()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let client = db + TimeDelta::hours(hours);
+        let route = || Delivery::new(DeliveryKind::Local, destination, db - TimeDelta::hours(4));
+        let stale = stage(&store, "north", route()).await;
+        let fresh = stage(&store, "north", route()).await;
+        let peer = stage(&store, "south", route()).await;
+        let claims = store
+            .claim_for(
+                DeliveryKind::Local,
+                destination,
+                3,
+                Duration::from_secs(60),
+                client,
+            )
+            .await
+            .unwrap();
+        assert_eq!(claims.len(), 3);
+        // Hold the stored lease ages constant while varying the actual claim clock.
+        sqlx::query(
+            "UPDATE raddle_jobs SET lease_until=statement_timestamp() +
+             CASE WHEN id=$1 THEN interval '15 minutes' ELSE interval '-15 minutes' END
+             WHERE destination=$2",
+        )
+        .bind(fresh)
+        .bind(destination)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let held = "SELECT to_jsonb(j) FROM raddle_jobs j WHERE id IN ($1,$2) ORDER BY sequence";
+        let before = sqlx::query_scalar::<_, serde_json::Value>(held)
+            .bind(fresh)
+            .bind(peer)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|row| row["owner"].is_string()));
+        let page = store
+            .recover_stale_inbox("north", destination, None, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            (page.examined, page.released, page.dead_lettered),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            store
+                .ready_inbox("north", destination, 3)
+                .await
+                .unwrap()
+                .ids,
+            [stale]
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, serde_json::Value>(held)
+                .bind(fresh)
+                .bind(peer)
+                .fetch_all(&pool)
+                .await
+                .unwrap(),
+            before
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn database_age_protects_fresh_and_live_records_and_absolute_equality(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    let at: DateTime<Utc> = sqlx::query_scalar("SELECT statement_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let old = at - TimeDelta::hours(2);
+    let route = || Delivery::new(DeliveryKind::Local, "orders", old);
+    let stale = stage(&store, "north", route()).await;
+    let fresh = stage(&store, "north", route()).await;
+    let peer = stage(&store, "south", route()).await;
+    let claims = store
+        .claim(DeliveryKind::Local, 3, Duration::from_secs(60), old)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 3);
+    for claim in claims {
+        store.complete(&claim, old).await.unwrap();
+    }
+    sqlx::query("UPDATE raddle_jobs SET completed_at=statement_timestamp() WHERE id=$1")
+        .bind(fresh)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let live = stage(&store, "north", route()).await;
+    sqlx::query(
+        "INSERT INTO raddle_idempotency(tenant,source,key,request_hash,message_id,created_at)
+         SELECT tenant,'source',id::text,''::bytea,message_id,COALESCE(completed_at,$1)
+         FROM raddle_jobs",
+    )
+    .bind(old)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(store.prune_completed("north", old, 10).await.unwrap(), 0);
+    assert_eq!(store.prune_idempotency("north", old, 10).await.unwrap(), 0);
+    let age = Duration::from_secs(3600);
+    let mut scope = store.begin().await.unwrap();
+    assert_eq!(
+        scope
+            .prune_idempotency_older_than("north", age, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    scope.rollback().await.unwrap();
+    assert!(
+        store
+            .prune_completed_older_than("north", Duration::ZERO, 10)
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .prune_idempotency_older_than("north", Duration::from_nanos(1), 10)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .prune_completed_older_than("north", age, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .prune_idempotency_older_than("north", age, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store.inspect("north", stale).await.unwrap().is_none());
+    for (tenant, id) in [("north", fresh), ("north", live), ("south", peer)] {
+        assert!(store.inspect(tenant, id).await.unwrap().is_some());
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM raddle_idempotency WHERE tenant=$1 AND key=$2)",
+            )
+            .bind(tenant)
+            .bind(id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn ready_inbox_counts_only_unowned_incoming_at_the_requested_address(pool: PgPool) {
     let store = Store::new(pool.clone());
     let at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")

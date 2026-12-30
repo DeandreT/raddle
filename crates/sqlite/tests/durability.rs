@@ -454,6 +454,62 @@ async fn expiry_attempt_exhaustion_and_keyed_scheduling() {
 }
 
 #[tokio::test]
+async fn completed_age_uses_sqlite_time_and_preserves_absolute_equality() {
+    let (_directory, store) = fixture().await;
+    let old = enqueue(&store, DeliveryKind::Local, "one").await;
+    let fresh = enqueue(&store, DeliveryKind::Local, "one").await;
+    let client = Utc::now() + TimeDelta::hours(3);
+    let claims = store
+        .claim(DeliveryKind::Local, 2, Duration::from_secs(60), client)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 2);
+    for claim in claims {
+        store.complete(&claim, client).await.unwrap();
+    }
+    let mut scope = store.begin().await.unwrap();
+    let db_ms: i64 = sqlx::query_scalar("SELECT CAST(strftime('%s','now') AS INTEGER)*1000")
+        .fetch_one(scope.connection())
+        .await
+        .unwrap();
+    let old_ms = db_ms - 7_200_000;
+    sqlx::query("UPDATE raddle_jobs SET completed_at=CASE WHEN id=? THEN ? ELSE ? END")
+        .bind(old.to_string())
+        .bind(old_ms)
+        .bind(db_ms)
+        .execute(scope.connection())
+        .await
+        .unwrap();
+    scope.commit(client).await.unwrap();
+    let cutoff = chrono::DateTime::from_timestamp_millis(old_ms).unwrap();
+    assert_eq!(store.prune_completed("tenant", cutoff, 2).await.unwrap(), 0);
+    let age = Duration::from_secs(3600);
+    assert!(
+        store
+            .prune_completed_older_than("tenant", Duration::from_micros(1), 2)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .prune_completed_older_than("other", age, 2)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .prune_completed_older_than("tenant", age, 2)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(store.inspect("tenant", old).await.unwrap().is_none());
+    assert!(store.inspect("tenant", fresh).await.unwrap().is_some());
+    store.close().await;
+}
+
+#[tokio::test]
 async fn capacity_refusal_rolls_back_fanout_and_retention_is_tenant_scoped() {
     let (_directory, store) = fixture().await;
     store.set_capacity("tenant", 1).await.unwrap();

@@ -81,6 +81,15 @@ jobs:
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
+      - name: Run PostgreSQL lease and retention clock tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test inbox_recovery --test node_events --run-ignored only
+          --test-threads 1 --retries 0 --no-tests fail
+          -E 'package(=raddle-postgres) & (
+          (binary(=inbox_recovery) & test(=database_lease_sweep_ignores_three_hour_claim_clock_skew)) |
+          (binary(=inbox_recovery) & test(=database_age_protects_fresh_and_live_records_and_absolute_equality)) |
+          (binary(=node_events) & test(=database_event_age_respects_namespace_page_and_count_floor)))'
 
   dotnet:
     name: .NET binding (Linux x64)

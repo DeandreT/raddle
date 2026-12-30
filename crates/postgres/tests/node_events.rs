@@ -26,6 +26,83 @@ fn options(namespace: &str) -> ClusterOptions {
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn database_event_age_respects_namespace_page_and_count_floor(pool: PgPool) {
+    let cluster = Cluster::connect(pool.clone(), options("orders"))
+        .await
+        .unwrap();
+    let peer = Cluster::connect(pool.clone(), options("shipping"))
+        .await
+        .unwrap();
+    for label in ["first", "second", "fresh", "protected"] {
+        cluster.register(label, &["worker"]).await.unwrap();
+    }
+    peer.register("neighbor", &["worker"]).await.unwrap();
+    sqlx::query(
+        "UPDATE raddle_cluster_node_events SET recorded_at=statement_timestamp()-interval '2 hours'
+         WHERE label<>'fresh'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Inspect the actual delete statement as well as its effects: a client
+    // cutoff can produce the same rows when both clocks happen to agree.
+    sqlx::raw_sql(
+        "CREATE FUNCTION verify_event_clock() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF position('statement_timestamp() -' in current_query()) = 0 THEN
+                 RAISE EXCEPTION 'event cutoff must use database time';
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER verify_event_clock AFTER DELETE ON raddle_cluster_node_events
+         FOR EACH STATEMENT EXECUTE FUNCTION verify_event_clock();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let age = Duration::from_secs(3600);
+    assert_eq!(
+        cluster
+            .prune_node_events_older_than(age, 0, 1)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        cluster
+            .prune_node_events_older_than(age, 1, 1)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        cluster
+            .prune_node_events_older_than(age, 1, 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        cluster
+            .prune_node_events_older_than(age, 1, 10)
+            .await
+            .unwrap(),
+        0
+    );
+    let remaining = cluster.recent_node_events(10).await.unwrap();
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|event| event.label.as_str())
+            .collect::<Vec<_>>(),
+        ["protected", "fresh"]
+    );
+    assert_eq!(peer.recent_node_events(10).await.unwrap().len(), 1);
+    assert_eq!(cluster.members(10).await.unwrap().len(), 4);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn recent_events_survive_departure_expiry_and_reopen(pool: PgPool) {
     let cluster = Cluster::connect(pool.clone(), options("orders"))
         .await

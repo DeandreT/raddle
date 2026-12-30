@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{
+    PgConnection, PgPool, Postgres, QueryBuilder, Row, Transaction, postgres::types::PgInterval,
+};
 use uuid::Uuid;
 
 use crate::dead_letters::{ReplayMode, edited_replay_bytes};
@@ -62,21 +64,74 @@ impl Scope<'_> {
         before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, Error> {
-        prune_idempotency(self.connection(), tenant, before, limit).await
+        prune_idempotency(self.connection(), tenant, Cutoff::Before(before), limit).await
+    }
+
+    /// Prunes by a positive whole-microsecond age inside this transaction and
+    /// its agent fence. PostgreSQL samples statement start, not transaction start.
+    pub async fn prune_idempotency_older_than(
+        &mut self,
+        tenant: &str,
+        age: Duration,
+        limit: u32,
+    ) -> Result<u64, Error> {
+        prune_idempotency(self.connection(), tenant, Cutoff::Age(age), limit).await
+    }
+}
+
+// Keep elapsed time in microseconds: calendar days can cross a DST change.
+pub(crate) fn retention_interval(age: Duration) -> Option<PgInterval> {
+    if age.is_zero() {
+        return None;
+    }
+    PgInterval::try_from(age).ok()
+}
+
+enum Cutoff {
+    Before(DateTime<Utc>),
+    Age(Duration),
+}
+
+impl Cutoff {
+    fn append(self, sql: &mut QueryBuilder<'_, Postgres>) -> Result<(), Error> {
+        match self {
+            Self::Before(before) => {
+                sql.push_bind(before);
+            }
+            Self::Age(age) => {
+                let interval = retention_interval(age).ok_or(Error::Invalid("retention age"))?;
+                sql.push("statement_timestamp() - ").push_bind(interval);
+            }
+        }
+        Ok(())
     }
 }
 
 async fn prune_idempotency<'connection>(
     executor: impl sqlx::PgExecutor<'connection>,
     tenant: &str,
-    before: DateTime<Utc>,
+    cutoff: Cutoff,
     limit: u32,
 ) -> Result<u64, Error> {
     if !(1..=1000).contains(&limit) {
         return Err(Error::Invalid("invalid retention batch"));
     }
-    let result = sqlx::query("WITH old AS (SELECT tenant,source,key FROM raddle_idempotency i WHERE tenant=$1 AND created_at < $2 AND NOT EXISTS(SELECT 1 FROM raddle_jobs j WHERE j.tenant=i.tenant AND j.message_id=i.message_id AND j.status IN ('ready','active')) ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_idempotency i USING old WHERE i.tenant=old.tenant AND i.source=old.source AND i.key=old.key")
-        .bind(tenant).bind(before).bind(i64::from(limit)).execute(executor).await?;
+    let mut sql = QueryBuilder::new(
+        "WITH old AS (SELECT tenant,source,key FROM raddle_idempotency i WHERE tenant=",
+    );
+    sql.push_bind(tenant).push(" AND created_at < ");
+    cutoff.append(&mut sql)?;
+    sql.push(
+        " AND NOT EXISTS(SELECT 1 FROM raddle_jobs j WHERE j.tenant=i.tenant
+              AND j.message_id=i.message_id AND j.status IN ('ready','active'))
+              ORDER BY created_at LIMIT ",
+    )
+    .push_bind(i64::from(limit))
+    .push(
+        " FOR UPDATE SKIP LOCKED) DELETE FROM raddle_idempotency i USING old
+               WHERE i.tenant=old.tenant AND i.source=old.source AND i.key=old.key",
+    );
+    let result = sql.build().execute(executor).await?;
     Ok(result.rows_affected())
 }
 
@@ -116,7 +171,18 @@ impl Store {
         before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, Error> {
-        prune_idempotency(&self.pool, tenant, before, limit).await
+        prune_idempotency(&self.pool, tenant, Cutoff::Before(before), limit).await
+    }
+
+    /// Like [`Self::prune_idempotency`], using a positive whole-microsecond age
+    /// measured by PostgreSQL at statement start. Equal ages are retained.
+    pub async fn prune_idempotency_older_than(
+        &self,
+        tenant: &str,
+        age: Duration,
+        limit: u32,
+    ) -> Result<u64, Error> {
+        prune_idempotency(&self.pool, tenant, Cutoff::Age(age), limit).await
     }
 
     /// Sets a finite pending-job budget. Lowering it does not delete accepted work.
@@ -140,11 +206,45 @@ impl Store {
         before: DateTime<Utc>,
         limit: u32,
     ) -> Result<u64, Error> {
+        self.prune_completed_page(tenant, Cutoff::Before(before), limit)
+            .await
+    }
+
+    /// Like [`Self::prune_completed`], using a positive whole-microsecond age
+    /// measured by PostgreSQL at statement start. Equal ages are retained.
+    pub async fn prune_completed_older_than(
+        &self,
+        tenant: &str,
+        age: Duration,
+        limit: u32,
+    ) -> Result<u64, Error> {
+        self.prune_completed_page(tenant, Cutoff::Age(age), limit)
+            .await
+    }
+
+    async fn prune_completed_page(
+        &self,
+        tenant: &str,
+        cutoff: Cutoff,
+        limit: u32,
+    ) -> Result<u64, Error> {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Invalid("invalid retention batch"));
         }
-        let result = sqlx::query("WITH old AS (SELECT id FROM raddle_jobs j WHERE tenant=$1 AND status='completed' AND completed_at < $2 AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_discard_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_recurring r WHERE r.tenant=j.tenant AND cardinality(r.pending_jobs)>0 AND r.pending_jobs @> ARRAY[j.id]) ORDER BY completed_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_jobs j USING old WHERE j.id=old.id")
-            .bind(tenant).bind(before).bind(i64::from(limit)).execute(&self.pool).await?;
+        let mut sql = QueryBuilder::new("WITH old AS (SELECT id FROM raddle_jobs j WHERE tenant=");
+        sql.push_bind(tenant)
+            .push(" AND status='completed' AND completed_at < ");
+        cutoff.append(&mut sql)?;
+        sql.push(
+            " AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id)
+                  AND NOT EXISTS(SELECT 1 FROM raddle_discard_audit a WHERE a.job_id=j.id)
+                  AND NOT EXISTS(SELECT 1 FROM raddle_recurring r WHERE r.tenant=j.tenant
+                      AND cardinality(r.pending_jobs)>0 AND r.pending_jobs @> ARRAY[j.id])
+                  ORDER BY completed_at LIMIT ",
+        )
+        .push_bind(i64::from(limit))
+        .push(" FOR UPDATE SKIP LOCKED) DELETE FROM raddle_jobs j USING old WHERE j.id=old.id");
+        let result = sql.build().execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
 
