@@ -191,6 +191,7 @@ async fn invocation_reply_expires_after_requester_loss_and_preserves_application
     assert_eq!(result.id(), answer.id());
     assert_eq!(result.decode::<PutReading>()?.sequence, 2);
     assert_eq!(ttl(&mut admin, &key).await?, -2);
+    drop(pending); // try_receive borrows the handle, which still owns a requester clone.
 
     // A different stream that took the same key must survive a stale close.
     let third = reading(4)?;
