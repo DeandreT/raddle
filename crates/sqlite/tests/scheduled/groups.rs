@@ -22,6 +22,86 @@ async fn grouped(
 }
 
 #[tokio::test]
+async fn reopened_group_changes_both_contracts_and_preserves_neighbors() {
+    use super::Notification;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("contracts.db");
+    let store = Store::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let due = DateTime::from_timestamp(Utc::now().timestamp() + 3600, 0).unwrap();
+    let later = due + TimeDelta::hours(1);
+    let deliveries = [Delivery::new(DeliveryKind::Local, "orders", due)];
+    let timeout = Envelope::encode(&Timeout(1)).unwrap();
+    let notification = Envelope::encode(&Notification(1)).unwrap();
+    let sibling = Envelope::encode(&Timeout(2)).unwrap();
+    let group = "booking/1";
+    let first = grouped(&store, "north", &timeout, &deliveries, group).await[0];
+    let second = grouped(&store, "north", &notification, &deliveries, group).await[0];
+    let foreign = grouped(&store, "south", &timeout, &deliveries, group).await[0];
+    let other = grouped(&store, "north", &sibling, &deliveries, "Booking/1").await[0];
+    store.close().await;
+
+    let store = Store::open(&path).await.unwrap();
+    let schedule = store
+        .schedule("north", "orders", DeliveryKind::Local)
+        .unwrap();
+    let filter = ScheduleFilter {
+        group_id: Some(group),
+        ..Default::default()
+    };
+    for (at, change) in [
+        (due, ScheduleChange::Reschedule(later)),
+        (later, ScheduleChange::Cancel),
+    ] {
+        let page = schedule.page_matching(&filter, None, 10).await.unwrap();
+        assert_eq!((page.total, page.jobs.len()), (2, 2));
+        for (job, (id, contract)) in page
+            .jobs
+            .iter()
+            .zip([(first, Timeout::NAME), (second, Notification::NAME)])
+        {
+            assert_eq!(job.group_id(), Some(group));
+            assert_eq!(
+                (job.id(), job.contract.as_str(), job.due_at().unwrap()),
+                (id, contract, at)
+            );
+        }
+        assert_eq!(
+            schedule.change_matching(&filter, change, 10).await.unwrap(),
+            ScheduleChangeResult {
+                changed: 2,
+                ..Default::default()
+            }
+        );
+        for (tenant, key, id) in [("south", group, foreign), ("north", "Booking/1", other)] {
+            let neighbor = store
+                .schedule(tenant, "orders", DeliveryKind::Local)
+                .unwrap();
+            let exact = ScheduleFilter {
+                group_id: Some(key),
+                ..Default::default()
+            };
+            let page = neighbor.page_matching(&exact, None, 10).await.unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(
+                (page.jobs[0].id(), page.jobs[0].due_at().unwrap()),
+                (id, due)
+            );
+        }
+    }
+    assert_eq!(
+        schedule
+            .page_matching(&filter, None, 10)
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    store.close().await;
+}
+
+#[tokio::test]
 async fn bounded_advances_skip_bookings_already_at_the_target() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path().join("advance.db")).await.unwrap();

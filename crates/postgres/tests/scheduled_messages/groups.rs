@@ -7,6 +7,83 @@ const GROUP: &str = "booking/1";
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn reopened_group_changes_both_contracts_and_preserves_neighbors(pool: PgPool) {
+    use super::Receipt;
+
+    let due = DateTime::from_timestamp(Utc::now().timestamp() + 3600, 0).unwrap();
+    let later = due + TimeDelta::hours(1);
+    let deliveries = [local("orders", due)];
+    let store = Store::new(pool.clone());
+    let order = Envelope::encode(&Order(1)).unwrap();
+    let receipt = Envelope::encode(&Receipt).unwrap();
+    let sibling = Envelope::encode(&Order(2)).unwrap();
+    let first = grouped(&store, "shop", &order, &deliveries, GROUP).await[0];
+    let second = grouped(&store, "shop", &receipt, &deliveries, GROUP).await[0];
+    let foreign = grouped(&store, "other", &order, &deliveries, GROUP).await[0];
+    let other = grouped(&store, "shop", &sibling, &deliveries, "Booking/1").await[0];
+
+    let options = (*pool.connect_options()).clone();
+    drop(store);
+    pool.close().await;
+    let reopened = PgPool::connect_with(options).await.unwrap();
+    let store = Store::new(reopened.clone());
+    let all = ScheduledMessageQuery::default();
+    for (at, change) in [(due, ScheduleChange::Reschedule(later)), (later, cancel())] {
+        let page = store
+            .scheduled_bookings("shop", &all, Some(GROUP))
+            .await
+            .unwrap();
+        assert_eq!((page.total_count, page.items.len()), (2, 2));
+        for (job, (id, contract)) in page
+            .items
+            .iter()
+            .zip([(first, Order::NAME), (second, Receipt::NAME)])
+        {
+            assert_eq!(job.group_id.as_deref(), Some(GROUP));
+            assert_eq!(
+                (
+                    job.message.id,
+                    job.message.contract.as_str(),
+                    job.message.due
+                ),
+                (id, contract, at)
+            );
+        }
+        assert_eq!(
+            store
+                .change_scheduled_bookings("shop", &all, Some(GROUP), change, 10)
+                .await
+                .unwrap(),
+            ScheduleChangeResult {
+                changed: 2,
+                ..Default::default()
+            }
+        );
+        for (tenant, group, id) in [("other", GROUP, foreign), ("shop", "Booking/1", other)] {
+            let page = store
+                .scheduled_bookings(tenant, &all, Some(group))
+                .await
+                .unwrap();
+            assert_eq!(page.total_count, 1);
+            assert_eq!(
+                (page.items[0].message.id, page.items[0].message.due),
+                (id, due)
+            );
+        }
+    }
+    assert_eq!(
+        store
+            .scheduled_bookings("shop", &all, Some(GROUP))
+            .await
+            .unwrap()
+            .total_count,
+        0
+    );
+    reopened.close().await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn bounded_advances_skip_bookings_already_at_the_target(pool: PgPool) {
     let store = Store::new(pool);
     let stored = DateTime::from_timestamp(Utc::now().timestamp() + 3600, 123_456_000).unwrap();
