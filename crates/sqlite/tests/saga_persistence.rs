@@ -13,9 +13,11 @@ use uuid::Uuid;
 
 const DESTINATION: &str = "orders";
 const ID: &str = "same-order";
-const SAGA_MIGRATION: i64 = 202612030001;
-const INCARNATION_MIGRATION: i64 = 202612030002;
+const SAGA_MIGRATIONS: [i64; 3] = [202612030001, 202612030002, 202612300003];
 const DOCUMENT_MIGRATIONS: [i64; 2] = [202612060004, 202612300002];
+
+#[path = "saga_persistence/clock.rs"]
+mod clock;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Order(u32);
@@ -140,7 +142,7 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
     let mut migrations = sqlx::migrate!();
     let predecessor: Vec<_> = migrations
         .iter()
-        .filter(|migration| ![SAGA_MIGRATION, INCARNATION_MIGRATION].contains(&migration.version))
+        .filter(|migration| !SAGA_MIGRATIONS.contains(&migration.version))
         .map(|migration| (migration.version, true, migration.checksum.to_vec()))
         .collect();
     let original = if template.is_some() {
@@ -168,9 +170,10 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
         )
         .await
         .unwrap();
-        migrations.migrations.to_mut().retain(|migration| {
-            ![SAGA_MIGRATION, INCARNATION_MIGRATION].contains(&migration.version)
-        });
+        migrations
+            .migrations
+            .to_mut()
+            .retain(|migration| !SAGA_MIGRATIONS.contains(&migration.version));
         migrations.run(&pool).await.unwrap();
         pool.close().await;
         Some(rows)
@@ -207,11 +210,32 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
                             .await
                             .unwrap();
                         assert_eq!(inserted.revision(), 1);
+                        assert!(inserted.last_modified().is_some());
+                        assert_eq!(
+                            scope
+                                .load_saga::<Order>(&change.id)
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .last_modified(),
+                            inserted.last_modified()
+                        );
                     }
                     Operation::Save | Operation::RefuseAfterSave => {
                         let mut saga = loaded.unwrap();
+                        let prior = saga.last_modified().unwrap();
                         saga.state_mut().0 = change.quantity;
                         scope.save_saga(&mut saga).await.unwrap();
+                        assert!(saga.last_modified().unwrap() > prior);
+                        assert_eq!(
+                            scope
+                                .load_saga::<Order>(&change.id)
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .last_modified(),
+                            saga.last_modified()
+                        );
                         emit(scope, &change).await;
                         if matches!(change.operation, Operation::RefuseAfterSave) {
                             return Err(FailureDisposition::Reject);
@@ -223,8 +247,11 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
         })
         .unwrap();
     for (tenant, quantity) in [("tenant-a", 10), ("tenant-b", 20)] {
+        let before = clock::now(&store).await;
         let job = enqueue(&store, tenant, DESTINATION, quantity, Operation::Insert).await;
         assert!(worker.run_once().await.unwrap());
+        let inserted = store.load_saga::<Order>(tenant, ID).await.unwrap().unwrap();
+        assert!((before..=clock::now(&store).await).contains(&inserted.last_modified().unwrap()));
         assert_eq!(
             store.inspect(tenant, job).await.unwrap().unwrap().status,
             "completed"
@@ -244,7 +271,31 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
         .unwrap()
         .unwrap();
 
+    let neighbor = store
+        .load_saga::<Order>("tenant-b", ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = clock::next_tick(&store, neighbor.last_modified().unwrap()).await;
     let winner = enqueue(&store, "tenant-a", DESTINATION, 11, Operation::Save).await;
+    assert!(worker.run_once().await.unwrap());
+    let committed = store
+        .load_saga::<Order>("tenant-a", ID)
+        .await
+        .unwrap()
+        .unwrap();
+    let stamp = committed.last_modified().unwrap();
+    assert!((before..=clock::now(&store).await).contains(&stamp));
+    assert_eq!(
+        store
+            .load_saga::<Order>("tenant-b", ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_modified(),
+        neighbor.last_modified()
+    );
+    clock::next_tick(&store, stamp).await;
     let refused = enqueue(
         &store,
         "tenant-a",
@@ -254,7 +305,7 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
     )
     .await;
     let healthy = enqueue(&store, "tenant-b", DESTINATION, 21, Operation::Save).await;
-    for _ in 0..3 {
+    for _ in 0..2 {
         assert!(worker.run_once().await.unwrap());
     }
     assert!(!worker.run_once().await.unwrap());
@@ -283,6 +334,13 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(saved_a.last_modified(), Some(stamp));
+    let saved_b = store
+        .load_saga::<Order>("tenant-b", ID)
+        .await
+        .unwrap()
+        .unwrap();
+    clock::next_tick(&store, saved_b.last_modified().unwrap()).await;
     conflict
         .handle::<Change, _>("foreign", Codecs::default(), move |change, scope| {
             let mut foreign = saved_a.clone();
@@ -317,6 +375,24 @@ async fn saga_state_and_outgoing_commit_or_roll_back_with_the_handler() {
     }
     state(&fresh, "tenant-a", 2, 11).await;
     state(&fresh, "tenant-b", 2, 21).await;
+    assert_eq!(
+        fresh
+            .load_saga::<Order>("tenant-a", ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_modified(),
+        Some(stamp)
+    );
+    assert_eq!(
+        fresh
+            .load_saga::<Order>("tenant-b", ID)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_modified(),
+        saved_b.last_modified()
+    );
     for (tenant, job, expected) in [
         ("tenant-a", winner, "completed"),
         ("tenant-a", refused, "dead"),

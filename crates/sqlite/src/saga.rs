@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::SqliteExecutor;
 
@@ -18,6 +19,7 @@ pub struct Saga<S> {
     id: String,
     incarnation: Vec<u8>,
     revision: i64,
+    last_modified: Option<DateTime<Utc>>,
     state: S,
     completed: bool,
 }
@@ -37,6 +39,13 @@ impl<S: SagaState> Saga<S> {
     /// Discard snapshots from a failed or rolled-back scope.
     pub fn revision(&self) -> i64 {
         self.revision
+    }
+
+    /// SQLite's UTC time at the last insert or save, to millisecond precision.
+    /// Legacy rows return `None` until saved. Like the revision, a staged
+    /// timestamp is provisional until the scope commits.
+    pub fn last_modified(&self) -> Option<DateTime<Utc>> {
+        self.last_modified
     }
 
     /// The typed state.
@@ -87,10 +96,10 @@ impl Scope<'_> {
             let tenant = saga_tenant(operation.scope)?.to_owned();
             validate::<S>(&tenant, id)?;
             let body = serde_json::to_string(&state).map_err(Error::SagaState)?;
-            let incarnation = sqlx::query_scalar(
-                "INSERT INTO raddle_sagas(tenant, kind, id, revision, state, incarnation)
-                 VALUES(?, ?, ?, 1, ?, randomblob(16))
-                 ON CONFLICT(tenant, kind, id) DO NOTHING RETURNING incarnation",
+            let (incarnation, stamp): (Vec<u8>, i64) = sqlx::query_as(
+                "INSERT INTO raddle_sagas(tenant, kind, id, revision, state, incarnation, last_modified)
+                 VALUES(?, ?, ?, 1, ?, randomblob(16), CAST(round(unixepoch('subsec') * 1000) AS INTEGER))
+                 ON CONFLICT(tenant, kind, id) DO NOTHING RETURNING incarnation, last_modified",
             )
             .bind(&tenant)
             .bind(S::NAME)
@@ -104,6 +113,7 @@ impl Scope<'_> {
                 id: id.into(),
                 incarnation,
                 revision: 1,
+                last_modified: Some(timestamp(stamp)?),
                 state,
                 completed: false,
             })
@@ -121,9 +131,11 @@ impl Scope<'_> {
             check_saga_tenant(operation.scope, saga)?;
             let revision = saga.revision.checked_add(1).ok_or(Error::SagaConflict)?;
             let body = serde_json::to_string(&saga.state).map_err(Error::SagaState)?;
-            let updated = sqlx::query(
-                "UPDATE raddle_sagas SET revision=?, state=?
-                 WHERE tenant=? AND kind=? AND id=? AND incarnation=? AND revision=?",
+            let stamp: i64 = sqlx::query_scalar(
+                "UPDATE raddle_sagas SET revision=?, state=?,
+                     last_modified=CAST(round(unixepoch('subsec') * 1000) AS INTEGER)
+                 WHERE tenant=? AND kind=? AND id=? AND incarnation=? AND revision=?
+                 RETURNING last_modified",
             )
             .bind(revision)
             .bind(body)
@@ -132,11 +144,10 @@ impl Scope<'_> {
             .bind(&saga.id)
             .bind(&saga.incarnation)
             .bind(saga.revision)
-            .execute(operation.scope.connection())
-            .await?;
-            if updated.rows_affected() != 1 {
-                return Err(Error::SagaConflict);
-            }
+            .fetch_optional(operation.scope.connection())
+            .await?
+            .ok_or(Error::SagaConflict)?;
+            saga.last_modified = Some(timestamp(stamp)?);
             saga.revision = revision;
             Ok(())
         }
@@ -169,6 +180,10 @@ impl Scope<'_> {
     }
 }
 
+fn timestamp(millis: i64) -> Result<DateTime<Utc>, Error> {
+    DateTime::from_timestamp_millis(millis).ok_or(Error::Invalid("invalid saga timestamp"))
+}
+
 fn saga_tenant<'a>(scope: &'a Scope<'_>) -> Result<&'a str, Error> {
     scope
         .tenant()
@@ -188,20 +203,22 @@ pub(super) async fn load<'a, S: SagaState>(
     id: &'a str,
 ) -> Result<Option<Saga<S>>, Error> {
     validate::<S>(tenant, id)?;
-    let row: Option<(Vec<u8>, i64, String)> = sqlx::query_as(
-        "SELECT incarnation, revision, state FROM raddle_sagas WHERE tenant=? AND kind=? AND id=?",
+    let row: Option<(Vec<u8>, i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT incarnation, revision, state, last_modified FROM raddle_sagas
+         WHERE tenant=? AND kind=? AND id=?",
     )
     .bind(tenant)
     .bind(S::NAME)
     .bind(id)
     .fetch_optional(executor)
     .await?;
-    row.map(|(incarnation, revision, state)| {
+    row.map(|(incarnation, revision, state, stamp)| {
         Ok(Saga {
             tenant: tenant.into(),
             id: id.into(),
             incarnation,
             revision,
+            last_modified: stamp.map(timestamp).transpose()?,
             state: serde_json::from_str(&state).map_err(Error::SagaState)?,
             completed: false,
         })
