@@ -7,18 +7,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
+use raddle::routing::WireMessageType;
 use raddle::transport::{Transport, TransportError};
-use raddle::wire::{Envelope, WireMessage};
+use raddle::wire::{Envelope, EnvelopeMetadata, WireMessage};
 use raddle::{Request, RuntimeBuilder};
 use raddle_host::{Host, HostError, RuntimeMode};
 use raddle_messaging::{
-    BoxFuture, BusBuilder, BusError, InvokeError, InvokeOptions, LocalQueue, MessageContext,
-    QueueError, QueueMode, QueueSettings, RemoteInvoker, TrustedOrigin,
+    BoxFuture, BusBuilder, BusError, Cancellation, InvokeError, InvokeOptions, LocalQueue,
+    MessageContext, QueueError, QueueMode, QueueSettings, RemoteInvoker, TrustedOrigin,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
+use uuid::Uuid;
 
 #[derive(Serialize, Deserialize)]
 struct Double(u32);
@@ -353,6 +356,147 @@ async fn send_requires_route_publish_no_subscriber_is_ok_and_remote_route_is_uni
         bus.invoke(Double(1), origin()).await,
         Err(InvokeError::Bus(BusError::Ambiguous))
     ));
+}
+
+fn inline_builder() -> (BusBuilder, LocalQueue) {
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    let (queue, _) = LocalQueue::new(QueueSettings {
+        mode: QueueMode::Inline,
+        capacity: 1,
+        parallelism: 1,
+    })
+    .unwrap();
+    builder.local("local", queue.clone()).unwrap();
+    (builder, queue)
+}
+
+#[tokio::test]
+async fn runtime_contracts_share_typed_routes_handlers_and_duplicate_checks() {
+    let (mut builder, queue) = inline_builder();
+    let one = WireMessageType::try_new("test.double", 1).unwrap();
+    let two = WireMessageType::try_new("test.double", 2).unwrap();
+    assert!(matches!(
+        builder.route_contract(&one, "missing"),
+        Err(BusError::Invalid(_))
+    ));
+    assert!(matches!(
+        builder.handle_contract("missing", &one, |_| async { Ok(()) }),
+        Err(BusError::Invalid(_))
+    ));
+    builder.route::<Double>("local").unwrap();
+    assert!(matches!(
+        builder.route_contract(&one, "local"),
+        Err(BusError::Invalid(_))
+    ));
+    builder
+        .handle_contract("local", &one, |context| async move {
+            assert_eq!(context.envelope().plaintext_payload().unwrap(), &json!(7));
+            assert_eq!(context.origin().tenant(), "tenant-a");
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        builder.handle::<Double, _, _>("local", |_, _| async { Ok(()) }),
+        Err(BusError::Invalid(_))
+    ));
+    builder.route_contract(&two, "local").unwrap();
+    let (delivered, mut received) = tokio::sync::mpsc::channel(1);
+    builder
+        .handle_contract("local", &two, move |context| {
+            let delivered = delivered.clone();
+            async move {
+                tokio::task::yield_now().await;
+                delivered.try_send(context).unwrap();
+                Err(QueueError::Handler)
+            }
+        })
+        .unwrap();
+    let bus = builder.build();
+    bus.send(&Double(7), origin()).await.unwrap();
+    let dispatch = |version, payload| {
+        let metadata = EnvelopeMetadata {
+            id: Uuid::new_v4(),
+            contract: two.name().to_owned(),
+            version,
+            created_at: Utc::now(),
+            correlation_id: None,
+            causation_id: None,
+            headers: Default::default(),
+        };
+        let envelope = Envelope::from_parts(metadata, payload, Default::default()).unwrap();
+        bus.dispatch(MessageContext::new(origin(), envelope, Utc::now()), true)
+    };
+    assert!(matches!(
+        dispatch(2, json!({"value": 8})).await,
+        Err(BusError::Queue(QueueError::Handler))
+    ));
+    let delivered = received.try_recv().unwrap();
+    assert_eq!(delivered.envelope().version(), 2);
+    assert_eq!(
+        delivered.envelope().plaintext_payload().unwrap(),
+        &json!({"value": 8})
+    );
+    assert_eq!(delivered.origin().username(), Some("caller"));
+    assert!(matches!(
+        dispatch(2, json!({"format": "raddle-aes-v1"})).await,
+        Err(BusError::Queue(QueueError::Handler))
+    ));
+    assert!(received.try_recv().is_err());
+    assert!(matches!(
+        dispatch(3, json!(7)).await,
+        Err(BusError::NoRoute)
+    ));
+    let snapshot = queue.snapshot();
+    assert_eq!((snapshot.completed, snapshot.failed), (1, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_handler_cancellation_releases_inline_admission() {
+    let (mut builder, queue) = inline_builder();
+    let contract = WireMessageType::of::<Double>().unwrap();
+    builder.route_contract(&contract, "local").unwrap();
+    let (started, mut observed) = tokio::sync::mpsc::channel(1);
+    builder
+        .handle_contract("local", &contract, move |context| {
+            let started = started.clone();
+            async move {
+                if context.envelope().plaintext_payload().unwrap().as_u64() == Some(1) {
+                    started.send(context.cancellation().clone()).await.unwrap();
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+    let bus = builder.build();
+    let ingress = bus.bind_inline_ingress("local", origin()).unwrap();
+    let cancel = Cancellation::new();
+    let first = ingress.dispatch(Envelope::encode(&Double(1)).unwrap(), &cancel);
+    tokio::pin!(first);
+    let child = tokio::select! {
+        result = &mut first => panic!("handler completed before cancellation: {result:?}"),
+        signal = observed.recv() => signal.unwrap(),
+    };
+    let second = bus.send(&Double(2), origin());
+    tokio::pin!(second);
+    tokio::select! {
+        biased;
+        result = &mut second => panic!("inline admission exceeded: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    cancel.cancel();
+    assert!(matches!(
+        first.await,
+        Err(BusError::Queue(QueueError::Cancelled))
+    ));
+    assert!(child.is_cancelled());
+    second.await.unwrap();
+    assert_eq!(queue.snapshot().active, 0);
+    assert!(matches!(
+        bus.send(&Double(1), origin()).await,
+        Err(BusError::Queue(QueueError::Handler))
+    ));
+    assert!(observed.try_recv().unwrap().is_cancelled());
 }
 
 #[tokio::test]

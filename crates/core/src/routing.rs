@@ -18,9 +18,13 @@ pub struct WireMessageType {
 impl WireMessageType {
     /// Validates the contract declared by a concrete wire message.
     pub fn of<M: WireMessage>() -> Result<Self, RoutingError> {
-        let name = SubscriptionName::try_new(M::NAME.to_owned())
-            .map_err(|_| RoutingError::InvalidContract)?;
-        let version = NonZeroU32::new(M::VERSION).ok_or(RoutingError::InvalidContract)?;
+        Self::try_new(M::NAME, M::VERSION)
+    }
+
+    /// Validates a runtime contract using the same name and version rules as [`Self::of`].
+    pub fn try_new(name: impl Into<String>, version: u32) -> Result<Self, RoutingError> {
+        let name = SubscriptionName::try_new(name).map_err(|_| RoutingError::InvalidContract)?;
+        let version = NonZeroU32::new(version).ok_or(RoutingError::InvalidContract)?;
         Ok(Self { name, version })
     }
 

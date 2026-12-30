@@ -458,6 +458,22 @@ impl raddle::wire::WireMessage for WireTwo {
 }
 
 #[test]
+fn runtime_contracts_use_the_same_identity_and_validation_as_typed_contracts() {
+    use raddle::routing::{RoutingError, WireMessageType};
+
+    assert_eq!(
+        WireMessageType::try_new("orders.accepted", 1),
+        WireMessageType::of::<WireOne>()
+    );
+    for (name, version) in [("", 1), ("Orders.Accepted", 1), ("orders.accepted", 0)] {
+        assert_eq!(
+            WireMessageType::try_new(name, version),
+            Err(RoutingError::InvalidContract)
+        );
+    }
+}
+
+#[test]
 fn typed_routes_match_stable_contract_and_version_and_only_configured_aliases() {
     use std::num::NonZeroUsize;
 
