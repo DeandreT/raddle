@@ -82,11 +82,32 @@ The transition selectors fall back to the incoming `saga-id` only when
 they return `None`. The inbox supplies the tenant; message headers cannot
 select it. Missing identities reject without running the transition.
 
-`Saga::mark_completed` removes the loaded instance on successful settlement.
+By default `Saga::mark_completed` removes the loaded instance on successful settlement.
 The removal, inbox completion and outgoing work share the writer transaction.
 Recreation uses a fresh instance token; an old snapshot cannot update it even
 if its revision matches. Outgoing work in the handler inherits `saga-id` unless
 it specifies a nonempty value, and must remain in the inbox tenant.
+
+Set `SagaState::RETAIN_COMPLETED` to `true` to save the final state and advance
+the revision on completion. SQLite stamps `last_modified` and `completed_at`
+together. `load_saga` reads open rows. Use `load_saga_including_completed`
+or opt into completed rows in `list_sagas` for an authorized tenant and kind.
+Use `is_completed` even when the completion time is unknown.
+
+A retained key rejects registered business messages, duplicate starts and
+start-or-handle transitions before the callback, including registrations using
+the default policy. Register timers with `handle_saga_timeout` to acknowledge
+them silently for a closed lifetime. An ordinary missing saga still rejects
+existing-only messages. A valid missing key can still start a new saga.
+
+`prune_completed_sagas` removes one bounded page of dated completions strictly
+before the cutoff. It keeps one small sequence record per retired tenant,
+kind and ID. That record fences local jobs admitted through retirement,
+including scheduled deliveries, abandoned claims and operator replays, even
+after key reuse. New admissions can use the key immediately. If an external
+producer, broker or another queue can first deliver old work after pruning,
+use a distinct ID per lifetime or drain those sources before retiring the key.
+Physical delete-on-finish does not install this fence.
 
 ## Transactional event streams
 

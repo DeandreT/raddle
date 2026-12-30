@@ -58,7 +58,7 @@ async fn registered_writes_stamp_the_claimed_tenant_and_preserve_unknown_legacy_
     previous
         .migrations
         .to_mut()
-        .retain(|m| m.version != 202612300003);
+        .retain(|m| m.version < 202612300003);
     previous.run(&pool).await.unwrap();
     sqlx::query(
         r#"INSERT INTO raddle_sagas(tenant,kind,id,revision,state,incarnation)

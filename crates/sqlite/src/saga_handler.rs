@@ -42,7 +42,7 @@ impl Worker {
 
     /// Registers a store-neutral state transition for an existing saga.
     ///
-    /// The worker rejects a missing ID and deletes a completed saga in the inbox transaction.
+    /// The worker rejects a missing ID and applies the type's completion policy.
     pub fn register_saga_handler<M: WireMessage, S: SagaState + 'static>(
         &mut self,
         subscription: &str,
@@ -98,8 +98,9 @@ impl Worker {
             let initialize = Arc::clone(&initialize);
             Box::pin(async move {
                 let id = id?;
-                let tenant = scope.tenant().ok_or(FailureDisposition::Reject)?;
-                saga::validate::<S>(tenant, &id).map_err(|_| FailureDisposition::Reject)?;
+                if scope.saga_blocked::<S>(&id).await.map_err(classify)? {
+                    return Err(FailureDisposition::Reject);
+                }
                 scope.bind_saga(id.clone());
                 let state = initialize(message, &id, scope).await?;
                 scope
@@ -121,8 +122,8 @@ impl Worker {
     /// header. Neither source selects the tenant. Missing or unknown identities
     /// are rejected without starting a saga.
     ///
-    /// The worker saves the state on success, or removes it if the handler
-    /// calls [`Saga::mark_completed`]. During the handler, normal
+    /// The worker saves the state on success, applying the type's completion
+    /// policy if the handler calls [`Saga::mark_completed`]. During the handler, normal
     /// staging supplies the active saga ID unless the outgoing envelope already
     /// sets a nonempty `saga-id`.
     pub fn handle_existing_saga<M, S, I, F>(
@@ -145,7 +146,34 @@ impl Worker {
             + Sync
             + 'static,
     {
-        self.handle_saga_transition(subscription, codecs, identity, None, handler)
+        self.handle_saga_transition(subscription, codecs, identity, None, false, handler)
+    }
+
+    /// Registers a timeout for an existing saga. Retained completions and
+    /// pre-retirement deliveries settle silently without invoking the handler.
+    /// An ordinary missing identity still rejects. The registration determines
+    /// timer semantics, including retries and delayed local deliveries.
+    pub fn handle_saga_timeout<M, S, I, F>(
+        &mut self,
+        subscription: &str,
+        codecs: Codecs,
+        identity: I,
+        handler: F,
+    ) -> Result<(), Error>
+    where
+        M: WireMessage,
+        S: SagaState + 'static,
+        I: Fn(&M) -> Option<&str> + Send + Sync + 'static,
+        F: for<'scope> Fn(
+                M,
+                &'scope mut Saga<S>,
+                &'scope mut Scope<'static>,
+            ) -> SagaHandlerFuture<'scope>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.handle_saga_transition(subscription, codecs, identity, None, true, handler)
     }
 
     /// Runs a typed transition on existing state or starts it from `initial`.
@@ -172,7 +200,14 @@ impl Worker {
             + Sync
             + 'static,
     {
-        self.handle_saga_transition(subscription, codecs, identity, Some(initial), handler)
+        self.handle_saga_transition(
+            subscription,
+            codecs,
+            identity,
+            Some(initial),
+            false,
+            handler,
+        )
     }
 
     fn handle_saga_transition<M, S, I, F>(
@@ -181,6 +216,7 @@ impl Worker {
         codecs: Codecs,
         identity: I,
         initial: Option<fn() -> S>,
+        timeout: bool,
         handler: F,
     ) -> Result<(), Error>
     where
@@ -210,7 +246,18 @@ impl Worker {
                         .and_then(|envelope| envelope.headers().get(SAGA_ID_HEADER).cloned())
                         .ok_or(FailureDisposition::Reject)?,
                 };
-                let mut saga = match scope.load_saga::<S>(&id).await.map_err(classify)? {
+                if scope.saga_blocked::<S>(&id).await.map_err(classify)? {
+                    return if timeout {
+                        Ok(())
+                    } else {
+                        Err(FailureDisposition::Reject)
+                    };
+                }
+                let tenant = scope.tenant().ok_or(FailureDisposition::Reject)?.to_owned();
+                let mut saga = match saga::load::<S>(scope.connection(), &tenant, &id, false)
+                    .await
+                    .map_err(classify)?
+                {
                     Some(saga) => saga,
                     None => {
                         let initialize = initial.ok_or(FailureDisposition::Reject)?;
@@ -222,10 +269,11 @@ impl Worker {
                 };
                 scope.bind_saga(id);
                 handler(message, &mut saga, scope).await?;
-                let result = if saga.is_completed() {
+                let finish = saga.is_completed();
+                let result = if finish && !S::RETAIN_COMPLETED {
                     scope.delete_saga(&saga).await
                 } else {
-                    scope.save_saga(&mut saga).await
+                    scope.persist_saga(&mut saga, finish).await
                 };
                 result.map_err(|_| FailureDisposition::Retry)
             })

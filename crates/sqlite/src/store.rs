@@ -80,14 +80,14 @@ impl Store {
     pub async fn enable_response_claims(&self) -> Result<crate::ResponseClaims, Error> {
         crate::ResponseClaims::enable(&self.pool).await
     }
-    /// Reads committed saga state for an application-authorized tenant without
+    /// Reads open saga state for an application-authorized tenant without
     /// creating state or starting a write transaction.
     pub async fn load_saga<S: SagaState>(
         &self,
         tenant: &str,
         id: &str,
     ) -> Result<Option<Saga<S>>, Error> {
-        saga::load(&self.pool, tenant, id).await
+        saga::load(&self.pool, tenant, id, false).await
     }
     /// Loads a bounded, revision-ordered page from a committed read snapshot.
     /// `after_revision` is exclusive; `limit` is 1 through 256. `None` means
