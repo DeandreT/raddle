@@ -33,6 +33,8 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 mod broker;
 #[path = "durable_grouping/crash.rs"]
 mod crash;
+#[path = "durable_grouping/shared_registration.rs"]
+mod shared_registration;
 #[path = "durable_grouping/tenant_batches.rs"]
 mod tenant_batches;
 

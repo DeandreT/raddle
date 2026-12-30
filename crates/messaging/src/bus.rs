@@ -22,6 +22,7 @@ use crate::{
     ObservedOperation, QueueError, QueueMode, TrustedOrigin,
 };
 
+mod batch;
 mod destinations;
 pub mod diagnostics;
 pub use destinations::{EndpointUriError, TopicDeliveryOptions};
