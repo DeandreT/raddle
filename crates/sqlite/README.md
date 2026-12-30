@@ -68,6 +68,12 @@ Inserts start at revision one and refuse to overwrite an existing identity.
 another tenant. Saga writes, outgoing messages staged on the scope, and inbox
 completion share the transaction. Discard snapshots from rolled-back scopes.
 
+`Saga::last_modified` reports SQLite's UTC clock at insert or save, including
+registered transitions. The timestamp is separate from the JSON state. Rows
+created before the clock migration return `None` until their next save.
+Writes in one millisecond can share a timestamp. Use the revision and
+instance token for concurrency checks; the host clock can move backwards.
+
 `Store::load_saga` reads committed state for an application-authorized tenant.
 Use `Worker::handle_saga_start` for create-only commands with an explicit
 identity selector, `handle_existing_saga` for existing state, or

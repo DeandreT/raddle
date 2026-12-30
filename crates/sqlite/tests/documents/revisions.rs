@@ -60,7 +60,7 @@ async fn populated_upgrade_and_nothing_preserve_bytes_and_revision() {
     previous
         .migrations
         .to_mut()
-        .retain(|m| m.version != 202612300002);
+        .retain(|m| m.version < 202612300002);
     previous.run(&pool).await.unwrap();
     let bytes = br#"{ "value": 10, "reference": "a" }"#;
     sqlx::query("INSERT INTO raddle_documents VALUES('north','orders','a',?)")

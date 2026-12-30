@@ -545,6 +545,7 @@ async fn string_workflow_resolves_updates_refuses_missing_state_and_removes_only
 
 #[tokio::test]
 async fn migrated_saga_snapshot_cannot_modify_a_recreated_key_at_the_same_revision() {
+    const UPGRADES: [i64; 2] = [202612030002, 202612300003];
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("legacy-orders.sqlite");
     let store = Store::open(&path).await.unwrap();
@@ -554,7 +555,7 @@ async fn migrated_saga_snapshot_cannot_modify_a_recreated_key_at_the_same_revisi
     connection.ensure_migrations_table().await.unwrap();
     for migration in migrations
         .iter()
-        .filter(|migration| migration.version != 202612030002)
+        .filter(|migration| !UPGRADES.contains(&migration.version))
     {
         connection.apply(migration).await.unwrap();
     }
@@ -585,22 +586,22 @@ async fn migrated_saga_snapshot_cannot_modify_a_recreated_key_at_the_same_revisi
             .fetch_all(scope.connection())
             .await
             .unwrap();
-    let incarnation = migrations
-        .iter()
-        .find(|migration| migration.version == 202612030002)
-        .unwrap();
-    let added = upgraded
-        .iter()
-        .position(|entry| entry.0 == 202612030002)
-        .unwrap();
-    assert_eq!(
-        upgraded.remove(added),
-        (202612030002, true, incarnation.checksum.to_vec())
-    );
+    for version in UPGRADES {
+        let migration = migrations.iter().find(|m| m.version == version).unwrap();
+        let added = upgraded
+            .iter()
+            .position(|entry| entry.0 == version)
+            .unwrap();
+        assert_eq!(
+            upgraded.remove(added),
+            (version, true, migration.checksum.to_vec())
+        );
+    }
     assert_eq!(upgraded, installed);
     scope.commit(Utc::now()).await.unwrap();
     let old = store.load_saga::<Order>(A, ID).await.unwrap().unwrap();
     assert_eq!(old.revision(), 1);
+    assert_eq!(old.last_modified(), None);
     assert_eq!(*old.state(), legacy);
 
     let mut dispatch = worker(&store);
@@ -613,6 +614,7 @@ async fn migrated_saga_snapshot_cannot_modify_a_recreated_key_at_the_same_revisi
         "completed",
     )
     .await;
+    assert!(store.load_saga::<Order>(A, ID).await.unwrap().is_none());
     run(
         &store,
         &dispatch,
@@ -625,6 +627,14 @@ async fn migrated_saga_snapshot_cannot_modify_a_recreated_key_at_the_same_revisi
         "completed",
     )
     .await;
+    let created = store
+        .load_saga::<Order>(A, ID)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_modified()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
     dispatch
         .handle::<OrderClosed, _>(ORDERS, Codecs::default(), move |message, scope| {
             let mut old = old.clone();
@@ -653,6 +663,7 @@ async fn migrated_saga_snapshot_cannot_modify_a_recreated_key_at_the_same_revisi
     let reopened = Store::open(path).await.unwrap();
     let replacement = reopened.load_saga::<Order>(A, ID).await.unwrap().unwrap();
     assert_eq!(replacement.revision(), 1);
+    assert_eq!(replacement.last_modified(), Some(created));
     assert_eq!(replacement.state().name, "replacement");
     let audit = reopened
         .claim(DeliveryKind::Remote, 10, WAIT, Utc::now())
