@@ -87,11 +87,17 @@ async fn skipped_pass_reports_remaining_until_successor_drains() {
     check(&store, second, "ready", 0).await;
 
     let successor = owner.into_transport().0;
-    let drained = successor.run_recovery_pass("orders", 2, WAIT).await.unwrap();
+    let drained = successor
+        .run_recovery_pass("orders", 2, WAIT)
+        .await
+        .unwrap();
     assert_eq!(drained.claimed, 1);
     assert!(!drained.has_more_work());
     check(&store, second, "completed", 1).await;
-    let empty = successor.run_recovery_pass("orders", 1, WAIT).await.unwrap();
+    let empty = successor
+        .run_recovery_pass("orders", 1, WAIT)
+        .await
+        .unwrap();
     assert_eq!(empty, Default::default());
     assert!(!empty.has_more_work());
     assert_eq!(sender.0.lock().unwrap().as_slice(), &[message]);
