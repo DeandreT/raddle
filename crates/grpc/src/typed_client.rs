@@ -306,3 +306,45 @@ fn classify(override_kind: &Option<Classify>, status: Status) -> RpcFailure {
         status: Box::new(status),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tokio::time::{advance, sleep};
+
+    #[tokio::test(start_paused = true)]
+    async fn request_stamps_remaining_time_and_finish_expires_during_retry_backoff() {
+        let mut call = GrpcCall::new("fixture", Duration::from_secs(5)).unwrap();
+        let first = call.request(());
+        let mut expected = Request::new(());
+        expected.set_timeout(Duration::from_secs(5));
+        assert_eq!(
+            first.metadata().get("grpc-timeout").unwrap(),
+            expected.metadata().get("grpc-timeout").unwrap()
+        );
+        advance(Duration::from_secs(3)).await;
+        let fresh = call.request(());
+        expected.set_timeout(Duration::from_secs(2));
+        assert_eq!(
+            fresh.metadata().get("grpc-timeout").unwrap(),
+            expected.metadata().get("grpc-timeout").unwrap()
+        );
+
+        // A retry delay shorter than the original budget still exceeds the
+        // remaining time. The caller's second attempt must never start.
+        let mut attempts = 0;
+        let failure = call
+            .finish(async {
+                attempts += 1;
+                sleep(Duration::from_secs(3)).await;
+                attempts += 1;
+                Ok(Response::new(()))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(failure.kind(), RpcFailureKind::Deadline);
+        assert_eq!(failure.status().code(), Code::DeadlineExceeded);
+    }
+}
