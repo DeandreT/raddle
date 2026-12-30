@@ -1,6 +1,8 @@
 //! Native bus execution, real SQL custody and explicit receiving ownership.
 #![allow(clippy::unwrap_used)]
 
+#[path = "handler_dispatch/ordered.rs"]
+mod ordered;
 #[path = "handler_dispatch/separated_routes.rs"]
 mod separated_routes;
 
@@ -152,9 +154,13 @@ impl<const N: i32> ScopedHandler<Work> for Member<N> {
     fn create<'a>(
         &'a self,
         scope: &'a mut Scope<'static>,
-        _: &'a MessageContext,
+        context: &'a MessageContext,
     ) -> BoxFuture<'a, Result<Self::Resources, Fault>> {
         Box::pin(async move {
+            if let Some(trace) = context.local_data::<Arc<Mutex<Vec<Envelope>>>>() {
+                assert_eq!(context.origin(), &origin());
+                trace.lock().unwrap().push(context.envelope().clone());
+            }
             if self.create_blocked.load(Ordering::SeqCst) {
                 self.entered.notify_one();
                 std::future::pending::<()>().await;

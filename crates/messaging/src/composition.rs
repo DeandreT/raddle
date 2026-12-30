@@ -1,5 +1,7 @@
 //! Typed ordered groups executed within one scoped SQL transaction.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
@@ -17,6 +19,10 @@ mod sealed {
 /// Preparation result at the typed recursive composition boundary.
 pub type PrepareFuture<'a, R, E> = BoxFuture<'a, Result<(R, Vec<Outgoing>), Failure<E>>>;
 
+/// A typed projection from the selected leaf of a recursive reply tree.
+#[doc(hidden)]
+pub type Project<A, R> = Arc<dyn Fn(A) -> Option<R> + Send + Sync>;
+
 /// Typed recursive handler chain, constructed with [`Group`] and [`Then`].
 pub trait Chain<M>: sealed::Sealed + Send + Sync + 'static {
     /// Retained, per-attempt resource tree.
@@ -27,6 +33,10 @@ pub trait Chain<M>: sealed::Sealed + Send + Sync + 'static {
     type Error: std::error::Error + Send + Sync + 'static;
     #[doc(hidden)]
     fn identities(&self, groups: &mut Vec<String>);
+    #[doc(hidden)]
+    fn projector<R: Send + 'static>(&self, id: &str) -> Option<Project<Self::Reply, R>>
+    where
+        Self: Sized;
     #[doc(hidden)]
     fn prepare<'a>(
         &'a self,
@@ -69,6 +79,7 @@ pub trait Chain<M>: sealed::Sealed + Send + Sync + 'static {
 pub struct Group<H> {
     id: String,
     handler: Arc<H>,
+    projections: HashMap<(TypeId, TypeId), Box<dyn Any + Send + Sync>>,
 }
 impl<H> Group<H> {
     /// Identities are validated before registration. A saga Start/Handle pair or
@@ -77,7 +88,27 @@ impl<H> Group<H> {
         Self {
             id: id.into(),
             handler,
+            projections: HashMap::new(),
         }
+    }
+
+    /// Declare an exact reply type for ordered invocation. The projection
+    /// consumes this group's own reply inside the transaction.
+    pub fn project_reply<M: 'static, R: Send + 'static>(
+        mut self,
+        project: impl Fn(H::Reply) -> R + Send + Sync + 'static,
+    ) -> Result<Self, crate::BusError>
+    where
+        H: ScopedHandler<M>,
+    {
+        let key = (TypeId::of::<M>(), TypeId::of::<R>());
+        let projector: Project<Option<H::Reply>, R> = Arc::new(move |reply| reply.map(&project));
+        if self.projections.insert(key, Box::new(projector)).is_some() {
+            return Err(crate::BusError::Invalid(
+                "duplicate group response projection",
+            ));
+        }
+        Ok(self)
     }
 }
 impl<H> sealed::Sealed for Group<H> {}
@@ -87,6 +118,15 @@ impl<M: Send + Sync + 'static, H: ScopedHandler<M>> Chain<M> for Group<H> {
     type Error = H::Error;
     fn identities(&self, groups: &mut Vec<String>) {
         groups.push(self.id.clone());
+    }
+    fn projector<R: Send + 'static>(&self, id: &str) -> Option<Project<Self::Reply, R>> {
+        if self.id != id {
+            return None;
+        }
+        self.projections
+            .get(&(TypeId::of::<M>(), TypeId::of::<R>()))?
+            .downcast_ref::<Project<Self::Reply, R>>()
+            .cloned()
     }
     fn prepare<'a>(
         &'a self,
@@ -237,6 +277,13 @@ impl<M: Send + Sync + 'static, A: Chain<M>, B: Chain<M>> Chain<M> for Then<A, B>
         self.first.identities(groups);
         self.second.identities(groups);
     }
+    fn projector<R: Send + 'static>(&self, id: &str) -> Option<Project<Self::Reply, R>> {
+        if let Some(project) = self.first.projector::<R>(id) {
+            return Some(Arc::new(move |(first, _)| project(first)));
+        }
+        let project = self.second.projector::<R>(id)?;
+        Some(Arc::new(move |(_, second)| project(second)))
+    }
     fn prepare<'a>(
         &'a self,
         selected: &'a [String],
@@ -373,6 +420,16 @@ pub struct Composed<C> {
     selected: Vec<String>,
 }
 impl<C> Composed<C> {
+    pub(crate) fn selected_projector<M, R: Send + 'static>(&self) -> Option<Project<C::Reply, R>>
+    where
+        C: Chain<M>,
+    {
+        let [group] = self.selected.as_slice() else {
+            return None;
+        };
+        self.chain.projector::<R>(group)
+    }
+
     pub(crate) fn new(chain: Arc<C>, selected: Vec<String>) -> Self {
         Self { chain, selected }
     }
