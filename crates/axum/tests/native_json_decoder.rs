@@ -337,7 +337,10 @@ async fn selected_json_failures_stop_before_effects_and_recover_on_the_same_rout
     ] {
         let response = post(path, media).body(body).send().await.unwrap();
         assert_eq!(response.status(), status);
-        assert_eq!(response.headers()["content-type"], "application/problem+json");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/problem+json"
+        );
         let problem = response.json::<Value>().await.unwrap();
         assert_eq!(problem["status"], status);
         assert!(!problem.to_string().contains("private"));
