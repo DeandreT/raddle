@@ -18,7 +18,9 @@ use super::{
     HeaderChanges, MessageBus, delivery_delta, key,
 };
 use crate::effects::{Outgoing, PreparedOutgoing};
-use crate::routing::{Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation};
+use crate::routing::{
+    PartitionKeyPolicy, Resolver, Route, RoutingConfig, RoutingError, RoutingExplanation,
+};
 use crate::{
     Cancellation, EndpointObservation, LocalQueue, MessageContext, ObservedOperation, QueueError,
     QueueMode, TrustedOrigin,
@@ -210,13 +212,15 @@ impl BusBuilder {
     pub fn build_routed(mut self, config: RoutingConfig) -> Result<MessageBus, BusError> {
         let resolver = self.routing_preview(&config)?;
         self.validate_routing(&resolver)?;
-        self.propagate_group_key = config.propagates_group_key();
+        self.partition_key_policy = config.grouping.partition_key;
         self.resolver = resolver;
         self.freeze_endpoint_policies();
         Ok(MessageBus::from_builder(self))
     }
     pub(crate) fn routing_preview(&self, config: &RoutingConfig) -> Result<Resolver, BusError> {
-        if config.propagates_group_key() && self.grouped_durable.is_empty() {
+        if config.grouping.partition_key == PartitionKeyPolicy::ParentGroup
+            && self.grouped_durable.is_empty()
+        {
             return Err(RoutingError::Invalid(
                 "group-to-key propagation requires prepared returned custody",
             )
@@ -762,9 +766,16 @@ impl MessageBus {
                 .or_insert_with(|| {
                     let envelope =
                         route.prepare(context.envelope(), context.origin(), &self.0.propagated)?;
-                    self.0
-                        .resolver
-                        .prepare_group(&envelope, context.origin(), grouped)
+                    let resolved =
+                        self.0
+                            .resolver
+                            .prepare_group(&envelope, context.origin(), grouped)?;
+                    match remote_dispatch {
+                        RemoteDispatch::Refuse => Ok(resolved),
+                        RemoteDispatch::ConfiguredSend | RemoteDispatch::ExplicitSend => {
+                            self.0.partition_key_policy.promote(resolved, None)
+                        }
+                    }
                 })
                 .clone()
                 .map_err(BusError::Routing)
@@ -1283,7 +1294,11 @@ impl MessageBus {
         required: bool,
     ) -> Result<Vec<PreparedOutgoing>, BusError> {
         self.0.require_managed_durability()?;
-        if self.0.propagate_group_key && options.partition_key.is_none() {
+        let policy = self.0.partition_key_policy;
+        if policy == PartitionKeyPolicy::OutgoingGroup {
+            context.envelope().require_plaintext()?;
+        }
+        if policy == PartitionKeyPolicy::ParentGroup && options.partition_key.is_none() {
             options.partition_key = context
                 .envelope()
                 .dispatch()
@@ -1314,9 +1329,11 @@ impl MessageBus {
                 .or_insert_with(|| {
                     let envelope =
                         route.prepare(&original, context.origin(), &self.0.propagated)?;
-                    self.0
-                        .resolver
-                        .prepare_group(&envelope, context.origin(), true)
+                    let resolved =
+                        self.0
+                            .resolver
+                            .prepare_group(&envelope, context.origin(), true)?;
+                    policy.promote(resolved, context.envelope().dispatch())
                 })
                 .clone()?;
             let envelope =
