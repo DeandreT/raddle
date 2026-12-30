@@ -157,6 +157,18 @@ impl RecurringTimer {
         &self,
         due: DateTime<Utc>,
     ) -> Result<Option<(Envelope, Scope<'static>)>, Error> {
+        Ok(self
+            .begin_occurrence_with_clock(due)
+            .await?
+            .map(|(envelope, scope, _)| (envelope, scope)))
+    }
+
+    /// Like [`Self::begin_occurrence`], also returning the PostgreSQL clock
+    /// sampled by the admission update. The scope still owns the same fence.
+    pub async fn begin_occurrence_with_clock(
+        &self,
+        due: DateTime<Utc>,
+    ) -> Result<Option<(Envelope, Scope<'static>, DateTime<Utc>)>, Error> {
         if due < self.first || self.cron.next_after(due - TimeDelta::seconds(1))? != Some(due) {
             return Err(Error::Invalid("invalid leased cron occurrence"));
         }
@@ -197,16 +209,17 @@ impl RecurringTimer {
             }
             let envelope = OccurrenceEnvelope::from_bytes(row.try_get("envelope")?)?
                 .materialize(due, occurrence_id(self.incarnation, due))?;
-            sqlx::query(
-            "UPDATE raddle_recurring SET timer_after=$4 WHERE tenant=$1 AND source=$2 AND name=$3",
+            let admitted = sqlx::query_scalar(
+            "UPDATE raddle_recurring SET timer_after=$4 WHERE tenant=$1 AND source=$2 AND name=$3
+             RETURNING clock_timestamp()",
         )
         .bind(self.key.tenant())
         .bind(self.key.source())
         .bind(self.key.name())
         .bind(due)
-        .execute(scope.connection())
+        .fetch_one(scope.connection())
         .await?;
-            return Ok(Some((envelope, scope)));
+            return Ok(Some((envelope, scope, admitted)));
         }
     }
 

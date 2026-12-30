@@ -46,7 +46,7 @@ pub use postgres_agent_listener::PostgresAgentListener;
 pub use postgres_agent_placement::{
     PostgresAgentPlacement, PostgresAgentPlacementPass, UnplacedAgent,
 };
-pub use postgres_agent_start::PostgresAgentStart;
+pub use postgres_agent_start::{PostgresAgentStart, PostgresTimerSkips};
 pub use recurring_timer::{
     CronTimerOwner, CronTimerStatus, LocalCronControl, LocalCronOccurrence, LocalCronRetry,
     LocalCronTriggerError,

@@ -1,4 +1,8 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, OnceLock, Weak},
+    time::Duration,
+};
 
 use raddle_postgres::Store;
 use raddle_postgres::cluster::{Cluster, ClusterError, LEADER_AGENT, Lease, MemberMode, Node};
@@ -22,6 +26,25 @@ pub struct PostgresAgentStart {
     start: Arc<Mutex<Option<oneshot::Sender<Lease>>>>,
     active: watch::Receiver<Option<PostgresAgentHandle>>,
     pub(super) listener: bool,
+    pub(super) timer_skips: Option<Weak<OnceLock<watch::Sender<u64>>>>,
+}
+
+/// A cumulative count for one timer registration, shared across START handle clones.
+#[derive(Clone)]
+pub struct PostgresTimerSkips(watch::Receiver<u64>);
+
+impl PostgresTimerSkips {
+    /// Last observed total, retained after the timer stops.
+    pub fn count(&self) -> u64 {
+        *self.0.borrow()
+    }
+
+    /// Waits for an updated total. Updates may coalesce. Returns `None` after
+    /// the registration closes and all changes have been observed.
+    pub async fn changed(&mut self) -> Option<u64> {
+        self.0.changed().await.ok()?;
+        Some(*self.0.borrow_and_update())
+    }
 }
 
 pub(super) struct ReservedStart(OwnedMutexGuard<Option<oneshot::Sender<Lease>>>);
@@ -46,6 +69,22 @@ impl ReservedStart {
 }
 
 impl PostgresAgentStart {
+    /// Enables observation for subsequent automatic callbacks on this timer.
+    /// Subscribe before requesting START to include the first callback.
+    /// Non-timer registrations and closed factories return `None`.
+    ///
+    /// Each wake that finds a due tick and a still-pending callback counts
+    /// once. Missed wakeups are not reconstructed. Observation ends before
+    /// settlement or on shutdown; manual firings never enter this counter.
+    /// An adopted timer projects its PostgreSQL admission timestamp forward
+    /// with monotonic elapsed time while the callback owns the SQL scope.
+    pub fn observe_timer_skips(&self) -> Option<PostgresTimerSkips> {
+        let slot = self.timer_skips.as_ref()?.upgrade()?;
+        Some(PostgresTimerSkips(
+            slot.get_or_init(|| watch::Sender::new(0)).subscribe(),
+        ))
+    }
+
     pub(super) fn reserve(&self) -> Option<ReservedStart> {
         let slot = ReservedStart(self.start.clone().try_lock_owned().ok()?);
         slot.open().then_some(slot)
@@ -317,6 +356,7 @@ impl Host {
         )?;
         Ok(PostgresAgentStart {
             listener: false,
+            timer_skips: None,
             cluster,
             destination,
             agent: agent.into(),
