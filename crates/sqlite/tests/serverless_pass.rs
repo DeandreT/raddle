@@ -56,6 +56,56 @@ async fn check(store: &Store, id: Uuid, status: &str, attempts: u32) {
 }
 
 #[tokio::test]
+async fn skipped_pass_reports_remaining_until_successor_drains() {
+    struct Contended(OutboxWorker<Sender>);
+
+    impl Transport for Contended {
+        async fn publish(&self, alias: &str, message: &Envelope) -> Result<(), TransportError> {
+            // The first pass owns the file lease throughout publication.
+            let skipped = self.0.run_recovery_pass(alias, 2, WAIT).await.unwrap();
+            assert!(skipped.skipped && skipped.has_more_work());
+            assert_eq!((skipped.claimed, skipped.terminalized), (0, 0));
+            assert_eq!(message.decode::<Order>().unwrap().0, 1);
+            Ok(())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("orders.db");
+    let store = Store::open(&file).await.unwrap();
+    store.migrate().await.unwrap();
+    let peer = Store::open(&file).await.unwrap();
+    let due = Delivery::new(DeliveryKind::Remote, "orders", Utc::now());
+    let (first, _) = stage(&store, 1, due.clone()).await;
+    let (second, message) = stage(&store, 3, due).await;
+    let sender = Sender::default();
+    let successor = OutboxWorker::try_new(peer.clone(), sender.clone(), WAIT).unwrap();
+    let owner = OutboxWorker::try_new(store.clone(), Contended(successor), WAIT).unwrap();
+    let limited = owner.run_recovery_pass("orders", 1, WAIT).await.unwrap();
+    assert!(limited.limit_reached && limited.has_more_work());
+    check(&store, first, "completed", 1).await;
+    check(&store, second, "ready", 0).await;
+
+    let successor = owner.into_transport().0;
+    let drained = successor
+        .run_recovery_pass("orders", 2, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(drained.claimed, 1);
+    assert!(!drained.has_more_work());
+    check(&store, second, "completed", 1).await;
+    let empty = successor
+        .run_recovery_pass("orders", 1, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(empty, Default::default());
+    assert!(!empty.has_more_work());
+    assert_eq!(sender.0.lock().unwrap().as_slice(), &[message]);
+    store.close().await;
+    peer.close().await;
+}
+
+#[tokio::test]
 async fn bounded_batches_preserve_other_routes_and_retry_only_the_failed_identity() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("orders.db");
@@ -101,6 +151,7 @@ async fn bounded_batches_preserve_other_routes_and_retry_only_the_failed_identit
     check(&store, a, "ready", 0).await;
     let report = worker.run_recovery_pass("orders", 2, WAIT).await.unwrap();
     assert!(report.limit_reached && !report.timed_out && !report.skipped);
+    assert!(report.has_more_work());
     assert_eq!((report.claimed, report.terminalized), (2, 1));
     assert_eq!(sender.0.lock().unwrap().as_slice(), &[first, retry]);
     check(&store, expired_id, "dead", 0).await;
@@ -121,6 +172,7 @@ async fn bounded_batches_preserve_other_routes_and_retry_only_the_failed_identit
     let report = worker.run_recovery_pass("orders", 4, WAIT).await.unwrap();
     assert_eq!((report.claimed, report.terminalized), (2, 0));
     assert!(!report.limit_reached && !report.timed_out && !report.skipped);
+    assert!(!report.has_more_work());
     assert_eq!(
         sender.0.lock().unwrap().as_slice(),
         &[first, retry, retry, third]
