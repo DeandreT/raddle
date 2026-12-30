@@ -6,6 +6,15 @@ application I/O. The verifier runs before binding or resource authorization.
 `Unavailable` returns a redacted 503 even on an anonymous endpoint. An
 anonymous request with no credentials can still proceed without an identity.
 
+In a native endpoint's `bind`, `request.json::<T>().await?` keeps the default
+400 response for unreadable JSON. Select `request.json_or_422::<T>().await?`
+for Wolverine.Http 7.4.4's default `InvalidRequestBodyStatusCode`: malformed,
+wrong-typed or empty JSON and required `null` return 422 Problem Details.
+This reader rejects required `null` even for `serde_json::Value`. With
+`BodyMode::Json { optional: true, .. }`, an absent body or JSON `null` yields
+`None`; a present stream ending without JSON still fails. Media selection
+and byte limits retain their own 415 and 413 responses.
+
 Native endpoints can use `RequestInput::json_with` for an endpoint-specific
 JSON conversion. It shares the declared body mode, media checks and byte
 limit with the default JSON reader. The decoder supplies its input schema

@@ -237,6 +237,142 @@ async fn endpoint_json_override_keeps_its_request_writer_and_fallback_schemas_di
     server.await.unwrap();
 }
 
+struct CountJson<const OPTIONAL: bool, const USE_422: bool>(Arc<AtomicUsize>);
+
+impl<const OPTIONAL: bool, const USE_422: bool> Endpoint for CountJson<OPTIONAL, USE_422> {
+    type Input = Option<u32>;
+    type Resource = u32;
+    type Error = Infallible;
+
+    async fn bind(&self, request: &mut RequestInput) -> Result<Self::Input, Problem> {
+        if USE_422 && !OPTIONAL {
+            // Even a decoder that could accept null must respect a required body.
+            Ok(request.json_or_422::<Option<u32>>().await?.flatten())
+        } else if USE_422 {
+            request.json_or_422().await
+        } else {
+            request.json().await
+        }
+    }
+
+    async fn handle(
+        &self,
+        _: &mut EndpointContext,
+        value: Self::Input,
+    ) -> Result<EndpointOutput<u32>, Infallible> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(EndpointResponse::Json(value.unwrap_or_default()).into())
+    }
+}
+
+#[tokio::test]
+async fn selected_json_failures_stop_before_effects_and_recover_on_the_same_router() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let mut runtime = RuntimeBuilder::default();
+    let contract = |path, name, optional| {
+        let mut contract = EndpointContract::new(HttpMethod::Post, path, name);
+        contract.body = BodyMode::Json {
+            optional,
+            max_bytes: 32,
+        };
+        contract
+    };
+    let required = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("/required", "required", false),
+        CountJson::<false, true>(effects.clone()),
+    )
+    .unwrap();
+    let optional = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("/optional", "optional", true),
+        CountJson::<true, true>(effects.clone()),
+    )
+    .unwrap();
+    let legacy = EndpointRegistration::prepare(
+        &mut runtime,
+        contract("/legacy", "legacy", false),
+        CountJson::<false, false>(effects.clone()),
+    )
+    .unwrap();
+    let mut api = NativeApiBuilder::new(runtime.build(), authenticate);
+    api.endpoint(required)
+        .unwrap()
+        .endpoint(optional)
+        .unwrap()
+        .endpoint(legacy)
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, api.build().router())
+            .with_graceful_shutdown(async {
+                let _ = shutdown.await;
+            })
+            .await
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    let post = |path: &str, media: &'static str| {
+        client
+            .post(format!("{base}/{path}"))
+            .bearer_auth("fixture-reader")
+            .header("content-type", media)
+    };
+    const JSON: &str = "application/json";
+    for (path, media, body, status) in [
+        ("required", JSON, "{not-json", 422),
+        ("required", JSON, "\"private\"", 422),
+        ("required", JSON, "", 422),
+        ("required", JSON, "null", 422),
+        ("optional", JSON, " ", 422),
+        ("optional", JSON, "{not-json", 422),
+        ("legacy", JSON, "{not-json", 400),
+        ("legacy", JSON, "null", 400),
+        ("required", "application/jsonp", "42", 415),
+        ("required", JSON, "123456789012345678901234567890123", 413),
+    ] {
+        let response = post(path, media).body(body).send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()["content-type"], "application/problem+json");
+        let problem = response.json::<Value>().await.unwrap();
+        assert_eq!(problem["status"], status);
+        assert!(!problem.to_string().contains("private"));
+        if status == 422 {
+            assert_eq!(problem["type"], "https://httpstatuses.com/422");
+            let title = if body == "null" {
+                "Request body is required"
+            } else {
+                "Invalid JSON format"
+            };
+            assert_eq!(problem["title"], title);
+        }
+    }
+    let empty = reqwest::Body::wrap_stream(stream::empty::<Result<&str, Infallible>>());
+    let response = post("optional", JSON).body(empty).send().await.unwrap();
+    assert_eq!(response.status(), 422);
+    assert_eq!(response.json::<Value>().await.unwrap()["status"], 422);
+    assert_eq!(effects.load(Ordering::SeqCst), 0);
+
+    for (path, body, expected) in [
+        ("required", "42", 42),
+        ("optional", "", 0),
+        ("optional", "null", 0),
+        ("optional", "43", 43),
+        ("legacy", "44", 44),
+    ] {
+        let response = post(path, JSON).body(body).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.json::<Value>().await.unwrap(), expected);
+    }
+    assert_eq!(effects.load(Ordering::SeqCst), 5);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
 struct StandardAmount<const N: u8>;
 
 impl<const N: u8> Endpoint for StandardAmount<N> {

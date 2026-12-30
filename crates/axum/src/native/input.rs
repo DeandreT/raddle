@@ -150,6 +150,26 @@ impl RequestInput {
         .await
     }
 
+    /// Like [`Self::json`], but returns 422 for unreadable JSON or a missing
+    /// required value. Required JSON `null` is rejected even for a nullable
+    /// `T`. Optional absence and `null` both yield `None`.
+    pub async fn json_or_422<T: DeserializeOwned>(&mut self) -> Result<Option<T>, Problem> {
+        fn unreadable(title: &'static str) -> Problem {
+            let mut problem = Problem::new(StatusCode::UNPROCESSABLE_ENTITY);
+            problem.kind = "https://httpstatuses.com/422".into();
+            problem.title = title.into();
+            problem
+        }
+        self.read_json(
+            |bytes| {
+                serde_json::from_slice::<Option<T>>(bytes)
+                    .map_err(|_| unreadable("Invalid JSON format"))
+            },
+            unreadable,
+        )
+        .await
+    }
+
     /// Applies an endpoint-selected JSON decoder to the same bounded request
     /// bytes used by [`Self::json`]. The decoder handles JSON syntax, UTF-8
     /// and optional nulls. A declared-but-empty stream is rejected before
@@ -158,6 +178,14 @@ impl RequestInput {
         &mut self,
         decode: impl FnOnce(&[u8]) -> Result<Option<T>, Problem>,
     ) -> Result<Option<T>, Problem> {
+        self.read_json(decode, |_| Problem::invalid("body")).await
+    }
+
+    async fn read_json<T>(
+        &mut self,
+        decode: impl FnOnce(&[u8]) -> Result<Option<T>, Problem>,
+        invalid: fn(&'static str) -> Problem,
+    ) -> Result<Option<T>, Problem> {
         let BodyMode::Json { optional, .. } = self.mode else {
             return Err(Problem::invalid("body reader"));
         };
@@ -165,7 +193,7 @@ impl RequestInput {
             return if optional {
                 Ok(None)
             } else {
-                Err(Problem::invalid("body"))
+                Err(invalid("Invalid JSON format"))
             };
         }
         let media = media_type(self.parameters.headers());
@@ -177,11 +205,11 @@ impl RequestInput {
         }
         let bytes = self.capture().await?;
         if bytes.is_empty() {
-            return Err(Problem::invalid("body"));
+            return Err(invalid("Invalid JSON format"));
         }
         let value = decode(bytes)?;
         if !optional && value.is_none() {
-            Err(Problem::invalid("body"))
+            Err(invalid("Request body is required"))
         } else {
             Ok(value)
         }
