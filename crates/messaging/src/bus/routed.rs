@@ -72,6 +72,14 @@ impl ReceivingEndpoint {
         self.mode
     }
 
+    /// Returns the configured tenant only for a durable inbox binding.
+    pub fn durable_tenant(&self) -> Result<&str, BusError> {
+        if self.mode != ReceiveEndpointMode::Durable {
+            return Err(BusError::Invalid("binding requires a durable endpoint"));
+        }
+        Ok(self.origin.tenant())
+    }
+
     /// Verifies a transport binding that requires a registered inline handler
     /// for the given contract. Buffered or durable custody is not sufficient.
     pub fn require_inline_handler<M: WireMessage>(&self) -> Result<(), BusError> {

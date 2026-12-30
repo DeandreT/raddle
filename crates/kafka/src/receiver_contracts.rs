@@ -15,6 +15,10 @@ use super::{Context, Operation, Ownership, PartitionState, PendingCommit, Receiv
 use crate::offsets::Ledger;
 use crate::{CommitStrategy, Error, Limits, Settlement};
 
+#[cfg(all(feature = "listener", feature = "raw-json"))]
+#[path = "receiver_inbox.rs"]
+mod inbox;
+
 fn receiver() -> Receiver {
     let ownership = Arc::new(Ownership::default());
     let consumer: BaseConsumer<Context> = ClientConfig::new()
@@ -36,6 +40,8 @@ fn receiver() -> Receiver {
         incidental: None,
         strategy: CommitStrategy::PerMessage,
         live_tail: false,
+        #[cfg(all(feature = "listener", feature = "raw-json"))]
+        group: "controlled-owner".into(),
         last_flush: Instant::now(),
         warnings: Vec::new(),
         failure_publisher: None,
@@ -75,6 +81,171 @@ fn queued_record_loses_admission_even_if_native_work_outlives_receiver() {
     drop(receiver);
     assert_eq!(queued.check_assignment(), Err(Error::Stale));
     drop(native_work);
+}
+
+#[cfg(all(feature = "listener", feature = "raw-json"))]
+#[tokio::test]
+async fn durable_json_rejects_temporary_groups_and_reassigned_records_before_storage() {
+    use crate::{DurableJsonListener, ListenerError, RawJson, Topic};
+    use raddle::RuntimeBuilder;
+    use raddle_messaging::{BusBuilder, TrustedOrigin};
+    use raddle_serialization::{EndpointCodecs, Limits as CodecLimits, Registry};
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Value(u32);
+    impl raddle::wire::WireMessage for Value {
+        const NAME: &'static str = "test.controlled-value";
+        const VERSION: u32 = 1;
+    }
+
+    // A closed lazy pool makes any accidental database access fail this test.
+    let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+    pool.close().await;
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder
+        .durable("inbox", raddle_postgres::Store::new(pool))
+        .unwrap();
+    let bus = builder.build();
+    let mut registry = Registry::default();
+    registry.json::<Value>().unwrap();
+    let codecs = Arc::new(EndpointCodecs::new(Arc::new(registry), CodecLimits::default()).unwrap());
+    let bind = |rx: &Receiver| {
+        let origin = TrustedOrigin::authenticated("tenant", "source", None).unwrap();
+        DurableJsonListener::new(
+            rx,
+            "cluster",
+            Topic::try_new("controlled").unwrap(),
+            bus.receiving_endpoint("inbox", origin).unwrap(),
+            RawJson::new::<Value>(codecs.clone(), []).unwrap(),
+        )
+    };
+    let mut rx = receiver();
+    rx.live_tail = true;
+    assert!(bind(&rx).is_err());
+    rx.live_tail = false;
+    let listener = bind(&rx).unwrap();
+    own(&rx, 0);
+    let record = rx
+        .observe(OwnedMessage::new(
+            Some(b"42".to_vec()),
+            None,
+            "controlled".into(),
+            Timestamp::NotAvailable,
+            0,
+            7,
+            None,
+        ))
+        .unwrap();
+    record.check_assignment().unwrap();
+    own(&rx, 0);
+    assert!(matches!(
+        listener.dispatch_current(&record).await,
+        Err(ListenerError::Record(Error::Stale))
+    ));
+}
+
+#[cfg(all(feature = "listener", feature = "raw-json"))]
+#[test]
+fn durable_json_preserves_input_arrays_across_typed_set_redelivery() {
+    use crate::{ForeignScope, RawJson};
+    use raddle_serialization::{
+        EndpointCodecs, Error as Mapping, Json, Limits as Bounds, Registry,
+    };
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Tags {
+        tags: std::collections::HashSet<u32>,
+    }
+    impl raddle::wire::WireMessage for Tags {
+        const NAME: &'static str = "test.unordered-tags";
+        const VERSION: u32 = 1;
+    }
+
+    let record = |body: &str| {
+        let mut rx = receiver();
+        own(&rx, 0);
+        rx.observe(OwnedMessage::new(
+            Some(body.as_bytes().to_vec()),
+            None,
+            "controlled".into(),
+            Timestamp::NotAvailable,
+            0,
+            7,
+            None,
+        ))
+        .unwrap()
+    };
+    let scope = ForeignScope::new("cluster", "tenant", "controlled-owner").unwrap();
+    let mut registry = Registry::default();
+    registry.json::<Tags>().unwrap();
+    let registry = Arc::new(registry);
+    let codecs = || EndpointCodecs::new(registry.clone(), Bounds::default()).unwrap();
+    let mapper = |endpoint| RawJson::new::<Tags>(Arc::new(endpoint), []).unwrap();
+    let native = mapper(codecs());
+    // Repeated elements force a difference from every serialization of the set,
+    // independent of the random hash seed. Array order itself remains significant.
+    let input = record(r#"{"tags":[3,1,3]}"#);
+    let first = native.decode_durable(&input, &scope).unwrap().unwrap();
+    assert_eq!(first.decode::<Tags>().unwrap().tags.len(), 2);
+    assert_eq!(
+        first.plaintext_payload().unwrap()["tags"],
+        serde_json::json!([3, 1, 3])
+    );
+    for (body, same) in [
+        (r#"{"tags":[3,1,3]}"#, true),
+        (r#"{"tags":[3,3,1]}"#, false),
+        (r#"{"tags":[3,1,4]}"#, false),
+    ] {
+        let retry = native
+            .decode_durable(&record(body), &scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.id(), first.id());
+        assert_eq!(retry.to_vec().unwrap() == first.to_vec().unwrap(), same);
+    }
+    for body in [r#"{"tags":["x"]}"#, r#"{"tags":[],"tags":[]}"#, "{"] {
+        assert!(matches!(
+            native.decode_durable(&record(body), &scope),
+            Err(Mapping::Malformed)
+        ));
+    }
+    assert!(matches!(
+        native.decode_durable(&record(r#"{"tags":[],"format":"raddle-aes"}"#), &scope),
+        Err(Mapping::UnsupportedProtection)
+    ));
+    let small = Bounds {
+        max_encoded_bytes: 4,
+        ..Bounds::default()
+    };
+    assert!(matches!(
+        mapper(EndpointCodecs::new(registry.clone(), small).unwrap())
+            .decode_durable(&input, &scope),
+        Err(Mapping::Limits)
+    ));
+    let mut local = codecs();
+    local
+        .local_mut()
+        .register::<Tags, Tags, _, _, _>(Json, Ok, Ok)
+        .unwrap();
+    for endpoint in [local, codecs().with_canonicalizer(Ok)] {
+        let custom = mapper(endpoint);
+        assert!(matches!(
+            custom.decode_durable(&input, &scope),
+            Err(Mapping::Unsupported)
+        ));
+        let ordinary = custom
+            .decode(&input, &scope, None, chrono::DateTime::UNIX_EPOCH)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ordinary.plaintext_payload().unwrap()["tags"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }
 
 #[test]

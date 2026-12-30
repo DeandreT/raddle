@@ -17,6 +17,7 @@ type Canonicalize = dyn Fn(Envelope) -> Result<Envelope, Error> + Send + Sync;
 struct Registration {
     encode: Box<Encode>,
     decode: Box<Decode>,
+    native_json: bool,
 }
 
 /// Explicit application registrations. Duplicate keys fail; no registration
@@ -32,7 +33,7 @@ impl Registry {
     /// Registers JSON for a canonical native contract. Unknown contracts are
     /// never guessed from object keys or activated from a foreign type name.
     pub fn json<R: WireMessage>(&mut self) -> Result<(), Error> {
-        self.register::<R, R, _, _, _>(Json, Ok, Ok)
+        self.register_inner::<R, R, _, _, _>(Json, Ok, Ok, true)
     }
 
     /// Registers a typed wire model with explicit trusted projections to/from a
@@ -45,6 +46,23 @@ impl Registry {
         codec: C,
         into_canonical: IntoCanonical,
         from_canonical: FromCanonical,
+    ) -> Result<(), Error>
+    where
+        M: 'static,
+        R: WireMessage,
+        C: BodyCodec<M>,
+        IntoCanonical: Fn(M) -> Result<R, Error> + Send + Sync + 'static,
+        FromCanonical: Fn(R) -> Result<M, Error> + Send + Sync + 'static,
+    {
+        self.register_inner(codec, into_canonical, from_canonical, false)
+    }
+
+    fn register_inner<M, R, C, IntoCanonical, FromCanonical>(
+        &mut self,
+        codec: C,
+        into_canonical: IntoCanonical,
+        from_canonical: FromCanonical,
+        native_json: bool,
     ) -> Result<(), Error>
     where
         M: 'static,
@@ -68,6 +86,7 @@ impl Registry {
         self.entries.insert(
             key,
             Arc::new(Registration {
+                native_json,
                 encode: Box::new(move |envelope, limits| {
                     limits.envelope(envelope)?;
                     let canonical = envelope.decode::<R>().map_err(|_| Error::Projection)?;
@@ -202,6 +221,33 @@ impl EndpointCodecs {
     /// authenticate/decrypt anything or apply the selected-body canonicalizer.
     pub fn validate_plaintext(&self, envelope: &Envelope) -> Result<(), Error> {
         self.limits.envelope(envelope)
+    }
+
+    /// Validates a native [`Registry::json`] contract and retains its input JSON
+    /// value for durable identity, including array order and repeated elements.
+    /// Custom projections and endpoint canonicalizers cannot be bypassed.
+    pub fn decode_retained_json(
+        &self,
+        metadata: EnvelopeMetadata,
+        bytes: &[u8],
+    ) -> Result<Envelope, Error> {
+        let media = "application/json";
+        if self.canonicalize.is_some()
+            || !self
+                .lookup(media, &metadata.contract, metadata.version)?
+                .native_json
+        {
+            return Err(Error::Unsupported);
+        }
+        // Keep normal typed, checked-serialization and plaintext validation.
+        // Its projection can iterate unordered collections differently on retry.
+        self.decode_body(metadata.clone(), media, bytes)?;
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let value = codecs::json_value(bytes, self.limits)?;
+        let envelope = Envelope::from_parts(metadata, value, self.limits.canonical)
+            .map_err(|_| Error::Limits)?;
+        self.limits.envelope(&envelope)?;
+        Ok(envelope)
     }
 
     /// Encodes the selected typed body plus explicit native metadata framing.

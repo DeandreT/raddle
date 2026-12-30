@@ -18,6 +18,9 @@ use uuid::Uuid;
 
 #[path = "broker/custody.rs"]
 mod custody;
+#[cfg(all(feature = "listener", feature = "raw-json"))]
+#[path = "broker/durable_json.rs"]
+mod durable_json;
 #[path = "broker/failure_acl.rs"]
 mod failure_acl;
 #[path = "broker/failure_handoff.rs"]

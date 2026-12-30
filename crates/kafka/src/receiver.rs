@@ -207,6 +207,8 @@ pub struct Receiver {
     incidental: Option<Received>,
     strategy: CommitStrategy,
     live_tail: bool,
+    #[cfg(all(feature = "listener", feature = "raw-json"))]
+    group: String,
     last_flush: Instant,
     warnings: Vec<ConfigurationWarning>,
     failure_publisher: Option<Publisher>,
@@ -248,6 +250,8 @@ impl Receiver {
                 incidental: None,
                 strategy: subscription.strategy,
                 live_tail: subscription.tail_service.is_some(),
+                #[cfg(all(feature = "listener", feature = "raw-json"))]
+                group: subscription.group,
                 last_flush: Instant::now(),
                 warnings: resolved.warnings,
                 failure_publisher: None,
@@ -795,6 +799,10 @@ fn commit_due(strategy: CommitStrategy, completed: usize, full: bool, elapsed: D
         CommitStrategy::StoreThenAutoFlush(_) => false,
     }
 }
+
+#[cfg(all(feature = "listener", feature = "raw-json"))]
+#[path = "durable_json.rs"]
+pub(crate) mod durable_json;
 
 #[cfg(test)]
 #[path = "receiver_contracts.rs"]

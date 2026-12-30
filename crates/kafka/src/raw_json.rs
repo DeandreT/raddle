@@ -99,6 +99,38 @@ impl RawJson {
         trusted_id: Option<Uuid>,
         timestamp_fallback: DateTime<Utc>,
     ) -> Result<Option<Envelope>, Error> {
+        self.map_body(
+            record,
+            scope,
+            trusted_id,
+            timestamp_fallback,
+            |metadata, body| self.codecs.decode_body(metadata, JSON, body),
+        )
+    }
+
+    #[cfg(feature = "listener")]
+    pub(crate) fn decode_durable(
+        &self,
+        record: &Received,
+        scope: &ForeignScope,
+    ) -> Result<Option<Envelope>, Error> {
+        self.map_body(
+            record,
+            scope,
+            None,
+            DateTime::UNIX_EPOCH,
+            |metadata, body| self.codecs.decode_retained_json(metadata, body),
+        )
+    }
+
+    fn map_body(
+        &self,
+        record: &Received,
+        scope: &ForeignScope,
+        trusted_id: Option<Uuid>,
+        timestamp_fallback: DateTime<Utc>,
+        decode: impl FnOnce(EnvelopeMetadata, &[u8]) -> Result<Envelope, Error>,
+    ) -> Result<Option<Envelope>, Error> {
         record.validate().map_err(|_| Error::Limits)?;
         let message = record.message();
         let Some(body) = message.payload() else {
@@ -135,7 +167,7 @@ impl RawJson {
             causation_id: None,
             headers,
         };
-        self.codecs.decode_body(metadata, JSON, body).map(Some)
+        decode(metadata, body).map(Some)
     }
 
     /// Returns genuine JSON to pass to `Record::value` with the supplied
