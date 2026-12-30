@@ -206,35 +206,85 @@ impl Listener {
         let period =
             Duration::from_millis(u64::from(self.receiver.settings.visibility_seconds) * 500);
         let cancellation = Cancellation::new();
-        {
-            let work = self.assigned.dispatch(envelope, &cancellation);
-            tokio::pin!(work);
-            loop {
-                let expiry = lease_expiry(&item.receipts)?;
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(expiry) => return Err(Error::LeaseLost),
-                    result = &mut work => {
-                        result.map_err(|_| Error::Rejected)?;
-                        break;
-                    }
-                    _ = tokio::time::sleep_until(expiry - period) => {}
-                }
-                // Join each heartbeat. Never race a dropped visibility request
-                // against a subsequent delete or transfer.
-                self.receiver.renew(item).await?;
-                if lease_expiry(&item.receipts)? <= expiry {
-                    return Err(Error::LeaseLost);
-                }
-            }
-        }
-        self.receiver.renew(item).await?;
+        let receiver = &self.receiver;
+        dispatch_with_renewal(
+            self.assigned.dispatch(envelope, &cancellation),
+            lease_expiry(&item.receipts)?,
+            period,
+            async || {
+                receiver.renew(item).await?;
+                lease_expiry(&item.receipts)
+            },
+        )
+        .await?;
+        receiver.renew(item).await?;
         self.assigned.check().await.map_err(|_| Error::LeaseLost)?;
         // Cover the entire bounded DeleteMessage call with confirmed visibility.
-        if lease_expiry(&item.receipts)? <= Instant::now() + self.receiver.settings.timing.timeout()
-        {
+        if lease_expiry(&item.receipts)? <= Instant::now() + receiver.settings.timing.timeout() {
             return Err(Error::LeaseLost);
         }
-        self.receiver.complete(item).await
+        receiver.complete(item).await
+    }
+}
+
+async fn dispatch_with_renewal<E>(
+    work: impl Future<Output = Result<(), E>>,
+    mut expiry: Instant,
+    period: Duration,
+    mut renew: impl AsyncFnMut() -> Result<Instant, Error>,
+) -> Result<(), Error> {
+    tokio::pin!(work);
+    let mut heartbeat = true;
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(expiry) => return Err(Error::LeaseLost),
+            result = &mut work => return result.map_err(|_| Error::Rejected),
+            _ = tokio::time::sleep_until(expiry - period), if heartbeat => {}
+        }
+        // Join the request before polling dispatch again. A capped renewal can
+        // leave the lease intact with its half-time already in the past.
+        let updated = renew().await?;
+        if updated < expiry {
+            return Err(Error::LeaseLost);
+        }
+        heartbeat = updated > expiry;
+        expiry = updated;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Error, Instant, dispatch_with_renewal};
+
+    #[tokio::test(start_paused = true)]
+    async fn capped_renewal_allows_completion_only_before_confirmed_expiry() {
+        for (seconds, expected) in [(20, Ok(())), (30, Err(Error::LeaseLost))] {
+            let start = Instant::now();
+            let expiry = start + Duration::from_secs(30);
+            let half = Duration::from_secs(15);
+            let mut renewed = false;
+            let result = dispatch_with_renewal(
+                async {
+                    tokio::time::sleep(Duration::from_secs(seconds)).await;
+                    Ok::<_, Error>(())
+                },
+                expiry,
+                half,
+                async || {
+                    assert!(!renewed);
+                    assert!(Instant::now() >= start + half);
+                    renewed = true;
+                    Ok(expiry)
+                },
+            )
+            .await;
+            assert!(renewed);
+            assert_eq!(result, expected);
+            assert!(Instant::now() >= start + Duration::from_secs(seconds));
+            if result.is_ok() {
+                assert!(Instant::now() + Duration::from_secs(5) < expiry);
+            }
+        }
     }
 }
