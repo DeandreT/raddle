@@ -7,16 +7,28 @@ use opentelemetry::trace::{
     TraceState, Tracer,
 };
 use opentelemetry::{Context, KeyValue, global};
-use raddle::transport::{ReceiveEndpointMode, ReceiveSettlement};
+use raddle::transport::{ReceiveEndpointMode, ReceiveSettlement, TransportError};
 use raddle::wire::{Envelope, EnvelopeLimits};
 use raddle_host::{Host, HostError, RestartPolicy, ServiceContext, ServiceFailure};
-use raddle_rabbitmq::{Connection, Error, HeldMessage, Receiver, Requeue};
+use raddle_rabbitmq::{
+    Connection, DeadLetterFailure, DeadLetterReport, Error, HeldMessage, Publisher, Receiver,
+    Requeue,
+};
 use tracing::Instrument;
+use uuid::Uuid;
 
 use super::{BusError, MessageBus, ReceiveAdmission, ReceivingEndpoint};
 use crate::attempt_telemetry::trace_parent;
 use crate::receive_telemetry::ReceiveTrace;
 use crate::{IngressDecoder, ReceiveIdempotency, TrustedOrigin};
+
+type Diagnostics = dyn for<'a> Fn(&'a BusError, Uuid) -> DeadLetterFailure<'a> + Send + Sync;
+
+struct EnhancedCopy {
+    publisher: Arc<Publisher>,
+    alias: String,
+    diagnostics: Box<Diagnostics>,
+}
 
 /// An ordinary RabbitMQ receiving endpoint with bounded native settlements.
 ///
@@ -29,6 +41,7 @@ pub struct RabbitNativeAck<D, F> {
     handler_failure: F,
     parallelism: usize,
     trace_receive: bool,
+    enhanced: Option<EnhancedCopy>,
 }
 
 impl MessageBus {
@@ -65,6 +78,7 @@ impl MessageBus {
             handler_failure,
             parallelism: usize::from(parallelism),
             trace_receive: false,
+            enhanced: None,
         })
     }
 }
@@ -87,6 +101,37 @@ where
         self
     }
 
+    /// On a decoded admission error classified `Requeue::No`, publish the
+    /// original native bytes with `raddle-failure` diagnostics, then ACK.
+    /// Supply safe diagnostic text and the actual attempt count for the decoded
+    /// ID. The publisher must use this receiver's connection and a distinct
+    /// route. Ensure exchange bindings cannot route copies back to the source.
+    ///
+    /// Publication has five seconds to confirm. Unconfirmed copies (including
+    /// invalid diagnostics) delay requeue by one second. Once confirmed, an ACK
+    /// error propagates without a NACK. Lost confirms or ACKs can duplicate copies.
+    /// Decode failures still use native rejection. This cannot observe handler
+    /// failures after buffered acceptance or durable admission.
+    pub fn with_enhanced_dead_letter(
+        mut self,
+        publisher: Arc<Publisher>,
+        alias: &str,
+        diagnostics: impl for<'a> Fn(&'a BusError, Uuid) -> DeadLetterFailure<'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, BusError> {
+        if publisher.health(alias).is_none() {
+            return Err(BusError::Invalid("unknown RabbitMQ failure alias"));
+        }
+        self.enhanced = Some(EnhancedCopy {
+            publisher,
+            alias: alias.to_owned(),
+            diagnostics: Box::new(diagnostics),
+        });
+        Ok(self)
+    }
+
     /// Registers ordinary broker intake under the Host external service lifecycle.
     /// The queue must exist. Only the consumer channel starts with the Host;
     /// the application retains its supplied connection.
@@ -104,6 +149,11 @@ where
     {
         if queue.is_empty() || queue.len() > 255 || !(1..=256).contains(&prefetch) {
             return Err(HostError::Invalid("invalid RabbitMQ consumer bounds"));
+        }
+        if let Some(copy) = &self.enhanced {
+            copy.publisher
+                .validate_dead_letter_source(&copy.alias, &connection, queue)
+                .map_err(|_| HostError::Invalid("invalid RabbitMQ failure binding"))?;
         }
         let queue: Arc<str> = queue.into();
         let registration = Arc::new(self);
@@ -129,6 +179,10 @@ where
         receiver: &mut Receiver,
         mut context: ServiceContext,
     ) -> Result<(), Error> {
+        if let Some(copy) = &self.enhanced {
+            copy.publisher
+                .validate_dead_letter_receiver(&copy.alias, receiver)?;
+        }
         let mut active = FuturesUnordered::new();
         context.set_ready(true);
         loop {
@@ -205,6 +259,28 @@ where
             }
             Err(error) => {
                 let requeue = (self.handler_failure)(&error);
+                if requeue == Requeue::No
+                    && let Some(copy) = &self.enhanced
+                {
+                    let failure = (copy.diagnostics)(&error, id);
+                    let publish = copy.publisher.dead_letter_with_confirmation_timeout(
+                        &copy.alias,
+                        &mut delivery,
+                        failure,
+                        Duration::from_secs(5),
+                    );
+                    if confirm_terminal(publish, || {
+                        self.target
+                            .settled(id, ReceiveSettlement::ConfirmedTerminal);
+                    })
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                    // Neither ACK nor invoke native DLX on an unconfirmed copy.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    return delivery.reject(Requeue::Yes).await;
+                }
                 delivery.reject(requeue).await?;
                 if requeue == Requeue::No {
                     self.target
@@ -214,6 +290,18 @@ where
             }
         }
     }
+}
+
+async fn confirm_terminal(
+    publish: impl Future<Output = Result<DeadLetterReport, TransportError>>,
+    record: impl FnOnce(),
+) -> Result<bool, Error> {
+    let Ok(report) = publish.await else {
+        return Ok(false);
+    };
+    report.source_settlement?;
+    record();
+    Ok(true)
 }
 
 fn consumer_context(endpoint: &str, envelope: &Envelope) -> Context {
@@ -250,5 +338,46 @@ fn classify(error: Error) -> ServiceFailure {
     match error {
         Error::Invalid(_) => ServiceFailure::Permanent,
         _ => ServiceFailure::Transient,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn terminal_record_waits_for_confirm_and_successful_source_settlement() {
+        for (result, expected) in [
+            (Err(TransportError::Rejected), Some(false)),
+            (Err(TransportError::Transient), Some(false)),
+            (
+                Ok(DeadLetterReport {
+                    source_settlement: Err(Error::Broker),
+                }),
+                None,
+            ),
+            (
+                Ok(DeadLetterReport {
+                    source_settlement: Ok(()),
+                }),
+                Some(true),
+            ),
+        ] {
+            let recorded = std::cell::Cell::new(false);
+            let gate = tokio::sync::Notify::new();
+            let pending = confirm_terminal(
+                async {
+                    gate.notified().await;
+                    result
+                },
+                || recorded.set(true),
+            );
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert!(!recorded.get());
+            gate.notify_one();
+            assert_eq!(pending.await.ok(), expected);
+            assert_eq!(recorded.get(), expected == Some(true));
+        }
     }
 }
