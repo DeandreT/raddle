@@ -82,6 +82,19 @@ jobs:
           test(=revisions::detached_scope_and_key_reuse_cannot_redirect_a_write) |
           test(=revisions::returned_update_and_nothing_preserve_revision_and_rollback_on_conflict))'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Check the existing inline HTTP route
+        run: >-
+          cargo nextest run --locked -p raddle-axum --features transport-client,transport-messaging
+          --test transport_invoke
+          -E 'test(=inline_socket_uses_verified_identity_and_reports_refusal_failure_and_deadline)'
+          --retries 0 --no-tests fail
+      - name: Check mounted scoped HTTP transactions on PostgreSQL
+        run: |
+          for case in scoped::socket_returns_only_the_selected_group_reply scoped::bus_inline_reply_follows_postgres_commit_and_cascades; do
+            cargo nextest run --locked -p raddle-axum --features transport-client,transport-messaging \
+              --test transport_invoke -E "test(=$case)" \
+              --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+          done
       - name: Run PostgreSQL scheduled booking and promotion tests
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
