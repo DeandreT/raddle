@@ -55,6 +55,7 @@ async fn grouped_publisher_resolves_typed_sends_without_forwarding_ingress() {
         envelope.dispatch().unwrap().group().unwrap().as_str(),
         "cart"
     );
+    assert_eq!(envelope.dispatch().unwrap().partition_key(), None);
     assert!(
         bus.dispatch(MessageContext::new(origin(), envelope, Utc::now()), true)
             .await
@@ -85,6 +86,125 @@ async fn grouped_publisher_resolves_typed_sends_without_forwarding_ingress() {
     let dispatch = explicit.dispatch().unwrap();
     assert_eq!(dispatch.group().unwrap().as_str(), "");
     assert_eq!(dispatch.partition_key(), Some("explicit"));
+    bus.send_with_options(
+        &work,
+        origin(),
+        DispatchOptions {
+            group: None,
+            partition_key: Some(String::new()),
+        },
+    )
+    .await
+    .unwrap();
+    let empty = next(&mut rx).await;
+    assert_eq!(empty.dispatch().unwrap().partition_key(), Some(""));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn typed_key_promotion_resolves_once_before_fanout() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    for name in ["orders", "audit"] {
+        builder.grouped_remote(name, Publisher(tx.clone())).unwrap();
+        builder.route::<Work>(name).unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let mut routing = config(MessageRole::PublishOnly);
+    routing.grouping().promote_group_to_partition_key();
+    routing
+        .grouping()
+        .rule(GroupingRule::inferred::<Work>(move |work| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            work.key.as_ref().map(GroupId::new)
+        }))
+        .unwrap();
+    let bus = builder.build_routed(routing).unwrap();
+    let work = Work {
+        id: 1,
+        key: Some("cart".into()),
+    };
+    bus.send(&work, origin()).await.unwrap();
+    for _ in 0..2 {
+        let envelope = next(&mut rx).await;
+        assert_eq!(envelope.dispatch().unwrap().partition_key(), Some("cart"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    bus.publish(&work, origin()).await.unwrap();
+    let first = next(&mut rx).await;
+    let second = next(&mut rx).await;
+    assert_eq!(first.id(), second.id());
+    assert_eq!(first.dispatch(), second.dispatch());
+    assert_eq!(first.dispatch().unwrap().partition_key(), Some("cart"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for (group, key, expected) in [
+        ("override", None, Some("override")),
+        ("override", Some(""), Some("override")),
+        ("override", Some("chosen"), Some("chosen")),
+        ("", Some(""), Some("")),
+        ("", None, None),
+        (" ", None, Some(" ")),
+    ] {
+        bus.publish_with_options(
+            &work,
+            origin(),
+            DispatchOptions {
+                group: Some(GroupId::new(group)),
+                partition_key: key.map(str::to_owned),
+            },
+        )
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            let envelope = next(&mut rx).await;
+            let dispatch = envelope.dispatch().unwrap();
+            assert_eq!(dispatch.group().unwrap().as_str(), group);
+            assert_eq!(dispatch.partition_key(), expected);
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        bus.dispatch(MessageContext::new(origin(), first, Utc::now()), true)
+            .await
+            .is_err()
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn losing_transport_refuses_promoted_key_before_sibling_publication() {
+    struct Losing;
+    impl Transport for Losing {
+        async fn publish(&self, _: &str, _: &Envelope) -> Result<(), TransportError> {
+            unreachable!("dispatch cannot be preserved")
+        }
+    }
+    let mut routing = rules();
+    routing.grouping().promote_group_to_partition_key();
+    let (tx, mut rx) = mpsc::channel(2);
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.grouped_remote("orders", Publisher(tx)).unwrap();
+    builder.grouped_remote("unsupported", Losing).unwrap();
+    builder.route::<Work>("orders").unwrap();
+    builder.route::<Work>("unsupported").unwrap();
+    let bus = builder.build_routed(routing).unwrap();
+    let work = Work {
+        id: 1,
+        key: Some("cart".into()),
+    };
+    assert!(matches!(
+        bus.publish(&work, origin()).await,
+        Err(raddle_messaging::BusError::Invalid(
+            "native dispatch unsupported by destination"
+        ))
+    ));
+    let context = MessageContext::new(origin(), Envelope::encode(&work).unwrap(), Utc::now());
+    assert!(matches!(
+        bus.grouped_intents(&work, &context, Default::default(), true),
+        Err(raddle_messaging::BusError::NonAtomicRoute)
+    ));
+    assert!(bus.intent(&work, &context, true).is_err());
     assert!(rx.try_recv().is_err());
 }
 

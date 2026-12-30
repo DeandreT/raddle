@@ -13,6 +13,7 @@ mod projection;
 pub use compiler::{ExplainedRoute, RoutingExplanation, RoutingStep};
 pub(crate) use compiler::{Resolver, Route};
 pub use config::{LocalRouting, RouteSource, RoutingConfig, SourceOptions};
+pub(crate) use grouping::PartitionKeyPolicy;
 pub use grouping::{GroupingConfig, GroupingRule, RuleMatch};
 pub use metadata::{MessageDeclaration, MessageRole, MessageSelector};
 

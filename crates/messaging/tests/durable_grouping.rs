@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use raddle::RuntimeBuilder;
-use raddle::grouping::GroupId;
+use raddle::grouping::{Dispatch, DispatchOptions, GroupId};
 use raddle::sequencing::SlotSet;
 use raddle::wire::{Envelope, WireMessage};
 use raddle_batching::postgres::{BatchStore, Isolation};
@@ -465,9 +465,158 @@ async fn mixed(pool: PgPool, mut broker: Option<broker::Input>) {
     }
 }
 
+#[tokio::test]
+async fn prepared_partition_keys_use_child_then_null_only_parent_fallback() {
+    let pool = PgPoolOptions::new().connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+    pool.close().await;
+    let store = Store::new(pool);
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    let (tx, mut rx) = mpsc::channel(2);
+    for name in ["batch", "audit"] {
+        builder
+            .partitioned_batch::<Item>(
+                name,
+                store.clone(),
+                Grouping::new("orders", 2, Mode::Batch).unwrap(),
+            )
+            .unwrap();
+        builder.route::<Item>(name).unwrap();
+    }
+    builder
+        .message_header_rule::<Item>(move |envelope| {
+            tx.try_send(envelope.clone()).unwrap();
+            Ok(Default::default())
+        })
+        .unwrap();
+    let mut routing = RoutingConfig::default();
+    routing
+        .declare(MessageDeclaration::of::<Item>(MessageRole::Handled).unwrap())
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    routing
+        .grouping()
+        .rule(GroupingRule::inferred::<Item>(move |item| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (item.group != "absent").then(|| GroupId::new(&item.group))
+        }))
+        .unwrap();
+    routing.grouping().propagate_group_to_partition_key();
+    let legacy = builder.clone().build_routed(routing.clone()).unwrap();
+    routing.grouping().promote_group_to_partition_key();
+    let bus = builder.build_routed(routing).unwrap();
+    let parent = Envelope::encode(&Individual {
+        id: 2,
+        group: "unused".into(),
+    })
+    .unwrap();
+    let mut child = Item {
+        id: 3,
+        group: String::new(),
+        coalesce: "a".into(),
+    };
+    for (index, (group, key, parent_key, parent_group, expected)) in [
+        (
+            "child",
+            Some("explicit"),
+            Some("parent"),
+            "origin",
+            Some("explicit"),
+        ),
+        ("child", Some(""), Some("parent"), "origin", Some("child")),
+        ("child", None, Some("parent"), "origin", Some("child")),
+        ("", None, Some("parent"), "origin", Some("parent")),
+        ("absent", Some(""), None, "origin", Some("origin")),
+        ("absent", None, Some(""), "origin", None),
+        ("", Some(""), Some(""), "origin", Some("")),
+        ("", None, None, "", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let envelope = parent
+            .clone()
+            .with_dispatch(Dispatch::resolved(
+                Some(GroupId::new(parent_group)),
+                parent_key.map(str::to_owned),
+            ))
+            .unwrap();
+        let context = MessageContext::new(origin(), envelope, Utc::now());
+        child.group = group.into();
+        let options = DispatchOptions {
+            group: None,
+            partition_key: key.map(str::to_owned),
+        };
+        let children = bus
+            .grouped_intents(&child, &context, options, true)
+            .unwrap();
+        assert_eq!(children.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), index + 1);
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first.causation_id(), Some(parent.id()));
+        assert_eq!(first.dispatch(), second.dispatch());
+        let dispatch = first.dispatch().unwrap();
+        assert!(dispatch.is_resolved());
+        assert_eq!(
+            dispatch.group().map(GroupId::as_str),
+            (group != "absent").then_some(group)
+        );
+        assert_eq!(dispatch.partition_key(), expected);
+    }
+    let parent_with_key = parent
+        .clone()
+        .with_dispatch(Dispatch::resolved(
+            Some(GroupId::new("origin")),
+            Some("parent".into()),
+        ))
+        .unwrap();
+    let context = MessageContext::new(origin(), parent_with_key, Utc::now());
+    child.group = "child".into();
+    for (key, expected) in [(None, "origin"), (Some(""), "")] {
+        let options = DispatchOptions {
+            group: None,
+            partition_key: key.map(str::to_owned),
+        };
+        let children = legacy
+            .grouped_intents(&child, &context, options, true)
+            .unwrap();
+        assert_eq!(children.len(), 2);
+        for _ in 0..2 {
+            let envelope = rx.try_recv().unwrap();
+            assert_eq!(envelope.dispatch().unwrap().partition_key(), Some(expected));
+        }
+    }
+    let protected = Envelope::from_parts(
+        parent.metadata(),
+        serde_json::json!({"format":"raddle-aes-test"}),
+        Default::default(),
+    )
+    .unwrap();
+    let context = MessageContext::new(origin(), protected, Utc::now());
+    let before = calls.load(Ordering::SeqCst);
+    assert!(
+        bus.grouped_intents(&child, &context, Default::default(), true)
+            .is_err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    assert!(rx.try_recv().is_err());
+}
+
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn atomic_grouped_children_propagate_the_parent_key_once(pool: PgPool) {
+    atomic_grouped_children(pool, false).await;
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn atomic_grouped_children_promote_the_child_group_once(pool: PgPool) {
+    atomic_grouped_children(pool, true).await;
+}
+
+async fn atomic_grouped_children(pool: PgPool, promote: bool) {
     Store::new(pool.clone()).migrate().await.unwrap();
     sqlx::query("CREATE TABLE business(id integer PRIMARY KEY)")
         .execute(&pool)
@@ -523,7 +672,11 @@ async fn atomic_grouped_children_propagate_the_parent_key_once(pool: PgPool) {
             .grouping()
             .rule(GroupingRule::properties(vec!["group".into()]).unwrap())
             .unwrap();
-        routing.grouping().propagate_group_to_partition_key();
+        if promote {
+            routing.grouping().promote_group_to_partition_key();
+        } else {
+            routing.grouping().propagate_group_to_partition_key();
+        }
         builder.build_routed(routing).unwrap()
     };
     let bus = build_bus("", false);
@@ -566,7 +719,10 @@ async fn atomic_grouped_children_propagate_the_parent_key_once(pool: PgPool) {
         child.dispatch().unwrap().group().unwrap().as_str(),
         "child-group"
     );
-    assert_eq!(child.dispatch().unwrap().partition_key(), Some(""));
+    assert_eq!(
+        child.dispatch().unwrap().partition_key(),
+        Some(if promote { "child-group" } else { "" })
+    );
     assert!(db_key.is_none());
 }
 

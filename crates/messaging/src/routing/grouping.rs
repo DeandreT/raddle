@@ -102,20 +102,65 @@ impl GroupingRule {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PartitionKeyPolicy {
+    #[default]
+    Native,
+    ParentGroup,
+    OutgoingGroup,
+}
+
+impl PartitionKeyPolicy {
+    pub(crate) fn promote(
+        self,
+        envelope: Envelope,
+        parent: Option<&Dispatch>,
+    ) -> Result<Envelope, RoutingError> {
+        if self != Self::OutgoingGroup {
+            return Ok(envelope);
+        }
+        let Some(dispatch) = envelope.dispatch() else {
+            return Ok(envelope);
+        };
+        if dispatch.partition_key().is_some_and(|key| !key.is_empty()) {
+            return Ok(envelope);
+        }
+        let key = dispatch
+            .group()
+            .map(GroupId::as_str)
+            .filter(|key| !key.is_empty())
+            .or_else(|| {
+                let parent = parent?;
+                // An empty parent key suppresses fallback to its group.
+                parent
+                    .partition_key()
+                    .or_else(|| parent.group().map(GroupId::as_str))
+                    .filter(|key| !key.is_empty())
+            });
+        let Some(key) = key else {
+            return Ok(envelope);
+        };
+        let promoted = Dispatch::resolved(dispatch.group().cloned(), Some(key.to_owned()));
+        envelope
+            .with_dispatch(promoted)
+            .map_err(|_| RoutingError::Grouping)
+    }
+}
+
 /// Ordered additive native rules/exemptions, frozen by the existing resolver.
 #[derive(Clone, Default)]
 pub struct GroupingConfig {
     rules: Vec<GroupingRule>,
     exemptions: Vec<MessageSelector>,
     pub(super) topologies: Vec<TopologyGrouping>,
-    pub(super) propagate: bool,
+    pub(crate) partition_key: PartitionKeyPolicy,
 }
 impl GroupingConfig {
     pub(super) fn configured(&self) -> bool {
         !self.rules.is_empty()
             || !self.exemptions.is_empty()
             || !self.topologies.is_empty()
-            || self.propagate
+            || self.partition_key != PartitionKeyPolicy::Native
     }
     /// Appends; repeated calls never reset earlier application rules.
     pub fn rule(&mut self, rule: GroupingRule) -> Result<(), RoutingError> {
@@ -137,7 +182,14 @@ impl GroupingConfig {
     /// Applies to prepared PostgreSQL returned work; a build without any grouped
     /// durable subscriptions refuses the policy.
     pub fn propagate_group_to_partition_key(&mut self) {
-        self.propagate = true;
+        self.partition_key = PartitionKeyPolicy::ParentGroup;
+    }
+    /// For typed sends and publications, promote a nonempty resolved group
+    /// when the outgoing transport key is absent or empty. Prepared PostgreSQL
+    /// children then fall back to the parent's key (or group if the key is absent).
+    /// Only nonempty values are copied. The last partition-key policy selected wins.
+    pub fn promote_group_to_partition_key(&mut self) {
+        self.partition_key = PartitionKeyPolicy::OutgoingGroup;
     }
 }
 

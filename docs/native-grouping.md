@@ -189,10 +189,29 @@ lease expiry; batch commit recovery is described in [Batching](batching.md).
 
 Grouped PostgreSQL handlers can use `context.returned_grouped(...)` with
 `Effect::prepared` to commit children with their parent in the same configured
-store. The optional group-to-key policy copies the original parent's group only
-when the child's outgoing key is absent (an explicitly empty key wins). It does
-not change the child's grouping rule or its SQL predecessor key. Compound handler
-and legacy `Outgoing` APIs retain their existing boundaries.
+store. Compound handler and legacy `Outgoing` APIs retain their existing boundaries.
+
+### Transport partition keys
+
+By default the bus preserves the supplied transport key, including an empty
+string. Choose one policy on `routing.grouping()` before `build_routed`;
+the last selection wins.
+
+* `propagate_group_to_partition_key()` copies the original parent's group only
+  to a prepared PostgreSQL child with an absent key. An explicitly empty key
+  wins. This option still requires a grouped durable subscription.
+* `promote_group_to_partition_key()` applies to typed Send/Publish (including
+  direct typed sends) and prepared PostgreSQL children. A nonempty outgoing
+  key wins. Otherwise the bus copies the nonempty outgoing group resolved for
+  that projection path. If neither supplies a key, a child uses its parent's
+  partition key, consulting the parent's group only when that key is absent.
+  An empty parent key therefore blocks its group. If no nonempty value wins,
+  the outgoing key stays absent or empty as supplied. Whitespace is nonempty.
+
+Promotion leaves logical groups, SQL predecessor keys and original receipt
+identity unchanged. It does not rewrite ingress or replay, enable forwarding,
+or grant an adapter permission to discard dispatch metadata. The existing
+plaintext, endpoint capability and shared-store checks still apply.
 
 SQLite supports prepared grouping for explicitly enrolled ordinary local
 jobs. A file-wide slot is checked before consuming an attempt; SQLite still
