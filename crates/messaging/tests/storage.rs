@@ -21,6 +21,9 @@ use raddle_postgres::{Scope, Store};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+#[path = "storage/revisions.rs"]
+mod revisions;
+
 #[derive(Serialize, Deserialize)]
 struct Save;
 impl WireMessage for Save {

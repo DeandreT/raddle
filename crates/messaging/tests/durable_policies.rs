@@ -44,6 +44,8 @@ mod custom_recovery;
 mod durable_faults;
 #[path = "durable_policies/exception_hooks.rs"]
 mod exception_hooks;
+#[path = "support/failure_capture.rs"]
+mod failure_capture;
 #[path = "durable_policies/handler_outcomes.rs"]
 mod handler_outcomes;
 #[path = "durable_policies/labeled_faults.rs"]

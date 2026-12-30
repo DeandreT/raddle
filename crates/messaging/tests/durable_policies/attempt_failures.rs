@@ -4,9 +4,7 @@ use std::any::type_name;
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::SubscriberExt;
 
-#[path = "../support/failure_capture.rs"]
-mod failure_capture;
-use failure_capture::Capture;
+use super::failure_capture::Capture;
 
 async fn run(endpoint: &DurableEndpoint, capture: &Capture) {
     async {

@@ -326,6 +326,7 @@ impl ReplayPolicy {
 /// A prepared endpoint. Preparation registers its entire pipeline before runtime
 /// freeze; mounting only installs routes over that same runtime.
 pub struct EndpointRegistration<E: Endpoint> {
+    pub(super) json_patch: bool,
     pub(crate) endpoint: Arc<E>,
     pub(crate) contract: Arc<EndpointContract>,
     pub(crate) writers: Arc<Vec<ResourceWriter<E::Resource>>>,
@@ -482,6 +483,7 @@ impl<E: Endpoint> EndpointRegistration<E> {
             .handle(|call: NativeCall<E>| async move { execute(call).await })
             .map_err(|_| Problem::invalid("duplicate endpoint type"))?;
         Ok(Self {
+            json_patch: false,
             endpoint: Arc::new(endpoint),
             contract: Arc::new(contract),
             writers: Arc::new(writers),
