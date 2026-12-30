@@ -74,6 +74,14 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.cargo/bin" cargo-nextest
       - name: Run unit and integration tests
         run: cargo nextest run --workspace --lib --tests --locked --features "$TEST_FEATURES"
+      - name: Run PostgreSQL document revision regressions
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test storage -E 'package(=raddle-messaging) & (
+          test(=revisions::upgraded_detached_updates_reject_stale_values_and_preserve_the_winner) |
+          test(=revisions::detached_scope_and_key_reuse_cannot_redirect_a_write) |
+          test(=revisions::returned_update_and_nothing_preserve_revision_and_rollback_on_conflict))'
+          --run-ignored only --test-threads 1 --retries 0 --no-tests fail
       - name: Run PostgreSQL scheduled booking and promotion tests
         run: >-
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
