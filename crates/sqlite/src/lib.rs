@@ -7,6 +7,7 @@
 pub mod callouts;
 mod clock;
 pub mod dead_letters;
+mod document_handler;
 pub mod events;
 mod execution;
 pub mod external_tables;
@@ -26,6 +27,7 @@ mod store;
 pub mod wolverine_interop;
 mod worker;
 
+pub use document_handler::DocumentLoad;
 pub use logical_deduplication::{LogicalDeduplication, LogicalDeduplicationMode};
 pub use model::{Claim, Delivery, DeliveryKind, Error, FailureDisposition, Job};
 pub use outbox_pass::OutboxRecoveryReport;

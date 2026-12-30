@@ -45,6 +45,163 @@ fn document(id: &str, value: u32) -> Document {
     }
 }
 
+#[tokio::test]
+async fn worker_loads_once_before_business_in_the_claimed_tenant_and_rolls_back() {
+    use std::ops::ControlFlow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use raddle_sqlite::DocumentLoad;
+
+    // Count actual typed materializations independently of the two callbacks.
+    static LOADS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Deserialize, Serialize)]
+    #[serde(from = "Document")]
+    struct Loaded(Document);
+    impl From<Document> for Loaded {
+        fn from(doc: Document) -> Self {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+            Self(doc)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("worker.db")).await.unwrap();
+    store.migrate().await.unwrap();
+    let collection = SubscriptionName::try_new("orders").unwrap();
+    let docs = Documents::new(collection.clone(), |doc: &Document| &doc.reference);
+    let loaded = Arc::new(Documents::new(collection, |doc: &Loaded| &doc.0.reference));
+    let mut scope = store.begin().await.unwrap();
+    docs.apply(
+        &mut scope,
+        "north",
+        &[StorageAction::Insert(document("shared", 10))],
+    )
+    .await
+    .unwrap();
+    docs.apply(
+        &mut scope,
+        "south",
+        &[
+            StorageAction::Insert(document("shared", 90)),
+            StorageAction::Insert(document("south-only", 91)),
+        ],
+    )
+    .await
+    .unwrap();
+    scope.commit(Utc::now()).await.unwrap();
+
+    let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(3)).unwrap();
+    for (name, load) in [
+        ("required", DocumentLoad::Required(loaded.clone())),
+        ("optional", DocumentLoad::Optional(loaded.clone())),
+    ] {
+        let before = calls.clone();
+        let business = calls.clone();
+        let writer = loaded.clone();
+        worker
+            .handle_document::<Change, Loaded>(
+                name,
+                Codecs::default(),
+                load,
+                |change| &change.id,
+                move |change, current| {
+                    before[0].fetch_add(1, Ordering::SeqCst);
+                    if let Some(doc) = current {
+                        assert_eq!(doc.0.value, 10);
+                        doc.0.value += 1;
+                    } else {
+                        assert_eq!(change.id, "south-only");
+                    }
+                    if change.value == 0 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+                move |change, current, scope| {
+                    business[1].fetch_add(1, Ordering::SeqCst);
+                    let writer = writer.clone();
+                    Box::pin(async move {
+                        assert_eq!(scope.tenant(), Some("north"));
+                        let Some(mut doc) = current else {
+                            assert_eq!(change.id, "south-only");
+                            return Ok(());
+                        };
+                        assert_eq!(doc.0.value, 11);
+                        doc.0.value += change.value;
+                        writer
+                            .apply(scope, "north", &[StorageAction::Store(doc)])
+                            .await
+                            .unwrap();
+                        if change.fail_after_previous_write {
+                            return Err(FailureDisposition::Reject);
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .unwrap();
+    }
+
+    for (target, id, value, fail, counts, expected) in [
+        ("required", "south-only", 1, false, [0, 0, 0], 10),
+        ("optional", "south-only", 1, false, [0, 1, 1], 10),
+        ("required", "shared", 0, false, [1, 2, 1], 10),
+        ("required", "shared", 7, true, [2, 3, 2], 10),
+        ("required", "shared", 9, false, [3, 4, 3], 20),
+    ] {
+        let request = Change {
+            id: id.into(),
+            value,
+            attempted_tenant: Some("south".into()),
+            fail_after_previous_write: fail,
+        };
+        let mut scope = store.begin().await.unwrap();
+        let job = scope
+            .stage(
+                "api",
+                "north",
+                &Envelope::encode(&request).unwrap(),
+                &[Delivery::new(DeliveryKind::Local, target, Utc::now())],
+            )
+            .await
+            .unwrap()[0];
+        scope.commit(Utc::now()).await.unwrap();
+        assert!(worker.run_once().await.unwrap());
+        assert_eq!(
+            store.inspect("north", job).await.unwrap().unwrap().status,
+            if fail { "dead" } else { "completed" }
+        );
+        assert_eq!(
+            [
+                LOADS.load(Ordering::SeqCst),
+                calls[0].load(Ordering::SeqCst),
+                calls[1].load(Ordering::SeqCst)
+            ],
+            counts
+        );
+        let mut scope = store.begin().await.unwrap();
+        assert_eq!(
+            docs.require(&mut scope, "north", "shared")
+                .await
+                .unwrap()
+                .value,
+            expected
+        );
+        assert_eq!(
+            docs.require(&mut scope, "south", "shared")
+                .await
+                .unwrap()
+                .value,
+            90
+        );
+        scope.rollback().await.unwrap();
+    }
+    assert!(!worker.run_once().await.unwrap());
+    store.close().await;
+}
+
 async fn open_predecessor(path: &Path, template: Option<&Path>) -> Store {
     if let Some(template) = template {
         // Only a test-owned copy is upgraded. The example creates the supplied file.
