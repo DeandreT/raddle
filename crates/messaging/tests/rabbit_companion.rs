@@ -414,6 +414,97 @@ async fn poll_waits_for_local_admission_then_completes_once(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 #[ignore = "requires disposable RabbitMQ and PostgreSQL"]
+async fn full_inbox_drains_before_accepting_held_delivery(pool: PgPool) {
+    let (f, mut events) = fixture(&pool).await;
+    f.store.set_capacity(TENANT, 1).await.unwrap();
+    let first = message(1, "hot");
+    let second = message(2, "hot");
+    let slot = usize::from(!binding(&f.shards, 0).accepts(&first));
+    // Sequence advances survive rollback. Observe repeated real INSERTs while
+    // the first row occupies the only slot, without guessing a retry delay.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE admissions;
+         CREATE FUNCTION defer_first() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF nextval('admissions') = 1 THEN
+             NEW.available_at := clock_timestamp() + interval '1 hour';
+           END IF;
+           RETURN NEW;
+         END; $$;
+         CREATE TRIGGER defer_first BEFORE INSERT ON raddle_jobs
+         FOR EACH ROW EXECUTE FUNCTION defer_first();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let attempts = async || {
+        sqlx::query_scalar::<_, i64>("SELECT last_value FROM admissions")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let held = async |minimum: i64| {
+        timeout(WAIT, async {
+            while attempts().await < minimum {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        f.counts(slot, [0, 1, 1]).await;
+        let rows: Vec<(Uuid, Uuid, i32, String)> =
+            sqlx::query_as("SELECT id,message_id,attempts,status FROM raddle_jobs")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, first.id());
+        assert_eq!((rows[0].2, rows[0].3.as_str()), (0, "ready"));
+        rows[0].0
+    };
+    let old = f.start(slot, 0, false).await;
+    f.send(&first).await;
+    f.send(&second).await;
+    let job = held(3).await;
+    let previous = old.lease.clone();
+    old.finish().await;
+    f.counts(slot, [1, 0, 0]).await;
+    f.cluster.release(&previous).await.unwrap();
+    let minimum = attempts().await + 2;
+    let owner = f.start(slot, 1, false).await;
+    assert!(owner.lease.epoch() > previous.epoch());
+    assert_eq!(held(minimum).await, job);
+    assert!(events.try_recv().is_err());
+    sqlx::query("UPDATE raddle_jobs SET available_at=clock_timestamp() WHERE id=$1")
+        .bind(job)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let expected = [first.id(), second.id()].map(|id| (id, owner.lease.epoch()));
+    for event in expected {
+        assert_eq!(timeout(WAIT, events.recv()).await.unwrap(), Some(event));
+    }
+    completed(&pool, &expected).await;
+    f.counts(slot, [0, 0, 1]).await;
+    owner.finish().await;
+    f.counts(slot, [0, 0, 0]).await;
+    let rows: Vec<(Uuid, Uuid, i32, String)> = sqlx::query_as(
+        "SELECT id,message_id,attempts,status FROM raddle_jobs ORDER BY message_id=$1 DESC",
+    )
+    .bind(first.id())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], (job, first.id(), 1, "completed".into()));
+    assert_ne!(rows[1].0, job);
+    assert_eq!(rows[1], (rows[1].0, second.id(), 1, "completed".into()));
+    assert!(events.try_recv().is_err());
+    f.direct.close().await.unwrap();
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable RabbitMQ and PostgreSQL"]
 async fn lost_delivery_before_commit_recovers_one_local_and_broker_job(pool: PgPool) {
     let (f, mut events) = fixture(&pool).await;
     let first = message(1, "hot");

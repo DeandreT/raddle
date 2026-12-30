@@ -102,7 +102,7 @@ impl RabbitCompanion {
         let mut delivery = Delivery::new(DeliveryKind::ExclusiveInbox, &self.destination, now);
         delivery.partition_key = Some(self.destination.clone());
         let mut scope = store.begin().await?;
-        let job = scope
+        let staged = scope
             .stage_received_exclusive(
                 self.origin.source(),
                 self.origin.tenant(),
@@ -111,7 +111,13 @@ impl RabbitCompanion {
                 (cluster, lease),
                 None,
             )
-            .await?;
+            .await;
+        if matches!(staged, Err(raddle_postgres::Error::Capacity)) {
+            // Release the assignment fence before polling for room.
+            scope.rollback().await?;
+            return staged;
+        }
+        let job = staged?;
         scope.commit(now).await?;
         Ok(job)
     }
@@ -159,17 +165,22 @@ struct Listener {
     lease: Lease,
 }
 
+impl Listener {
+    async fn poll(&mut self) -> Result<bool, ServiceFailure> {
+        self.inbox
+            .poll_assigned(&self.cluster, &self.lease, 8)
+            .await
+            .map_err(|_| ServiceFailure::Transient)
+    }
+}
+
 impl PostgresAgentListener for Listener {
     async fn run(&mut self, mut stopping: watch::Receiver<bool>) -> Result<(), ServiceFailure> {
         self.inbox.wait_on_assignment_contention(stopping.clone());
         while !*stopping.borrow() {
             // Join each transaction before observing stop. A broker session
             // ending cannot release a running SQL callback to another owner.
-            let progressed = self
-                .inbox
-                .poll_assigned(&self.cluster, &self.lease, 8)
-                .await
-                .map_err(|_| ServiceFailure::Transient)?;
+            let progressed = self.poll().await?;
             let wait = Duration::from_millis(if progressed { 1 } else { 100 });
             let next = tokio::select! {
                 biased;
@@ -190,18 +201,27 @@ impl PostgresAgentListener for Listener {
                     .await
                 {
                     Ok(_) => break,
+                    // A full tenant may need this listener to complete an older
+                    // job. Keep the delivery unsettled while making room.
+                    Err(raddle_postgres::Error::Capacity) => {
+                        if *stopping.borrow() {
+                            return Ok(());
+                        }
+                        if self.poll().await? {
+                            continue;
+                        }
+                    }
                     // NOWAIT contention with another short cluster operation.
                     // The failed transaction rolled back; keep the same delivery.
                     Err(raddle_postgres::Error::Cluster(ClusterError::Database(
                         sqlx::Error::Database(e),
-                    ))) if e.code().as_deref() == Some("55P03") => {
-                        tokio::select! {
-                            biased;
-                            _ = stopping.wait_for(|stop| *stop) => return Ok(()),
-                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                        }
-                    }
+                    ))) if e.code().as_deref() == Some("55P03") => {}
                     Err(_) => return Err(ServiceFailure::Permanent),
+                }
+                tokio::select! {
+                    biased;
+                    _ = stopping.wait_for(|stop| *stop) => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                 }
             }
             held.complete()
