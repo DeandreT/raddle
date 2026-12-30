@@ -79,6 +79,12 @@ jobs:
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
           --test scheduled_messages --test scheduled_promotion -E 'package(=raddle-postgres)'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Check Wolverine broker timestamp codecs
+        run: |
+          cargo nextest run --locked -p raddle-nats --features wolverine-interop \
+            --test wolverine_interop --no-tests=fail -E 'test(=nats_v7_timestamps_preserve_ticks_and_read_legacy_headers)'
+          cargo nextest run --locked -p raddle-serialization --features wolverine-interop \
+            --test wolverine_interop --no-tests=fail -E 'test(=v7_broker_timestamp_round_trips_ticks_without_changing_legacy_or_binary)'
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 

@@ -364,6 +364,29 @@ impl WolverineMetadata {
         &self,
         include_protocol_version: bool,
     ) -> Result<Vec<(String, String)>, WolverineError> {
+        self.broker_headers(
+            include_protocol_version,
+            TimestampWireFormat::BrokerTransportHeader,
+        )
+    }
+
+    /// Write V7 UTC round-trip `sent-at`, `time-to-send` and `deliver-by`.
+    /// All other fields retain the legacy broker representation.
+    pub fn to_broker_headers_v7(
+        &self,
+        include_protocol_version: bool,
+    ) -> Result<Vec<(String, String)>, WolverineError> {
+        self.broker_headers(
+            include_protocol_version,
+            TimestampWireFormat::BrokerDateTimeOffset,
+        )
+    }
+
+    fn broker_headers(
+        &self,
+        include_protocol_version: bool,
+        timestamp: TimestampWireFormat,
+    ) -> Result<Vec<(String, String)>, WolverineError> {
         let mut headers = Vec::new();
         if include_protocol_version {
             headers.push((
@@ -377,10 +400,7 @@ impl WolverineMetadata {
         push_non_empty(&mut headers, "message-type", self.message_type.as_deref());
         push_non_empty(&mut headers, "content-type", self.content_type.as_deref());
         if let Some(ts) = self.sent_at {
-            headers.push((
-                "sent-at".to_owned(),
-                format_timestamp(ts, TimestampWireFormat::BrokerTransportHeader),
-            ));
+            headers.push(("sent-at".to_owned(), format_timestamp(ts, timestamp)));
         }
         push_non_empty(&mut headers, "source", self.source.as_deref());
         push_non_empty(&mut headers, "destination", self.destination.as_deref());
@@ -437,16 +457,10 @@ impl WolverineMetadata {
             headers.push(("attempts".to_owned(), self.attempts.to_string()));
         }
         if let Some(ts) = self.time_to_send {
-            headers.push((
-                "time-to-send".to_owned(),
-                format_timestamp(ts, TimestampWireFormat::BrokerTransportHeader),
-            ));
+            headers.push(("time-to-send".to_owned(), format_timestamp(ts, timestamp)));
         }
         if let Some(ts) = self.deliver_by {
-            headers.push((
-                "deliver-by".to_owned(),
-                format_timestamp(ts, TimestampWireFormat::BrokerTransportHeader),
-            ));
+            headers.push(("deliver-by".to_owned(), format_timestamp(ts, timestamp)));
         }
         if let Some(ts) = self.keep_until {
             headers.push((

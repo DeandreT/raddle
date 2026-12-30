@@ -214,6 +214,94 @@ fn sample_codec() -> Result<WolverineNatsCodec, Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn nats_v7_timestamps_preserve_ticks_and_read_legacy_headers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let legacy = sample_codec()?;
+    let v7 = legacy.clone().with_v7_timestamps();
+    let sent = sample_utc()? + chrono::TimeDelta::nanoseconds(700);
+    let scheduled = DateTime::parse_from_rfc3339("2026-12-09T14:30:06.0000001Z")?.to_utc();
+    let deadline = DateTime::parse_from_rfc3339("2026-12-09T14:30:07.9999999Z")?.to_utc();
+    let envelope = Envelope::with_identity(
+        Uuid::new_v4(),
+        sent,
+        &PutReading {
+            sensor: "clock".into(),
+            sequence: 7,
+            note: None,
+        },
+    )?;
+    let meta = WolverineMetadata {
+        // The canonical creation time wins over a stale sidecar.
+        sent_at: Some(sample_utc()?),
+        time_to_send: Some(scheduled),
+        deliver_by: Some(deadline),
+        ..Default::default()
+    };
+    let old = legacy.encode(&envelope, &meta, None)?;
+    let mut wire = v7.encode(&envelope, &meta, None)?;
+    assert_eq!(wire.body, old.body);
+    assert_eq!(wire.msg_id, old.msg_id);
+    for (key, previous, current) in [
+        (
+            "sent-at",
+            "2026-12-09 14:30:05:123456 Z",
+            "2026-12-09T14:30:05.1234567+00:00",
+        ),
+        (
+            "time-to-send",
+            "2026-12-09 14:30:06:000000 Z",
+            "2026-12-09T14:30:06.0000001+00:00",
+        ),
+        (
+            "deliver-by",
+            "2026-12-09 14:30:07:999999 Z",
+            "2026-12-09T14:30:07.9999999+00:00",
+        ),
+    ] {
+        assert_eq!(old.headers.get(key).map(|v| v.as_str()), Some(previous));
+        assert_eq!(wire.headers.get(key).map(|v| v.as_str()), Some(current));
+    }
+    let decode = |codec: &WolverineNatsCodec, headers: &HeaderMap| {
+        let WolverineDecoded::Message(message) =
+            codec.decode_header_map(None, Some(headers), &old.body, None, None)?
+        else {
+            return Err(WolverineError::Malformed);
+        };
+        assert_eq!(message.envelope.id(), envelope.id());
+        assert_eq!(
+            message.metadata.sent_at,
+            Some(message.envelope.created_at())
+        );
+        Ok((
+            message.envelope.created_at(),
+            message.metadata.time_to_send,
+            message.metadata.deliver_by,
+        ))
+    };
+    let precise = (sent, Some(scheduled), Some(deadline));
+    for reader in [&legacy, &v7] {
+        assert_eq!(decode(reader, &wire.headers)?, precise);
+        assert_eq!(
+            decode(reader, &old.headers)?,
+            (
+                sample_utc()?,
+                Some(scheduled - chrono::TimeDelta::nanoseconds(100)),
+                Some(deadline - chrono::TimeDelta::nanoseconds(900)),
+            )
+        );
+    }
+    // Equivalent instants with a date rollover, negative offset and UTC Z.
+    wire.headers
+        .insert("sent-at", "2026-12-10T00:30:05.1234567+10:00");
+    wire.headers
+        .insert("time-to-send", "2026-12-09T06:30:06.0000001-08:00");
+    wire.headers
+        .insert("deliver-by", "2026-12-09T14:30:07.9999999Z");
+    assert_eq!(decode(&v7, &wire.headers)?, precise);
+    Ok(())
+}
+
+#[test]
 fn nats_dual_reply_to_and_reply_uri_non_inbox_allowlist_and_round_trip()
 -> Result<(), Box<dyn std::error::Error>> {
     let codec = sample_codec()?;
