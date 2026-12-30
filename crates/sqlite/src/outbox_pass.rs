@@ -31,6 +31,16 @@ pub struct OutboxRecoveryReport {
     pub terminalized: u32,
 }
 
+impl OutboxRecoveryReport {
+    /// Whether another pass may be needed to drain this destination.
+    /// A skipped, timed-out or batch-limited pass did not establish an empty
+    /// batch. Even the last job can exhaust the limit. This does not check
+    /// for future retries or work outside the pass's opening bounds.
+    pub fn has_more_work(&self) -> bool {
+        self.skipped || self.timed_out || self.limit_reached
+    }
+}
+
 pub(crate) struct Lease {
     owner: String,
     ttl: Duration,

@@ -240,6 +240,7 @@ async fn exhausted_writer_wait_never_admits_a_job() {
     .unwrap()
     .unwrap();
     assert!(report.timed_out && !report.skipped);
+    assert!(report.has_more_work());
     assert_eq!((report.claimed, report.terminalized), (0, 0));
     writer.commit(Utc::now()).await.unwrap();
     let job = right.inspect("tenant", id).await.unwrap().unwrap();
