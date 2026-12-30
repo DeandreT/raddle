@@ -180,10 +180,15 @@ async fn paired_adoption_preserves_populated_tables_until_explicit_migration(poo
         .unwrap();
     let reader = paired(config("legacy"));
     reader.provision_transport_tables(&pool).await.unwrap();
-    assert_eq!(snapshot().await.unwrap(), before);
-    assert!(identities(&pool, &reader).await.is_empty());
     let upgrade = paired(config("legacy").with_deterministic_ordering(true));
     upgrade.provision_transport_tables(&pool).await.unwrap();
+    assert!(matches!(
+        old.upgrade_transport_ordering(&pool).await,
+        Err(WolverinePgError::Invalid(_))
+    ));
+    assert_eq!(snapshot().await.unwrap(), before);
+    assert!(identities(&pool, &reader).await.is_empty());
+    upgrade.upgrade_transport_ordering(&pool).await.unwrap();
     assert_eq!(identities(&pool, &upgrade).await.len(), 2);
     assert_eq!(receive(&old, &pool).await, [a.id()]);
     assert_eq!(upgrade.promote_due_scheduled(&pool, 1).await.unwrap(), 1);
@@ -226,7 +231,72 @@ async fn paired_repair_keeps_either_legacy_partner_and_its_message(pool: PgPool)
         if drop_ready {
             assert_eq!(ids, [kept.id()]);
         }
+
+        // This clone already knows the mixed pair. The explicit upgrade must
+        // refresh it for both promotion and receive, without a new binding.
+        let reader = queue.clone();
+        queue.upgrade_transport_ordering(&pool).await.unwrap();
+        assert_eq!(identities(&pool, &queue).await.len(), 2);
+        let [first, second] = [3, 4].map(reading);
+        for item in [&first, &second] {
+            old.schedule(&pool, item, &meta, due, None).await.unwrap();
+        }
+        let scheduled = queue.scheduled_table();
+        let ready = queue.ready_table();
+        sqlx::raw_sql(&format!(
+            "CREATE INDEX reverse_{name}_due ON wolverine_queues.{scheduled} (queue_order DESC);
+             CLUSTER wolverine_queues.{scheduled} USING reverse_{name}_due;"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(reader.promote_due_scheduled(&pool, 2).await.unwrap(), 2);
+        let promoted: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "SELECT id FROM wolverine_queues.{ready} ORDER BY queue_order"
+        ))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(promoted, [first.id(), second.id()]);
+        sqlx::raw_sql(&format!(
+            "CREATE INDEX reverse_{name}_ready ON wolverine_queues.{ready} (queue_order DESC);
+             CLUSTER wolverine_queues.{ready} USING reverse_{name}_ready;"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(receive(&reader, &pool).await, [first.id(), second.id()]);
     }
+}
+
+#[test]
+fn pg_config_preserves_literal_and_exhaustive_pattern() {
+    let literal = WolverinePgConfig {
+        storage_schema: "wolverine_app".to_owned(),
+        transport_schema: "wolverine_queues".to_owned(),
+        raddle_schema: "public".to_owned(),
+        queue_name: "orders".to_owned(),
+        deterministic_ordering: true,
+        queue_notifications: true,
+        trusted_source: "wolverine-pg".to_owned(),
+        trusted_tenant: "tenant-a".to_owned(),
+        trusted_destination: "interop.readings".to_owned(),
+        batch_size: 50,
+    };
+    assert_eq!(literal, config("orders"));
+    let WolverinePgConfig {
+        storage_schema: _,
+        transport_schema: _,
+        raddle_schema: _,
+        queue_name: _,
+        deterministic_ordering,
+        queue_notifications: _,
+        trusted_source: _,
+        trusted_tenant: _,
+        trusted_destination: _,
+        batch_size: _,
+    } = literal.with_deterministic_ordering(false);
+    assert!(!deterministic_ordering);
 }
 
 #[test]
@@ -234,12 +304,6 @@ fn pg_config_enforces_distinct_schemas_and_valid_identifiers() {
     assert_eq!(WOLVERINE_PG_ENGINE_TAG, "postgresql-18.7");
     assert_eq!(WOLVERINE_PG_ORACLE_MYSQL_CREDIT, "n/a");
     assert_eq!(WOLVERINE_PG_WAKEUP_CHANNEL, "wolverine_queue_wakeup");
-    let auto = config("orders");
-    assert!(auto.deterministic_ordering && !auto.migrate_legacy_queues);
-    let upgraded = auto.with_deterministic_ordering(true);
-    assert!(upgraded.deterministic_ordering && upgraded.migrate_legacy_queues);
-    let legacy = upgraded.with_deterministic_ordering(false);
-    assert!(!legacy.deterministic_ordering && !legacy.migrate_legacy_queues);
 
     let valid = WolverinePgConfig::new("orders", "wolverine-pg", "tenant-a", "interop.readings")
         .with_deterministic_ordering(true)

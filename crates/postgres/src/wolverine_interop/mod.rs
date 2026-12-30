@@ -92,8 +92,6 @@ pub struct WolverinePgConfig {
     pub queue_name: String,
     /// Create ordered tables and use identity ties when both tables support them.
     pub deterministic_ordering: bool,
-    /// Explicitly add missing ordering columns during provisioning. Off by default.
-    pub migrate_legacy_queues: bool,
     /// Whether ready sends and scheduled promotions emit `pg_notify('wolverine_queue_wakeup', ...)`.
     pub queue_notifications: bool,
     /// Locally trusted Raddle ingress source namespace (never taken from wire headers).
@@ -120,7 +118,6 @@ impl WolverinePgConfig {
             raddle_schema: WOLVERINE_PG_DEFAULT_RADDLE_SCHEMA.to_owned(),
             queue_name: queue_name.into(),
             deterministic_ordering: true,
-            migrate_legacy_queues: false,
             queue_notifications: true,
             trusted_source: trusted_source.into(),
             trusted_tenant: trusted_tenant.into(),
@@ -142,12 +139,12 @@ impl WolverinePgConfig {
         self
     }
 
-    /// `true` explicitly upgrades legacy tables on provision. `false` selects
-    /// timestamp-only creation and reads, without removing existing columns.
-    /// Omit this call to order new tables while adopting existing layouts.
+    /// `true` (the default) orders new tables and uses identity ties when
+    /// available. `false` selects timestamp-only creation and reads.
+    /// Neither setting changes existing tables. To migrate a legacy pair,
+    /// call [`WolverinePgQueue::upgrade_transport_ordering`] explicitly.
     pub fn with_deterministic_ordering(mut self, enabled: bool) -> Self {
         self.deterministic_ordering = enabled;
-        self.migrate_legacy_queues = enabled;
         self
     }
 

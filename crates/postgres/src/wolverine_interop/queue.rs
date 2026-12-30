@@ -228,8 +228,27 @@ impl WolverinePgQueue {
 
     /// Explicitly provisions ONLY Wolverine's transport queue tables inside
     /// `transport_schema`, never touching `raddle_*` tables or SQLx migrations.
+    /// Existing tables are left untouched, even with `with_deterministic_ordering(true)`.
     /// Reprovision or rebind readers after out-of-band layout changes.
     pub async fn provision_transport_tables(&self, pool: &PgPool) -> Result<(), WolverinePgError> {
+        self.provision(pool, false).await
+    }
+
+    /// Explicitly upgrade this queue's ready and scheduled tables in one transaction.
+    /// Adding an identity can rewrite a populated table under an exclusive lock.
+    /// Existing rows survive, but their original tie order cannot be recovered.
+    /// Missing tables are created. This handle and its clones refresh their layout;
+    /// reprovision other readers to pick up the upgrade.
+    pub async fn upgrade_transport_ordering(&self, pool: &PgPool) -> Result<(), WolverinePgError> {
+        if !self.config.deterministic_ordering {
+            return Err(WolverinePgError::Invalid(
+                "enable deterministic ordering before upgrading transport tables",
+            ));
+        }
+        self.provision(pool, true).await
+    }
+
+    async fn provision(&self, pool: &PgPool, upgrade: bool) -> Result<(), WolverinePgError> {
         let schema_q = quote_pg_ident(&self.config.transport_schema)?;
         let ready_q = self.qualified_ready()?;
         let scheduled_q = self.qualified_scheduled()?;
@@ -258,7 +277,7 @@ impl WolverinePgQueue {
                     .fetch_one(&mut *tx)
                     .await?;
             if exists {
-                if !ordered || !self.config.migrate_legacy_queues {
+                if !upgrade {
                     continue;
                 }
                 sqlx::query(&format!(
@@ -295,8 +314,7 @@ impl WolverinePgQueue {
                 .await?;
             }
         }
-        let use_order = ordered
-            && (self.config.migrate_legacy_queues || self.detect_ordering(&mut tx).await?.0);
+        let use_order = upgrade || (ordered && self.detect_ordering(&mut tx).await?.0);
         tx.commit().await?;
         if ordered {
             // A custody pool may see this same database through a different search path.
