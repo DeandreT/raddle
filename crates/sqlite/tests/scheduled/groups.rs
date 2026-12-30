@@ -22,6 +22,137 @@ async fn grouped(
 }
 
 #[tokio::test]
+async fn promotion_fences_group_cancellation_and_rescheduling() {
+    use super::{Duration, SqliteConnectOptions};
+    use sqlx::sqlite::{SqliteOperation, SqlitePoolOptions};
+
+    let due = DateTime::from_timestamp(Utc::now().timestamp() + 3600, 0).unwrap();
+    let later = due + TimeDelta::hours(1);
+    for target in [None, Some(later)] {
+        let change = || target.map_or(ScheduleChange::Cancel, ScheduleChange::Reschedule);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("promotion.db");
+        let store = Store::open(&path).await.unwrap();
+        store.migrate().await.unwrap();
+        let wire = Envelope::encode(&Timeout(42)).unwrap();
+        let delivery = Delivery::new(DeliveryKind::Local, "orders", due);
+        let id = grouped(&store, "north", &wire, &[delivery], "booking/1").await[0];
+        let manager = Store::new(
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&path)
+                        .busy_timeout(Duration::ZERO),
+                )
+                .await
+                .unwrap(),
+        );
+        let schedule = manager
+            .schedule("north", "orders", DeliveryKind::Local)
+            .unwrap();
+        let named = [wire.id()];
+        let filter = ScheduleFilter {
+            group_id: Some("booking/1"),
+            message_ids: &named,
+            ..Default::default()
+        };
+        let preview = schedule.page_matching(&filter, None, 1).await.unwrap();
+        assert_eq!(preview.jobs[0].id(), id);
+        assert!(preview.jobs[0].cancellable());
+
+        // Store::open uses one connection. Pause its SQLite worker inside
+        // the first claim UPDATE, before the new generation can commit.
+        let mut setup = store.begin().await.unwrap();
+        sqlx::query("CREATE TABLE effects(job_id TEXT NOT NULL)")
+            .execute(setup.connection())
+            .await
+            .unwrap();
+        let (entered, updating) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut gate = Some((entered, resume));
+        setup
+            .connection()
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_update_hook(move |event| {
+                if event.table == "raddle_jobs"
+                    && event.operation == SqliteOperation::Update
+                    && let Some((entered, resume)) = gate.take()
+                {
+                    let _ = entered.send(());
+                    let _ = resume.recv_timeout(Duration::from_secs(10));
+                }
+            });
+        setup.commit(Utc::now()).await.unwrap();
+        // Only the claim clock advances. Wall time still permits both changes.
+        let lease = Duration::from_secs(30);
+        let promote = store.claim_for(DeliveryKind::Local, "orders", 1, lease, due);
+        let contend = async {
+            updating.await.unwrap();
+            let result = schedule.change_matching(&filter, change(), 1).await;
+            release.send(()).unwrap();
+            assert!(
+                matches!(result, Err(Error::Database(sqlx::Error::Database(ref db)))
+                if db.code().as_deref() == Some("5"))
+            ); // SQLITE_BUSY
+        };
+        let (claims, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(promote, contend)
+        })
+        .await
+        .unwrap();
+        let claims = claims.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].id().unwrap(), id);
+        assert!(claims[0].promoted_schedule());
+        // A fresh operation using the stale preview must report lost custody.
+        assert_eq!(
+            schedule
+                .change_matching(&filter, change(), 1)
+                .await
+                .unwrap(),
+            ScheduleChangeResult {
+                too_late: 1,
+                ..Default::default()
+            }
+        );
+        let mut execution = store.execution(&claims[0], due).await.unwrap();
+        sqlx::query("INSERT INTO effects VALUES (?)")
+            .bind(id.to_string())
+            .execute(execution.connection())
+            .await
+            .unwrap();
+        execution.commit(due).await.unwrap();
+        manager.close().await;
+        store.close().await;
+
+        let reopened = Store::open(&path).await.unwrap();
+        assert!(
+            reopened
+                .claim_for(DeliveryKind::Local, "orders", 1, lease, later)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut read = reopened.begin().await.unwrap();
+        let row: (String, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT status, attempts, generation, available_at,
+                    (SELECT count(*) FROM effects WHERE job_id=j.id)
+             FROM raddle_jobs j WHERE id=? AND tenant='north' AND scheduled_group='booking/1'",
+        )
+        .bind(id.to_string())
+        .fetch_one(read.connection())
+        .await
+        .unwrap();
+        assert_eq!(row, ("completed".into(), 1, 1, due.timestamp_millis(), 1));
+        read.rollback().await.unwrap();
+        reopened.close().await;
+    }
+}
+
+#[tokio::test]
 async fn group_intersection_precedes_cursor_and_changes_keep_the_binding() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("groups.db");
