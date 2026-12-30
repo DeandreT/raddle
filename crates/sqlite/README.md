@@ -160,6 +160,13 @@ can extend an owned reservation. `logical_claim_exists` leaves expiry intact.
 an ownerless claim, including one protecting a completed effect. Keep physical
 delivery exclusive even when renewing a reservation.
 
+An opted-in file-wide handler can finish a reservation for its original
+envelope UUID, including after restart or dead-letter replay. Its transaction
+clears the owner while retaining the key and the later expiry. Rollback
+restores the reservation. Other envelopes and completed or legacy claims
+remain suppressed. Chain-scoped handlers use their existing suffixed keys
+and never adopt a file-wide reservation.
+
 - [Backend guarantees and qualification](https://github.com/DeandreT/raddle/blob/main/docs/adapters.md)
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
