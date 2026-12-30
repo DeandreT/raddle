@@ -111,6 +111,130 @@ fn worker(
     worker
 }
 
+async fn retained_claim(store: &Store, mode: Mode) -> (Option<Vec<u8>>, i64) {
+    let mut tx = store.begin().await.unwrap();
+    let sql = if mode == Mode::CompareByHash {
+        "SELECT envelope_id,expires_at FROM raddle_logical_deduplication_hashed"
+    } else {
+        "SELECT envelope_id,expires_at FROM raddle_logical_deduplication"
+    };
+    let row = sqlx::query_as(sql)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    row
+}
+
+#[tokio::test]
+async fn retained_expired_reservation_allows_only_its_original_to_finish() {
+    for mode in MODES {
+        let dir = tempfile::tempdir().unwrap();
+        let store = setup(&dir.path().join("retained.sqlite"), mode).await;
+        store.enable_logical_claim_recovery().await.unwrap();
+        let original = message(KEY);
+        let rival = message(KEY);
+        let past = Utc::now() - TimeDelta::hours(1);
+        assert!(
+            store
+                .reserve_logical_claim(KEY, original.id(), past)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .reserve_logical_claim(KEY, rival.id(), past)
+                .await
+                .unwrap()
+        );
+        let run = worker(&store, "invoices", WINDOW, Outcome::Commit);
+        let refused = stage(&store, "invoices", &rival).await;
+        assert!(run.run_once().await.unwrap());
+        assert_eq!(
+            store
+                .inspect("tenant", refused)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+        assert!(effects(&store).await.is_empty());
+        assert_eq!(
+            retained_claim(&store, mode).await,
+            (
+                Some(original.id().as_bytes().to_vec()),
+                past.timestamp_micros()
+            )
+        );
+
+        let first = stage(&store, "invoices", &original).await;
+        let before = Utc::now();
+        assert!(run.run_once().await.unwrap());
+        assert_eq!(effects(&store).await, [original.id().to_string()]);
+        let (owner, expiry) = retained_claim(&store, mode).await;
+        assert_eq!(owner, None);
+        assert!(expiry >= (before + WINDOW).timestamp_micros());
+        assert_eq!(
+            store
+                .delete_expired_logical_claims(Utc::now(), 1)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A separate physical job reaches the logical check with the same UUID.
+        let repeat = stage(&store, "again", &original).await;
+        assert_ne!(repeat, first);
+        assert!(
+            worker(&store, "again", WINDOW, Outcome::Commit)
+                .run_once()
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .inspect("tenant", repeat)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+        assert_eq!(effects(&store).await, [original.id().to_string()]);
+        assert!(
+            !store
+                .release_logical_claim(KEY, Some(original.id()))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .delete_expired_logical_claims(
+                    chrono::DateTime::from_timestamp_micros(expiry).unwrap(),
+                    1
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .reserve_logical_claim(KEY, rival.id(), past)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .release_logical_claim(KEY, Some(rival.id()))
+                .await
+                .unwrap()
+        );
+        assert!(!store.logical_claim_exists(KEY).await.unwrap());
+        store.close().await;
+    }
+}
+
 #[tokio::test]
 #[ignore = "child of restarted_worker_finishes_only_the_original_reservation"]
 async fn exit_inside_adoption() {
