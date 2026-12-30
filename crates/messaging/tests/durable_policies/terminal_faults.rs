@@ -3,7 +3,10 @@ use super::{
     LocalOnlyFlush, PgPool, Plan, PolicySet, ReplaySafety, RetryPolicy, Rule, Store, Tail,
     TypedFailure, Uuid, WireMessage, Work, schema, stage, stage_envelope,
 };
+use chrono::Utc;
+use raddle::RuntimeBuilder;
 use raddle::transport::{Transport, TransportError};
+use raddle_messaging::{BusBuilder, tracking::ActivityKind};
 use raddle_policies::{FailureDisposition, Fault, FaultOptions};
 use std::sync::{
     Arc,
@@ -13,10 +16,257 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+#[path = "../support/failure_capture.rs"]
+mod failure_capture;
+
 const BOUND: Duration = Duration::from_secs(30);
 const NOTIFICATION_BUDGET: Duration = Duration::from_secs(45);
 const DEADLINE_MARGIN: Duration = Duration::from_secs(1);
 const DESTINATION: &str = "notifications";
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn decoded_cooldown_expiry_publishes_only_after_commit(pool: PgPool) {
+    use raddle_messaging::AttemptFailureTrace;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    schema(&pool).await;
+    let store = Store::new(pool.clone());
+    // Reject the second endpoint's expiry at COMMIT, after a successful UPDATE.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'expiry refused'; END $$;
+         CREATE CONSTRAINT TRIGGER refuse_expiry AFTER UPDATE ON raddle_jobs
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+         WHEN (NEW.destination='refuse' AND NEW.last_error='expired')
+         EXECUTE FUNCTION refuse_expiry();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for name in ["orders", "refuse", "disabled"] {
+        let original = original_with_tenant_hint(42);
+        let id = stage_envelope(&store, name, &original).await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (sends, mut received) = mpsc::unbounded_channel();
+        let handler = Arc::new(Handler::new(42));
+        let mut worker =
+            DurableEndpoint::new(store.clone(), name, 1, RetryPolicy::default()).unwrap();
+        worker
+            .policies(super::policies(Action::Cooldown(Duration::from_secs(2))))
+            .unwrap();
+        worker
+            .handle_policy_with_labeled_faults::<Work, _, _>(
+                handler.clone(),
+                Arc::new(LocalOnlyFlush),
+                ReplaySafety::Transactional,
+                DESTINATION,
+                FaultProbe {
+                    pool: pool.clone(),
+                    original: id,
+                    sends,
+                    attempts: attempts.clone(),
+                    cancelled: None,
+                },
+                FaultOptions {
+                    enabled: name != "disabled",
+                    include_discard: false,
+                },
+                raddle_messaging::FaultLabels::new("orders.Refused").unwrap(),
+            )
+            .unwrap();
+        let bus = BusBuilder::new(RuntimeBuilder::default().build()).build();
+        worker.message_bus(bus.clone());
+        worker.trace_attempt_failures(AttemptFailureTrace::Redacted);
+        let capture = failure_capture::Capture::default();
+        let subscriber =
+            tracing::Dispatch::new(tracing_subscriber::registry().with(capture.clone()));
+        let session = bus.track_activity().unwrap();
+        sqlx::query("UPDATE raddle_jobs SET expires_at=$2 WHERE id=$1")
+            .bind(id)
+            .bind(Utc::now() + chrono::TimeDelta::seconds(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let result = worker.run_once().with_subscriber(subscriber.clone()).await;
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(handler.disposed.load(Ordering::SeqCst), 1);
+        let writes: i64 = sqlx::query_scalar("SELECT count(*) FROM business")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(writes, 0);
+        let state = settlement(&pool, id).await;
+        if name == "disabled" {
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(state.status, "active");
+            // A later sweep can quarantine this job but has no typed failure.
+            assert!(
+                store
+                    .claim_policy_for(name, 1, BOUND, Utc::now() + chrono::TimeDelta::minutes(2))
+                    .with_subscriber(subscriber)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_terminal(&settlement(&pool, id).await, "dead", "expired");
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        } else if name == "refuse" {
+            assert!(
+                matches!(result, Err(raddle_postgres::Error::Database(sqlx::Error::Database(error))) if error.message() == "expiry refused")
+            );
+            assert_eq!(state.status, "active");
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(result.unwrap(), 1);
+            let sent = received.try_recv().unwrap();
+            assert_terminal(&sent.settled, "dead", "expired");
+            assert_eq!(sent.settled, state);
+            assert_fault(&sent, name, &original, FailureDisposition::Expired);
+            let fault: Fault<Work> = sent.envelope.decode().unwrap();
+            assert_eq!(fault.exception.summary, "orders.Refused");
+            assert_eq!(
+                worker.run_once().with_subscriber(subscriber).await.unwrap(),
+                0
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
+        assert!(received.try_recv().is_err());
+        // Only the rolled-back handler ran. Expiry admission is not another attempt.
+        capture.assert_events(&[(
+            std::any::type_name::<TypedFailure>(),
+            Some(("execution", "handler")),
+        )]);
+        let history = session.history();
+        let records = &history.records;
+        assert_eq!(records.len(), if name == "orders" { 2 } else { 1 });
+        assert_eq!(records[0].kind, ActivityKind::Received);
+        if name == "orders" {
+            assert_eq!(records[1].kind, ActivityKind::Failed);
+        }
+        for record in records {
+            assert_eq!(record.message_id, original.id());
+            assert_eq!(record.delivery_id, Some(id));
+        }
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn retry_expiry_requires_the_live_rolled_back_attempt(pool: PgPool) {
+    use raddle_postgres::{Error, endpoint_policies::PolicyRetry};
+
+    schema(&pool).await;
+    let store = Store::new(pool.clone());
+    let id = stage(&store, "orders", 42).await;
+    let now = Utc::now();
+    let expired = now + chrono::TimeDelta::seconds(10);
+    sqlx::query("UPDATE raddle_jobs SET expires_at=$2 WHERE id=$1")
+        .bind(id)
+        .bind(expired)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let claim = store
+        .claim_policy_for("orders", 1, BOUND, now)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(
+        store
+            .begin_policy_attempt(&claim, BOUND, now)
+            .await
+            .unwrap(),
+        1
+    );
+    let retry =
+        |count, time, stop| store.begin_policy_retry(&claim, count, BOUND, time, move || stop);
+    assert!(matches!(retry(1, now, false).await, Err(Error::StaleClaim)));
+    store.policy_rolled_back(&claim, now).await.unwrap();
+    assert_eq!(retry(1, now, false).await.unwrap(), PolicyRetry::Started(2));
+    store.policy_rolled_back(&claim, now).await.unwrap();
+    let before = settlement(&pool, id).await;
+    assert!(matches!(
+        retry(1, expired, false).await,
+        Err(Error::StaleClaim)
+    ));
+    assert_eq!(
+        retry(2, expired, true).await.unwrap(),
+        PolicyRetry::Cancelled
+    );
+    assert_eq!(settlement(&pool, id).await, before);
+    assert_eq!(
+        retry(2, expired, false).await.unwrap(),
+        PolicyRetry::Expired
+    );
+    assert!(matches!(
+        retry(2, expired, false).await,
+        Err(Error::StaleClaim)
+    ));
+    let after = settlement(&pool, id).await;
+    assert_eq!(after.status, "dead");
+    assert_eq!(after.handling, 2);
+    assert_eq!(after.last_error.as_deref(), Some("expired"));
+    assert!(after.released && !after.uncertain);
+
+    // A replacement owner has a live lease when the message expires. The
+    // prior owner's error cannot authorize a terminal write for that generation.
+    let id = stage(&store, "replacement", 43).await;
+    let now = Utc::now();
+    let expiry = now + chrono::TimeDelta::seconds(45);
+    sqlx::query("UPDATE raddle_jobs SET expires_at=$2 WHERE id=$1")
+        .bind(id)
+        .bind(expiry)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let take = |at| store.claim_policy_for("replacement", 1, BOUND, at);
+    let old = take(now).await.unwrap().pop().unwrap();
+    let count = store.begin_policy_attempt(&old, BOUND, now).await.unwrap();
+    store.policy_rolled_back(&old, now).await.unwrap();
+    assert!(matches!(
+        store
+            .begin_policy_retry(
+                &old,
+                count,
+                BOUND,
+                now + chrono::TimeDelta::seconds(34),
+                || false
+            )
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    let unchanged = settlement(&pool, id).await;
+    assert!(matches!(
+        store
+            .begin_policy_retry(&old, count, BOUND, expiry, || false)
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    assert_eq!(settlement(&pool, id).await, unchanged);
+    let successor = take(now + chrono::TimeDelta::seconds(35))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(successor.id(), id);
+    let held = settlement(&pool, id).await;
+    assert!(matches!(
+        store
+            .begin_policy_retry(&old, count, BOUND, expiry, || false)
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    assert!(matches!(
+        store
+            .begin_policy_retry(&successor, count, BOUND, expiry, || false)
+            .await,
+        Err(Error::StaleClaim)
+    ));
+    assert_eq!(settlement(&pool, id).await, held);
+}
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
 struct Settlement {

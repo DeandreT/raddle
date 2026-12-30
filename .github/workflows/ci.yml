@@ -79,6 +79,13 @@ jobs:
           cargo nextest run --workspace --locked --features "$TEST_FEATURES"
           --test scheduled_messages --test scheduled_promotion -E 'package(=raddle-postgres)'
           --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+      - name: Run PostgreSQL decoded retry expiry tests
+        run: >-
+          cargo nextest run --workspace --locked --features "$TEST_FEATURES"
+          --test durable_policies --run-ignored only --test-threads 1 --retries 0 --no-tests fail
+          -E 'package(=raddle-messaging) & (
+          test(=terminal_faults::decoded_cooldown_expiry_publishes_only_after_commit)
+          | test(=terminal_faults::retry_expiry_requires_the_live_rolled_back_attempt))'
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 
