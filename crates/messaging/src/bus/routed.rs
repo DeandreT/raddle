@@ -751,6 +751,12 @@ impl MessageBus {
                     )
                     .await?
                     .is_some();
+                if skip_branch {
+                    let (grouping, _) = &self.0.grouped_durable[&route.destination];
+                    store
+                        .validate_grouping(&route.destination, grouping)
+                        .await?;
+                }
             }
             skip.push((path, skip_branch));
         }

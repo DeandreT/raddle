@@ -60,6 +60,74 @@ Configure the bus's separate managed `execution_queue` and attach its runner
 before using `invoke_scoped`; endpoint registration does not start an invocation
 service behind the application's back.
 
+## Ordered PostgreSQL copies
+
+Use `register_ordered_durable` when one partitioned input must survive a
+restart and reach several independent handlers in declaration order.
+
+```rust,ignore
+let chain = Then::new(
+    Group::new("inventory", inventory),
+    Group::new("invoice", invoice),
+);
+let owners = HandlerSet::<Order, _>::new(chain)
+    .behavior(MultipleHandlerBehavior::Separated)
+    .custody(Custody::Durable)
+    .sticky("inventory", "z-stock")?
+    .sticky("invoice", "a-billing")?
+    .register_ordered_durable(&mut builder, "orders", "order-domain", 16, store, flush)?;
+// Declare Order and configure the logical group in the compiled routing rules.
+let bus = builder.build_routed(routing)?;
+for (_, mut receiver) in owners.durable {
+    receiver.message_bus(bus.clone());
+    receiver.attach(&mut host, Duration::from_millis(50))?;
+}
+```
+
+Use fresh aliases and apply the ordered copies migration before enrollment.
+The input is the publication route. Each stable handler ID names one dedicated
+receiver unless a sticky alias overrides its name. Configure retries and
+timeouts by receiver alias. These receivers accept only expanded copies. A
+missing group, exemption or additional SQL predecessor key is incompatible
+with this registration. An explicit empty group remains a group. Ordinary
+Classic, Separated, direct and batch registrations keep their existing rules.
+
+Admission stores the resolved original, immutable endpoint bindings, ordered
+handler IDs and reserved copy UUIDs together. It charges one pending place per
+copy up front. The database rejects a different plan for an enrolled alias;
+keep the original handlers available until drained. Each receiver can expand
+one original per poll. One transaction inserts every copy and completes the
+original. If expansion rolls back, the next poll can recover the original
+without a second send. Original completion records transfer of custody.
+
+Each copy has its own attempts, transaction and dead-letter identity. Its
+causation ID points to the original. `raddle-ordered-handler` is a diagnostic
+header set from the binding; inbound headers never select a handler. Within
+one tenant, domain and logical group, an earlier unfinished original or copy
+blocks later copies, including during retry delays and uncertain completion.
+Terminal failure releases the next copy. An unrelated group that hashes to
+the same slot can progress between attempts. External side effects still
+require independent idempotency.
+
+### Which identity does recovery use?
+
+Raddle keys each job by source, tenant, destination, delivery kind and
+message ID. A single routed publication can therefore store the same original
+ID at two inputs. While receipts are retained, redelivering that publication
+reuses each branch. Changing the route plan on redelivery conflicts with the
+original receipt. Each input reserves its own copy UUIDs once. Recovery reads
+those UUIDs even if the worker process or Rust implementation type changes.
+
+Wolverine 7.4.4 runs the partial, complete and ordered expansion cases with
+both `IdOnly` and `IdAndDestination`. Its PostgreSQL inbox adds `received_at`
+to the ID key for `IdAndDestination`. Raddle has destination-scoped behavior
+within its source, tenant and kind boundaries. It has no `IdOnly` switch.
+Distinct UUIDs within one expansion satisfy a shared expectation of both
+profiles, but they cannot demonstrate ID-only duplicate suppression across
+inputs. Wolverine derives IDs and can recover an incoming original beside
+committed copies. Raddle reserves IDs and commits all copies and original
+completion atomically. It does not import a partially committed expansion.
+
 ## Separated durable subscriptions
 
 Choose `.behavior(MultipleHandlerBehavior::Separated)` to create a selected
