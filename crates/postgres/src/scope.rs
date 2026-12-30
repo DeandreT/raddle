@@ -18,7 +18,7 @@ struct GroupedStage<'a> {
 
 enum Admission<'a> {
     Standard,
-    Scheduled,
+    Scheduled(Option<&'a str>),
     Received(Option<&'a KafkaRecordCoordinates>),
     UnknownJson(&'a [u8]),
     Exclusive(Option<&'a KafkaRecordCoordinates>),
@@ -301,6 +301,21 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
+        self.stage_scheduled_with_group(source, tenant, envelope, deliveries, None)
+            .await
+    }
+
+    /// Books local deliveries with an optional exact management group, independent
+    /// of routing. Groups over 500 UTF-16 units retain producer identity but are
+    /// stored as ungrouped. Reusing a booking with a different group conflicts.
+    pub async fn stage_scheduled_with_group(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+        group_id: Option<&str>,
+    ) -> Result<Vec<Uuid>, Error> {
         if self.poisoned {
             return Err(Error::RollbackOnly);
         }
@@ -309,7 +324,13 @@ impl<'connection> Scope<'connection> {
             let envelope = operation.scope.apply_saga_header(envelope)?;
             operation
                 .scope
-                .stage_inner(source, tenant, &envelope, deliveries, Admission::Scheduled)
+                .stage_inner(
+                    source,
+                    tenant,
+                    &envelope,
+                    deliveries,
+                    Admission::Scheduled(group_id),
+                )
                 .await
         }
         .await;
@@ -524,8 +545,14 @@ impl<'connection> Scope<'connection> {
         deliveries: &[Delivery],
         admission: Admission<'_>,
     ) -> Result<Vec<Uuid>, Error> {
-        let scheduled_contract =
-            matches!(admission, Admission::Scheduled).then(|| envelope.contract());
+        let (scheduled_contract, schedule_group) = match &admission {
+            Admission::Scheduled(group) => (Some(envelope.contract()), *group),
+            _ => (None, None),
+        };
+        let stored_group = schedule_group.filter(|s| s.encode_utf16().count() <= 500);
+        if stored_group.is_some_and(|s| s.contains('\0')) {
+            return Err(Error::Invalid("invalid schedule group"));
+        }
         if !matches!(admission, Admission::Grouped(_) | Admission::Exclusive(_)) {
             envelope.require_legacy_dispatch()?;
         }
@@ -535,7 +562,7 @@ impl<'connection> Scope<'connection> {
                 unknown_json = Some(bytes);
                 (true, None, None)
             }
-            Admission::Standard | Admission::Scheduled => (false, None, None),
+            Admission::Standard | Admission::Scheduled(_) => (false, None, None),
             Admission::Received(coordinates) | Admission::Exclusive(coordinates) => {
                 (true, coordinates, None)
             }
@@ -661,6 +688,10 @@ impl<'connection> Scope<'connection> {
             );
             if scheduled_contract.is_some() {
                 digest.update(b"\0raddle-scheduled-delivery-v1");
+                if let Some(group) = schedule_group {
+                    digest.update(b"\0schedule-group\0");
+                    digest.update(group.as_bytes());
+                }
             }
             let fingerprint = digest.finalize().to_vec();
             // Fingerprints are immutable. Reading existing custody without a
@@ -715,6 +746,13 @@ impl<'connection> Scope<'connection> {
             .fetch_optional(&mut *self.transaction)
             .await?;
             if let Some(id) = inserted {
+                if let Some(group) = stored_group {
+                    sqlx::query("UPDATE raddle_jobs SET scheduled_group=$2 WHERE id=$1")
+                        .bind(id)
+                        .bind(group)
+                        .execute(&mut *self.transaction)
+                        .await?;
+                }
                 if let Some(original) = unknown_json {
                     sqlx::query("UPDATE raddle_jobs SET unknown_json=$2 WHERE id=$1")
                         .bind(id)
