@@ -184,3 +184,52 @@ jobs:
                   raise RuntimeError(f"WebExample failed (exit {app.returncode})")
 
           asyncio.run(exercise())
+      - name: Pack the Linux x64 binding and run an independent local-feed consumer
+        working-directory: bindings/dotnet/packaging
+        shell: bash
+        run: |
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/raddle-package.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          sdk=$(realpath "$(command -v dotnet)")
+          native="$PWD/../native/target/release/libraddle_native.so"
+          project=Raddle/Raddle.csproj
+          managed=Raddle/bin/Release/net10.0/Raddle.dll
+          package="$work/stage/Raddle.0.1.0-local.1.nupkg"
+          test ! -e Raddle/bin
+          test ! -e Raddle/obj
+          mkdir "$work"/{home,packages,tmp,stage}
+          cat > "$work/NuGet.Config" <<'XML'
+          <configuration>
+            <packageSources><clear /></packageSources>
+            <fallbackPackageFolders><clear /></fallbackPackageFolders>
+          </configuration>
+          XML
+          producer() {
+            env -i HOME="$work/home" DOTNET_CLI_HOME="$work/home" TMPDIR="$work/tmp" \
+              PATH="${sdk%/*}" DOTNET_ROOT="${sdk%/*}" LANG=C.UTF-8 \
+              NUGET_PACKAGES="$work/packages" NUGET_HTTP_CACHE_PATH="$work/http" \
+              DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1 \
+              DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1 DOTNET_NOLOGO=1 "$sdk" "$@"
+          }
+          test "$(producer --version)" = 10.0.114
+          producer --info
+          getconf GNU_LIBC_VERSION
+          native_sha=$(sha256sum "$native" | cut -d' ' -f1)
+          producer restore "$project" --locked-mode --configfile "$work/NuGet.Config" \
+            --no-http-cache -p:NuGetAudit=false
+          producer build "$project" -c Release --no-restore --disable-build-servers \
+            -p:RaddleNativeSha256="$native_sha"
+          managed_sha=$(sha256sum "$managed" | cut -d' ' -f1)
+          producer pack "$project" -c Release --no-build --no-restore -o "$work/stage" \
+            -p:RaddleNativePath="$native" -p:RaddleNativeSha256="$native_sha" \
+            -p:RaddleManagedSha256="$managed_sha"
+          package_sha=$(sha256sum "$package" | cut -d' ' -f1)
+          sha256sum "$native" "$managed" "$package"
+          python3 -ISB verify_package.py "$package" "$native" "$managed_sha" "$native_sha" "$work/feed"
+
+          # smoke.py gives the app only the SDK directory on PATH and its own empty cache.
+          for tool in cargo rustc rustup; do
+            test ! -x "${sdk%/*}/$tool"
+          done
+          python3 -ISB smoke.py "$sdk" "$work/feed" "$package_sha" "$work/consumer"
