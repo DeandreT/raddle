@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use raddle::wire::WireMessage;
 use raddle::{Event, Request, RuntimeBuilder, SubscriptionName};
-use raddle_testkit::event_model::Slice;
 use raddle_testkit::event_model::runtime::{
     Contract, Declared, Disagreement, Error, Registered, Role, describe,
+    describe_with_specifications,
 };
 use raddle_testkit::event_model::scaffold::{Declaration, Shape, Status, Trigger, write_missing};
+use raddle_testkit::event_model::{Binding, Issue, Slice, reconcile};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -275,6 +276,114 @@ async fn registered_request_roles_join_exact_slices_and_report_module_disagreeme
     runtime.invoke(Place).await.unwrap();
     assert_eq!(runtime.invoke(Read).await.unwrap(), Card);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn module_filter_preserves_ambiguous_spec_links() {
+    let mut builder = RuntimeBuilder::default();
+    builder.handle(|_: Place| async { Ok(()) }).unwrap();
+    builder.handle(|_: Read| async { Ok(Card) }).unwrap();
+    let runtime = builder.build();
+    let declared =
+        [("orders.place", "ordering"), ("stock.reserve", "stock")].map(|(slice, module)| {
+            Declared {
+                slice,
+                module,
+                role: Role::Command {
+                    input: Contract::of::<Place>().unwrap(),
+                },
+            }
+        });
+    let actual = [
+        Registered::command::<Place>(&runtime, "orders.place", "fulfillment")
+            .unwrap()
+            .unwrap(),
+        Registered::query::<Read>(&runtime, "orders.read", "ordering")
+            .unwrap()
+            .unwrap(),
+    ];
+    let mut slices = [
+        Slice {
+            id: "orders.place",
+            specifications: &["valid", "shared", "twice", "wrong", "missing", "accepted"],
+        },
+        Slice {
+            id: "stock.reserve",
+            specifications: &["shared"],
+        },
+    ];
+    let mut bindings = [
+        ("valid", "orders.place"),
+        ("shared", "orders.place"),
+        ("twice", "orders.place"),
+        ("twice", "stock.reserve"),
+        ("wrong", "stock.reserve"),
+        ("accepted", "orders.place"),
+        ("extra", "orders.read"),
+    ]
+    .map(|(specification, slice)| Binding {
+        specification,
+        slice,
+    });
+    let module = Some("ordering");
+    let report =
+        describe_with_specifications(&declared, &actual, &slices, &bindings, module).unwrap();
+    assert_eq!(report.issues, reconcile(&slices, &bindings));
+    assert!(report.issues.contains(&Issue::DuplicateModelSpecification {
+        specification: "shared",
+    }));
+    assert!(report.issues.contains(&Issue::DuplicateBinding {
+        specification: "twice",
+    }));
+    assert!(report.issues.contains(&Issue::WrongSlice {
+        specification: "wrong",
+        expected: "orders.place",
+        actual: "stock.reserve",
+    }));
+    assert_eq!(report.slices.len(), 2);
+    let placed = &report.slices[0];
+    assert_eq!(placed.runtime.slice, "orders.place");
+    assert_eq!(placed.runtime.disagreement, Some(Disagreement::Different));
+    assert_eq!(placed.specifications, ["accepted", "valid"]);
+    let read = &report.slices[1];
+    assert_eq!(read.runtime.slice, "orders.read");
+    assert_eq!(read.runtime.disagreement, Some(Disagreement::Undeclared));
+    assert!(read.specifications.is_empty());
+
+    let original = serde_json::to_value(describe(&declared, &actual, module).unwrap()).unwrap();
+    let joined = serde_json::to_value(&report).unwrap();
+    for (i, row) in original.as_array().unwrap().iter().enumerate() {
+        assert_eq!(&joined["slices"][i]["runtime"], row);
+        assert!(row.get("specifications").is_none());
+    }
+    slices.reverse();
+    bindings.reverse();
+    let reversed =
+        describe_with_specifications(&declared, &actual, &slices, &bindings, module).unwrap();
+    assert_eq!(serde_json::to_value(reversed).unwrap(), joined);
+    let stock = describe_with_specifications(&declared, &actual, &slices, &bindings, Some("stock"))
+        .unwrap();
+    assert_eq!(stock.issues, report.issues);
+    assert_eq!(stock.slices.len(), 1);
+    assert!(stock.slices[0].specifications.is_empty());
+    assert_eq!(
+        stock.slices[0].runtime.disagreement,
+        Some(Disagreement::Unregistered)
+    );
+
+    // A unique ID on a repeated model slice still has no unique target.
+    slices[0].id = "orders.place";
+    let duplicate =
+        describe_with_specifications(&declared, &actual, &slices, &bindings, None).unwrap();
+    assert!(duplicate.issues.contains(&Issue::DuplicateSlice {
+        slice: "orders.place"
+    }));
+    assert!(
+        duplicate
+            .slices
+            .iter()
+            .all(|row| row.specifications.is_empty())
+    );
 }
 
 #[cfg(feature = "event-model-monitor")]

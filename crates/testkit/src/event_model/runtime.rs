@@ -12,6 +12,8 @@ use raddle::wire::WireMessage;
 use raddle::{Event, Request, Runtime, SubscriptionName};
 use serde::Serialize;
 
+use super::{Binding, Issue, Slice, reconcile_with};
+
 /// Contract identity projected from a validated `WireMessage`.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct Contract {
@@ -249,6 +251,48 @@ pub fn describe<'a>(
             })
         })
         .collect())
+}
+
+/// Runtime rows for the selected module and diagnostics for the entire manifest.
+#[derive(Serialize)]
+pub struct SpecificationReport<'a> {
+    /// Same slice order and inclusion rules as [`describe`].
+    pub slices: Vec<LinkedSlice<'a>>,
+    /// Global issues, including disagreements that cross module boundaries.
+    pub issues: Vec<Issue<'a>>,
+}
+
+/// A runtime comparison with its unambiguous specification IDs.
+#[derive(Serialize)]
+pub struct LinkedSlice<'a> {
+    /// Retains both sources, including unmatched registrations.
+    pub runtime: SliceReport<'a>,
+    /// Sorted IDs whose unique model and manifest entries agree on this slice.
+    pub specifications: Vec<&'a str>,
+}
+
+/// Reconciles the complete model before applying [`describe`]'s module filter.
+/// Supply all slices and bindings, even for a single-module view. A link records
+/// agreement about identity only; it does not imply registration or test success.
+pub fn describe_with_specifications<'a>(
+    declared: &'a [Declared<'a>],
+    registered: &'a [Registered<'a>],
+    slices: &[Slice<'a>],
+    bindings: &[Binding<'a>],
+    module: Option<&str>,
+) -> Result<SpecificationReport<'a>, Error<'a>> {
+    let mut links = BTreeMap::<_, Vec<_>>::new();
+    let issues = reconcile_with(slices, bindings, |slice, specification| {
+        links.entry(slice).or_default().push(specification);
+    });
+    let slices = describe(declared, registered, module)?
+        .into_iter()
+        .map(|runtime| LinkedSlice {
+            specifications: links.remove(runtime.slice).unwrap_or_default(),
+            runtime,
+        })
+        .collect();
+    Ok(SpecificationReport { slices, issues })
 }
 
 fn index<'a>(

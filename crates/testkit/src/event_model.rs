@@ -93,6 +93,14 @@ pub enum Issue<'a> {
 /// sorted and deduplicated so input order cannot change the report. No tests or
 /// providers are started; callers can use an empty report as a build/test gate.
 pub fn reconcile<'a>(slices: &[Slice<'a>], bindings: &[Binding<'a>]) -> Vec<Issue<'a>> {
+    reconcile_with(slices, bindings, |_, _| {})
+}
+
+fn reconcile_with<'a>(
+    slices: &[Slice<'a>],
+    bindings: &[Binding<'a>],
+    mut linked: impl FnMut(&'a str, &'a str),
+) -> Vec<Issue<'a>> {
     let mut issues = BTreeSet::new();
     let mut slice_ids = BTreeSet::new();
     let mut expected = BTreeMap::new();
@@ -156,12 +164,16 @@ pub fn reconcile<'a>(slices: &[Slice<'a>], bindings: &[Binding<'a>]) -> Vec<Issu
                     slice,
                 });
             }
-            (Some(expected), Some(Some(actual))) if expected != actual => {
-                issues.insert(Issue::WrongSlice {
-                    specification,
-                    expected,
-                    actual,
-                });
+            (Some(expected), Some(Some(actual))) => {
+                if expected != actual {
+                    issues.insert(Issue::WrongSlice {
+                        specification,
+                        expected,
+                        actual,
+                    });
+                } else if !issues.contains(&Issue::DuplicateSlice { slice: expected }) {
+                    linked(expected, specification);
+                }
             }
             _ => {}
         }

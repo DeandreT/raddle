@@ -92,6 +92,11 @@ when a publication stub is installed.
 With the `event-model` feature, `event_model::reconcile` checks a Rust
 specification manifest against declared slices and their expected specification
 IDs. Use the returned issues to fail a test or serialize diagnostics for tooling.
+For an offline view that includes runtime roles, pass the complete model and
+manifest to `event_model::runtime::describe_with_specifications`. Its module
+filter selects runtime rows while diagnostics cover the full manifest. Each
+row lists only unambiguous IDs bound to that exact slice. `describe` and the
+monitor example retain their existing JSON format.
 
 With the `scenarios` feature, `scenario::run` applies one deadline to Given,
 When, and Then. The application owns the fixture and assertions; independent
