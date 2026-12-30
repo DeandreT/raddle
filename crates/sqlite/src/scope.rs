@@ -15,9 +15,9 @@ mod documents;
 pub use documents::Documents;
 
 #[derive(Clone, Copy)]
-enum StageMode {
+enum StageMode<'a> {
     Ordinary,
-    Scheduled,
+    Scheduled(Option<&'a str>),
     Received,
 }
 
@@ -179,8 +179,29 @@ impl<'connection> Scope<'connection> {
         envelope: &Envelope,
         deliveries: &[Delivery],
     ) -> Result<Vec<Uuid>, Error> {
-        self.stage_deliveries(source, tenant, envelope, deliveries, StageMode::Scheduled)
+        self.stage_scheduled_with_group(source, tenant, envelope, deliveries, None)
             .await
+    }
+
+    /// Books deliveries with an optional exact management group, independent of
+    /// routing. Groups over 500 UTF-16 units retain producer identity but are
+    /// stored as ungrouped. Reusing a booking with a different group conflicts.
+    pub async fn stage_scheduled_with_group(
+        &mut self,
+        source: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        deliveries: &[Delivery],
+        group_id: Option<&str>,
+    ) -> Result<Vec<Uuid>, Error> {
+        self.stage_deliveries(
+            source,
+            tenant,
+            envelope,
+            deliveries,
+            StageMode::Scheduled(group_id),
+        )
+        .await
     }
 
     /// Stages validated ingress while retaining the original arrival time on
@@ -228,7 +249,7 @@ impl<'connection> Scope<'connection> {
         tenant: &str,
         envelope: &Envelope,
         deliveries: &[Delivery],
-        mode: StageMode,
+        mode: StageMode<'_>,
     ) -> Result<Vec<Uuid>, Error> {
         let operation = self.write_operation()?;
         let result = operation
@@ -243,7 +264,7 @@ impl<'connection> Scope<'connection> {
         tenant: &str,
         envelope: &Envelope,
         deliveries: &[Delivery],
-        mode: StageMode,
+        mode: StageMode<'_>,
         grouping: Option<&crate::grouping::Prepared<'_>>,
     ) -> Result<Vec<Uuid>, Error> {
         let domain = grouping.map(|value| value.grouping.domain());
@@ -278,7 +299,15 @@ impl<'connection> Scope<'connection> {
         };
         envelope.validate(Default::default())?;
         let bytes = envelope.to_vec()?;
-        let scheduled = matches!(mode, StageMode::Scheduled);
+        let scheduled = matches!(mode, StageMode::Scheduled(_));
+        let schedule_group = match mode {
+            StageMode::Scheduled(group) => group,
+            _ => None,
+        };
+        let stored_group = schedule_group.filter(|s| s.encode_utf16().count() <= 500);
+        if stored_group.is_some_and(|s| s.contains('\0')) {
+            return Err(Error::Invalid("invalid schedule group"));
+        }
         let contract = scheduled.then(|| envelope.contract());
         let saga = contract.and_then(|_| envelope.headers().get("saga-id"));
         let mut ids = Vec::with_capacity(deliveries.len());
@@ -310,6 +339,10 @@ impl<'connection> Scope<'connection> {
             );
             if scheduled {
                 digest.update(b"\0raddle.sqlite.scheduled");
+                if let Some(group) = schedule_group {
+                    digest.update(b"\0schedule-group\0");
+                    digest.update(group.as_bytes());
+                }
             }
             if let Some(domain) = domain {
                 digest.update(b"\0raddle.sqlite.grouping.v1\0");
@@ -368,6 +401,13 @@ impl<'connection> Scope<'connection> {
                 insert = insert.bind(domain).bind(slot);
             }
             insert.execute(self.transaction.connection()).await?;
+            if let Some(group) = stored_group {
+                sqlx::query("UPDATE raddle_jobs SET scheduled_group=? WHERE id=?")
+                    .bind(group)
+                    .bind(id.to_string())
+                    .execute(self.transaction.connection())
+                    .await?;
+            }
             ids.push(id);
             added = true;
         }
