@@ -42,6 +42,17 @@ Reconcile uncertain operations using the original stable business identity.
 With `transport-client` and `transport-messaging`, `InvokeClient` implements
 `RemoteInvoker` for ordinary explicitly routed `MessageBus` invocation.
 
-The behavioral reference is Wolverine V6.62.0 inline request/reply. This
+For an [ordered handler set](handler-dispatch.md), register
+`ingress.scoped_reply::<Question, Answer, _>(bus, plan, authorize)` with
+the plan from `register_ordered`. Declare `project_reply::<Question, Answer>`
+on exactly one group. Only that group runs, with its own child envelope.
+The HTTP response still identifies the original request. Missing or ambiguous
+producers yield the same correlated failure as a handler error, before any
+group starts. If post-commit work fails the client sees an uncertain result;
+the transaction has already committed.
+
+This follows [Wolverine V7.4.4 typed HTTP selection](https://github.com/JasperFx/wolverine/blob/e7e9d5d37b5463632003eea944310428cf406023/src/Http/Wolverine.Http.Tests/Transport/invoke_with_several_handler_types_5138.cs).
+The native route requires one explicit reply contract per request type and
+version. Omitting the header never requests fan-out. This
 native profile does not assert compatibility with Wolverine binary replies or
 its CloudEvents type and identity mapping.
