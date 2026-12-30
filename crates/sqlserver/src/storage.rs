@@ -15,7 +15,7 @@ mod shards;
 pub use custody::{DeadLetter, Delivery, Disposition, Lane, Layout, QueuePublisher};
 pub use projection::ProjectionProgress;
 pub use records::{Document, Event, SagaVersion};
-pub use shards::ShardedQueuePublisher;
+pub use shards::{ShardedQueuePublisher, ShardedQueueReceiver};
 
 /// A SQL Server storage operation failed or could not confirm its outcome.
 #[derive(Debug, thiserror::Error)]
