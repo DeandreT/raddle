@@ -14,7 +14,7 @@ use raddle::wire::Envelope;
 use raddle::{Request, RuntimeBuilder};
 use raddle_kafka::wolverine::{WolverineKafkaCodec, WolverineKafkaCoordinates, WolverinePublisher};
 use raddle_kafka::{
-    CommitStrategy, ConsumerSettings, Membership, Publisher, Receiver, Settlement, Topic,
+    CommitStrategy, ConsumerSettings, Membership, Publisher, Received, Receiver, Settlement, Topic,
 };
 use raddle_messaging::{
     BusBuilder, BusError, Cancellation, InvokeError, LocalQueue, MessageBus, MessageContext,
@@ -194,6 +194,17 @@ fn observe(
     Ok(())
 }
 
+async fn receive(receiver: &mut Receiver, seconds: u64) -> Result<Received, Box<dyn Error>> {
+    Ok(tokio::time::timeout(Duration::from_secs(seconds), async {
+        loop {
+            if let Some(record) = receiver.receive().await? {
+                break Ok::<_, raddle_kafka::Error>(record);
+            }
+        }
+    })
+    .await??)
+}
+
 pub(super) async fn run(args: &Args, codec: WolverineKafkaCodec) -> Result<(), Box<dyn Error>> {
     let broker: SocketAddrV4 = args.broker_uri.parse()?;
     if *broker.ip() != Ipv4Addr::LOCALHOST || broker.port() == 0 || args.inbound == args.outbound {
@@ -207,15 +218,18 @@ pub(super) async fn run(args: &Args, codec: WolverineKafkaCodec) -> Result<(), B
         .set("enable.auto.offset.store", "false")
         .set("allow.auto.create.topics", "false")
         .create()?;
-    let consumer = ConsumerSettings::try_new(
-        &group,
-        vec![Topic::try_new(&args.inbound)?],
-        Membership::Classic,
-        None,
-        CommitStrategy::PerMessage,
-    )?
-    .from_beginning();
-    let mut receiver = Receiver::connect(client_settings(&args.broker_uri)?, consumer).await?;
+    let connect = async || -> Result<Receiver, Box<dyn Error>> {
+        let consumer = ConsumerSettings::try_new(
+            &group,
+            vec![Topic::try_new(&args.inbound)?],
+            Membership::Classic,
+            None,
+            CommitStrategy::PerMessage,
+        )?
+        .from_beginning();
+        Ok(Receiver::connect(client_settings(&args.broker_uri)?, consumer).await?)
+    };
+    let mut receiver = connect().await?;
     let routes = BTreeMap::from([(OUTBOUND.to_owned(), Topic::try_new(&args.outbound)?)]);
     let publisher = Arc::new(Publisher::connect(client_settings(&args.broker_uri)?, routes).await?);
     let mut app = BusBuilder::new(RuntimeBuilder::default().build());
@@ -253,8 +267,12 @@ pub(super) async fn run(args: &Args, codec: WolverineKafkaCodec) -> Result<(), B
     app.local(INGRESS, queue)?;
     let effect = Arc::new(OnceLock::new());
     let sink = effect.clone();
+    let failure = Arc::new(OnceLock::new());
+    let failed = failure.clone();
+    let fail_first = args.fail_first;
     app.handle::<PutReading, _, _>(INGRESS, move |reading, context| {
         let sink = sink.clone();
+        let failed = failed.clone();
         async move {
             if reading.sensor != "clr-original"
                 || reading.sequence != 41
@@ -262,8 +280,11 @@ pub(super) async fn run(args: &Args, codec: WolverineKafkaCodec) -> Result<(), B
             {
                 return Err(QueueError::Handler);
             }
-            sink.set((context.envelope().id(), reading))
-                .map_err(|_| QueueError::Handler)
+            let id = context.envelope().id();
+            if fail_first && failed.set(id).is_ok() {
+                return Err(QueueError::Handler);
+            }
+            sink.set((id, reading)).map_err(|_| QueueError::Handler)
         }
     })?;
     let app = app.build();
@@ -280,14 +301,7 @@ pub(super) async fn run(args: &Args, codec: WolverineKafkaCodec) -> Result<(), B
     )
     .await?;
     check_outbound(&probe, &args.outbound, &codec, &original)?;
-    let held = tokio::time::timeout(Duration::from_secs(args.timeout_seconds), async {
-        loop {
-            if let Some(record) = receiver.receive().await? {
-                break Ok::<_, raddle_kafka::Error>(record);
-            }
-        }
-    })
-    .await??;
+    let mut held = receive(&mut receiver, args.timeout_seconds).await?;
     // No position-derived fallback: the sending application must supply its ID.
     let delivery = codec.decode_received(&held, None)?;
     if delivery.coordinates.topic != args.inbound {
@@ -299,9 +313,41 @@ pub(super) async fn run(args: &Args, codec: WolverineKafkaCodec) -> Result<(), B
     let id = original.envelope.id();
     let coords = &delivery.coordinates;
     observe(&probe, &group, coords, id, "beforeHandler", Offset::Invalid)?;
-    ingress
-        .dispatch(original.envelope, &Cancellation::new())
-        .await?;
+    let mut envelope = original.envelope;
+    if fail_first {
+        let result = ingress.dispatch(envelope, &Cancellation::new()).await;
+        if !matches!(result, Err(BusError::Queue(QueueError::Handler)))
+            || failure.get() != Some(&id)
+            || effect.get().is_some()
+            || receiver.pending() != 1
+        {
+            return Err("expected one failed handler and an unfinished original".into());
+        }
+        observe(&probe, &group, coords, id, "handlerFailed", Offset::Invalid)?;
+        // Never complete, seek, republish or dispatch the held record again.
+        drop(held);
+        receiver.shutdown().await?;
+        observe(&probe, &group, coords, id, "afterClose", Offset::Invalid)?;
+        receiver = connect().await?;
+        held = receive(&mut receiver, args.timeout_seconds).await?;
+        let again = codec.decode_received(&held, None)?;
+        let WolverineDecoded::Message(redelivered) = again.decoded else {
+            return Err("redelivery was not an ordinary message".into());
+        };
+        envelope = redelivered.envelope;
+        if again.coordinates != *coords || again.key != delivery.key || envelope.id() != id {
+            return Err("redelivery changed the original coordinates, key or ID".into());
+        }
+        observe(
+            &probe,
+            &group,
+            &again.coordinates,
+            envelope.id(),
+            "redelivered",
+            Offset::Invalid,
+        )?;
+    }
+    ingress.dispatch(envelope, &Cancellation::new()).await?;
     let (handled_id, reading) = effect.get().ok_or("missing typed handler effect")?;
     if *handled_id != id {
         return Err("handler did not process this original".into());
@@ -326,6 +372,16 @@ pub(super) async fn run(args: &Args, codec: WolverineKafkaCodec) -> Result<(), B
     drop(ingress);
     drop(app);
     receiver.shutdown().await?;
+    if fail_first {
+        observe(
+            &probe,
+            &group,
+            coords,
+            id,
+            "afterSuccessClose",
+            Offset::Offset(coords.offset + 1),
+        )?;
+    }
     Arc::try_unwrap(publisher)
         .map_err(|_| "publisher still in use after application drain")?
         .shutdown()

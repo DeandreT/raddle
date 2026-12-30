@@ -24,6 +24,16 @@ client checks the group's uncommitted position before dispatch and after
 handler success, then the exact next offset after `complete`. The two sends
 are independent originals, not a request/reply exchange.
 
+Add `--fail-first` to `--mode application` to fail the first valid inbound
+handler before its effect. The caller closes the receiver without completing
+the record, then opens a new receiver in the same group. The probe checks
+that the offset is still uncommitted after failure, after close and on
+redelivery. Only the same topic, partition, offset, key and sender UUID can
+reach the successful dispatch. The single-record watermark stays unchanged;
+the group advances to offset 1 only after the typed effect and completion.
+This is explicit receiver recovery, not an automatic handler retry or an
+exactly-once guarantee for arbitrary application effects.
+
 Native delivery timeouts and cancellation are uncertain. Kafka idempotence is
 opt-in and protects native producer retries, not separate application submissions
 or new producer sessions. Retain the original message identity and use durable
