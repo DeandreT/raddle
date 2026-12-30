@@ -22,6 +22,92 @@ async fn grouped(
 }
 
 #[tokio::test]
+async fn bounded_advances_skip_bookings_already_at_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("advance.db")).await.unwrap();
+    store.migrate().await.unwrap();
+    let stored = DateTime::from_timestamp(Utc::now().timestamp() + 3600, 123_000_000).unwrap();
+    let target = stored + TimeDelta::nanoseconds(456_789);
+    let deliveries = [Delivery::new(
+        DeliveryKind::Local,
+        "orders",
+        stored + TimeDelta::hours(1),
+    )];
+    let mut scope = store.begin().await.unwrap();
+    let mut named = Vec::new();
+    for i in 0..101 {
+        let wire = Envelope::encode(&Timeout(i)).unwrap();
+        scope
+            .stage_scheduled_with_group(
+                "application",
+                "north",
+                &wire,
+                &deliveries,
+                Some("booking/1"),
+            )
+            .await
+            .unwrap();
+        named.push(wire.id());
+    }
+    scope.commit(Utc::now()).await.unwrap();
+
+    let schedule = store
+        .schedule("north", "orders", DeliveryKind::Local)
+        .unwrap();
+    let all = ScheduleFilter {
+        group_id: Some("booking/1"),
+        ..Default::default()
+    };
+    let advance = || ScheduleChange::Reschedule(target);
+    for (changed, remaining, at_target) in [(100, 1, 100), (1, 0, 101), (0, 0, 101)] {
+        assert_eq!(
+            schedule
+                .change_matching(&all, advance(), 100)
+                .await
+                .unwrap(),
+            ScheduleChangeResult {
+                changed,
+                remaining,
+                ..Default::default()
+            }
+        );
+        let at = ScheduleFilter {
+            group_id: all.group_id,
+            from: Some(stored),
+            through: Some(stored),
+            ..Default::default()
+        };
+        assert_eq!(
+            schedule.page_matching(&at, None, 1).await.unwrap().total,
+            at_target
+        );
+    }
+
+    let extra = Envelope::encode(&Timeout(101)).unwrap();
+    grouped(&store, "north", &extra, &deliveries, "booking/1").await;
+    let missing = Uuid::new_v4();
+    let ids = [named[0], extra.id(), missing, missing];
+    let mixed = ScheduleFilter {
+        message_ids: &ids,
+        ..all
+    };
+    for changed in [1, 0] {
+        assert_eq!(
+            schedule
+                .change_matching(&mixed, advance(), 1)
+                .await
+                .unwrap(),
+            ScheduleChangeResult {
+                changed,
+                too_late: 1,
+                ..Default::default()
+            }
+        );
+    }
+    store.close().await;
+}
+
+#[tokio::test]
 async fn promotion_fences_group_cancellation_and_rescheduling() {
     use super::{Duration, SqliteConnectOptions};
     use sqlx::sqlite::{SqliteOperation, SqlitePoolOptions};
