@@ -8,6 +8,7 @@ use rdkafka::message::{Headers, Message, Timestamp};
 use sha2::{Digest, Sha256};
 use uuid::{Builder, Uuid};
 
+use crate::json_headers::{reserved, v7_headers};
 use crate::{Header, Received};
 
 const JSON: &str = "application/json";
@@ -61,6 +62,7 @@ pub struct RawJson {
     contract: &'static str,
     version: u32,
     headers: BTreeSet<String>,
+    v7_headers: bool,
 }
 
 impl RawJson {
@@ -85,7 +87,18 @@ impl RawJson {
             contract: M::NAME,
             version: M::VERSION,
             headers: names,
+            v7_headers: false,
         })
+    }
+
+    /// Keep the first occurrence of each selected application header. A first
+    /// null masks later values. Also stamp `wolverine-kafka-record-key` from
+    /// the UTF-8 record key (empty when absent), independently of the allowlist.
+    /// Use the same projection after recovery to preserve retained content.
+    #[must_use]
+    pub fn with_wolverine_v7_headers(mut self) -> Self {
+        self.v7_headers = true;
+        self
     }
 
     /// Decodes actual JSON using the configured codec. An explicitly trusted
@@ -143,7 +156,9 @@ impl RawJson {
             }
         };
         let mut headers = BTreeMap::new();
-        if let Some(native) = message.headers() {
+        if self.v7_headers {
+            headers = v7_headers(message, Some(&self.headers)).map_err(|_| Error::Malformed)?;
+        } else if let Some(native) = message.headers() {
             for header in native
                 .iter()
                 .filter(|header| self.headers.contains(header.key))
@@ -182,27 +197,4 @@ impl RawJson {
         }
         self.codecs.encode_body(envelope, JSON)
     }
-}
-
-fn reserved(name: &str) -> bool {
-    let name: String = name
-        .chars()
-        .filter(|character| !matches!(character, '-' | '_' | '.'))
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
-    name.starts_with("raddle")
-        || name.starts_with("wolverine")
-        || matches!(
-            name.as_str(),
-            "id" | "messageid"
-                | "tenant"
-                | "tenantid"
-                | "saga"
-                | "sagaid"
-                | "correlationid"
-                | "causationid"
-                | "authorization"
-                | "trustedsource"
-                | "protocolversion"
-        )
 }

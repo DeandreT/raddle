@@ -258,3 +258,128 @@ async fn durable_json_rechecks_custody_before_settling_redelivery(pool: PgPool) 
     admin.delete_managed(&specs).await.unwrap();
     admin.shutdown().await.unwrap();
 }
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires isolated Kafka 4 and disposable PostgreSQL via DATABASE_URL"]
+async fn v7_headers_survive_reconnect_and_completed_inbox_redelivery(pool: PgPool) {
+    let store = Store::new(pool.clone());
+    store.migrate().await.unwrap();
+    sqlx::query("CREATE TABLE applied (id uuid PRIMARY KEY, topic text, part integer, pos bigint)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.durable(INBOX, store.clone()).unwrap();
+    let bus = builder.build();
+    let mut registry = Registry::default();
+    registry.json::<Input>().unwrap();
+    let codecs = Arc::new(EndpointCodecs::new(Arc::new(registry), CodecLimits::default()).unwrap());
+    let topic = name("v7-json");
+    let group = format!("reader-{}", Uuid::new_v4());
+    let scope = ForeignScope::new(CLUSTER, TENANT, &group).unwrap();
+    let bind = |receiver: &Receiver, headers| {
+        let origin = TrustedOrigin::authenticated(TENANT, "orders-ingress", None).unwrap();
+        DurableJsonListener::new(
+            receiver,
+            CLUSTER,
+            topic.clone(),
+            bus.receiving_endpoint(INBOX, origin).unwrap(),
+            RawJson::new::<Input>(codecs.clone(), headers)
+                .unwrap()
+                .with_wolverine_v7_headers(),
+        )
+        .unwrap()
+    };
+    let subscribe = || {
+        ConsumerSettings::try_new(
+            &group,
+            vec![topic.clone()],
+            Membership::Classic,
+            None,
+            CommitStrategy::PerMessage,
+        )
+        .unwrap()
+        .from_beginning()
+    };
+    let admin = Admin::connect(&settings()).await.unwrap();
+    let specs = [TopicSpec::managed(topic.clone(), 1, 1).unwrap()];
+    admin.declare(&specs).await.unwrap();
+    let producer: FutureProducer = config().create().unwrap();
+    let headers = [
+        ("label", Some("first")),
+        ("label", Some("second")),
+        ("masked", None),
+        ("masked", Some("late")),
+        ("tenant-id", Some("other")),
+        ("wolverine-kafka-record-key", Some("fake")),
+    ]
+    .into_iter()
+    .fold(OwnedHeaders::new(), |headers, (key, value)| {
+        headers.insert(Header { key, value })
+    });
+    producer
+        .send(
+            FutureRecord::to(topic.as_str())
+                .partition(0)
+                .key("real")
+                .payload("47")
+                .headers(headers),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let selected = || vec![String::from("label"), String::from("masked")];
+    let mut first = Receiver::connect(settings(), subscribe()).await.unwrap();
+    let record = next(&mut first).await;
+    let id = scope.id(&record);
+    bind(&first, selected())
+        .dispatch_current(&record)
+        .await
+        .unwrap();
+    let query = "SELECT id,envelope FROM raddle_jobs WHERE message_id=$1";
+    let initial: (Uuid, Vec<u8>) = sqlx::query_as(query)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mapped = Envelope::from_slice(&initial.1, Default::default()).unwrap();
+    assert_eq!(mapped.id(), id);
+    assert_eq!(mapped.headers().len(), 2);
+    assert_eq!(mapped.headers()["label"], "first");
+    assert_eq!(mapped.headers()["wolverine-kafka-record-key"], "real");
+    first.shutdown().await.unwrap();
+
+    let mut worker = DurableEndpoint::new(store, INBOX, 1, RetryPolicy::default()).unwrap();
+    worker
+        .handle::<Input, _>(Arc::new(Apply), Arc::new(LocalOnlyFlush))
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let mut second = Receiver::connect(settings(), subscribe()).await.unwrap();
+    let replay = next(&mut second).await;
+    assert_eq!(scope.id(&replay), id);
+    assert!(matches!(
+        bind(&second, Vec::new()).dispatch_current(&replay).await,
+        Err(ListenerError::Dispatch(BusError::Storage(
+            StorageError::IdentityConflict
+        )))
+    ));
+    assert_eq!(committed(&group, &topic, 0).await, None);
+    bind(&second, selected())
+        .dispatch_current(&replay)
+        .await
+        .unwrap();
+    let retained: (Uuid, Vec<u8>) = sqlx::query_as(query)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(initial, retained);
+    assert_eq!(worker.run_once().await.unwrap(), 0);
+    assert_eq!(
+        second.complete(&replay).await.unwrap(),
+        Settlement::Committed
+    );
+    second.shutdown().await.unwrap();
+    admin.delete_managed(&specs).await.unwrap();
+    admin.shutdown().await.unwrap();
+}
