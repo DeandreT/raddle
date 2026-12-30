@@ -429,31 +429,50 @@ impl QueueShard {
 
 impl AssignedShard {
     /// Commits a bounded transport batch into the exclusive inbox, releases
-    /// expired claims, then runs at most one ordinary durable handler. Each
-    /// transaction checks the assignment independently. Join an in-flight poll
-    /// before cooperative shutdown; stop scheduling polls once shutdown begins.
+    /// expired claims, then runs at most one ordinary durable handler. On
+    /// capacity exhaustion, rolls back the batch and, if the limit exceeded
+    /// one, tries a single row once. Inbox work can proceed even when no new
+    /// rows fit. Each transaction checks the assignment independently.
+    /// Join an in-flight poll before cooperative shutdown; stop scheduling
+    /// polls once shutdown begins.
     pub async fn poll(&mut self, now: DateTime<Utc>, limit: u32) -> Result<ShardPoll, Error> {
         let admission = self.admission.lock().await;
         let mut guard = self.session.lock().await;
         let connection = guard
             .as_mut()
             .ok_or(Error::Invalid("closed native shard"))?;
-        let mut tx = connection.begin_with(SHARD_TRANSACTION_START).await?;
-        self.cluster.fence_shard(&mut tx, &self.lease).await?;
-        let mut scope = Scope::enroll(tx);
         let delivery = self.shard.delivery(now);
-        let admitted = self
-            .shard
-            .queue
-            .stage_drained(
-                &mut scope,
-                &self.shard.source,
-                &self.tenant,
-                &delivery,
-                limit,
-            )
-            .await?;
-        scope.commit(now).await?;
+        let mut batch = limit;
+        let admitted = loop {
+            let mut tx = connection.begin_with(SHARD_TRANSACTION_START).await?;
+            self.cluster.fence_shard(&mut tx, &self.lease).await?;
+            let mut scope = Scope::enroll(tx);
+            let result = self
+                .shard
+                .queue
+                .stage_drained(
+                    &mut scope,
+                    &self.shard.source,
+                    &self.tenant,
+                    &delivery,
+                    batch,
+                )
+                .await;
+            match result {
+                Ok(count) => {
+                    scope.commit(now).await?;
+                    break count;
+                }
+                Err(Error::Capacity) => {
+                    scope.rollback().await?;
+                    if batch == 1 {
+                        break 0;
+                    }
+                    batch = 1;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         drop(guard);
         drop(admission);
         let assignment = Some(Assignment::Shard(&self.cluster, &self.lease));
