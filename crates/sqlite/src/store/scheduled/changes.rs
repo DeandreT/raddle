@@ -86,7 +86,7 @@ pub struct ScheduleChangeResult {
     pub too_late: u64,
     /// Selected rows no longer future or outside the requested target's validity.
     pub unavailable: u64,
-    /// Future matches beyond the limit in the selection snapshot.
+    /// Future matches beyond the limit, excluding bookings already at the target.
     pub remaining: u64,
 }
 
@@ -94,6 +94,8 @@ impl Schedule<'_> {
     /// Changes at most 100 future bookings in due-time/insertion order.
     /// Requires an explicit filter and independent authorization for the operation.
     /// Selection and change hold the same writer transaction. Busy errors propagate.
+    /// A future booking already at the requested millisecond counts as found
+    /// but consumes no slot and contributes to none of the counters.
     pub async fn change_matching(
         &self,
         filter: &ScheduleFilter<'_>,
@@ -113,7 +115,17 @@ impl Schedule<'_> {
         }
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = Utc::now().timestamp_millis();
-        let mut counts = QueryBuilder::new("SELECT count(*),count(*) FILTER (WHERE available_at<=");
+        let candidates = |sql: &mut QueryBuilder<'_, Sqlite>| {
+            sql.push("available_at>").push_bind(now);
+            if let ScheduleChange::Reschedule(time) = change {
+                sql.push(" AND available_at<>")
+                    .push_bind(time.timestamp_millis());
+            }
+        };
+        // Named IDs must still match rows that need no change.
+        let mut counts = QueryBuilder::new("SELECT count(*) FILTER (WHERE ");
+        candidates(&mut counts);
+        counts.push("),count(*) FILTER (WHERE available_at<=");
         counts.push_bind(now).push("),");
         if filter.message_ids.is_empty() {
             counts.push("0");
@@ -123,10 +135,9 @@ impl Schedule<'_> {
         counts.push(" FROM raddle_jobs");
         self.restrict(&mut counts, None);
         filter.apply(&mut counts);
-        let (total, due, found): (i64, i64, i64) =
+        let (waiting, due, found): (i64, i64, i64) =
             counts.build_query_as().fetch_one(&mut *tx).await?;
         let named = filter.message_ids.iter().collect::<HashSet<_>>().len() as i64;
-        let waiting = total - due;
         let selected = waiting.min(i64::from(limit));
         let mut sql = match change {
             ScheduleChange::Cancel => QueryBuilder::new("DELETE FROM raddle_jobs"),
@@ -139,9 +150,9 @@ impl Schedule<'_> {
         sql.push(" WHERE id IN (SELECT id FROM raddle_jobs");
         self.restrict(&mut sql, None);
         filter.apply(&mut sql);
-        sql.push(" AND available_at>")
-            .push_bind(now)
-            .push(" ORDER BY available_at,sequence LIMIT ")
+        sql.push(" AND ");
+        candidates(&mut sql);
+        sql.push(" ORDER BY available_at,sequence LIMIT ")
             .push_bind(selected)
             .push(")");
         let cutoff = Utc::now().timestamp_millis();
