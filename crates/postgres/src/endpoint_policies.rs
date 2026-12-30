@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::Row;
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::{Claim, Error, Scope, Store};
@@ -19,12 +19,28 @@ enum Fence {
     Execution,
 }
 
+async fn authority_time(
+    connection: &mut PgConnection,
+    grouped: bool,
+    caller: &EffectiveNow,
+) -> Result<DateTime<Utc>, Error> {
+    if grouped {
+        Ok(sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(connection)
+            .await?)
+    } else {
+        caller.current()
+    }
+}
+
 /// Fenced post-rollback custody disposition.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub enum PolicySettlement {
     /// Move to the queue tail, keeping identity and policy counters.
     QueueAt(DateTime<Utc>),
+    /// Move to the queue tail and pause this endpoint until the same UTC time.
+    RateLimited(DateTime<Utc>),
     /// Retain a successful terminal tombstone without dead-lettering.
     Discard,
     /// Quarantine without exposing formatted application errors.
@@ -57,13 +73,18 @@ async fn fence(
     claim: &Claim,
     clock: &EffectiveNow,
     kind: Fence,
-) -> Result<(), Error> {
+) -> Result<DateTime<Utc>, Error> {
+    if claim.grouping_mode == Some(crate::grouping::Mode::Direct) {
+        return Err(Error::Invalid(
+            "grouped direct job cannot use policy custody",
+        ));
+    }
     let held = sqlx::query("SELECT lease_until,expires_at FROM raddle_jobs WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' FOR UPDATE")
         .bind(claim.id).bind(claim.owner).bind(claim.generation).fetch_optional(&mut **tx).await?;
     let held = held.ok_or(Error::StaleClaim)?;
     // Sample after BOTH connection admission and the actual row-lock wait. The
     // row remains locked until settlement or the original scoped transaction ends.
-    let now = clock.current()?;
+    let now = authority_time(tx, claim.grouping_mode.is_some(), clock).await?;
     let lease: Option<DateTime<Utc>> = held.try_get("lease_until")?;
     let expiry: Option<DateTime<Utc>> = held.try_get("expires_at")?;
     if lease.is_none_or(|until| until <= now)
@@ -71,7 +92,29 @@ async fn fence(
     {
         return Err(Error::StaleClaim);
     }
-    Ok(())
+    Ok(now)
+}
+
+async fn pause_claim(
+    tx: &mut Transaction<'_, Postgres>,
+    claim: &Claim,
+    paused_until: DateTime<Utc>,
+    clock: &EffectiveNow,
+) -> Result<DateTime<Utc>, Error> {
+    // Match claim_policy_for's pause-row -> job-row lock order.
+    sqlx::query(
+        "SELECT destination FROM raddle_endpoint_policy_pauses WHERE destination=$1 FOR UPDATE",
+    )
+    .bind(&claim.destination)
+    .execute(&mut **tx)
+    .await?;
+    let now = fence(tx, claim, clock, Fence::Custody).await?;
+    let changed = sqlx::query("INSERT INTO raddle_endpoint_policy_pauses(destination,paused_until) SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM raddle_jobs WHERE id=$3 AND lease_until>$4) ON CONFLICT(destination) DO UPDATE SET paused_until=GREATEST(raddle_endpoint_policy_pauses.paused_until,excluded.paused_until)")
+        .bind(&claim.destination).bind(paused_until).bind(claim.id).bind(now).execute(&mut **tx).await?;
+    if changed.rows_affected() != 1 {
+        return Err(Error::StaleClaim);
+    }
+    Ok(now)
 }
 
 impl Store {
@@ -102,27 +145,17 @@ impl Store {
         if paused > now {
             return Ok(Vec::new());
         }
-        sqlx::query("WITH expired AS (SELECT id FROM raddle_jobs WHERE kind='local' AND destination=$1 AND expires_at <= $2 AND (status='ready' OR (status='active' AND lease_until <= $2)) FOR UPDATE SKIP LOCKED) UPDATE raddle_jobs j SET status='dead',last_error='expired',owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id")
+        sqlx::query("WITH expired AS (SELECT id FROM raddle_jobs WHERE kind='local' AND grouping_domain IS NULL AND destination=$1 AND expires_at <= $2 AND (status='ready' OR (status='active' AND lease_until <= $2)) FOR UPDATE SKIP LOCKED) UPDATE raddle_jobs j SET status='dead',last_error='expired',owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id")
             .bind(destination).bind(now).execute(&mut *tx).await?;
-        let rows = sqlx::query("WITH candidates AS (SELECT j.id FROM raddle_jobs j WHERE j.kind='local' AND j.destination=$1 AND j.available_at <= $2 AND (j.expires_at IS NULL OR j.expires_at > $2) AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2)) AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id AND p.uncertain) AND NOT EXISTS (SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')) ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,generation=generation+1 FROM candidates c WHERE j.id=c.id RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts")
+        let rows = sqlx::query("WITH candidates AS (SELECT j.id FROM raddle_jobs j WHERE j.kind='local' AND j.grouping_domain IS NULL AND j.destination=$1 AND j.available_at <= $2 AND (j.expires_at IS NULL OR j.expires_at > $2) AND (j.status='ready' OR (j.status='active' AND j.lease_until <= $2)) AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=j.id AND p.uncertain) AND NOT EXISTS (SELECT 1 FROM raddle_jobs previous WHERE j.partition_key IS NOT NULL AND previous.tenant=j.tenant AND previous.kind=j.kind AND previous.destination=j.destination AND previous.partition_key=j.partition_key AND previous.sequence < j.sequence AND previous.status NOT IN ('completed','dead','discarded')) ORDER BY j.sequence LIMIT $3 FOR UPDATE OF j SKIP LOCKED) UPDATE raddle_jobs j SET status='active',owner=$4,lease_until=$5,generation=generation+1 FROM candidates c WHERE j.id=c.id
+            RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.attempts,j.max_attempts,
+                      j.kafka_topic,j.kafka_partition,j.kafka_offset")
             .bind(destination).bind(now).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(lease_until)
             .fetch_all(&mut *tx).await?;
         let claims = rows
-            .into_iter()
-            .map(|row| {
-                Ok(Claim {
-                    id: row.try_get("id")?,
-                    owner: row.try_get("owner")?,
-                    generation: row.try_get("generation")?,
-                    envelope: row.try_get("envelope")?,
-                    tenant: row.try_get("tenant")?,
-                    source: row.try_get("source")?,
-                    destination: row.try_get("destination")?,
-                    attempts: row.try_get("attempts")?,
-                    max_attempts: row.try_get("max_attempts")?,
-                })
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+            .iter()
+            .map(|row| Claim::from_row(row, None, None))
+            .collect::<Result<Vec<_>, Error>>()?;
         tx.commit().await?;
         Ok(claims)
     }
@@ -131,8 +164,8 @@ impl Store {
     /// Renews only an unexpired matching lease; a stale owner cannot resurrect
     /// itself. Returns a 1-based count retained across requeue and operator replay.
     /// A crash between this call and handler entry can conservatively consume a slot.
-    /// Both lease and message expiry use caller time plus monotonic admission
-    /// elapsed time, including connection-pool and row-lock waits.
+    /// Grouped leases and expiry use the database clock. Ordinary claims use
+    /// caller time plus monotonic admission and row-lock waits.
     pub async fn begin_policy_attempt(
         &self,
         claim: &Claim,
@@ -140,10 +173,11 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<u64, Error> {
         let clock = EffectiveNow::new(now);
-        until(now, lease)?;
+        if claim.grouping_mode.is_none() {
+            until(now, lease)?;
+        }
         let mut tx = self.pool.begin().await?;
-        fence(&mut tx, claim, &clock, Fence::Execution).await?;
-        let now = clock.current()?;
+        let now = fence(&mut tx, claim, &clock, Fence::Execution).await?;
         let lease_until = until(now, lease)?;
         let changed = sqlx::query("UPDATE raddle_jobs SET lease_until=$5,attempts=LEAST(attempts::bigint+1,2147483647)::integer WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until>$4 AND (expires_at IS NULL OR expires_at>$4) AND NOT EXISTS (SELECT 1 FROM raddle_policy_attempts p WHERE p.job_id=raddle_jobs.id AND p.uncertain)")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).bind(lease_until).execute(&mut *tx).await?;
@@ -159,8 +193,8 @@ impl Store {
     }
 
     /// Acquires the original scoped transaction after checking lease AND message
-    /// expiry. Caller time advances by monotonic elapsed time through pool and
-    /// row-lock waits, before any scope or business execution is exposed.
+    /// expiry. Samples database time for grouped claims and effective caller
+    /// time otherwise, after pool and row-lock waits.
     pub async fn policy_execution(
         &self,
         claim: &Claim,
@@ -168,8 +202,62 @@ impl Store {
     ) -> Result<Scope<'static>, Error> {
         let clock = EffectiveNow::new(now);
         let mut tx = self.pool.begin().await?;
+        if let Some(slot) = &claim.slot {
+            slot.fence_transaction(&mut tx).await?;
+        }
         fence(&mut tx, claim, &clock, Fence::Execution).await?;
-        Ok(Scope::enroll(tx).with_claim(claim.clone()))
+        let scope = Scope::enroll(tx).with_claim(claim.clone());
+        Ok(if claim.grouping_mode.is_some() {
+            // Policy entry already recorded its conservative in-flight marker.
+            scope.with_grouped_pool(self.pool.clone(), false)
+        } else {
+            scope
+        })
+    }
+
+    /// Records an authorized cooldown after joined rollback and successful repair.
+    /// Keep the live lease and partition order. If ownership ends during the
+    /// wait, ordinary claim acquisition still observes the original retry time.
+    /// Grouped jobs retain their separate admission and timing rules.
+    pub async fn prepare_policy_cooldown(
+        &self,
+        claim: &Claim,
+        delay: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        if claim.grouping_mode.is_some() {
+            return Ok(());
+        }
+        let clock = EffectiveNow::new(now);
+        let due = chrono::Duration::from_std(delay)
+            .ok()
+            .and_then(|delay| now.checked_add_signed(delay))
+            .ok_or(Error::Invalid("invalid policy cooldown"))?;
+        let mut tx = self.pool.begin().await?;
+        fence(&mut tx, claim, &clock, Fence::Custody).await?;
+        sqlx::query(
+            "SELECT job_id FROM raddle_policy_attempts WHERE job_id=$1 AND uncertain FOR UPDATE",
+        )
+        .bind(claim.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::StaleClaim)?;
+        let changed =
+            sqlx::query("UPDATE raddle_jobs SET available_at=$2 WHERE id=$1 AND lease_until>$3")
+                .bind(claim.id)
+                .bind(due)
+                .bind(clock.current()?)
+                .execute(&mut *tx)
+                .await?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::StaleClaim);
+        }
+        sqlx::query("UPDATE raddle_policy_attempts SET uncertain=false WHERE job_id=$1")
+            .bind(claim.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Clears the conservative in-flight marker only after the complete failed
@@ -178,10 +266,10 @@ impl Store {
     pub async fn policy_rolled_back(&self, claim: &Claim, now: DateTime<Utc>) -> Result<(), Error> {
         let clock = EffectiveNow::new(now);
         let mut tx = self.pool.begin().await?;
-        fence(&mut tx, claim, &clock, Fence::Custody).await?;
+        let now = fence(&mut tx, claim, &clock, Fence::Custody).await?;
         let changed = sqlx::query("UPDATE raddle_policy_attempts SET uncertain=false WHERE job_id=$1 AND EXISTS(SELECT 1 FROM raddle_jobs j WHERE j.id=$1 AND j.lease_until>$2)")
             .bind(claim.id)
-            .bind(clock.current()?)
+            .bind(now)
             .execute(&mut *tx)
             .await?;
         if changed.rows_affected() != 1 {
@@ -189,6 +277,34 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Optional first-admission JSON for this exact active policy claim.
+    /// Omit bytes exceeding a restarted worker's capture budget. Release the
+    /// row before observers run; settlement independently rechecks the lease.
+    pub async fn unknown_json(
+        &self,
+        claim: &Claim,
+        max_bytes: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let clock = EffectiveNow::new(now);
+        let mut tx = self.pool.begin().await?;
+        fence(&mut tx, claim, &clock, Fence::Custody).await?;
+        let original = sqlx::query_scalar(
+            "SELECT CASE WHEN octet_length(unknown_json) <= $5 THEN unknown_json END
+             FROM raddle_jobs WHERE id=$1 AND envelope=$2 AND tenant=$3 AND source=$4",
+        )
+        .bind(claim.id)
+        .bind(&claim.envelope)
+        .bind(&claim.tenant)
+        .bind(&claim.source)
+        .bind(i32::try_from(max_bytes).unwrap_or(i32::MAX))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::StaleClaim)?;
+        tx.rollback().await?;
+        Ok(original)
     }
 
     /// Atomically settles only the live fenced claim after the attempt's SQL
@@ -202,13 +318,17 @@ impl Store {
         let clock = EffectiveNow::new(now);
         let (status, due, code, tail) = match settlement {
             PolicySettlement::QueueAt(due) => ("ready", due, "policy-retry", true),
+            PolicySettlement::RateLimited(due) => ("ready", due, "policy-rate-limited", true),
             PolicySettlement::Discard => ("completed", now, "policy-discard", false),
             PolicySettlement::DeadLetter => ("dead", now, "policy-dead-letter", false),
             PolicySettlement::ReplayDenied => ("dead", now, "policy-replay-denied", false),
         };
         let mut tx = self.pool.begin().await?;
-        fence(&mut tx, claim, &clock, Fence::Custody).await?;
-        let now = clock.current()?;
+        let now = if let PolicySettlement::RateLimited(due) = settlement {
+            pause_claim(&mut tx, claim, due, &clock).await?
+        } else {
+            fence(&mut tx, claim, &clock, Fence::Custody).await?
+        };
         let changed = sqlx::query("UPDATE raddle_jobs SET status=$4,available_at=$5,last_error=$6,sequence=CASE WHEN $7 THEN nextval('raddle_jobs_sequence_seq') ELSE sequence END,completed_at=CASE WHEN $4='completed' THEN $8 ELSE NULL END,owner=NULL,lease_until=NULL WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until>$8")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(status).bind(due).bind(code).bind(tail).bind(now)
             .execute(&mut *tx).await?;
@@ -236,19 +356,7 @@ impl Store {
     ) -> Result<(), Error> {
         let clock = EffectiveNow::new(now);
         let mut tx = self.pool.begin().await?;
-        // Match claim_policy_for's pause-row -> job-row lock order.
-        sqlx::query(
-            "SELECT destination FROM raddle_endpoint_policy_pauses WHERE destination=$1 FOR UPDATE",
-        )
-        .bind(&claim.destination)
-        .execute(&mut *tx)
-        .await?;
-        fence(&mut tx, claim, &clock, Fence::Custody).await?;
-        let changed = sqlx::query("INSERT INTO raddle_endpoint_policy_pauses(destination,paused_until) SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM raddle_jobs WHERE id=$3 AND lease_until>$4) ON CONFLICT(destination) DO UPDATE SET paused_until=GREATEST(raddle_endpoint_policy_pauses.paused_until,excluded.paused_until)")
-            .bind(&claim.destination).bind(paused_until).bind(claim.id).bind(clock.current()?).execute(&mut *tx).await?;
-        if changed.rows_affected() != 1 {
-            return Err(Error::StaleClaim);
-        }
+        pause_claim(&mut tx, claim, paused_until, &clock).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -274,7 +382,7 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         // Use job -> attempt lock order, as attempt/settlement operations do.
         // Predicates sampled before FOR UPDATE cannot establish post-wait TTLs.
-        let held = sqlx::query("SELECT j.lease_until,j.expires_at FROM raddle_jobs j WHERE j.id=$1 AND j.tenant=$2 AND j.status='active' FOR UPDATE")
+        let held = sqlx::query("SELECT j.lease_until,j.expires_at,j.grouping_domain IS NOT NULL AS grouped FROM raddle_jobs j WHERE j.id=$1 AND j.tenant=$2 AND j.status='active' FOR UPDATE")
             .bind(id).bind(tenant).fetch_optional(&mut *tx).await?;
         let Some(held) = held else {
             return Ok(false);
@@ -287,7 +395,7 @@ impl Store {
         .await?;
         // Both actual lock waits and pool admission have completed. No marker,
         // state or audit mutation is permitted until caller time is refreshed.
-        let now = clock.current()?;
+        let now = authority_time(&mut tx, held.try_get("grouped")?, &clock).await?;
         let lease: Option<DateTime<Utc>> = held.try_get("lease_until")?;
         let expiry: Option<DateTime<Utc>> = held.try_get("expires_at")?;
         if uncertain != Some(true)

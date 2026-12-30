@@ -2,22 +2,25 @@ use std::convert::Infallible;
 use std::time::Duration;
 
 use axum::Extension;
+use axum::body::{Body, Bytes};
 use axum::extract::Query;
 use axum::extract::rejection::QueryRejection;
-use axum::response::Sse;
+use axum::http::{HeaderValue, header};
 use axum::response::sse::{Event, KeepAlive};
+use axum::response::{IntoResponse, Response, Sse};
 use axum::routing::get;
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use raddle::Request;
 use schemars::JsonSchema;
 use schemars::generate::Contract;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{ApiBuilder, ApiError, Authenticated, Permission, Principal, specification};
 
-/// Finite SSE delivery limits, in addition to a bounded producer channel.
+/// Finite delivery limits for response frames or SSE events.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamOptions {
     max_events: u32,
@@ -38,6 +41,92 @@ impl StreamOptions {
             duration,
         })
     }
+}
+
+/// An arbitrary content stream for `EndpointResponse::Started`. Starts pulling
+/// after HTTP begins driving the body. A slow peer backpressures the source; a
+/// disconnect, deadline, or error drops it. Frames are limited to 1 MiB.
+///
+/// For an application producer which is itself independent of the source
+/// stream, the application still owns its lifetime and cancellation.
+pub fn stream_response<S, E>(media: HeaderValue, source: S, options: StreamOptions) -> Response
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+{
+    let source = source.map_err(|_| stream_error());
+    bounded_response(
+        ([(header::CONTENT_TYPE, media)], Body::from_stream(source)).into_response(),
+        options,
+    )
+}
+
+/// A bounded EventSource response using Axum's standard event formatting.
+/// Supply `Event` values for IDs, event names, retry hints, comments and data.
+/// Return the response through `EndpointResponse::Started`.
+pub fn sse_response<S, E>(source: S, options: StreamOptions) -> Response
+where
+    S: Stream<Item = Result<Event, E>> + Send + 'static,
+{
+    bounded_response(
+        Sse::new(source.map_err(|_| stream_error())).into_response(),
+        options,
+    )
+}
+
+fn bounded_response(mut response: Response, options: StreamOptions) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let body = std::mem::replace(response.body_mut(), Body::empty());
+    let frames = stream::once(async move {
+        let mut source = body.into_data_stream();
+        let (sender, receiver) = mpsc::channel(1);
+        let (finished, outcome) = oneshot::channel();
+        tokio::spawn(async move {
+            let forward = async {
+                for _ in 0..options.max_events {
+                    let Ok(permit) = sender.reserve().await else {
+                        break;
+                    };
+                    match source.next().await {
+                        Some(Ok(frame)) if frame.len() <= 1024 * 1024 => permit.send(frame),
+                        Some(_) => return Err(stream_error()),
+                        None => break,
+                    }
+                }
+                Ok(())
+            };
+            let result = tokio::select! {
+                biased;
+                () = sender.closed() => Ok(()),
+                result = tokio::time::timeout(options.duration, forward) => {
+                    result.unwrap_or_else(|_| Err(stream_error()))
+                }
+            };
+            let _ = finished.send(result);
+        });
+        stream::unfold(
+            (receiver, Some(outcome)),
+            |(mut receiver, mut outcome)| async move {
+                if let Some(frame) = receiver.recv().await {
+                    return Some((Ok(frame), (receiver, outcome)));
+                }
+                let error = outcome
+                    .take()?
+                    .await
+                    .unwrap_or_else(|_| Err(stream_error()))
+                    .err()?;
+                Some((Err(error), (receiver, outcome)))
+            },
+        )
+    })
+    .flatten();
+    *response.body_mut() = Body::from_stream(frames);
+    response
+}
+
+fn stream_error() -> std::io::Error {
+    std::io::Error::other("response stream interrupted")
 }
 
 /// A bounded, caller-produced stream. Dropping the HTTP body closes its receiver.

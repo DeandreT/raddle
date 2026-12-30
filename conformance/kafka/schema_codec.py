@@ -46,8 +46,21 @@ def request(method, route, payload=None, status=200):
     except HTTPError as error:
         response = error
     with response:
-        assert response.status == status, (method, route, response.status, response.read(1024))
-        return json.loads(response.read(65_536))
+        try:
+            result = json.loads(response.read(65_536))
+        except (ValueError, UnicodeError):
+            raise AssertionError(f'{method} {route}: HTTP {response.status}, invalid JSON') from None
+        if response.status != status or status == 409:
+            fields = result if isinstance(result, dict) else {}
+            code, message = fields.get('error_code'), fields.get('message')
+            # Schema Registry 8.1.7 Errors.INCOMPATIBLE_SCHEMA_ERROR_CODE is distinct from HTTP 409.
+            if (response.status != status or type(code) is not int or code != 40901
+                    or not isinstance(message, str) or not message.strip()):
+                raise AssertionError(
+                    f'{method} {route}: expected HTTP {status}, got HTTP {response.status}, '
+                    f'body={type(result).__name__}, error_code={code if type(code) is int else type(code).__name__}, '
+                    f'message={type(message).__name__}')
+        return result
 
 
 def avro_schema(version):
@@ -102,7 +115,7 @@ def prepare(kind, subject):
     new_id = request('POST', path, versions[1])['id']
     assert new_id != old_id
     assert request('POST', f'/compatibility{path}/latest', versions[2])['is_compatible'] is False
-    assert request('POST', path, versions[2], status=409)['error_code'] == 409
+    request('POST', path, versions[2], status=409)
     assert request('GET', path) == [1, 2]
     assert request('GET', path + '/latest')['id'] == new_id
     frame = struct.pack('>BI', 0, old_id) + encode(kind, schema_by_id(old_id), {'order': 7})
@@ -128,11 +141,41 @@ def foreign_read(kind, subject, value):
     return decode(kind, schema, schema, frame[5:])
 
 
+def subject_bindings(subject, register):
+    # Two independently named schemas accept both bodies. Only subject selection differs.
+    bindings = []
+    for name, order in ((subject + '-alternate', 7), (subject, 8)):
+        schema = dict(json_schema(1 if name == subject else 2), title=name)
+        path = '/subjects/' + name + '/versions'
+        if register:
+            registered = request('POST', path, {'schemaType': 'JSON', 'schema': json.dumps(schema)})
+        assert request('GET', path) == [1]
+        entry = request('GET', path + '/1')
+        identifier = entry['id']
+        assert type(identifier) is int and 0 < identifier <= 0xffffffff
+        if register:
+            assert registered['id'] == identifier
+        assert (entry['subject'], entry['version'], entry['schemaType']) == (name, 1, 'JSON')
+        writer = schema_by_id(identifier)
+        assert json.loads(writer) == json.loads(entry['schema']) == schema
+        # Reverse lookup independently rules out membership in the other subject.
+        versions = request('GET', f'/schemas/ids/{identifier}/versions')
+        assert [(row['subject'], row['version']) for row in versions] == [(name, 1)]
+        body = encode('JSON', writer, {'order': order})
+        frame = struct.pack('>BI', 0, identifier) + body
+        bindings.append({'subject': name, 'id': identifier, 'bytes': list(frame)})
+    assert bindings[0]['id'] != bindings[1]['id']
+    return bindings
+
+
 operation, kind, topic = sys.argv[1:]
 assert kind in ('AVRO', 'JSON') and topic.startswith('raddle-registry-')
 subject = quote(topic + '-value', safe='')
 if operation == 'prepare':
     result = prepare(kind, subject)
+elif operation in ('register-bindings', 'lookup-bindings'):
+    assert kind == 'JSON' and topic.startswith('raddle-registry-binding-')
+    result = subject_bindings(subject, operation == 'register-bindings')
 elif operation in ('evolve', 'read'):
     value = json.loads(sys.stdin.buffer.read(16_384))
     result = (evolve if operation == 'evolve' else foreign_read)(kind, subject, value)

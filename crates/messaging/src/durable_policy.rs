@@ -8,9 +8,11 @@ use raddle_policies::{
 use raddle_postgres::endpoint_policies::PolicySettlement;
 use raddle_postgres::{Claim, Error, Store};
 use tokio::sync::watch;
+use tracing::Instrument;
 
 use crate::durable::ClaimOutcome;
 use crate::policy::{AttemptFailure, Permit};
+use crate::tracking::ActivityKind;
 use crate::{Cancellation, DurableEndpoint, EndpointPolicies, MessageContext, TrustedOrigin};
 
 struct Driver<'a> {
@@ -18,9 +20,21 @@ struct Driver<'a> {
     claim: &'a Claim,
     policies: &'a EndpointPolicies,
     clock: tokio::time::Instant,
+    deadline: tokio::time::Instant,
     error: Option<Error>,
 }
 impl Driver<'_> {
+    async fn defer(&mut self, settlement: PolicySettlement) -> Result<ClaimOutcome, Error> {
+        let result = self
+            .store
+            .settle_policy(self.claim, settlement, Utc::now())
+            .await;
+        match self.result(result) {
+            Ok(()) => Ok(ClaimOutcome::Recoverable),
+            Err(_) => self.outcome(),
+        }
+    }
+
     fn wall(&self, due: Duration) -> Result<DateTime<Utc>, DriverError> {
         let delay = due.saturating_sub(self.clock.elapsed());
         Utc::now()
@@ -44,6 +58,18 @@ impl Driver<'_> {
     }
 }
 impl PolicyExecutorDriver for Driver<'_> {
+    fn recovery_deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
+    async fn prepare_cooldown(&mut self, delay: Duration) -> Result<(), DriverError> {
+        let result = self
+            .store
+            .prepare_policy_cooldown(self.claim, delay, Utc::now())
+            .await;
+        self.result(result)
+    }
+
     async fn transition(&mut self, transition: Transition) -> Result<(), DriverError> {
         let settlement = match transition {
             Transition::QueueAt(due) => PolicySettlement::QueueAt(self.wall(due)?),
@@ -94,6 +120,7 @@ impl DurableEndpoint {
             claim: &claim,
             policies,
             clock: self.started,
+            deadline: self.started,
             error: None,
         };
         let envelope = match claim.envelope() {
@@ -101,23 +128,34 @@ impl DurableEndpoint {
             Err(Error::Wire(_)) => return terminal(&mut driver).await,
             Err(error) => return Err(error),
         };
-        let Some((handler, replay)) = self
+        let Some(registration) = self
             .policy_handlers
             .get(&(envelope.contract().to_owned(), envelope.version()))
         else {
             // Unknown input bypasses ordinary error policies and handler counters.
-            let original = envelope.to_vec()?;
-            return match self
-                .unknown
-                .lock()
-                .await
-                .handle(&mut driver, &original)
+            let mut unknown = self.unknown.lock().await;
+            let original = if let Some(limits) = unknown.tracking_limits() {
+                match self
+                    .store
+                    .unknown_json(&claim, limits.max_bytes, Utc::now())
+                    .await
+                {
+                    Ok(bytes) => bytes,
+                    Err(Error::StaleClaim) => return Ok(ClaimOutcome::OwnershipLost),
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            return match unknown
+                .handle_envelope(&mut driver, &envelope, original.as_deref())
                 .await
             {
                 Ok(_) => Ok(ClaimOutcome::Quarantined),
                 Err(_) => driver.outcome(),
             };
         };
+        let replay = registration.replay;
         let origin = match TrustedOrigin::authenticated(claim.tenant(), claim.source(), None) {
             Ok(origin) => origin,
             Err(_) => return terminal(&mut driver).await,
@@ -132,7 +170,7 @@ impl DurableEndpoint {
                 Permit::Limited(now)
             } else {
                 policies
-                    .acquire(&self.name, envelope.contract(), now)
+                    .acquire(&self.name, envelope.contract(), envelope.version(), now)
                     .await
                     .map_err(|_| Error::Invalid("policy admission failed"))?
             };
@@ -147,8 +185,21 @@ impl DurableEndpoint {
                         Err(_) => driver.outcome(),
                     };
                 }
+                Permit::SharedLimited(due) => {
+                    return driver.defer(PolicySettlement::RateLimited(due)).await;
+                }
+                Permit::SharedUnavailable => {
+                    // A failed or ambiguous acquisition is not a handler attempt
+                    // or a circuit sample. Retain custody with a bounded retry.
+                    return driver
+                        .defer(PolicySettlement::QueueAt(
+                            Utc::now() + chrono::TimeDelta::seconds(1),
+                        ))
+                        .await;
+                }
             };
             let deadline = tokio::time::Instant::now() + self.lease_timeout;
+            driver.deadline = deadline;
             let attempts = match self
                 .store
                 .begin_policy_attempt(
@@ -180,13 +231,30 @@ impl DurableEndpoint {
                 }
             };
             let mut context = MessageContext::new(origin.clone(), envelope.clone(), Utc::now())
+                .with_kafka_coordinates(claim.kafka_coordinates().cloned())
                 .with_cancellation(shutdown.child());
             if let Some(bus) = &self.bus {
                 context = context.with_bus(bus.clone());
             }
+            let span = self.attempt_span(&mut context);
+            let tap = self
+                .bus
+                .as_ref()
+                .and_then(|bus| bus.durable_attempt_tap(&self.name, &context));
+            let mut observation = None;
             // Never drop this future on shutdown: it owns rollback and Finally.
-            let result = handler(scope, context, deadline).await;
+            let result = (registration.handler)(scope, context, deadline, &claim, &mut |context| {
+                observation = context.bus().and_then(|bus| {
+                    bus.activity_tracker()
+                        .received(&self.name, context, Some(claim.id()))
+                });
+            })
+            .instrument(span)
+            .await;
             drop(permit);
+            if let Some((event, tap)) = tap {
+                event.record(&tap, result.is_ok());
+            }
             if matches!(&result, Err(AttemptFailure::Cancelled))
                 && matches!(
                     replay,
@@ -206,6 +274,9 @@ impl DurableEndpoint {
                 Ok(()) => {
                     // A committed root remains successful even if shutdown raced
                     // its commit or post-commit flush. No parent replay.
+                    if let Some(observation) = observation {
+                        observation.outcome(ActivityKind::Succeeded);
+                    }
                     policies
                         .record(self.started.elapsed(), None)
                         .await
@@ -260,7 +331,7 @@ impl DurableEndpoint {
                             handling: attempts,
                             sending: 0,
                         },
-                        replay: *replay,
+                        replay,
                         mode: ExecutionMode::Queued,
                         now: self.started.elapsed(),
                         jitter_sample: jitter(&claim, attempts),
@@ -282,6 +353,44 @@ impl DurableEndpoint {
                             tokio::task::yield_now().await;
                         }
                         Ok(Transition::Retain) => return Ok(ClaimOutcome::Recoverable),
+                        Ok(Transition::QueueAt(_)) => {
+                            if let Some(observation) = observation {
+                                observation.outcome(ActivityKind::RetryScheduled);
+                            }
+                            return Ok(ClaimOutcome::FailureRecorded);
+                        }
+                        Ok(terminal @ (Transition::Discard | Transition::DeadLetter { .. })) => {
+                            if let Some(observation) = observation {
+                                observation.outcome(ActivityKind::Failed);
+                            }
+                            // The fenced terminal transaction has committed. Keep the
+                            // notification outside both the policy and business retries.
+                            if let Some(notify) = &registration.fault {
+                                use futures_util::FutureExt;
+                                use raddle_policies::FailureDisposition;
+
+                                let send = notify(crate::durable::SettledFailure {
+                                    envelope: &envelope,
+                                    tenant: claim.tenant(),
+                                    source: &self.name,
+                                    handling: attempts,
+                                    disposition: if terminal == Transition::Discard {
+                                        FailureDisposition::Discard
+                                    } else {
+                                        FailureDisposition::DeadLetter
+                                    },
+                                    error: &*error,
+                                });
+                                let send = std::panic::AssertUnwindSafe(send).catch_unwind();
+                                if !matches!(
+                                    tokio::time::timeout(self.lease_timeout, send).await,
+                                    Ok(Ok(()))
+                                ) {
+                                    tracing::warn!(message_id = %envelope.id(), "terminal policy fault interrupted");
+                                }
+                            }
+                            return Ok(ClaimOutcome::FailureRecorded);
+                        }
                         Ok(_) => return Ok(ClaimOutcome::FailureRecorded),
                         Err(_) => return driver.outcome(),
                     }

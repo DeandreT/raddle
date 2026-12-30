@@ -52,6 +52,11 @@ struct ForeignJson {
     number: u32,
     renamed: String,
 }
+// Independent applications agree on the contract, not the Rust model.
+impl WireMessage for ForeignJson {
+    const NAME: &'static str = Input::NAME;
+    const VERSION: u32 = Input::VERSION;
+}
 
 struct TextCodec;
 impl BodyCodec<String> for TextCodec {
@@ -264,6 +269,125 @@ async fn shipping_socket_selected_decoders_reach_typed_message_bus_handler_with_
         }
         stop.cancel();
         running.await.unwrap().unwrap();
+    }
+}
+
+fn foreign_sender(media: &str) -> Arc<EndpointCodecs> {
+    // Only the sender registers ForeignJson as its application type.
+    let mut registry = Registry::default();
+    if media == "application/json" {
+        registry.json::<ForeignJson>().unwrap();
+    } else {
+        registry
+            .register::<String, ForeignJson, _, _, _>(
+                TextCodec,
+                |text| {
+                    let (number, renamed) = text.split_once(':').ok_or(Error::Malformed)?;
+                    Ok(ForeignJson {
+                        number: number.parse().map_err(|_| Error::Malformed)?,
+                        renamed: renamed.into(),
+                    })
+                },
+                |m| Ok(format!("{}:{}", m.number, m.renamed)),
+            )
+            .unwrap();
+        registry.set_default(media).unwrap();
+    }
+    Arc::new(EndpointCodecs::new(Arc::new(registry), Limits::default()).unwrap())
+}
+
+#[test]
+fn distinct_models_keep_identity_across_selected_wire_codecs() {
+    for media in ["application/json", "text/plain"] {
+        let outbound = foreign_sender(media);
+        let inbound = codecs(media, media == "application/json");
+        let original = Envelope::encode(&ForeignJson {
+            number: 7,
+            renamed: "雪:blue".into(),
+        })
+        .unwrap();
+        let frame = outbound.encode(&original).unwrap();
+        let mut truncated = frame.clone();
+        truncated.pop();
+        truncated.push(0xff);
+        assert!(inbound.decode(&truncated).is_err());
+        let next = inbound.decode(&frame).unwrap();
+        assert_eq!(next.id(), original.id());
+        assert_eq!(
+            next.decode::<Input>().unwrap(),
+            Input {
+                value: 7,
+                label: "雪:blue".into()
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn tcp_distinct_application_models_preserve_json_and_text_across_refusal() {
+    for (media, name) in [
+        ("application/json", "Kareem Abdul-Jabbar"),
+        ("text/plain", "Magic Johnson"),
+    ] {
+        let outbound = foreign_sender(media);
+        let mut inbound = BusBuilder::new(RuntimeBuilder::default().build());
+        let (queue, _runner) = LocalQueue::new(QueueSettings {
+            mode: QueueMode::Inline,
+            capacity: 4,
+            parallelism: 1,
+        })
+        .unwrap();
+        inbound.local("typed", queue).unwrap();
+        inbound.route::<Input>("typed").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let effects = Arc::clone(&seen);
+        inbound
+            .handle::<Input, _, _>("typed", move |model, context| {
+                effects
+                    .lock()
+                    .unwrap()
+                    .push((context.envelope().id(), model));
+                async { Ok(()) }
+            })
+            .unwrap();
+        let receiver = Receiver::bind((Ipv4Addr::LOCALHOST, 0).into(), Default::default())
+            .await
+            .unwrap()
+            .with_codecs(codecs(media, media == "application/json"));
+        let address = receiver.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let running =
+            tokio::spawn(receiver.run(Arc::new(BusConsumer(inbound.build())), stop.clone()));
+        let mut sender = BusBuilder::new(RuntimeBuilder::default().build());
+        sender
+            .remote("orders", publisher(address, Arc::clone(&outbound)))
+            .unwrap();
+        sender.route::<ForeignJson>("orders").unwrap();
+        let sender = sender.build();
+        let message = |number| ForeignJson {
+            number,
+            renamed: name.into(),
+        };
+        sender.send(&message(1), origin()).await.unwrap();
+        let refused = Envelope::encode(&message(2)).unwrap();
+        let sibling = Envelope::encode(&message(3)).unwrap();
+        let frames = [
+            outbound.encode(&refused).unwrap(),
+            outbound.encode(&sibling).unwrap(),
+        ];
+        assert_eq!(malformed_batch(address, &frames, 0).await, [2, 0]);
+        sender.send(&message(4), origin()).await.unwrap();
+        stop.cancel();
+        running.await.unwrap().unwrap();
+        let effects = seen.lock().unwrap();
+        assert_eq!(effects.len(), 3);
+        assert_eq!(effects[1].0, sibling.id());
+        assert!(effects.iter().all(|(id, _)| *id != refused.id()));
+        assert_ne!(effects[0].0, effects[2].0);
+        for ((_, model), value) in effects.iter().zip([1, 3, 4]) {
+            assert_eq!(model.value, value);
+            assert_eq!(model.label, name);
+        }
     }
 }
 

@@ -11,13 +11,24 @@ mod consumer_config;
 mod context;
 mod error;
 mod failure;
+#[cfg(feature = "listener")]
+mod listener;
+mod observer;
 mod offsets;
 mod publisher;
+#[cfg(feature = "raw-json")]
+mod raw_json;
 mod receiver;
 mod record;
+#[cfg(feature = "replay")]
+mod replay;
+#[cfg(feature = "replay")]
+mod replay_command;
 mod retry;
 mod schema;
 mod topology;
+#[cfg(feature = "wolverine-interop")]
+pub mod wolverine;
 
 #[cfg(feature = "cloudevents")]
 pub use cloud_event::{CloudEventFormat, CloudEventRecord};
@@ -27,9 +38,21 @@ pub use consumer_config::{
 };
 pub use error::Error;
 pub use failure::{Failure, FailureHandoff};
+#[cfg(feature = "listener")]
+pub use listener::{Listener, ListenerError};
+pub use observer::{Observer, ObserverSettings};
 pub use publisher::{Publication, Publisher};
+#[cfg(feature = "raw-json")]
+pub use raw_json::{ForeignScope, RawJson};
 pub use receiver::{Received, Receiver, Settlement};
 pub use record::{Header, Record};
+#[cfg(feature = "replay")]
+pub use replay::{
+    ReplayError, ReplayReport, ReplayRequest, TopicReplayReport, TopicReplayRequest, replay,
+    replay_topic,
+};
+#[cfg(feature = "replay")]
+pub use replay_command::{REPLAY_USAGE, ReplayCommand, ReplayCommandError, ReplayTarget};
 pub use retry::{RetryListener, RetryPlacement, RetryPlan};
 pub use schema::SchemaFrame;
 pub use topology::{Admin, TopicSpec, TopologyOutcome, TopologyResult};

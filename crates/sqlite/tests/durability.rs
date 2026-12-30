@@ -1,8 +1,8 @@
 //! Real-file SQLite transaction, restart, fencing and worker conformance.
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
@@ -95,6 +95,70 @@ async fn atomic_application_writes_and_restart_recovery() {
             .status,
         "ready"
     );
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn repeated_destinations_keep_exact_ids_after_reopen() {
+    async fn jobs(store: &Store) -> Vec<(String, String, String)> {
+        let mut scope = store.begin().await.unwrap();
+        let rows = sqlx::query_as(
+            "SELECT tenant,destination,id FROM raddle_jobs ORDER BY tenant,destination",
+        )
+        .fetch_all(scope.connection())
+        .await
+        .unwrap();
+        scope.rollback().await.unwrap();
+        rows
+    }
+
+    let (directory, store) = fixture().await;
+    let envelope = Envelope::encode(&Message { value: 42 }).unwrap();
+    let now = envelope.created_at();
+    let delivery = |name| Delivery::new(DeliveryKind::Local, name, now);
+    let mut scope = store.begin().await.unwrap();
+    let ids = scope
+        .stage(
+            "test",
+            "alpha",
+            &envelope,
+            &[delivery("a"), delivery("b"), delivery("a")],
+        )
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(ids[0], ids[2]);
+    assert_ne!(ids[0], ids[1]);
+    let mut expected = vec![
+        ("alpha".to_owned(), "a".to_owned(), ids[0].to_string()),
+        ("alpha".to_owned(), "b".to_owned(), ids[1].to_string()),
+    ];
+    assert_eq!(jobs(&store).await, expected);
+
+    let mut scope = store.begin().await.unwrap();
+    let sibling = scope
+        .stage("test", "beta", &envelope, &[delivery("a")])
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    assert_eq!(sibling.len(), 1);
+    assert!(!ids.contains(&sibling[0]));
+    expected.push(("beta".to_owned(), "a".to_owned(), sibling[0].to_string()));
+    store.close().await;
+
+    let reopened = Store::open(directory.path().join("messages.sqlite"))
+        .await
+        .unwrap();
+    assert_eq!(jobs(&reopened).await, expected);
+    let mut scope = reopened.begin().await.unwrap();
+    let reversed = scope
+        .stage("test", "alpha", &envelope, &[delivery("b"), delivery("a")])
+        .await
+        .unwrap();
+    scope.commit(now).await.unwrap();
+    assert_eq!(reversed, [ids[1], ids[0]]);
+    assert_eq!(jobs(&reopened).await, expected);
     reopened.close().await;
 }
 
@@ -531,22 +595,40 @@ async fn sub_millisecond_leases_cannot_consume_a_claim_attempt() {
         .await
         .unwrap()
         .remove(0);
-    store.complete(&claim, now).await.unwrap();
+    // This tests admission at the exact minimum, not completion within a 1ms
+    // wall-clock budget. The lease may legitimately expire during another async
+    // database round trip; completion/fencing is covered separately.
+    assert_eq!(claim.id().unwrap(), id);
+    let job = store.inspect("tenant", id).await.unwrap().unwrap();
+    assert_eq!(job.status, "active");
+    assert_eq!(job.attempts, 1);
     store.close().await;
+}
+
+#[derive(Default)]
+struct RecordingTransport {
+    destinations: Mutex<Vec<String>>,
+}
+
+impl Transport for RecordingTransport {
+    async fn publish(&self, destination: &str, _: &Envelope) -> Result<(), TransportError> {
+        let mut destinations = self.destinations.lock().unwrap();
+        destinations.push(destination.to_owned());
+        Ok(())
+    }
 }
 
 #[tokio::test]
 async fn outbox_returns_its_transport_after_publication() {
     let (_directory, store) = fixture().await;
     enqueue(&store, DeliveryKind::Remote, "audit").await;
-    let transport =
-        raddle_testkit::ScriptedTransport::new([raddle_testkit::SendOutcome::Accept]).unwrap();
+    let transport = RecordingTransport::default();
     let outbox = OutboxWorker::try_new(store.clone(), transport, Duration::from_secs(5)).unwrap();
     assert!(outbox.run_once().await.unwrap());
     assert!(!outbox.run_once().await.unwrap());
     let transport = outbox.into_transport();
-    let receipts = transport.receipts().unwrap();
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].destination, "audit");
+    let destinations = transport.destinations.into_inner().unwrap();
+    assert_eq!(destinations.len(), 1);
+    assert_eq!(destinations[0], "audit");
     store.close().await;
 }

@@ -14,6 +14,20 @@ retain responsibility for joining their tasks. The local runtime is volatile;
 it does **not** persist messages, retry handlers, or promise delivery after a
 process exits.
 
+From the repository root, run the [request/event example](crates/core/examples/local.rs)
+with `cargo run -p raddle --example local`.
+
+For a separate binary crate next to a checkout named `raddle`, add these
+dependencies to `Cargo.toml`:
+
+```toml
+[dependencies]
+raddle = { path = "../raddle/crates/core" }
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+Use this `src/main.rs` and run `cargo run` from the binary crate:
+
 ```rust
 use std::convert::Infallible;
 
@@ -30,16 +44,18 @@ async fn greet(request: Greeting) -> Result<String, Infallible> {
     Ok(format!("Hello, {}!", request.0))
 }
 
-# async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let mut builder = RuntimeBuilder::default();
-builder.handle(greet)?;
-let runtime = builder.build();
-assert_eq!(runtime.invoke(Greeting("world".into())).await?, "Hello, world!");
-# Ok(())
-# }
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut builder = RuntimeBuilder::default();
+    builder.handle(greet)?;
+    let runtime = builder.build();
+    let greeting = runtime.invoke(Greeting("world".into())).await?;
+    println!("{greeting}");
+    runtime.close();
+    Ok(())
+}
 ```
 
-Run the complete request/event example with `cargo run -p raddle --example local`.
 See the crate documentation for concurrency, fan-out, cancellation, and shutdown
 contracts. [Architecture](docs/architecture.md) describes the adapter boundaries.
 
@@ -109,6 +125,9 @@ not imply ASP.NET or CLR integration.
 serialization. `raddle-rabbitmq` supports AMQP 0-9-1 confirms, mandatory routing,
 and bounded explicit-ack consumption. See [adapter guarantees](docs/adapters.md).
 
+[`raddle-pubsub`](crates/pubsub/README.md) pulls from an existing Google Pub/Sub
+subscription and acknowledges after durable PostgreSQL custody.
+
 Run the [SQLite durable walkthrough](crates/sqlite/examples/sqlite_durable.rs)
 against a dedicated example file, or the
 [PostgreSQL purchase/receipt walkthrough](crates/postgres/examples/postgres_durable.rs)
@@ -141,6 +160,18 @@ cargo test --workspace --locked
 cargo build --workspace --all-targets --locked
 cargo doc --workspace --no-deps --locked
 ```
+
+To measure typed envelope decoding with Criterion, run the standalone benchmark
+using the repository's pinned Rust toolchain:
+
+```sh
+cargo bench --manifest-path benchmarks/Cargo.toml --locked --bench envelope_decode
+```
+
+Append `-- --test` for a smoke run, or use the command as shown for timing
+estimates on a quiet host. The benchmark measures wire validation and typed
+payload decoding from the same serialized message each iteration. It has its
+own lockfile and is separate from workspace checks and release parity measurements.
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md). Work is tracked in GitHub issues and
 delivered through pull requests, qualified locally against their exact head.

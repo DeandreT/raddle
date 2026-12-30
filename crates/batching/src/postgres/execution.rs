@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use raddle::wire::Envelope;
 use raddle_postgres::Scope;
-use sqlx::Row;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::{BatchClaim, BatchStore, Error};
@@ -17,6 +17,7 @@ pub struct Execution {
     members: Vec<Member<Envelope>>,
     key: BatchKey,
     probing: bool,
+    commit_pool: Option<PgPool>,
 }
 
 /// Successfully committed settlement, including quarantine writes that could not
@@ -73,10 +74,13 @@ impl BatchStore {
         .bind(format!("{millis}ms"))
         .execute(&mut *tx)
         .await?;
-        let batch = sqlx::query("SELECT probing,group_key,expires_at,lease_until FROM raddle_batches WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' FOR UPDATE")
+        if let Some(slot) = &claim._reservation {
+            slot.fence_transaction(&mut tx).await?;
+        }
+        let batch = sqlx::query("SELECT probing,group_key,grouping_domain,grouping_group,expires_at,lease_until FROM raddle_batches WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' FOR NO KEY UPDATE")
             .bind(claim.id).bind(claim.owner).bind(claim.generation).fetch_optional(&mut *tx).await?.ok_or(Error::Stale)?;
         let lease_until: DateTime<Utc> = batch.try_get("lease_until")?;
-        if lease_until <= clock.now()? {
+        if lease_until <= clock.authority(&mut tx, claim.grouped).await? {
             return Err(Error::Stale);
         }
         let rows =
@@ -84,7 +88,7 @@ impl BatchStore {
                 .await?;
         // Both the pool acquisition and either row-lock wait can consume the
         // lease. The logical UTC origin remains the caller's deterministic one.
-        let now = clock.now()?;
+        let now = clock.authority(&mut tx, claim.grouped).await?;
         if lease_until <= now {
             return Err(Error::Stale);
         }
@@ -119,8 +123,20 @@ impl BatchStore {
             tx.commit().await.map_err(Error::CustodyUncertain)?;
             return Err(Error::QuarantinePending);
         }
-        let key = BatchKey::new(claim.tenant.clone(), batch.try_get("group_key")?)
-            .map_err(Error::Invalid)?;
+        let grouped = batch
+            .try_get::<Option<&str>, _>("grouping_domain")?
+            .is_some();
+        let key = if grouped {
+            let group = batch
+                .try_get::<Option<Vec<u8>>, _>("grouping_group")?
+                .map(String::from_utf8)
+                .transpose()
+                .map_err(|_| Error::Invalid("invalid persisted group"))?;
+            BatchKey::from_resolved_group(claim.tenant.clone(), group)
+        } else {
+            BatchKey::new(claim.tenant.clone(), batch.try_get("group_key")?)
+                .map_err(Error::Invalid)?
+        };
         if probing != probe {
             return Err(if probing {
                 Error::Probing
@@ -184,6 +200,7 @@ impl BatchStore {
             members,
             key,
             probing,
+            commit_pool: grouped.then(|| self.pool.clone()),
         }))
     }
 }
@@ -318,6 +335,22 @@ impl Execution {
         } else {
             super::custody::release(self.scope.connection(), self.claim.id, &counts, retry_at)
                 .await?;
+        }
+        if let Some(pool) = &self.commit_pool {
+            let mut guard =
+                raddle_postgres::grouping::commit_guard_connection(pool, self.scope.connection())
+                    .await?;
+            sqlx::query("INSERT INTO raddle_batch_commit_guards(batch_id,generation) VALUES($1,$2) ON CONFLICT(batch_id) DO UPDATE SET generation=excluded.generation")
+                .bind(self.claim.id).bind(self.claim.generation).execute(&mut guard).await?;
+            // Release and all per-member decisions survive together, or the
+            // independently committed marker leaves just this batch retained.
+            sqlx::query(
+                "DELETE FROM raddle_batch_commit_guards WHERE batch_id=$1 AND generation=$2",
+            )
+            .bind(self.claim.id)
+            .bind(self.claim.generation)
+            .execute(self.scope.connection())
+            .await?;
         }
         match self.scope.commit(now).await {
             Ok(()) => {}

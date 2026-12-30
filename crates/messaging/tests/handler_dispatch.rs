@@ -42,6 +42,44 @@ impl Request for Work {
     type Reply = Response;
     type Error = Fault;
 }
+
+#[tokio::test]
+async fn handler_explanation_distinguishes_selected_durable_owner_from_custody() {
+    use raddle_messaging::diagnostics::HandlerEvidence;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+
+    let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
+    pool.close().await;
+    let store = Store::new(pool);
+    let mut builder = BusBuilder::new(RuntimeBuilder::default().build());
+    builder.durable("owned.work", store.clone()).unwrap();
+    builder.durable("other.work", store.clone()).unwrap();
+    builder.route::<Work>("other.work").unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let owners = builder
+        .sticky_handler::<Work, _>(
+            "owned.work",
+            Arc::new(Member::<1>::new(&log)),
+            store,
+            Arc::new(LocalOnlyFlush),
+            EndpointOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(owners.durable.len(), 1);
+    let snapshot = builder.build().describe();
+    let report = snapshot.explain_handlers("work").unwrap();
+    let [other, owned] = report.matches.as_slice() else {
+        panic!("expected both durable endpoints");
+    };
+    assert_eq!(other.alias, "other.work");
+    assert_eq!(other.evidence, HandlerEvidence::AdmissionOnly);
+    assert!(other.handlers.is_empty());
+    assert_eq!(owned.alias, "owned.work");
+    assert_eq!(owned.evidence, HandlerEvidence::Registered);
+    assert_eq!(owned.handlers[0].identity.name, Work::NAME);
+    assert!(log.lock().unwrap().is_empty());
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Response(i32);
 impl WireMessage for Response {

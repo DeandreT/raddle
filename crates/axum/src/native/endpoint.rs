@@ -10,6 +10,8 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use futures_util::future::BoxFuture;
 use raddle::{Request, RuntimeBuilder};
+#[cfg(feature = "mysql-replay")]
+use raddle_mysql::responses::{MySqlConnection, ResponseRetention};
 use raddle_postgres::http_responses::{
     self, ClaimResult, ResponseClaim, ResponseKey, StoredResponse,
 };
@@ -17,12 +19,24 @@ use raddle_postgres::{Scope, Store};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tracing::{Instrument, Span, field};
+use uuid::Uuid;
 
+#[cfg(feature = "mysql-replay")]
+use super::MySqlReplayPolicy;
+#[cfg(feature = "mysql-replay")]
+use super::mysql_replay::{MySqlWork, RegisteredMySqlReplay};
 use super::{
-    CsrfPolicy, EndpointContract, EndpointResponse, Problem, RequestInput, ResourceWriter,
-    Validation,
+    CsrfPolicy, EndpointContract, EndpointResponse, HttpForwarding, MissingEntity, MissingResponse,
+    Problem, RequestInput, ResourceWriter, ResponseCache, Validation, response::Rendered,
 };
-use crate::{Authenticator, Permission, Principal};
+use crate::{Permission, Principal};
+
+use super::AuthenticationFailure;
+use super::authentication::Verify;
+
+#[path = "late_replay.rs"]
+mod late_replay;
 
 /// Explicit native endpoint with typed input, resource and domain error.
 /// All runtime hooks, including binding and resource authorization, execute while
@@ -48,6 +62,18 @@ pub trait Endpoint: Send + Sync + 'static {
         &self,
         input: &mut RequestInput,
     ) -> impl Future<Output = Result<Self::Input, Problem>> + Send;
+    /// Replaces or enriches the bound input before resource authorization and
+    /// validation. The replacement is passed to both checks and to the handler.
+    /// Returning a problem short-circuits the endpoint. The principal and
+    /// replay fingerprint remain those of the original authenticated request.
+    fn transform_input(
+        &self,
+        _context: &mut EndpointContext,
+        _parameters: &super::Parameters,
+        input: Self::Input,
+    ) -> impl Future<Output = Result<Self::Input, Problem>> + Send {
+        async move { Ok(input) }
+    }
     /// Loads/checks resource permissions on *every* request, before cache lookup.
     /// The default still requires the authenticated Invoke permission globally.
     fn authorize(
@@ -65,8 +91,14 @@ pub trait Endpoint: Send + Sync + 'static {
     ) -> impl Future<Output = Validation> + Send {
         async { Validation::NoProblems }
     }
-    /// Executes application behavior. Any replay scope is already the same scope
-    /// used by claim/response recording; use `context.scope()` for business writes.
+    /// Extract a logical key from the authorized DTO for `DeduplicationKey::Input`.
+    /// An absent optional member returns `Ok(None)`; no implicit fallback.
+    fn deduplication_key(&self, _input: &Self::Input) -> Result<Option<String>, Problem> {
+        Err(Problem::internal().detail("Missing input key extractor"))
+    }
+    /// Executes application behavior. PostgreSQL replay and duplicate refusal
+    /// enroll business writes through `context.scope()`; SQLite claims do not.
+    /// For MariaDB replay, use `context.mysql_connection()` instead.
     fn handle(
         &self,
         context: &mut EndpointContext,
@@ -100,10 +132,28 @@ pub trait Endpoint: Send + Sync + 'static {
     fn writers(&self) -> Vec<ResourceWriter<Self::Resource>> {
         Vec::new()
     }
+    /// OpenAPI schema for a configured writer's wire representation.
+    /// Writers without a schema retain the default string representation.
+    /// Evaluated when routes are mounted, never while writing a response.
+    fn writer_schema(&self, _media_type: &str) -> Option<serde_json::Value> {
+        None
+    }
+    /// Default for a missing resource returned by this endpoint. An explicit
+    /// route policy wins; if both inherit, the application default applies.
+    /// This policy does not govern entity loading or binding errors.
+    fn missing_response_default(&self) -> MissingResponse {
+        MissingResponse::Inherit
+    }
+    /// Cache headers for this endpoint type when its route supplies no policy.
+    /// Evaluated at preparation so execution and OpenAPI share the decision.
+    fn response_cache(&self) -> Option<ResponseCache> {
+        None
+    }
     /// Runs only after a confirmed enrolled business commit. An error here cannot
-    /// roll back committed work and must retain the response claim. In separate
-    /// claim mode this precedes recording; in same-transaction mode it follows
-    /// atomic response recording. Do not use this hook for transactional writes.
+    /// roll back committed work or release its response claim or refusal key.
+    /// In separate claim mode this precedes recording; in same-transaction mode it follows
+    /// atomic response recording. SQLite replay does not enroll a business
+    /// scope or run this hook. Do not use this hook for transactional writes.
     fn after_commit(
         &self,
         _context: &mut EndpointContext,
@@ -114,6 +164,11 @@ pub trait Endpoint: Send + Sync + 'static {
     /// Override for the exact body DTO; Serde controls converters and aliases.
     fn body_schema(&self) -> serde_json::Value {
         serde_json::json!({})
+    }
+    /// Declared messaging provenance, frozen when the endpoint is prepared.
+    /// Dynamic messages are omitted unless explicitly declared here.
+    fn forwarding(&self) -> Vec<HttpForwarding> {
+        Vec::new()
     }
 }
 
@@ -146,6 +201,7 @@ impl<R> From<(EndpointResponse<R>, Vec<EndpointEffect>)> for EndpointOutput<R> {
 /// Per-call context. Trusted identity is separate from untrusted binding values.
 pub struct EndpointContext {
     principal: Option<Principal>,
+    tenant: Option<String>,
     /// Validated selected native API version, separate from raw caller headers.
     pub api_version: Option<String>,
     /// Original URI including raw query.
@@ -156,7 +212,12 @@ pub struct EndpointContext {
     /// replay intentionally does not restore these; version/cache policy headers
     /// are recomputed separately for every response.
     pub response_headers: HeaderMap,
+    request_span: Span,
     scope: Option<Scope<'static>>,
+    #[cfg(feature = "mysql-replay")]
+    pub(super) mysql_response: Option<MySqlWork>,
+    #[cfg(feature = "mysql-replay")]
+    mysql_replay: Option<Arc<RegisteredMySqlReplay>>,
     // Context ownership keeps concurrency admission through Finally and header
     // postprocessing, not only through the handler/cache phase.
     _rate: Option<super::rate::RateGuard>,
@@ -167,19 +228,42 @@ impl EndpointContext {
     pub fn principal(&self) -> Option<&Principal> {
         self.principal.as_ref()
     }
+    /// Records an application-selected correlation ID on the native request span.
+    /// The application remains responsible for validating the value and choosing
+    /// where to persist or forward it; this does not grant authority or alter routing.
+    pub fn record_trace_correlation(&self, correlation: Uuid) {
+        self.request_span
+            .record("correlation_id", field::display(correlation));
+    }
+    /// Effective authorized tenant for application storage and outgoing work.
+    /// The authenticated principal remains unchanged and can have a different
+    /// home tenant. Non-tenanted calls always return `None`.
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
     /// The exact enrolled replay/business transaction, never a hidden second scope.
     pub fn scope(&mut self) -> Result<&mut Scope<'static>, Problem> {
         self.scope
             .as_mut()
             .ok_or_else(|| Problem::internal().detail("Endpoint has no enrolled transaction"))
     }
+
+    /// The enrolled InnoDB transaction for a MySQL replay endpoint. Use
+    /// ordinary transactional SQL only; do not commit or set session state.
+    #[cfg(feature = "mysql-replay")]
+    pub fn mysql_connection(&mut self) -> Result<&mut MySqlConnection, Problem> {
+        self.mysql_response
+            .as_mut()
+            .map(MySqlWork::connection)
+            .ok_or_else(|| Problem::internal().detail("Endpoint has no enrolled MySQL transaction"))
+    }
 }
 
-/// Selected nonzero replay identity dimensions. Values always come from the
-/// verified principal and stable endpoint name, never caller-selected tenant hints.
+/// Selected nonzero replay identity dimensions. Values come from authorized
+/// tenancy, the verified principal and the stable endpoint name.
 #[derive(Clone, Copy, Debug)]
 pub struct ReplayScope {
-    /// Include verified tenant.
+    /// Include the effective authorized tenant.
     pub tenant: bool,
     /// Include verified subject.
     pub user: bool,
@@ -197,6 +281,10 @@ pub enum ReplayMode {
     /// Claim, business writes and response commit on the *same* supplied scope.
     /// A crash before commit rolls back all; concurrent duplicates return 409.
     SameTransaction,
+    /// Required-key JSON only. Concurrent handlers may both run. Use only
+    /// scope-bound writes and staged outbox intents, never external I/O.
+    /// A JSON serialization error commits the work with an unanswered claim.
+    LateTransaction,
 }
 
 /// Persisted response replay, not the legacy durable acceptance API.
@@ -241,7 +329,21 @@ pub struct EndpointRegistration<E: Endpoint> {
     pub(crate) endpoint: Arc<E>,
     pub(crate) contract: Arc<EndpointContract>,
     pub(crate) writers: Arc<Vec<ResourceWriter<E::Resource>>>,
+    #[cfg(feature = "mysql-replay")]
+    pub(super) mysql_replay: Option<RegisteredMySqlReplay>,
+    pub(crate) forwarding: Arc<[HttpForwarding]>,
+    pub(crate) required_entity: Option<Arc<RequiredEntity<E::Input>>>,
 }
+
+type EntityLookup<I> = dyn for<'a> Fn(&'a mut EndpointContext, &'a mut I) -> BoxFuture<'a, Result<bool, Problem>>
+    + Send
+    + Sync;
+
+pub(crate) struct RequiredEntity<I> {
+    pub on_missing: MissingEntity,
+    lookup: Box<EntityLookup<I>>,
+}
+
 impl<E: Endpoint> EndpointRegistration<E> {
     /// Validates before registration. One endpoint type owns one runtime pipeline;
     /// use distinct newtypes for independent definitions of the same business code.
@@ -250,8 +352,101 @@ impl<E: Endpoint> EndpointRegistration<E> {
         contract: EndpointContract,
         endpoint: E,
     ) -> Result<Self, Problem> {
-        contract.validate()?;
+        Self::prepare_inner(
+            runtime,
+            contract,
+            endpoint,
+            #[cfg(feature = "mysql-replay")]
+            None,
+        )
+    }
+
+    /// Prepares an authenticated endpoint with required MySQL response replay.
+    /// Migrate the supplied store first, and leave PostgreSQL `contract.replay` unset.
+    #[cfg(feature = "mysql-replay")]
+    pub fn prepare_with_mysql_replay(
+        runtime: &mut RuntimeBuilder,
+        contract: EndpointContract,
+        endpoint: E,
+        policy: MySqlReplayPolicy,
+    ) -> Result<Self, Problem> {
+        policy.validate(&contract)?;
+        Self::prepare_inner(
+            runtime,
+            contract,
+            endpoint,
+            Some(RegisteredMySqlReplay {
+                policy,
+                retention: None,
+            }),
+        )
+    }
+
+    /// Commits a visible claim before business work. Matching unfinished calls
+    /// return 409. Expiry permits execution again, including after a lost answer.
+    /// Do not switch modes on an existing operation with retained keys.
+    #[cfg(feature = "mysql-replay")]
+    pub fn prepare_with_mysql_claims(
+        runtime: &mut RuntimeBuilder,
+        contract: EndpointContract,
+        endpoint: E,
+        policy: MySqlReplayPolicy,
+        retention: ResponseRetention,
+    ) -> Result<Self, Problem> {
+        policy.validate(&contract)?;
+        Self::prepare_inner(
+            runtime,
+            contract,
+            endpoint,
+            Some(RegisteredMySqlReplay {
+                policy,
+                retention: Some(retention),
+            }),
+        )
+    }
+
+    pub(super) fn replay_required(&self) -> Option<bool> {
+        #[cfg(feature = "mysql-replay")]
+        if self.mysql_replay.is_some() {
+            return Some(true);
+        }
+        self.contract.replay_required()
+    }
+
+    fn prepare_inner(
+        runtime: &mut RuntimeBuilder,
+        mut contract: EndpointContract,
+        endpoint: E,
+        #[cfg(feature = "mysql-replay")] mysql_replay: Option<RegisteredMySqlReplay>,
+    ) -> Result<Self, Problem> {
+        let replay_enabled = contract.replay_required().is_some();
+        #[cfg(feature = "mysql-replay")]
+        let replay_enabled = replay_enabled || mysql_replay.is_some();
+        if contract.missing == MissingResponse::Inherit {
+            contract.missing = endpoint.missing_response_default();
+        }
+        if contract.response_cache.is_none() {
+            contract.response_cache = endpoint.response_cache();
+        }
+        contract.validate(replay_enabled)?;
+        let forwarding = endpoint.forwarding();
+        let has_postgres_scope = contract.replay.is_some() || contract.deduplication.is_some();
+        for declaration in &forwarding {
+            declaration.validate(has_postgres_scope)?;
+        }
         let writers = endpoint.writers();
+        if let Some(policy) = &contract.replay
+            && policy.mode == ReplayMode::LateTransaction
+            && (!policy.required
+                || contract.responses != [super::ResponseKind::Json]
+                || !writers.is_empty()
+                || !forwarding.is_empty()
+                || contract.response_cache.is_some())
+        {
+            return Err(Problem::invalid(
+                "late replay requires a mandatory key and transactional JSON only",
+            ));
+        }
         if !writers.is_empty() && !contract.responses.contains(&super::ResponseKind::Json) {
             return Err(Problem::invalid(
                 "resource writers require a JSON resource alternative",
@@ -263,7 +458,7 @@ impl<E: Endpoint> EndpointRegistration<E> {
         {
             return Err(Problem::invalid("resource writer"));
         }
-        if contract.replay.is_some()
+        if replay_enabled
             && (!writers.is_empty()
                 || contract.responses.iter().all(|kind| {
                     matches!(
@@ -274,20 +469,56 @@ impl<E: Endpoint> EndpointRegistration<E> {
         {
             return Err(Problem::invalid("unsupported replay response"));
         }
+        if let Some(replay) = &contract.replay
+            && match contract.tenancy {
+                super::Tenancy::Principal => false,
+                super::Tenancy::Disabled => replay.scope.tenant,
+                super::Tenancy::Required(_) | super::Tenancy::Optional(_) => !replay.scope.tenant,
+            }
+        {
+            return Err(Problem::invalid("replay tenant scope"));
+        }
         runtime
             .handle(|call: NativeCall<E>| async move { execute(call).await })
             .map_err(|_| Problem::invalid("duplicate endpoint type"))?;
-        if contract.query_policy == super::BindingPolicy::Lenient {
-            tracing::warn!(
-                endpoint = contract.name,
-                "native HTTP query parsing uses explicit 6.x leniency"
-            );
-        }
         Ok(Self {
             endpoint: Arc::new(endpoint),
             contract: Arc::new(contract),
             writers: Arc::new(writers),
+            forwarding: forwarding.into(),
+            required_entity: None,
+            #[cfg(feature = "mysql-replay")]
+            mysql_replay,
         })
+    }
+
+    /// Registers one required lookup after resource authorization and before
+    /// validation, response replay, caching, or the handler. Return `false`
+    /// for absence, `Err` for a lookup failure, or `true` after putting the
+    /// loaded data in the bound input. The lookup runs on every request and
+    /// owns its storage access; no business transaction has been opened yet.
+    pub fn require_entity(
+        mut self,
+        on_missing: MissingEntity,
+        lookup: impl for<'a> Fn(
+            &'a mut EndpointContext,
+            &'a mut E::Input,
+        ) -> BoxFuture<'a, Result<bool, Problem>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self, Problem> {
+        if self.required_entity.is_some()
+            || (on_missing == MissingEntity::NoContent
+                && !self.contract.method.supports_empty_missing())
+        {
+            return Err(Problem::invalid("required entity policy"));
+        }
+        self.required_entity = Some(Arc::new(RequiredEntity {
+            on_missing,
+            lookup: Box::new(lookup),
+        }));
+        Ok(self)
     }
 }
 
@@ -295,9 +526,12 @@ pub(crate) struct NativeCall<E: Endpoint> {
     pub endpoint: Arc<E>,
     pub contract: Arc<EndpointContract>,
     pub request: axum::extract::Request,
-    pub auth: Arc<dyn Authenticator>,
+    pub auth: Arc<Verify>,
     pub url_version: Option<String>,
     pub writers: Arc<Vec<ResourceWriter<E::Resource>>>,
+    pub required_entity: Option<Arc<RequiredEntity<E::Input>>>,
+    #[cfg(feature = "mysql-replay")]
+    pub(super) mysql_replay: Option<Arc<RegisteredMySqlReplay>>,
 }
 impl<E: Endpoint> Request for NativeCall<E> {
     type Reply = Response;
@@ -312,6 +546,9 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         auth,
         url_version,
         writers,
+        required_entity,
+        #[cfg(feature = "mysql-replay")]
+        mysql_replay,
     } = call;
     let (mut parts, body) = request.into_parts();
     let captures = Path::<BTreeMap<String, String>>::from_request_parts(&mut parts, &())
@@ -326,68 +563,110 @@ async fn execute<E: Endpoint>(call: NativeCall<E>) -> Result<Response, Problem> 
         .map(|config| config.select(&input, url_version.as_deref()))
         .transpose()?
         .flatten();
+    let request_span = tracing::debug_span!(
+        "native_http_request",
+        endpoint = contract.name.as_str(),
+        method = contract.method.as_str(),
+        authenticated = field::Empty,
+        correlation_id = field::Empty,
+    );
     let mut context = EndpointContext {
         principal: None,
+        tenant: None,
         api_version: selected.clone(),
         uri: input.uri.clone(),
         headers: input.parameters.headers().clone(),
         response_headers: HeaderMap::new(),
+        request_span: request_span.clone(),
         scope: None,
+        #[cfg(feature = "mysql-replay")]
+        mysql_response: None,
+        #[cfg(feature = "mysql-replay")]
+        mysql_replay,
         _rate: None,
         lifecycle_started: false,
     };
-    let result = execute_inner(
-        endpoint.as_ref(),
-        &contract,
-        &auth,
-        &mut input,
-        &mut context,
-        writers.as_slice(),
-    )
-    .await;
-    let mut response = match result {
-        Ok(response) => response,
-        Err(problem) => problem.into_response(),
-    };
-    if context.lifecycle_started {
-        endpoint.finally(&mut context, response.status()).await;
+    async {
+        let result = execute_inner(
+            endpoint.as_ref(),
+            &contract,
+            auth.as_ref(),
+            &mut input,
+            &mut context,
+            writers.as_slice(),
+            required_entity.as_deref(),
+        )
+        .await;
+        let result = match result {
+            Ok(response) if contract.conditional_json => crate::caching::revalidate_json(
+                response,
+                input
+                    .parameters
+                    .headers()
+                    .get_all(axum::http::header::IF_NONE_MATCH)
+                    .iter(),
+            )
+            .await
+            .map_err(|()| Problem::new(StatusCode::INTERNAL_SERVER_ERROR)),
+            result => result,
+        };
+        let mut response = match result {
+            Ok(response) => response,
+            Err(problem) => problem.into_response(),
+        };
+        if context.lifecycle_started {
+            endpoint.finally(&mut context, response.status()).await;
+        }
+        if let Some(config) = &contract.versioning {
+            config.apply(selected.as_deref(), &mut response)?;
+        }
+        if let Some(cache) = &contract.response_cache {
+            cache.apply(&mut response)?;
+        }
+        Ok(response)
     }
-    if let Some(config) = &contract.versioning {
-        config.apply(selected.as_deref(), &mut response)?;
-    }
-    if let Some(cache) = &contract.response_cache {
-        cache.apply(&mut response)?;
-    }
-    Ok(response)
+    .instrument(request_span)
+    .await
 }
 
 async fn execute_inner<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
-    auth: &Arc<dyn Authenticator>,
+    auth: &Verify,
     input: &mut RequestInput,
     context: &mut EndpointContext,
     writers: &[ResourceWriter<E::Resource>],
+    required_entity: Option<&RequiredEntity<E::Input>>,
 ) -> Result<Response, Problem> {
-    if contract.anonymous {
-        context.principal = auth.authenticate(input.parameters.headers()).ok();
-    } else {
-        let principal = auth
-            .authenticate(input.parameters.headers())
-            .map_err(|_| Problem::new(StatusCode::UNAUTHORIZED))?;
-        principal
-            .require(Permission::Invoke)
-            .map_err(|_| Problem::new(StatusCode::FORBIDDEN))?;
-        context.principal = Some(principal);
+    context.principal = match auth(input.parameters.headers()).await {
+        Ok(principal) => {
+            if !contract.anonymous {
+                principal
+                    .require(Permission::Invoke)
+                    .map_err(|_| Problem::new(StatusCode::FORBIDDEN))?;
+            }
+            Some(principal)
+        }
+        Err(AuthenticationFailure::InvalidCredentials) if contract.anonymous => None,
+        Err(failure) => return Err(failure.problem()),
+    };
+    context
+        .request_span
+        .record("authenticated", context.principal.is_some());
+    if let Some(policy) = &contract.rate {
+        context._rate = Some(policy.admit(context.principal()).await?);
     }
-    context._rate = contract
-        .rate
-        .as_ref()
-        .map(|policy| policy.limiter.admit(&policy.name, context.principal()))
-        .transpose()?;
     if let CsrfPolicy::Session(sessions) = &contract.csrf {
         sessions.check_csrf(input.parameters.headers(), context.principal())?;
     }
+    context.tenant = contract
+        .tenancy
+        .select(super::TenantRequest {
+            parameters: &input.parameters,
+            uri: &input.uri,
+            principal: context.principal(),
+        })
+        .await?;
     context.lifecycle_started = true;
     for parameter in &contract.parameters {
         if !parameter.required {
@@ -399,6 +678,11 @@ async fn execute_inner<E: Endpoint>(
                 .parameters
                 .headers()
                 .contains_key(parameter.name.as_str()),
+            super::ParameterSource::Form => {
+                let form = input.form().await?;
+                form.values.contains_key(&parameter.name)
+                    || form.files(&parameter.name).next().is_some()
+            }
             _ => true,
         };
         if !present {
@@ -406,7 +690,10 @@ async fn execute_inner<E: Endpoint>(
         }
     }
     // Capture exact bytes before application binding can normalize the request.
-    let fingerprint = if contract.replay.is_some() {
+    let replay_enabled = contract.replay_required().is_some();
+    #[cfg(feature = "mysql-replay")]
+    let replay_enabled = replay_enabled || context.mysql_replay.is_some();
+    let fingerprint = if replay_enabled {
         let method = contract.method.as_str().as_bytes();
         let uri = input.uri.clone();
         let raw = input.capture().await?;
@@ -426,10 +713,42 @@ async fn execute_inner<E: Endpoint>(
     };
     endpoint.before_bind(input).await?;
     let bound = endpoint.bind(input).await?;
+    let mut bound = endpoint
+        .transform_input(context, &input.parameters, bound)
+        .await?;
     // This check cannot be bypassed by output-cache hits or response replay.
     endpoint.authorize(context, &bound).await?;
+    if let Some(required) = required_entity
+        && !(required.lookup)(context, &mut bound).await?
+    {
+        return Ok(required.on_missing.response());
+    }
+    if let Some(policy) = &contract.replay
+        && policy.mode == ReplayMode::LateTransaction
+    {
+        return late_replay::execute(
+            endpoint,
+            contract,
+            policy,
+            context,
+            bound,
+            fingerprint.ok_or_else(Problem::internal)?,
+        )
+        .await;
+    }
     if let Validation::Reject(problem) = endpoint.validate(context, &bound).await {
         return Err(problem);
+    }
+    if let Some(policy) = &contract.deduplication {
+        let key = policy.key(endpoint, &bound, &input.parameters)?;
+        let Some(scope) = policy
+            .begin(contract, context, key)
+            .await
+            .map_err(store_error)?
+        else {
+            return Ok(policy.duplicate());
+        };
+        context.scope = Some(scope);
     }
     let cache_slot = contract
         .output_cache
@@ -444,6 +763,7 @@ async fn execute_inner<E: Endpoint>(
                     ),
                     input,
                     context.principal(),
+                    context.tenant(),
                 )
                 .map(|key| (policy, key))
         })
@@ -459,6 +779,18 @@ async fn execute_inner<E: Endpoint>(
         && let Some(cached) = cached.as_ref()
     {
         return Ok(cached.response());
+    }
+    #[cfg(feature = "mysql-replay")]
+    if let Some(policy) = context.mysql_replay.take() {
+        return policy
+            .execute(
+                endpoint,
+                contract,
+                bound,
+                context,
+                fingerprint.ok_or_else(Problem::internal)?,
+            )
+            .await;
     }
     let mut response =
         execute_work(endpoint, contract, bound, context, fingerprint, writers).await?;
@@ -487,38 +819,30 @@ enum ReplayStart {
     Return(Response),
 }
 
-async fn start_replay(
+fn replay_key(
     contract: &EndpointContract,
-    context: &mut EndpointContext,
-    fingerprint: Option<[u8; 32]>,
-) -> Result<ReplayStart, Problem> {
-    let Some(policy) = &contract.replay else {
-        return Ok(ReplayStart::Run(None));
-    };
-    let key = context
-        .headers
-        .get("idempotency-key")
-        .map(|value| {
-            value
-                .to_str()
-                .map_err(|_| Problem::invalid("Idempotency-Key"))
-        })
-        .transpose()?;
-    let Some(key) = key else {
+    context: &EndpointContext,
+    policy: &ReplayPolicy,
+) -> Result<Option<ResponseKey>, Problem> {
+    let mut keys = context.headers.get_all("idempotency-key").iter();
+    let Some(key) = keys.next() else {
         return if policy.required {
             Err(Problem::invalid("Idempotency-Key"))
         } else {
-            context.scope = Some(policy.store.begin().await.map_err(store_error)?);
-            Ok(ReplayStart::Run(None))
+            Ok(None)
         };
     };
+    if keys.next().is_some() {
+        return Err(Problem::invalid("Idempotency-Key"));
+    }
+    let key = key
+        .to_str()
+        .map_err(|_| Problem::invalid("Idempotency-Key"))?;
     let tenant = if policy.scope.tenant {
-        Some(
-            context
-                .principal()
-                .ok_or_else(|| Problem::new(StatusCode::UNAUTHORIZED))?
-                .tenant(),
-        )
+        if context.principal().is_none() {
+            return Err(Problem::new(StatusCode::UNAUTHORIZED));
+        }
+        Some(context.tenant().ok_or_else(super::tenant::missing)?)
     } else {
         None
     };
@@ -546,10 +870,25 @@ async fn start_replay(
         key,
     )
     .map_err(|_| Problem::invalid("Idempotency-Key"))?;
+    Ok(Some(key))
+}
+
+async fn start_replay(
+    contract: &EndpointContract,
+    context: &mut EndpointContext,
+    fingerprint: Option<[u8; 32]>,
+) -> Result<ReplayStart, Problem> {
+    let Some(policy) = &contract.replay else {
+        return Ok(ReplayStart::Run(None));
+    };
+    let Some(key) = replay_key(contract, context, policy)? else {
+        context.scope = Some(policy.store.begin().await.map_err(store_error)?);
+        return Ok(ReplayStart::Run(None));
+    };
     let mut scope = policy.store.begin().await.map_err(store_error)?;
     let expires =
         Utc::now() + chrono::Duration::from_std(policy.ttl).map_err(|_| Problem::internal())?;
-    match http_responses::claim(
+    let duplicate = match http_responses::claim(
         &mut scope,
         &key,
         &fingerprint.ok_or_else(Problem::internal)?,
@@ -560,21 +899,25 @@ async fn start_replay(
     {
         ClaimResult::InFlight => Err(Problem::new(StatusCode::CONFLICT)),
         ClaimResult::Mismatch => Err(Problem::new(StatusCode::UNPROCESSABLE_ENTITY)),
-        ClaimResult::Replay(response) => Ok(ReplayStart::Return(replayed(response)?)),
+        ClaimResult::Replay(response) => replayed(response).map(ReplayStart::Return),
         ClaimResult::Claimed(claim) => {
             if policy.mode == ReplayMode::SeparateClaim {
                 scope.commit(Utc::now()).await.map_err(store_error)?;
                 scope = begin_claimed_work(&policy.store, &claim, policy.store.begin()).await?;
             }
             context.scope = Some(scope);
-            Ok(ReplayStart::Run(Some(ReplayState {
+            return Ok(ReplayStart::Run(Some(ReplayState {
                 policy: policy.clone(),
                 claim,
                 committed: false,
-            })))
+            })));
         }
         _ => Err(Problem::internal()),
-    }
+    };
+    // Drop only queues rollback. Release the transaction advisory lock before
+    // a sequential request on another connection can observe a false conflict.
+    scope.rollback().await.map_err(store_error)?;
+    duplicate
 }
 
 // Only this boundary knows a committed claim has not reached business work.
@@ -596,6 +939,9 @@ async fn begin_claimed_work(
     }
 }
 
+#[cfg(feature = "sqlite-replay")]
+use super::sqlite_replay::Start;
+
 async fn execute_work<E: Endpoint>(
     endpoint: &E,
     contract: &EndpointContract,
@@ -604,38 +950,59 @@ async fn execute_work<E: Endpoint>(
     fingerprint: Option<[u8; 32]>,
     writers: &[ResourceWriter<E::Resource>],
 ) -> Result<Response, Problem> {
+    #[cfg(feature = "sqlite-replay")]
+    let sqlite = if let Some(policy) = &contract.sqlite_replay {
+        match policy
+            .start(
+                contract,
+                context,
+                fingerprint.ok_or_else(Problem::internal)?,
+            )
+            .await?
+        {
+            Start::Replay(response) => return replayed(response),
+            Start::Claimed(claim) => Some(claim),
+        }
+    } else {
+        None
+    };
     let mut replay = match start_replay(contract, context, fingerprint).await? {
         ReplayStart::Return(response) => return Ok(response),
         ReplayStart::Run(replay) => replay,
     };
     let result = async {
-        let mut output = endpoint
-            .handle(context, bound)
-            .await
-            .map_err(|error| endpoint.map_error(error))?;
-        endpoint.after(context, &mut output).await?;
-        if !contract.responses.contains(&output.response.kind()) {
-            return Err(Problem::internal().detail("Undeclared endpoint response"));
+        let output = match endpoint.handle(context, bound).await {
+            Ok(output) => output,
+            Err(error) => {
+                #[cfg(feature = "sqlite-replay")]
+                if let Some(claim) = sqlite {
+                    claim.release().await?;
+                }
+                return Err(endpoint.map_error(error));
+            }
+        };
+        let rendered = render_output(endpoint, contract, output, context, writers).await?;
+        #[cfg(feature = "sqlite-replay")]
+        if let Some(claim) = sqlite {
+            if rendered.response.status().as_u16() >= 400 {
+                claim.release().await?;
+                return Ok(rendered.response);
+            }
+            if !rendered.replayable {
+                return Ok(rendered.response);
+            }
+            let (response, stored) = capture_response(rendered.response).await?;
+            claim.record(stored).await?;
+            return Ok(response);
         }
-        for effect in output.effects {
-            effect(context).await?;
-        }
-        let mut rendered = output.response.render(
-            &context.headers,
-            contract.missing,
-            contract.negotiation,
-            writers,
-        )?;
-        rendered
-            .response
-            .headers_mut()
-            .extend(context.response_headers.clone());
         let Some(replay) = replay.as_mut() else {
-            if let Some(scope) = context.scope.take()
-                && rendered.response.status().as_u16() < 400
-            {
-                scope.commit(Utc::now()).await.map_err(store_error)?;
-                endpoint.after_commit(context).await?;
+            if let Some(scope) = context.scope.take() {
+                if rendered.response.status().as_u16() < 400 {
+                    scope.commit(Utc::now()).await.map_err(store_error)?;
+                    endpoint.after_commit(context).await?;
+                } else if contract.deduplication.is_some() {
+                    scope.rollback().await.map_err(store_error)?;
+                }
             }
             return Ok(rendered.response);
         };
@@ -655,7 +1022,8 @@ async fn execute_work<E: Endpoint>(
             return Ok(rendered.response);
         }
         let (response, stored) = if rendered.replayable {
-            capture_response(rendered.response).await?
+            let (response, stored) = capture_response(rendered.response).await?;
+            (response, Some(stored))
         } else {
             (rendered.response, None)
         };
@@ -701,7 +1069,11 @@ async fn execute_work<E: Endpoint>(
     }
     .await;
     if result.is_err() {
-        context.scope.take();
+        if let Some(scope) = context.scope.take()
+            && contract.deduplication.is_some()
+        {
+            scope.rollback().await.map_err(store_error)?;
+        }
         if let Some(replay) = replay
             && !replay.committed
             && replay.policy.mode == ReplayMode::SeparateClaim
@@ -717,9 +1089,51 @@ async fn execute_work<E: Endpoint>(
     result
 }
 
-async fn capture_response(
+#[cfg(feature = "mysql-replay")]
+pub(super) async fn run_handler<E: Endpoint>(
+    endpoint: &E,
+    contract: &EndpointContract,
+    bound: E::Input,
+    context: &mut EndpointContext,
+    writers: &[ResourceWriter<E::Resource>],
+) -> Result<Rendered, Problem> {
+    let output = endpoint
+        .handle(context, bound)
+        .await
+        .map_err(|error| endpoint.map_error(error))?;
+    render_output(endpoint, contract, output, context, writers).await
+}
+
+async fn render_output<E: Endpoint>(
+    endpoint: &E,
+    contract: &EndpointContract,
+    mut output: EndpointOutput<E::Resource>,
+    context: &mut EndpointContext,
+    writers: &[ResourceWriter<E::Resource>],
+) -> Result<Rendered, Problem> {
+    endpoint.after(context, &mut output).await?;
+    if !contract.responses.contains(&output.response.kind()) {
+        return Err(Problem::internal().detail("Undeclared endpoint response"));
+    }
+    for effect in output.effects {
+        effect(context).await?;
+    }
+    let mut rendered = output.response.render(
+        &context.headers,
+        contract.missing,
+        contract.negotiation,
+        writers,
+    )?;
+    rendered
+        .response
+        .headers_mut()
+        .extend(context.response_headers.clone());
+    Ok(rendered)
+}
+
+pub(super) async fn capture_response(
     response: Response,
-) -> Result<(Response, Option<StoredResponse>), Problem> {
+) -> Result<(Response, StoredResponse), Problem> {
     let (parts, body) = response.into_parts();
     let bytes = axum::body::to_bytes(body, 1_048_576)
         .await
@@ -735,14 +1149,15 @@ async fn capture_response(
             .map_err(|_| Problem::internal())?,
     };
     stored.validate().map_err(store_error)?;
-    Ok((Response::from_parts(parts, Body::from(bytes)), Some(stored)))
+    Ok((Response::from_parts(parts, Body::from(bytes)), stored))
 }
 
-fn replayed(stored: StoredResponse) -> Result<Response, Problem> {
-    let mut response = Response::new(Body::from(stored.body.clone()));
+pub(super) fn replayed(stored: StoredResponse) -> Result<Response, Problem> {
+    let json = !stored.body.is_empty();
+    let mut response = Response::new(Body::from(stored.body));
     *response.status_mut() =
         StatusCode::from_u16(stored.status).map_err(|_| Problem::internal())?;
-    if !stored.body.is_empty() {
+    if json {
         response.headers_mut().insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),

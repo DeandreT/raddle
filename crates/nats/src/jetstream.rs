@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use async_nats::jetstream::consumer::{AckPolicy, Consumer, pull};
+use async_nats::jetstream::consumer::{self, AckPolicy, Consumer, PriorityPolicy, pull};
 use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::{Context, ContextBuilder};
 use futures_util::StreamExt;
@@ -179,10 +179,60 @@ impl JetStream {
         envelope: &Envelope,
         options: PublishOptions,
     ) -> Result<Receipt, Error> {
+        let message = self.prepare_subject(subject, envelope, options)?;
+        self.publish_message(subject, message).await
+    }
+
+    pub(crate) fn prepare_subject(
+        &self,
+        subject: &str,
+        envelope: &Envelope,
+        options: PublishOptions,
+    ) -> Result<PublishMessage, Error> {
         config::validate_subject(subject, false)?;
         envelope
             .validate(self.core.bounds.envelope)
             .map_err(|_| Error::Invalid("envelope"))?;
+        let body = envelope.to_vec().map_err(|_| Error::Invalid("envelope"))?;
+        self.prepare_payload(subject, body, Some(envelope.id()), options)
+    }
+
+    /// Publishes bounded native bytes to an explicitly configured subject.
+    /// Use the structured publish options for JetStream controls and supply a
+    /// stable deduplication identifier explicitly for raw payloads that need it.
+    /// Only application binding determines the subject and deduplication scope.
+    pub async fn send_native(
+        &self,
+        alias: &str,
+        body: &[u8],
+        options: PublishOptions,
+    ) -> Result<Receipt, Error> {
+        let subject = self
+            .core
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        if body.len() > self.core.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if options.headers.iter().any(|(name, _)| {
+            let name: &str = name.as_ref();
+            name.get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("nats-"))
+        }) {
+            return Err(Error::Invalid("native JetStream control header"));
+        }
+        let message = self.prepare_payload(subject, body.to_vec(), None, options)?;
+        self.publish_message(subject, message).await
+    }
+
+    fn prepare_payload(
+        &self,
+        subject: &str,
+        body: Vec<u8>,
+        envelope_id: Option<uuid::Uuid>,
+        options: PublishOptions,
+    ) -> Result<PublishMessage, Error> {
         config::headers(&options.headers, self.core.bounds.envelope.max_headers)?;
         let mut header_dedup = None;
         let mut headers = async_nats::HeaderMap::new();
@@ -204,8 +254,10 @@ impl JetStream {
         if self.dedup_scope.is_none() && requested_key.is_some() {
             return Err(Error::Invalid("trusted deduplication scope required"));
         }
-        if let Some(scope) = &self.dedup_scope {
-            let logical_key = requested_key.unwrap_or_else(|| envelope.id().to_string());
+        if let Some(scope) = &self.dedup_scope
+            && let Some(logical_key) =
+                requested_key.or_else(|| envelope_id.map(|id| id.to_string()))
+        {
             if logical_key.is_empty()
                 || logical_key.len() > 128
                 || logical_key.bytes().any(|b| b < 32 || b == 127)
@@ -234,13 +286,9 @@ impl JetStream {
             );
         }
         config::headers(&headers, self.core.bounds.envelope.max_headers)?;
-        let message = PublishMessage::build().headers(headers).payload(
-            envelope
-                .to_vec()
-                .map_err(|_| Error::Invalid("envelope"))?
-                .into(),
-        );
-        self.publish_message(subject, message).await
+        Ok(PublishMessage::build()
+            .headers(headers)
+            .payload(body.into()))
     }
 
     pub(crate) async fn publish_message(
@@ -301,6 +349,7 @@ impl JetStream {
 
     /// Creates or resumes a finite-window pull consumer. Replay/initial positions are
     /// explicit native options; Verify does not mutate an externally owned consumer.
+    /// Pinned clients require a persistent pull stream and cannot use bounded batches.
     pub async fn receiver(
         &self,
         stream: &str,
@@ -311,6 +360,7 @@ impl JetStream {
     ) -> Result<Receiver, Error> {
         stream_name(stream)?;
         source.validate()?;
+        validate_pull_priority(&config.priority_policy)?;
         config::metadata(&config.metadata)?;
         let name = config.durable_name.as_deref().or(config.name.as_deref());
         if let Some(name) = name {
@@ -387,8 +437,7 @@ impl JetStream {
                 || (config.num_replicas != 0 && actual.num_replicas != config.num_replicas)
                 || (config.memory_storage && !actual.memory_storage)
                 || !config::metadata_matches(&config.metadata, &actual.metadata)
-                || actual.priority_policy != config.priority_policy
-                || actual.priority_groups != config.priority_groups
+                || !priority_matches(&config, actual)
                 || (config.description.is_some() && actual.description != config.description)
                 || (config.pause_until.is_some() && actual.pause_until != config.pause_until)
             {
@@ -447,12 +496,7 @@ impl JetStream {
         if at <= chrono::Utc::now() {
             return Err(Error::Invalid("schedule must be in future"));
         }
-        let version = self.core.client.server_info().version;
-        let mut parts = version
-            .trim_start_matches('v')
-            .split('.')
-            .filter_map(|v| v.parse::<u32>().ok());
-        if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < (2, 12) {
+        if !supports_scheduling(&self.core.client.server_info().version) {
             return Ok(ScheduleResult::RequiresDurableScheduler);
         }
         let info = tokio::time::timeout(
@@ -498,18 +542,160 @@ impl JetStream {
             self.publish_message(&schedule_subject, message).await?,
         ))
     }
+
+    /// Publishes raw Wolverine bytes with headers and an explicit raw
+    /// `Nats-Msg-Id` (never hashed to `raddle-*`) to a configured route alias,
+    /// blocking raw injection of `Nats-*` JetStream control headers.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn send_wolverine(
+        &self,
+        alias: &str,
+        headers: async_nats::HeaderMap,
+        raw_msg_id: Option<String>,
+        body: Vec<u8>,
+    ) -> Result<Receipt, Error> {
+        let subject = self
+            .core
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        self.send_wolverine_subject(subject, headers, raw_msg_id, body)
+            .await
+    }
+
+    /// Publishes raw Wolverine bytes with headers and an explicit raw
+    /// `Nats-Msg-Id` to a validated JetStream subject.
+    #[cfg(feature = "wolverine-interop")]
+    pub async fn send_wolverine_subject(
+        &self,
+        subject: &str,
+        mut headers: async_nats::HeaderMap,
+        raw_msg_id: Option<String>,
+        body: Vec<u8>,
+    ) -> Result<Receipt, Error> {
+        config::validate_subject(subject, false)?;
+        if body.is_empty() || body.len() > self.core.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if headers.iter().any(|(name, _)| {
+            let text: &str = name.as_ref();
+            control_header(text)
+        }) {
+            return Err(Error::Invalid("native JetStream control header"));
+        }
+        config::interop_headers(&headers)?;
+        if let Some(msg_id) = raw_msg_id {
+            if msg_id.trim() != msg_id
+                || msg_id.is_empty()
+                || msg_id.len() > 256
+                || msg_id.bytes().any(|b| b < 32 || b == 127)
+            {
+                return Err(Error::Invalid("deduplication id"));
+            }
+            headers.insert(async_nats::header::NATS_MESSAGE_ID, msg_id);
+        }
+        let message = PublishMessage::build()
+            .headers(headers)
+            .payload(body.into());
+        self.publish_message(subject, message).await
+    }
+
+    /// Schedules a Wolverine-formatted JetStream message natively via
+    /// `Nats-Schedule: @at <rfc3339>` and `Nats-Schedule-Target: <subject>` on
+    /// `{subject}{suffix}.{id:N}`, omitting `Nats-Msg-Id` per Wolverine V6.62.0.
+    #[cfg(feature = "wolverine-interop")]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn schedule_wolverine(
+        &self,
+        stream: &str,
+        alias: &str,
+        schedule_suffix: &str,
+        envelope_id: uuid::Uuid,
+        at: chrono::DateTime<chrono::Utc>,
+        mut headers: async_nats::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<ScheduleResult, Error> {
+        stream_name(stream)?;
+        if !schedule_suffix.starts_with('.') || schedule_suffix.len() > 64 {
+            return Err(Error::Invalid("schedule suffix"));
+        }
+        config::validate_subject(&format!("x{schedule_suffix}"), false)?;
+        let subject = self
+            .core
+            .routes
+            .get(alias)
+            .ok_or(Error::Invalid("unknown alias"))?;
+        if body.is_empty() || body.len() > self.core.bounds.envelope.max_bytes {
+            return Err(Error::Invalid("body limit"));
+        }
+        if at <= chrono::Utc::now() {
+            return Err(Error::Invalid("schedule must be in future"));
+        }
+        if headers.iter().any(|(name, _)| {
+            let text: &str = name.as_ref();
+            control_header(text)
+        }) {
+            return Err(Error::Invalid("native JetStream control header"));
+        }
+        config::interop_headers(&headers)?;
+
+        if !supports_scheduling(&self.core.client.server_info().version) {
+            return Ok(ScheduleResult::RequiresDurableScheduler);
+        }
+        let info = tokio::time::timeout(
+            self.core.bounds.operation_timeout,
+            self.context.get_stream(stream),
+        )
+        .await
+        .map_err(|_| Error::Uncertain)?
+        .map_err(|_| Error::Uncertain)?;
+        let stream_cfg = &info.cached_info().config;
+        let schedule_subject = format!("{subject}{schedule_suffix}.{}", envelope_id.simple());
+        config::validate_subject(&schedule_subject, false)?;
+        if stream_cfg.retention != crate::RetentionPolicy::Limits
+            || !stream_cfg.allow_message_schedules
+            || !stream_cfg.subjects.iter().any(|s| captures(s, subject))
+            || !stream_cfg
+                .subjects
+                .iter()
+                .any(|s| captures(s, &schedule_subject))
+        {
+            return Ok(ScheduleResult::RequiresDurableScheduler);
+        }
+
+        // Omit Nats-Msg-Id on scheduled control messages per Wolverine V6.62.0.
+        headers.insert(async_nats::header::NATS_EXPECTED_STREAM, stream.to_owned());
+        headers.insert(
+            "Nats-Schedule",
+            format!(
+                "@at {}",
+                at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+            ),
+        );
+        headers.insert("Nats-Schedule-Target", subject.as_str());
+        let message = PublishMessage::build()
+            .headers(headers)
+            .payload(body.into());
+        Ok(ScheduleResult::Native(
+            self.publish_message(&schedule_subject, message).await?,
+        ))
+    }
 }
 impl Transport for JetStream {
     async fn publish(&self, destination: &str, envelope: &Envelope) -> Result<(), TransportError> {
         self.send(destination, envelope, PublishOptions::default())
             .await
             .map(|_| ())
-            .map_err(|e| match e {
-                Error::Invalid(_) | Error::Unsupported | Error::Drift | Error::Refused => {
-                    TransportError::Rejected
-                }
-                _ => TransportError::Transient,
-            })
+            .map_err(publication_error)
+    }
+}
+
+pub(crate) fn publication_error(error: Error) -> TransportError {
+    match error {
+        Error::Invalid(_) | Error::Unsupported | Error::Drift | Error::Refused => {
+            TransportError::Rejected
+        }
+        _ => TransportError::Transient,
     }
 }
 
@@ -531,6 +717,17 @@ impl Receiver {
         &mut self,
         limit: usize,
         wait: Duration,
+    ) -> Result<Vec<HeldMessage>, Error> {
+        self.pull(limit, wait, true).await
+    }
+
+    // Shard streams disable scheduling. Do not let a schedule-like header
+    // bypass their durable custody check, even on malformed input.
+    async fn pull(
+        &mut self,
+        limit: usize,
+        wait: Duration,
+        settle_controls: bool,
     ) -> Result<Vec<HeldMessage>, Error> {
         config::wait(wait)?;
         if limit == 0 || limit > usize::from(self.jetstream.core.bounds.prefetch) {
@@ -573,9 +770,12 @@ impl Receiver {
                     }
                     Ok(Some(Ok(message))) => {
                         inspected += 1;
-                        if message.headers.as_ref().is_some_and(|h| {
-                            h.get("Nats-Schedule").is_some() && h.get("Nats-Scheduler").is_none()
-                        }) {
+                        if settle_controls
+                            && message.headers.as_ref().is_some_and(|h| {
+                                h.get("Nats-Schedule").is_some()
+                                    && h.get("Nats-Scheduler").is_none()
+                            })
+                        {
                             // A scheduling control is not an application delivery. It counts
                             // against this bounded pull page and is never dispatched early.
                             let _ = tokio::time::timeout_at(
@@ -606,6 +806,28 @@ impl Receiver {
         }
         Ok(result)
     }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) async fn pull_shard(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<HeldMessage>, Error> {
+        Ok(self.pull(1, wait, false).await?.pop())
+    }
+}
+
+fn validate_pull_priority(policy: &PriorityPolicy) -> Result<(), Error> {
+    if *policy == PriorityPolicy::PinnedClient {
+        return Err(Error::Unsupported);
+    }
+    Ok(())
+}
+
+fn priority_matches(expected: &pull::Config, actual: &consumer::Config) -> bool {
+    expected.priority_policy == actual.priority_policy
+        && expected.priority_groups == actual.priority_groups
+        && (expected.priority_timeout.is_zero()
+            || expected.priority_timeout == actual.priority_timeout)
 }
 
 pub(crate) fn stream_name(name: &str) -> Result<(), Error> {
@@ -706,6 +928,21 @@ fn publish_error(error: async_nats::jetstream::context::PublishError) -> Error {
         _ => Error::Uncertain,
     }
 }
+#[cfg(feature = "wolverine-interop")]
+pub(crate) fn control_header(name: &str) -> bool {
+    name.as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"Nats-"))
+}
+
+fn supports_scheduling(version: &str) -> bool {
+    let mut parts = version.trim_start_matches('v').split('.');
+    matches!(
+        (parts.next().and_then(|s| s.parse::<u32>().ok()), parts.next().and_then(|s| s.parse::<u32>().ok())),
+        (Some(major), Some(minor)) if (major, minor) >= (2, 12)
+    )
+}
+
 fn captures(filter: &str, subject: &str) -> bool {
     let mut subjects = subject.split('.');
     for token in filter.split('.') {
@@ -725,7 +962,59 @@ fn captures(filter: &str, subject: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{StreamConfig, stream_config, stream_matches};
+    use async_nats::jetstream::consumer::{self, PriorityPolicy, pull};
     use async_nats::jetstream::stream::Compression;
+    use std::time::Duration;
+
+    #[test]
+    fn bounded_pulls_refuse_only_pinned_clients() {
+        assert!(matches!(
+            super::validate_pull_priority(&PriorityPolicy::PinnedClient),
+            Err(crate::Error::Unsupported)
+        ));
+        for policy in [
+            PriorityPolicy::None,
+            PriorityPolicy::Overflow,
+            PriorityPolicy::Prioritized,
+        ] {
+            assert!(super::validate_pull_priority(&policy).is_ok());
+        }
+    }
+
+    #[test]
+    fn explicit_priority_timeout_detects_drift_but_zero_accepts_server_defaults() {
+        let mut expected = pull::Config {
+            priority_policy: PriorityPolicy::Overflow,
+            priority_groups: vec!["orders".into()],
+            ..Default::default()
+        };
+        let mut actual = consumer::Config {
+            priority_policy: expected.priority_policy.clone(),
+            priority_groups: expected.priority_groups.clone(),
+            priority_timeout: Duration::from_secs(120),
+            ..Default::default()
+        };
+        assert!(super::priority_matches(&expected, &actual));
+        expected.priority_timeout = Duration::from_secs(30);
+        assert!(!super::priority_matches(&expected, &actual));
+        actual.priority_timeout = expected.priority_timeout;
+        assert!(super::priority_matches(&expected, &actual));
+        actual.priority_groups.clear();
+        assert!(!super::priority_matches(&expected, &actual));
+        actual.priority_groups.clone_from(&expected.priority_groups);
+        actual.priority_policy = PriorityPolicy::Prioritized;
+        assert!(!super::priority_matches(&expected, &actual));
+    }
+
+    #[test]
+    fn native_scheduling_starts_at_server_2_12() {
+        for version in ["2.11.99", "v2.9.12", "2.invalid.14", ""] {
+            assert!(!super::supports_scheduling(version));
+        }
+        for version in ["2.12.0", "v2.14.7", "3.0.0"] {
+            assert!(super::supports_scheduling(version));
+        }
+    }
     #[test]
     fn server_metadata_and_compression_defaults_are_not_application_drift() {
         let expected = StreamConfig {

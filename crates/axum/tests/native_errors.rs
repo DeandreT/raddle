@@ -15,6 +15,9 @@ use raddle_axum::{ApiError, Permission, Principal};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+#[path = "native_errors/mixed_validation.rs"]
+mod mixed_validation;
+
 #[derive(Debug)]
 enum Failure {
     Concurrent,

@@ -25,10 +25,14 @@ pub use fault::{
 pub use filter::{ErrorFilter, PolicyError};
 pub use memory::{InMemoryEndpoint, MemoryDelivery, MemoryStatus, ReplaySafety};
 pub use policy::{
-    Action, AttemptCounters, Direction, Jitter, Plan, PolicyErrorCode, PolicySet, Rule, Step, Tail,
+    Action, AttemptCounters, Direction, InlineRecovery, Jitter, Plan, PolicyErrorCode, PolicySet,
+    RecoveryFuture, Rule, Step, Tail,
 };
-pub use quota::{Quota, QuotaAdmission, QuotaKind, QuotaPermit, ScopedQuotas};
+pub use quota::{
+    FixedWindowAcquisition, Quota, QuotaAdmission, QuotaKind, QuotaPermit, ScopedQuotas,
+};
 pub use terminal::{FaultPublication, TerminalFaultPublisher};
 pub use unknown::{
-    MissingHandlerFuture, UnknownMessageHandler, UnknownMessageReport, UnknownRecord,
+    MissingHandlerFuture, NoHandlerOutcome, NoHandlers, UnknownMessageHandler,
+    UnknownMessageReport, UnknownRecord,
 };

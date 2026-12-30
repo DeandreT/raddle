@@ -93,6 +93,7 @@ pub struct InMemoryEndpoint {
     deliveries: Vec<MemoryDelivery>,
     queue: VecDeque<usize>,
     active: Option<usize>,
+    recovery_timeout: Duration,
     paused_until: Duration,
     circuit: Option<CircuitBreaker>,
     quotas: Option<Arc<crate::ScopedQuotas>>,
@@ -123,6 +124,7 @@ impl InMemoryEndpoint {
             deliveries: Vec::new(),
             queue: VecDeque::new(),
             active: None,
+            recovery_timeout: Duration::from_secs(60),
             paused_until: Duration::ZERO,
             circuit: None,
             quotas: None,
@@ -132,6 +134,14 @@ impl InMemoryEndpoint {
                 Ok(u64::from_le_bytes(bytes))
             }),
         })
+    }
+    /// Bounds each recovery callback independently from the handler.
+    pub fn with_recovery_timeout(mut self, timeout: Duration) -> Result<Self, DriverError> {
+        if !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&timeout) {
+            return Err(DriverError::Invalid);
+        }
+        self.recovery_timeout = timeout;
+        Ok(self)
     }
     /// Installs endpoint-local receive sampling; sending uses sending policies.
     pub fn with_circuit(mut self, circuit: CircuitBreaker) -> Result<Self, DriverError> {
@@ -159,6 +169,10 @@ impl InMemoryEndpoint {
     }
     /// Enqueues one validated identity. Duplicate identities are refused.
     pub fn enqueue(&mut self, delivery: MemoryDelivery) -> Result<(), DriverError> {
+        delivery
+            .envelope
+            .require_legacy_dispatch()
+            .map_err(|_| DriverError::Invalid)?;
         if self.deliveries.len() == self.capacity
             || delivery.status != MemoryStatus::Ready
             || self
@@ -179,6 +193,10 @@ impl InMemoryEndpoint {
     /// Redacted envelope Debug keeps diagnostic inspection payload-free.
     pub fn deliveries(&self) -> &[MemoryDelivery] {
         &self.deliveries
+    }
+    /// Receive circuit cooldown, independent of policy or quota pauses.
+    pub fn circuit_pause_until(&self) -> Option<Duration> {
+        self.circuit.as_ref().and_then(CircuitBreaker::paused_until)
     }
     /// The next eligible queue identity in actual queue-tail order. An endpoint
     /// pause or active claim makes no additional work eligible.
@@ -317,10 +335,34 @@ impl InMemoryEndpoint {
         self.deliveries[index].status = MemoryStatus::Active;
         handler.handle(self, original).await
     }
+    /// Settles the next eligible unknown envelope without fabricating wire bytes.
+    pub async fn handle_next_unknown(
+        &mut self,
+        handler: &mut crate::UnknownMessageHandler,
+        original: Option<&[u8]>,
+        now: Duration,
+    ) -> Result<crate::UnknownMessageReport, DriverError> {
+        let envelope = self
+            .next_ready(now)
+            .ok_or(DriverError::Custody)?
+            .envelope
+            .clone();
+        handler.validate_delivery(&envelope, original)?;
+        let position = self
+            .queue
+            .iter()
+            .position(|index| self.deliveries[*index].envelope.id() == envelope.id())
+            .ok_or(DriverError::Custody)?;
+        let index = self.queue.remove(position).ok_or(DriverError::Custody)?;
+        self.active = Some(index);
+        self.deliveries[index].status = MemoryStatus::Active;
+        handler.settle(self, &envelope, original).await
+    }
     /// Executes at most one queued item (plus explicitly authorized inline
     /// retries). Cancellation drops the running future and retains the item.
     /// Closures receive owned wire copies, not mutable endpoint messages. If
     /// this future itself is dropped, call `recover_interrupted` before reuse.
+    /// UTC quotas use their wall clock; `now` still drives endpoint scheduling.
     pub async fn run_once<F, Fut>(
         &mut self,
         executor: &PolicyExecutor,
@@ -429,13 +471,14 @@ impl InMemoryEndpoint {
                     // retaining the first one.
                     let _permit = match &quota {
                         Some(quota) => {
-                            let (admission, quota_now) = if joined {
+                            let use_quota_clock = joined || quota.uses_utc_clock();
+                            let (admission, quota_now) = if use_quota_clock {
                                 quota.acquire_current().map_err(|_| DriverError::Invalid)?
                             } else { (quota.acquire(current).map_err(|_| DriverError::Invalid)?, current) };
                             match admission {
                             crate::QuotaAdmission::Granted(permit) => Some(permit),
                             crate::QuotaAdmission::Limited { retry_at } => {
-                                let retry_at = if joined {
+                                    let retry_at = if use_quota_clock {
                                     let local_now = now.checked_add(started.elapsed()).ok_or(DriverError::Invalid)?;
                                     retry_at.map(|due| local_now.checked_add(due.saturating_sub(quota_now)).ok_or(DriverError::Invalid)).transpose()?
                                 } else { retry_at };
@@ -538,6 +581,10 @@ impl InMemoryEndpoint {
     }
 }
 impl PolicyExecutorDriver for InMemoryEndpoint {
+    fn recovery_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.recovery_timeout
+    }
+
     async fn transition(&mut self, transition: Transition) -> Result<(), DriverError> {
         let index = self.active.ok_or(DriverError::Custody)?;
         let delivery = &mut self.deliveries[index];

@@ -13,6 +13,15 @@ use uuid::Uuid;
 
 use crate::{Error, Scope, Store};
 
+mod boundary;
+use boundary::BoundaryFence;
+pub use boundary::{BoundaryDecision, BoundaryExistence, LoadedBoundary, TaggedEvent, TaggedWrite};
+mod rebuild;
+mod versioned_views;
+pub use versioned_views::{AssignedProjectionView, ProjectionVersion};
+mod relay;
+pub use relay::{EventRelay, EventRelayMappings, RelayContracts};
+
 /// Event persistence, optimistic concurrency, or deterministic application failure.
 /// Error text never includes event bodies.
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +33,9 @@ pub enum EventError {
     /// The shared transaction or outbox operation failed.
     #[error("event transaction operation failed")]
     Transaction(#[from] Error),
+    /// The assigned view no longer holds its database fence.
+    #[error("event projection assignment is invalid or stale")]
+    Assignment(#[from] crate::cluster::ClusterError),
     /// Encoding, decoding, or an explicit upcaster failed.
     #[error("event wire conversion failed")]
     Wire(#[from] WireError),
@@ -38,9 +50,21 @@ pub enum EventError {
         /// Current revision, or zero for a nonexistent stream.
         actual: u64,
     },
+    /// A matching event committed after the boundary was loaded.
+    #[error("event boundary changed since it was loaded")]
+    BoundaryConflict,
+    /// The caller required at least one matching event, but found none.
+    #[error("required event boundary does not exist")]
+    BoundaryMissing,
+    /// There are more matching events than the decision's event limit.
+    #[error("event boundary exceeds the configured decision limit")]
+    BoundaryLimitExceeded,
     /// A stream cannot change its aggregate contract or epoch.
     #[error("event stream aggregate contract or epoch differs")]
     AggregateMismatch,
+    /// Rehydration required previously persisted state, but the stream is absent.
+    #[error("required aggregate stream is missing")]
+    MissingAggregate,
     /// An event UUID was reused within this tenant, even with identical content.
     #[error("event identity already exists")]
     DuplicateEvent,
@@ -250,7 +274,7 @@ impl Scope<'_> {
         let operation = EventOperation::new(self);
         let result = operation
             .scope
-            .append_events_inner(stream, expected, events)
+            .append_events_inner(stream, expected, untagged(events), None)
             .await;
         operation.finish(result)
     }
@@ -275,20 +299,22 @@ impl Scope<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             operation
                 .scope
-                .append_events_inner(stream, expected, &events)
+                .append_events_inner(stream, expected, untagged(&events), None)
                 .await
         }
         .await;
         operation.finish(result)
     }
 
-    async fn append_events_inner(
+    async fn append_events_inner<'event>(
         &mut self,
         stream: &EventStream,
         expected: ExpectedRevision,
-        events: &[Envelope],
+        events: impl ExactSizeIterator<Item = TaggedEvent<'event>> + Send,
+        boundary: Option<&BoundaryFence>,
     ) -> Result<AppendResult, EventError> {
-        if !(1..=256).contains(&events.len())
+        let count = events.len();
+        if !(1..=256).contains(&count)
             || matches!(expected, ExpectedRevision::Exact(0))
             || matches!(expected, ExpectedRevision::Exact(n) if n > i64::MAX as u64)
         {
@@ -296,14 +322,15 @@ impl Scope<'_> {
                 "invalid append batch or expected revision",
             ));
         }
-        let mut identities = HashSet::with_capacity(events.len());
-        let mut bytes = Vec::with_capacity(events.len());
+        let mut identities = HashSet::with_capacity(count);
+        let mut rows = Vec::with_capacity(count);
         for event in events {
-            event.validate(Default::default())?;
-            if !identities.insert(event.id()) {
+            event.envelope.require_legacy_dispatch()?;
+            event.envelope.validate(Default::default())?;
+            if !identities.insert(event.envelope.id()) {
                 return Err(EventError::DuplicateEvent);
             }
-            bytes.push(event.to_vec()?);
+            rows.push((event.envelope.id(), event.envelope.to_vec()?, event.tags));
         }
         sqlx::query("INSERT INTO raddle_event_tenants(tenant) VALUES($1) ON CONFLICT DO NOTHING")
             .bind(&stream.tenant)
@@ -312,7 +339,10 @@ impl Scope<'_> {
         // The tuple write both serializes commit order and fences stale RR/SSI
         // snapshots. Merely locking a row would not refresh a fixed snapshot.
         let last: i64 = sqlx::query_scalar("UPDATE raddle_event_tenants SET position=position+$2 WHERE tenant=$1 RETURNING position")
-            .bind(&stream.tenant).bind(events.len() as i64).fetch_one(self.connection()).await?;
+            .bind(&stream.tenant).bind(count as i64).fetch_one(self.connection()).await?;
+        if let Some(boundary) = boundary {
+            boundary.check(self.connection()).await?;
+        }
         let current = self.stream_revision(stream).await?;
         let actual = current.unwrap_or(0);
         let matches = match expected {
@@ -323,7 +353,7 @@ impl Scope<'_> {
             return Err(EventError::RevisionConflict { expected, actual });
         }
         let revision = actual
-            .checked_add(events.len() as u64)
+            .checked_add(count as u64)
             .filter(|n| *n <= i64::MAX as u64)
             .ok_or(EventError::Invalid("stream revision exhausted"))?;
         if current.is_none() {
@@ -331,11 +361,11 @@ impl Scope<'_> {
                 .bind(&stream.tenant).bind(stream.id).bind(&stream.aggregate).bind(stream.epoch as i32)
                 .execute(self.connection()).await?;
         }
-        let first = last - events.len() as i64 + 1;
-        for (index, (event, bytes)) in events.iter().zip(bytes).enumerate() {
-            let inserted = sqlx::query("INSERT INTO raddle_events(tenant,stream_id,revision,tenant_position,event_id,envelope) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(tenant,event_id) DO NOTHING")
-                .bind(&stream.tenant).bind(stream.id).bind((actual + index as u64 + 1) as i64)
-                .bind(first + index as i64).bind(event.id()).bind(bytes).execute(self.connection()).await?;
+        let first = last - count as i64 + 1;
+        for (index, (id, bytes, tags)) in rows.into_iter().enumerate() {
+            let inserted = sqlx::query("INSERT INTO raddle_events(tenant,stream_id,revision,tenant_position,event_id,envelope,boundary_tags) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(tenant,event_id) DO NOTHING")
+                 .bind(&stream.tenant).bind(stream.id).bind((actual + index as u64 + 1) as i64)
+                .bind(first + index as i64).bind(id).bind(bytes).bind(tags).execute(self.connection()).await?;
             if inserted.rows_affected() != 1 {
                 return Err(EventError::DuplicateEvent);
             }
@@ -435,6 +465,23 @@ impl Scope<'_> {
         operation.finish(result)
     }
 
+    /// Rehydrates an existing aggregate. An absent stream makes the operation
+    /// rollback-only, just like invalid recorded state.
+    pub async fn rehydrate_required<A: Aggregate>(
+        &mut self,
+        stream: &EventStream,
+        codecs: &Codecs,
+        page_size: u32,
+    ) -> Result<Rehydrated<A>, EventError> {
+        match self.rehydrate(stream, codecs, page_size).await? {
+            Some(aggregate) => Ok(aggregate),
+            None => {
+                self.mark_rollback_only();
+                Err(EventError::MissingAggregate)
+            }
+        }
+    }
+
     /// Folds a fixed stream head in bounded pages with registered pure upcasters.
     /// Missing contracts/versions, gaps, or failed transitions stop rehydration.
     pub async fn rehydrate<A: Aggregate>(
@@ -474,6 +521,13 @@ impl Scope<'_> {
     }
 }
 
+fn untagged(events: &[Envelope]) -> impl ExactSizeIterator<Item = TaggedEvent<'_>> {
+    events.iter().map(|envelope| TaggedEvent {
+        envelope,
+        tags: &[],
+    })
+}
+
 impl<'connection> Scope<'connection> {
     /// Applies a bounded page for one named projection/tenant/stream.
     /// Callback writes, outgoing `stage` calls, and checkpoint share this scope.
@@ -499,37 +553,57 @@ impl<'connection> Scope<'connection> {
             }
             sqlx::query("INSERT INTO raddle_event_checkpoints(projection,tenant,stream_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
                 .bind(projection).bind(&stream.tenant).bind(stream.id).execute(operation.scope.connection()).await?;
-            // A tuple write fences old fixed snapshots, as with append admission.
-            let previous: i64 = sqlx::query_scalar("UPDATE raddle_event_checkpoints SET revision=revision WHERE projection=$1 AND tenant=$2 AND stream_id=$3 RETURNING revision")
-                .bind(projection).bind(&stream.tenant).bind(stream.id).fetch_one(operation.scope.connection()).await?;
+            let previous = operation.scope.lock_projection(projection, stream).await?.ok_or(EventError::RevisionGap)?;
             // Refresh the head after waiting for the checkpoint lock: another
             // projector may have advanced while this transaction was waiting.
             let head = operation.scope.stream_revision(stream).await?.ok_or(EventError::RevisionGap)?;
-            if previous as u64 > head {
+            if previous > head {
                 return Err(EventError::RevisionGap);
             }
-            let events = operation.scope.event_page(stream, previous as u64, head, limit).await?;
+            let events = operation.scope.event_page(stream, previous, head, limit).await?;
             for event in &events {
                 apply(event, operation.scope).await?;
             }
-            let revision = events.last().map_or(previous as u64, |event| event.revision);
-            let changed = sqlx::query("UPDATE raddle_event_checkpoints SET revision=$4 WHERE projection=$1 AND tenant=$2 AND stream_id=$3 AND revision=$5")
-                .bind(projection).bind(&stream.tenant).bind(stream.id).bind(revision as i64).bind(previous)
-                .execute(operation.scope.connection()).await?;
-            if changed.rows_affected() != 1 {
-                return Err(EventError::RevisionGap);
-            }
-            Ok(ProjectionProgress { previous_revision: previous as u64, revision, applied: events.len() as u32 })
+            let revision = events.last().map_or(previous, |event| event.revision);
+            operation.scope.set_projection_revision(projection, stream, previous, revision).await?;
+            Ok(ProjectionProgress { previous_revision: previous, revision, applied: events.len() as u32 })
         }.await;
         operation.finish(result)
+    }
+
+    async fn lock_projection(
+        &mut self,
+        projection: &str,
+        stream: &EventStream,
+    ) -> Result<Option<u64>, EventError> {
+        // A tuple write fences old fixed snapshots, as with append admission.
+        let previous: Option<i64> = sqlx::query_scalar("UPDATE raddle_event_checkpoints SET revision=revision WHERE projection=$1 AND tenant=$2 AND stream_id=$3 RETURNING revision")
+            .bind(projection).bind(&stream.tenant).bind(stream.id).fetch_optional(self.connection()).await?;
+        Ok(previous.map(|revision| revision as u64))
+    }
+
+    async fn set_projection_revision(
+        &mut self,
+        projection: &str,
+        stream: &EventStream,
+        previous: u64,
+        revision: u64,
+    ) -> Result<(), EventError> {
+        let changed = sqlx::query("UPDATE raddle_event_checkpoints SET revision=$4 WHERE projection=$1 AND tenant=$2 AND stream_id=$3 AND revision=$5")
+            .bind(projection).bind(&stream.tenant).bind(stream.id).bind(revision as i64).bind(previous as i64)
+            .execute(self.connection()).await?;
+        if changed.rows_affected() != 1 {
+            return Err(EventError::RevisionGap);
+        }
+        Ok(())
     }
 }
 
 impl Store {
     /// Opens and commits one bounded, stream-isolated projection page.
     /// The host owns iteration, retry, scheduling, and error reporting. There is
-    /// no implicit skip/dead-letter policy and no checkpoint-reset operation.
-    /// Replay uses a new explicit projection name and separately owned view state.
+    /// no implicit skip/dead-letter policy. A view-only rebuild may use
+    /// [`Self::rebuild_stream_projection`] without resetting other checkpoints.
     pub async fn project_stream<F>(
         &self,
         projection: &str,

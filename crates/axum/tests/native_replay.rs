@@ -306,6 +306,90 @@ fn api_builder_after_restart(store: Store, mode: ReplayMode, calls: Arc<AtomicUs
 }
 
 #[sqlx::test(migrations = false)]
+async fn response_replay_isolates_routes_and_rejects_reordered_json(pool: PgPool) {
+    setup(&pool).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let body = r#"{"item":"shared","fail":false}"#;
+    let reordered = r#"{"fail":false,"item":"shared"}"#;
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap(),
+        serde_json::from_str::<Value>(reordered).unwrap()
+    );
+
+    for mode in [ReplayMode::SeparateClaim, ReplayMode::SameTransaction] {
+        let key = format!("route-isolation-{mode:?}");
+        let left_calls = Arc::new(AtomicUsize::new(0));
+        let right_calls = Arc::new(AtomicUsize::new(0));
+        let store = Store::new(pool.clone());
+        let mut runtime = RuntimeBuilder::default();
+        let left = registration(
+            &mut runtime,
+            store.clone(),
+            mode,
+            "/left",
+            Write::<0>::new(Arc::clone(&left_calls)),
+        );
+        let right = registration(
+            &mut runtime,
+            store,
+            mode,
+            "/right",
+            Write::<1>::new(Arc::clone(&right_calls)),
+        );
+        let mut builder = NativeApiBuilder::new(runtime.build(), auth);
+        builder.endpoint(left).unwrap().endpoint(right).unwrap();
+        let (url, task) = serve(&builder.build()).await;
+        let post = |path, body| {
+            client
+                .post(format!("{url}/{path}"))
+                .bearer_auth("allowed")
+                .header("idempotency-key", &key)
+                .header("content-type", "application/json")
+                .body(body)
+        };
+        let mut transactions = Vec::new();
+        for path in ["left", "right"] {
+            let first = post(path, body).send().await.unwrap();
+            assert_eq!(first.status(), 201);
+            assert_eq!(first.headers()["x-first-only"], "not-replayed");
+            let saved = first.bytes().await.unwrap();
+            let stored: Value = serde_json::from_slice(&saved).unwrap();
+            transactions.push(stored["transaction"].as_i64().unwrap());
+
+            assert_eq!(post(path, reordered).send().await.unwrap().status(), 422);
+            let repeat = post(path, body).send().await.unwrap();
+            assert_eq!(repeat.status(), 201);
+            assert_eq!(repeat.headers()["location"], "/committed/items");
+            assert!(!repeat.headers().contains_key("x-first-only"));
+            assert_eq!(repeat.bytes().await.unwrap(), saved);
+        }
+        assert_ne!(transactions[0], transactions[1]);
+        assert_eq!(left_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(right_calls.load(Ordering::SeqCst), 1);
+        let committed_answers: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM raddle_http_responses WHERE key = $1 AND status = 201",
+        )
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(committed_answers, 2);
+        let committed_effects: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM http_effects WHERE transaction_id = ANY($1)")
+                .bind(&transactions)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(committed_effects, 2);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[sqlx::test(migrations = false)]
 async fn concurrent_duplicates_failures_and_corrected_retry_only_repeat_failed_work(pool: PgPool) {
     setup(&pool).await;
     let client = reqwest::Client::new();
@@ -389,6 +473,89 @@ async fn concurrent_duplicates_failures_and_corrected_retry_only_repeat_failed_w
         .await
         .unwrap();
     assert_eq!(count, 20);
+}
+
+#[sqlx::test(migrations = false)]
+async fn different_fingerprints_observe_the_active_claim_commit_boundary(pool: PgPool) {
+    setup(&pool).await;
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    for (mode, active_mismatch_status) in [
+        (ReplayMode::SeparateClaim, 422),
+        (ReplayMode::SameTransaction, 409),
+    ] {
+        let key = format!("active-conflict-{mode:?}");
+        let winning = json!({"item":key}).to_string();
+        let conflicting = r#"{"item":"must-not-commit"}"#;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut endpoint = Write::<3>::new(Arc::clone(&calls));
+        endpoint.entered = Some(Arc::clone(&entered));
+        endpoint.release = Some(Arc::clone(&release));
+        let app = api(Store::new(pool.clone()), mode, endpoint);
+        let (url, server) = serve(&app).await;
+        let first = tokio::spawn({
+            let (client, url, key, body) =
+                (client.clone(), url.clone(), key.clone(), winning.clone());
+            async move { send(&client, &url, &key, &body, "allowed").await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            send(&client, &url, &key, &winning, "allowed")
+                .await
+                .status(),
+            409
+        );
+        assert_eq!(
+            send(&client, &url, &key, conflicting, "allowed")
+                .await
+                .status(),
+            active_mismatch_status
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.notify_one();
+        let first = first.await.unwrap();
+        assert_eq!(first.status(), 201);
+        let saved = first.bytes().await.unwrap();
+
+        assert_eq!(
+            send(&client, &url, &key, conflicting, "allowed")
+                .await
+                .status(),
+            422
+        );
+        let replay = send(&client, &url, &key, &winning, "allowed").await;
+        assert_eq!(replay.status(), 201);
+        assert_eq!(replay.headers()["location"], "/committed/items");
+        assert!(!replay.headers().contains_key("x-first-only"));
+        assert_eq!(replay.bytes().await.unwrap(), saved);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+    let items: Vec<String> = sqlx::query_scalar("SELECT item FROM http_business ORDER BY item")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        items,
+        [
+            "active-conflict-SameTransaction",
+            "active-conflict-SeparateClaim"
+        ]
+    );
+    let effects: i64 = sqlx::query_scalar("SELECT count(*) FROM http_effects")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(effects, 2);
 }
 
 #[sqlx::test(migrations = false)]
@@ -508,7 +675,11 @@ fn replay_crash_child() {
             endpoint.crash = Some(stage);
             let app = api(Store::new(pool), mode, endpoint);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            println!("NATIVE_HTTP_ADDR=http://{}", listener.local_addr().unwrap());
+            // Single-threaded libtest can leave its test-name prefix on the same line.
+            println!(
+                "\nNATIVE_HTTP_ADDR=http://{}",
+                listener.local_addr().unwrap()
+            );
             axum::serve(listener, app.router()).await.unwrap();
         });
 }
