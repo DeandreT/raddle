@@ -405,6 +405,73 @@ async fn provider_cooldown_is_persisted_and_respected_by_ordinary_sqlite_claims(
 }
 
 #[tokio::test]
+async fn exhausted_script_records_the_attempt_without_reusing_an_answer() {
+    use raddle_sqlite::callouts::{ModelProvider, ModelRequest, testing::ScriptError};
+
+    // Observe the provider error before the worker maps it to a retry.
+    struct CheckedScript(ScriptedProvider);
+    impl ModelProvider for CheckedScript {
+        type Error = ScriptError;
+
+        async fn complete(&self, request: ModelRequest) -> Result<String, Self::Error> {
+            let second = request.prompt == "second";
+            let result = self.0.complete(request).await;
+            if second {
+                assert!(matches!(&result, Err(ScriptError::Exhausted)));
+            }
+            result
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("exhausted.sqlite");
+    let store = Store::open(&path).await.unwrap();
+    store.migrate().await.unwrap();
+    let script = ScriptedProvider::new([ScriptStep::Answer("only answer".into())]);
+    let mut handler = CalloutHandler::new(CheckedScript(script.clone()), ModelDefaults::default());
+    handler.route_text(TEXT_RESULTS).unwrap();
+    let mut worker = Worker::try_new(store.clone(), Duration::from_secs(5)).unwrap();
+    handler.register(&mut worker).unwrap();
+
+    let first = Envelope::encode(&ModelCallout::ask_text("first")).unwrap();
+    let second = Envelope::encode(&ModelCallout::ask_text("second")).unwrap();
+    let mut jobs = Vec::new();
+    for call in [&first, &second] {
+        let mut scope = store.begin().await.unwrap();
+        jobs.push(enqueue(&mut scope, call).await);
+        scope.commit(Utc::now()).await.unwrap();
+        assert!(worker.run_once().await.unwrap());
+    }
+    let requests = script.take_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].prompt, "first");
+    assert_eq!(requests[1].prompt, "second");
+    drop(worker);
+    store.close().await;
+
+    let reopened = Store::open(&path).await.unwrap();
+    assert_job(&reopened, jobs[0], "completed", 1).await;
+    assert_job(&reopened, jobs[1], "ready", 1).await;
+    let mut scope = reopened.begin().await.unwrap();
+    let answers: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT envelope FROM raddle_jobs WHERE destination = ?")
+            .bind(TEXT_RESULTS)
+            .fetch_all(scope.connection())
+            .await
+            .unwrap();
+    scope.rollback().await.unwrap();
+    assert_eq!(answers.len(), 1);
+    let answer = Envelope::from_slice(&answers[0], Default::default()).unwrap();
+    assert_eq!(answer.causation_id(), Some(first.id()));
+    assert_eq!(answer.correlation_id(), Some(first.id()));
+    let result = answer.decode::<ModelTextResult>().unwrap();
+    assert_eq!(result.callout.prompt, "first");
+    assert_eq!(result.text, "only answer");
+    reopened.close().await;
+    fixture.close().unwrap();
+}
+
+#[tokio::test]
 async fn registered_callout_reopens_and_routes_only_successful_results() {
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path().join("callouts.sqlite");
