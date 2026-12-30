@@ -102,6 +102,18 @@ jobs:
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
 
+      - name: Run paired PostgreSQL queue tests with the Rust codec
+        run: >-
+          cargo nextest run -p raddle-postgres --locked --features wolverine-interop
+          --lib --test wolverine_interop -E '
+          test(=wolverine_interop::queue::late_legacy_detection_and_provision_cannot_restore_stale_layouts) |
+          test(=pg_config_preserves_literal_and_exhaustive_pattern) |
+          test(=pg_config_enforces_distinct_schemas_and_valid_identifiers) |
+          test(=paired_fresh_ties_reach_inbox_in_identity_order_with_legacy_senders) |
+          test(=paired_adoption_preserves_populated_tables_until_explicit_migration) |
+          test(=paired_repair_keeps_either_legacy_partner_and_its_message)'
+          --run-ignored all --test-threads 1 --retries 0 --no-tests fail
+
   dotnet:
     name: .NET binding (Linux x64)
     runs-on: ubuntu-24.04

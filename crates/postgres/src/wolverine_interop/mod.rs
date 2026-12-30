@@ -90,7 +90,7 @@ pub struct WolverinePgConfig {
     pub raddle_schema: String,
     /// Queue suffix producing `wolverine_queue_<queue_name>`.
     pub queue_name: String,
-    /// Whether `queue_order bigint` identity tie-breaking is enabled.
+    /// Create ordered tables and use identity ties when both tables support them.
     pub deterministic_ordering: bool,
     /// Whether ready sends and scheduled promotions emit `pg_notify('wolverine_queue_wakeup', ...)`.
     pub queue_notifications: bool,
@@ -117,7 +117,7 @@ impl WolverinePgConfig {
             transport_schema: WOLVERINE_PG_DEFAULT_TRANSPORT_SCHEMA.to_owned(),
             raddle_schema: WOLVERINE_PG_DEFAULT_RADDLE_SCHEMA.to_owned(),
             queue_name: queue_name.into(),
-            deterministic_ordering: false,
+            deterministic_ordering: true,
             queue_notifications: true,
             trusted_source: trusted_source.into(),
             trusted_tenant: trusted_tenant.into(),
@@ -139,7 +139,10 @@ impl WolverinePgConfig {
         self
     }
 
-    /// Enables or disables `queue_order` deterministic tie ordering.
+    /// `true` (the default) orders new tables and uses identity ties when
+    /// available. `false` selects timestamp-only creation and reads.
+    /// Neither setting changes existing tables. To migrate a legacy pair,
+    /// call [`WolverinePgQueue::upgrade_transport_ordering`] explicitly.
     pub fn with_deterministic_ordering(mut self, enabled: bool) -> Self {
         self.deterministic_ordering = enabled;
         self
