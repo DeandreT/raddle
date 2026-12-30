@@ -210,6 +210,38 @@ impl Parameters {
         Ok(self.header_parsed(alias)?.unwrap_or(default))
     }
 
+    /// Reads a list-valued header in wire order. Split each occurrence on commas,
+    /// trim entries and skip empty ones. Missing headers yield an empty list.
+    /// Strict mode rejects the whole list on a malformed item; lenient skips it.
+    /// Use only for simple lists, not quoted fields or credentials.
+    pub fn header_many<T: FromStr>(&self, alias: &str) -> Result<Vec<T>, Problem> {
+        let mut items = Vec::new();
+        for raw in self.headers.get_all(alias).iter() {
+            let raw = raw.to_str().map_err(|_| Problem::invalid(alias))?;
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(value) = parsed(Some(item), alias, self.header_policy)? {
+                    items.push(value);
+                }
+            }
+        }
+        Ok(items)
+    }
+
+    /// Keeps a collection property's initializer when no header item binds.
+    /// A strict parse failure still rejects the request before assignment.
+    pub fn header_optional_many<T: FromStr>(
+        &self,
+        alias: &str,
+        default: Option<Vec<T>>,
+    ) -> Result<Option<Vec<T>>, Problem> {
+        let items = self.header_many(alias)?;
+        Ok(if items.is_empty() {
+            default
+        } else {
+            Some(items)
+        })
+    }
+
     /// Borrows raw headers without treating caller-selected values as identity.
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
