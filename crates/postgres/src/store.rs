@@ -39,9 +39,25 @@ const ELIGIBLE: &str = "j.available_at <= $2 AND j.attempts < j.max_attempts
 
 enum ClaimMode<'a> {
     Ordinary,
+    ScopedInbox {
+        tenant: &'a str,
+        source: &'a str,
+    },
+    ExactRemote {
+        tenant: &'a str,
+        source: &'a str,
+        message: Uuid,
+        bytes: &'a [u8],
+        expires: Option<DateTime<Utc>>,
+    },
     DormantInbox,
-    Receipt { tenant: &'a str, jobs: &'a [Uuid] },
-    Recovery { cutoff: DateTime<Utc> },
+    Receipt {
+        tenant: &'a str,
+        jobs: &'a [Uuid],
+    },
+    Recovery {
+        cutoff: DateTime<Utc>,
+    },
 }
 
 /// PostgreSQL-backed inbox/outbox. Clones share SQLx's pool and copy store settings.
@@ -198,6 +214,39 @@ impl Store {
         .map(|(claims, _)| claims)
     }
 
+    /// Claims one due or abandoned ordinary local delivery for this exact route.
+    /// The same scope fences the terminal sweep. Uses the database clock.
+    pub async fn claim_scoped_inbox(
+        &self,
+        tenant: &str,
+        source: &str,
+        destination: &str,
+        lease: Duration,
+    ) -> Result<Option<Claim>, Error> {
+        raddle::SubscriptionName::try_new(destination)
+            .map_err(|_| Error::Invalid("invalid destination alias"))?;
+        if [tenant, source]
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 128 || s.contains('\0'))
+        {
+            return Err(Error::Invalid("invalid inbox scope"));
+        }
+        let now = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?;
+        let (mut claims, _) = self
+            .claim_inner(
+                &[DeliveryKind::Local.as_str()],
+                Some(&[destination]),
+                1,
+                lease,
+                now,
+                ClaimMode::ScopedInbox { tenant, source },
+            )
+            .await?;
+        Ok(claims.pop())
+    }
+
     pub(crate) async fn claim_registered(
         &self,
         destinations: &[&str],
@@ -234,6 +283,48 @@ impl Store {
         )
         .await
         .map(|(claims, _)| claims)
+    }
+
+    pub(crate) async fn claim_exact_remote(
+        &self,
+        source: &str,
+        tenant: &str,
+        envelope: &raddle::wire::Envelope,
+        delivery: &crate::Delivery,
+        lease: Duration,
+    ) -> Result<Option<Claim>, Error> {
+        delivery.validate()?;
+        if delivery.kind != DeliveryKind::Remote
+            || [source, tenant]
+                .iter()
+                .any(|v| v.is_empty() || v.len() > 128 || v.contains('\0'))
+        {
+            return Err(Error::Invalid("invalid remote receipt"));
+        }
+        let now = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await?;
+        if now < delivery.available_at {
+            return Ok(None);
+        }
+        let bytes = envelope.to_vec()?;
+        let (mut claims, _) = self
+            .claim_inner(
+                &[DeliveryKind::Remote.as_str()],
+                Some(&[&delivery.destination]),
+                1,
+                lease,
+                now,
+                ClaimMode::ExactRemote {
+                    tenant,
+                    source,
+                    message: envelope.id(),
+                    bytes: &bytes,
+                    expires: delivery.expires_at,
+                },
+            )
+            .await?;
+        Ok(claims.pop())
     }
 
     pub(crate) async fn claim_remote_receipt(
@@ -361,7 +452,24 @@ impl Store {
             )
             .ok_or(Error::Invalid("lease timestamp overflow"))?;
         let dormant = matches!(mode, ClaimMode::DormantInbox);
+        let exact = match mode {
+            ClaimMode::ExactRemote {
+                source,
+                message,
+                bytes,
+                expires,
+                ..
+            } => Some((source, message, bytes, expires)),
+            _ => None,
+        };
+        let scoped_source = match mode {
+            ClaimMode::ScopedInbox { source, .. } => Some(source),
+            _ => None,
+        };
         let (cutoff, terminal_limit, tenant, jobs) = match mode {
+            ClaimMode::ScopedInbox { tenant, .. } | ClaimMode::ExactRemote { tenant, .. } => {
+                (now, Some(1), Some(tenant), None)
+            }
             ClaimMode::Ordinary | ClaimMode::DormantInbox => (now, None, None, None),
             ClaimMode::Receipt { tenant, jobs } => (now, None, Some(tenant), Some(jobs)),
             ClaimMode::Recovery { cutoff } => (cutoff, Some(i64::from(limit)), None, None),
@@ -376,28 +484,41 @@ impl Store {
         let expired = if dormant {
             0
         } else {
-            sqlx::query(&format!(
+            let filter = if scoped_source.is_some() {
+                format!(" AND j.source=$8 AND {ORDINARY_INBOX_CUSTODY}")
+            } else if exact.is_some() {
+                " AND j.source=$8 AND j.message_id=$9 AND j.envelope=$10 AND j.expires_at IS NOT DISTINCT FROM $11".into()
+            } else {
+                String::new()
+            };
+            let sql = format!(
             "WITH expired AS (
                 SELECT j.id FROM raddle_jobs j
-                WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND {TERMINAL}
+                WHERE {CLAIM_SCOPE} AND {READY_OR_STALE} AND {TERMINAL}{filter}
                 LIMIT $7 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE raddle_jobs j SET status='dead',
                 last_error=CASE WHEN j.expires_at <= $4 THEN 'expired' ELSE 'attempts-exhausted' END,
                 owner=NULL,lease_until=NULL FROM expired e WHERE j.id=e.id",
-        ))
-        .bind(kinds)
-        .bind(cutoff)
-        .bind(destinations)
-        .bind(now)
-        .bind(tenant)
-        .bind(jobs)
-        // Existing claim entry points keep their expiry sweep. A pass bounds
-        // terminalization separately from its batch of sends.
-        .bind(terminal_limit)
-        .execute(&mut *transaction)
-        .await?
-            .rows_affected()
+        );
+            let query = sqlx::query(&sql)
+                .bind(kinds)
+                .bind(cutoff)
+                .bind(destinations)
+                .bind(now)
+                .bind(tenant)
+                .bind(jobs)
+                // Existing claim entry points keep their expiry sweep. A pass bounds
+                // terminalization separately from its batch of sends.
+                .bind(terminal_limit);
+            let query = if let Some(source) = scoped_source {
+                query.bind(source)
+            } else if let Some((source, message, bytes, expires)) = exact {
+                query.bind(source).bind(message).bind(bytes).bind(expires)
+            } else {
+                query
+            };
+            query.execute(&mut *transaction).await?.rows_affected()
         };
         let order = if kinds.contains(&DeliveryKind::Remote.as_str()) && jobs.is_none() {
             // A failed send becomes eligible at its retry time; an abandoned
@@ -411,21 +532,41 @@ impl Store {
         } else {
             (READY_OR_STALE, "TRUE")
         };
-        let rows = sqlx::query(
-            &format!("WITH candidates AS (
+        let filter = if scoped_source.is_some() {
+            format!(" AND j.source=$10 AND {ORDINARY_INBOX_CUSTODY}")
+        } else if exact.is_some() {
+            " AND j.source=$10 AND j.message_id=$11 AND j.envelope=$12 AND j.expires_at IS NOT DISTINCT FROM $13".into()
+        } else {
+            String::new()
+        };
+        let sql = format!("WITH candidates AS (
                 SELECT j.id FROM raddle_jobs j
-                 WHERE {CLAIM_SCOPE} AND {ownership} AND {custody} AND {ELIGIBLE}
+                 WHERE {CLAIM_SCOPE} AND {ownership} AND {custody} AND {ELIGIBLE}{filter}
                 ORDER BY {order} LIMIT $7 FOR UPDATE OF j SKIP LOCKED
             )
             UPDATE raddle_jobs j
             SET status='active', owner=$8, lease_until=$9, generation=generation+1, attempts=attempts+1
             FROM candidates c WHERE j.id=c.id
             RETURNING j.id,j.owner,j.generation,j.envelope,j.source,j.tenant,j.destination,j.kind,
-                      j.attempts,j.max_attempts,j.kafka_topic,j.kafka_partition,j.kafka_offset"),
-        )
-        .bind(kinds).bind(cutoff).bind(destinations).bind(now)
-        .bind(tenant).bind(jobs).bind(i64::from(limit)).bind(Uuid::new_v4()).bind(until)
-        .fetch_all(&mut *transaction).await?;
+                      j.attempts,j.max_attempts,j.kafka_topic,j.kafka_partition,j.kafka_offset");
+        let query = sqlx::query(&sql)
+            .bind(kinds)
+            .bind(cutoff)
+            .bind(destinations)
+            .bind(now)
+            .bind(tenant)
+            .bind(jobs)
+            .bind(i64::from(limit))
+            .bind(Uuid::new_v4())
+            .bind(until);
+        let query = if let Some(source) = scoped_source {
+            query.bind(source)
+        } else if let Some((source, message, bytes, expires)) = exact {
+            query.bind(source).bind(message).bind(bytes).bind(expires)
+        } else {
+            query
+        };
+        let rows = query.fetch_all(&mut *transaction).await?;
         let claims = rows
             .iter()
             .map(|row| {
@@ -508,20 +649,77 @@ impl Store {
 
     /// Conditionally marks a confirmed outgoing delivery complete.
     pub async fn complete(&self, claim: &Claim, now: DateTime<Utc>) -> Result<(), Error> {
+        Self::complete_on(&self.pool, claim, now).await?;
+        #[cfg(feature = "store-metrics")]
+        if let Some(metrics) = &self.metrics {
+            metrics.record_settlement("completed");
+        }
+        Ok(())
+    }
+
+    async fn complete_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
+        claim: &Claim,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
         if claim.grouping_mode.is_some() {
             return Err(Error::Invalid("grouped job requires scoped completion"));
         }
         let changed = sqlx::query("UPDATE raddle_jobs SET status='completed',completed_at=$4,owner=NULL,lease_until=NULL,last_error=NULL WHERE id=$1 AND owner=$2 AND generation=$3 AND status='active' AND lease_until > $4")
-            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).execute(&self.pool).await?;
+            .bind(claim.id).bind(claim.owner).bind(claim.generation).bind(now).execute(executor).await?;
         if changed.rows_affected() == 1 {
-            #[cfg(feature = "store-metrics")]
-            if let Some(metrics) = &self.metrics {
-                metrics.record_settlement("completed");
-            }
             Ok(())
         } else {
             Err(Error::StaleClaim)
         }
+    }
+
+    // No transaction spans broker I/O. Waiting for this exact generation can
+    // consume the execution lease. Sample the claim's clock only after locking.
+    pub(crate) async fn settle_publication(
+        &self,
+        claim: &Claim,
+        failure: Option<(FailureDisposition, &'static str)>,
+        policy: RetryPolicy,
+        database_clock: bool,
+    ) -> Result<JobStatus, Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "SELECT id FROM raddle_jobs WHERE id=$1 AND owner=$2
+            AND generation=$3 AND status='active' FOR UPDATE",
+        )
+        .bind(claim.id)
+        .bind(claim.owner)
+        .bind(claim.generation)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::StaleClaim)?;
+        let now = if database_clock {
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await?
+        } else {
+            Utc::now()
+        };
+        let status = if let Some((disposition, code)) = failure {
+            Self::fail_on(&mut *tx, claim, disposition, policy, code, now).await?;
+            if claim.terminal(disposition) {
+                JobStatus::Dead
+            } else {
+                JobStatus::Ready
+            }
+        } else {
+            Self::complete_on(&mut *tx, claim, now).await?;
+            JobStatus::Completed
+        };
+        tx.commit().await?;
+        #[cfg(feature = "store-metrics")]
+        if let Some((disposition, _)) = failure {
+            self.record_failure_settlement(claim, disposition);
+        } else if let Some(metrics) = &self.metrics {
+            metrics.record_settlement("completed");
+        }
+        Ok(status)
     }
 
     /// Returns an interrupted outbox claim without recording a send outcome.

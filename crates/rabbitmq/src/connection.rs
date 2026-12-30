@@ -431,7 +431,40 @@ pub struct Publisher {
     retry_missing_queues: bool,
     _connection: Arc<lapin::Connection>,
 }
+
+/// Result at the mandatory publisher-confirm boundary, before durable settlement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// Broker ACK without a mandatory return.
+    Confirmed,
+    /// Broker returned the publication.
+    Unroutable,
+    /// Broker negatively acknowledged the publication.
+    Nacked,
+    /// Local validation failed or the publication expired before sending.
+    Rejected,
+    /// No definitive confirmation was available.
+    Uncertain,
+}
 impl Transport for Publisher {
+    fn supports_confirmed_expiration(&self) -> bool {
+        true
+    }
+
+    async fn publish_scoped_expiring_confirmed(
+        &self,
+        destination: &str,
+        tenant: &str,
+        envelope: &Envelope,
+        expires_at: SystemTime,
+    ) -> Result<(), TransportError> {
+        self.preflight_publish(destination, Some(tenant))?;
+        let (bytes, properties) = Self::encode_publication(envelope, Some(expires_at))?
+            .ok_or(TransportError::Rejected)?;
+        self.publish_native_to(destination, None, &bytes, &properties)
+            .await
+    }
+
     fn supports_expiration(&self) -> bool {
         true
     }
@@ -514,6 +547,26 @@ impl Publisher {
         })
     }
 
+    /// Sends a persistent envelope and distinguishes a return from a missing
+    /// confirmation. An elapsed deadline never produces a synthetic ACK.
+    pub async fn publish_observed(
+        &self,
+        destination: &str,
+        envelope: &Envelope,
+        expires_at: Option<SystemTime>,
+    ) -> PublishOutcome {
+        let Ok(Some((bytes, properties))) = Self::encode_publication(envelope, expires_at) else {
+            return PublishOutcome::Rejected;
+        };
+        match self.mandatory(destination, None, &bytes, &properties).await {
+            Ok(Confirmation::Ack(None)) => PublishOutcome::Confirmed,
+            Ok(Confirmation::Ack(Some(_))) => PublishOutcome::Unroutable,
+            Ok(Confirmation::Nack(_)) => PublishOutcome::Nacked,
+            Err(TransportError::Rejected) => PublishOutcome::Rejected,
+            _ => PublishOutcome::Uncertain,
+        }
+    }
+
     async fn publish_envelope(
         &self,
         destination: &str,
@@ -521,6 +574,17 @@ impl Publisher {
         envelope: &Envelope,
         expires_at: Option<SystemTime>,
     ) -> Result<(), TransportError> {
+        let Some((bytes, properties)) = Self::encode_publication(envelope, expires_at)? else {
+            return Ok(());
+        };
+        self.publish_native_to(destination, topic, &bytes, &properties)
+            .await
+    }
+
+    fn encode_publication(
+        envelope: &Envelope,
+        expires_at: Option<SystemTime>,
+    ) -> Result<Option<(Vec<u8>, BasicProperties)>, TransportError> {
         let bytes = envelope.to_vec().map_err(|_| TransportError::Rejected)?;
         let mut properties = BasicProperties::default()
             .with_delivery_mode(2)
@@ -528,17 +592,16 @@ impl Publisher {
             .with_message_id(envelope.id().to_string().into());
         if let Some(expires_at) = expires_at {
             let Ok(remaining) = expires_at.duration_since(SystemTime::now()) else {
-                return Ok(());
+                return Ok(None);
             };
             if remaining.is_zero() {
-                return Ok(());
+                return Ok(None);
             }
             // Do not round a still-live delivery down to zero milliseconds.
             let milliseconds = remaining.as_nanos().div_ceil(1_000_000);
             properties = properties.with_expiration(milliseconds.to_string().into());
         }
-        self.publish_native_to(destination, topic, &bytes, &properties)
-            .await
+        Ok(Some((bytes, properties)))
     }
 
     /// Publishes an explicitly mapped body with bounded native properties.
@@ -690,6 +753,29 @@ impl Publisher {
         body: &[u8],
         properties: &BasicProperties,
     ) -> Result<(), TransportError> {
+        let confirm = self.mandatory(destination, topic, body, properties).await?;
+        match confirm {
+            Confirmation::Ack(None) => Ok(()),
+            Confirmation::Ack(Some(returned))
+                if self.retry_missing_queues
+                    && self.routes[destination].exchange.is_empty()
+                    && returned.reply_code == 312 =>
+            {
+                Err(TransportError::Transient)
+            }
+            Confirmation::Ack(Some(_)) => Err(TransportError::Rejected),
+            Confirmation::Nack(_) => Err(TransportError::Transient),
+            Confirmation::NotRequested => Err(TransportError::Rejected),
+        }
+    }
+
+    async fn mandatory(
+        &self,
+        destination: &str,
+        topic: Option<&str>,
+        body: &[u8],
+        properties: &BasicProperties,
+    ) -> Result<Confirmation, TransportError> {
         let route = self
             .routes
             .get(destination)
@@ -697,8 +783,7 @@ impl Publisher {
         if !native::within_limits(body, properties) {
             return Err(TransportError::Rejected);
         }
-        let confirm = self
-            .channel
+        self.channel
             .basic_publish(
                 route.exchange.clone().into(),
                 topic.unwrap_or(&route.routing_key).into(),
@@ -712,20 +797,7 @@ impl Publisher {
             .await
             .map_err(|_| TransportError::Transient)?
             .await
-            .map_err(|_| TransportError::Transient)?;
-        match confirm {
-            Confirmation::Ack(None) => Ok(()),
-            Confirmation::Ack(Some(returned))
-                if self.retry_missing_queues
-                    && route.exchange.is_empty()
-                    && returned.reply_code == 312 =>
-            {
-                Err(TransportError::Transient)
-            }
-            Confirmation::Ack(Some(_)) => Err(TransportError::Rejected),
-            Confirmation::Nack(_) => Err(TransportError::Transient),
-            Confirmation::NotRequested => Err(TransportError::Rejected),
-        }
+            .map_err(|_| TransportError::Transient)
     }
     /// Checks a logical source queue and failure alias before starting intake.
     /// Broker bindings and the actual delivery route are unknown until runtime.
