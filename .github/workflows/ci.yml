@@ -65,7 +65,8 @@ jobs:
         with:
           persist-credentials: false
       - *native-dependencies
-      - name: Install cargo-nextest
+      - &install-nextest
+        name: Install cargo-nextest
         run: |
           archive=cargo-nextest-0.9.151-x86_64-unknown-linux-gnu.tar.gz
           curl -fsSL --retry 3 "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.151/$archive" -o "$RUNNER_TEMP/$archive"
@@ -75,3 +76,53 @@ jobs:
         run: cargo nextest run --workspace --lib --tests --locked --features "$TEST_FEATURES"
       - name: Run doctests
         run: cargo test --workspace --doc --locked --features "$TEST_FEATURES"
+
+  dotnet:
+    name: .NET binding (Linux x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: "true"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - *native-dependencies
+      - *install-nextest
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          global-json-file: bindings/dotnet/global.json
+      - name: Test the independent ABI workspace and build the shared library
+        run: |
+          manifest=bindings/dotnet/native/Cargo.toml
+          cargo fetch --manifest-path "$manifest" --locked
+          cargo fmt --manifest-path "$manifest" --check
+          cargo clippy --manifest-path "$manifest" --locked --offline --all-targets -- -D warnings
+          cargo nextest run --manifest-path "$manifest" --locked --offline --lib --retries 0 --no-tests fail
+          cargo build --manifest-path "$manifest" --locked --offline --release
+      - name: Run the managed consumer against this build
+        working-directory: bindings/dotnet
+        shell: bash
+        run: |
+          test "$(dotnet --version)" = 10.0.114
+          mkdir "$RUNNER_TEMP/empty-feed"
+          project=src/Consumer/Consumer.csproj
+          dotnet restore "$project" --locked-mode --source "$RUNNER_TEMP/empty-feed"
+          dotnet build "$project" -c Release --no-restore
+          out=src/Consumer/bin/Release/net10.0
+          cp native/target/release/libraddle_native.so "$out/"
+          cd "$out"
+          timeout --kill-after=10s 90s dotnet Consumer.dll | tee "$RUNNER_TEMP/consumer.log"
+          grep -Fx 'Pre-cancelled admission preserved the only slot.' "$RUNNER_TEMP/consumer.log"
+          grep -Fx 'Raddle managed consumer passed.' "$RUNNER_TEMP/consumer.log"
+      - name: Reject an incomplete v1 library before native host creation
+        working-directory: bindings/dotnet
+        shell: bash
+        run: |
+          probe=$(mktemp -d "$RUNNER_TEMP/incomplete.XXXXXXXX")
+          cp src/Consumer/bin/Release/net10.0/{Consumer.dll,Consumer.deps.json,Consumer.runtimeconfig.json,Raddle.dll} "$probe/"
+          cc -shared -fPIC -I native/include src/Consumer/incomplete.c -o "$probe/libraddle_native.so"
+          cd "$probe"
+          timeout --kill-after=5s 15s dotnet Consumer.dll --expect-incomplete-abi | tee probe.log
+          grep -Fx 'Raddle ABI v1 missing raddle_v1_close.' probe.log
