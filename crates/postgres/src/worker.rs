@@ -385,6 +385,20 @@ impl Worker {
         Ok(())
     }
 
+    /// Exact names used for handler lookup, before codec migration. A worker
+    /// cannot describe another pool or an unregistered destination.
+    pub fn registered_contracts<'a>(
+        &'a self,
+        store: &Store,
+        destination: &'a str,
+    ) -> Option<impl Iterator<Item = &'a str> + 'a> {
+        let names = self
+            .handlers
+            .keys()
+            .filter_map(move |(queue, name)| (queue == destination).then_some(name.as_str()));
+        (self.store.shares_pool(store) && names.clone().next().is_some()).then_some(names)
+    }
+
     /// Processes one bounded batch from registered destination queues only.
     /// Other queues, including their expiry sweep, remain untouched. Workers
     /// sharing a destination must register its complete contract set.

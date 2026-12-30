@@ -201,6 +201,16 @@ impl DurableEndpoint {
         self.handlers.keys().chain(self.policy_handlers.keys())
     }
 
+    /// Direct and policy handler identities for this exact pool and endpoint.
+    /// Reading this inventory does not start the receiver.
+    pub fn registered_contracts(
+        &self,
+        store: &Store,
+        destination: &str,
+    ) -> Option<impl Iterator<Item = &(String, u32)>> {
+        (self.name == destination && self.store.shares_pool(store)).then(|| self.contracts())
+    }
+
     /// Binds the same frozen application routes used for durable admission.
     /// Handlers can return `context.returned(...)` instead of assembling aliases.
     /// Typed tracking waits observe committed completion and persisted terminal
