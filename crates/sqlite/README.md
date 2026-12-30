@@ -148,6 +148,18 @@ transactional writes. External effects are outside that guarantee. Expiration
 does not free a key by itself: the application must call
 `Store::delete_expired_logical_claims` for the selected mode.
 
+For independent reservations, call `Store::enable_logical_claim_recovery`
+after enabling the selected logical table. This explicit upgrade adds a
+nullable envelope UUID to that table only. Opening the file and applying
+messaging migrations leave logical tables unchanged. Existing claims and
+reservations made before the upgrade remain ownerless.
+
+`reserve_logical_claim` uses the exact file-wide key. Only the same envelope
+can extend an owned reservation. `logical_claim_exists` leaves expiry intact.
+`release_logical_claim` requires the matching UUID; `None` explicitly removes
+an ownerless claim, including one protecting a completed effect. Keep physical
+delivery exclusive even when renewing a reservation.
+
 - [Backend guarantees and qualification](https://github.com/DeandreT/raddle/blob/main/docs/adapters.md)
 - [Staging, destination admission and lease boundaries](https://github.com/DeandreT/raddle/blob/main/docs/sqlite-custody.md)
 - [Source repository and Git dependency usage](https://github.com/DeandreT/raddle)
