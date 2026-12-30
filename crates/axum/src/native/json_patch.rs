@@ -292,8 +292,8 @@ fn apply_one(doc: &mut Option<Value>, operation: &PatchOperation) -> Option<()> 
     }
 }
 
-// JSON numbers compare by value, including 1 and 1.0. Avoid rounding large
-// integers through f64 when comparing an integer with a float.
+// At ±2^53 even a neighboring integer can round to the same parsed float.
+// Reject mixed comparisons there and beyond, while retaining 1 == 1.0.
 fn equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Array(a), Value::Array(b)) => {
@@ -308,9 +308,9 @@ fn equal(left: &Value, right: &Value) -> bool {
                 .as_i64()
                 .map(i128::from)
                 .or_else(|| int.as_u64().map(i128::from));
-            float
-                .as_f64()
-                .is_some_and(|n| n.fract() == 0.0 && Some(n as i128) == int)
+            float.as_f64().is_some_and(|n| {
+                n.abs() < 9_007_199_254_740_992.0 && n.fract() == 0.0 && Some(n as i128) == int
+            })
         }
         _ => left == right,
     }

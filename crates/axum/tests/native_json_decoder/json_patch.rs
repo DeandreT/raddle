@@ -126,6 +126,9 @@ fn patch_preserves_null_and_root_semantics_and_bounds_growth() {
     )
     .unwrap();
     assert_eq!(changed, json!({"a":[null,1]}));
+    let exact = json!([9007199254740991_u64, 9007199254740993_u64]);
+    let check = json!([{"op":"test","path":"","value":[9007199254740991.0,9007199254740993_u64]}]);
+    assert_eq!(apply(exact.clone(), check).unwrap(), exact);
     assert!(
         apply(
             json!([9007199254740993_u64]),
@@ -365,6 +368,33 @@ async fn registered_patch_applies_in_order_and_recovers_without_rejected_effects
             .status(),
         422
     );
+
+    // Preserve the wire digits. A false match reaches a valid u32 write and effect.
+    for (target, expected) in [
+        ("9007199254740992", "9007199254740993.0"),
+        ("9007199254740993", "9007199254740992.0"),
+        ("9007199254740993.0", "9007199254740992"),
+        ("-9007199254740992", "-9007199254740993.0"),
+    ] {
+        let body = format!(
+            r#"[
+                {{"op":"replace","path":"/count","value":{target}}},
+                {{"op":"test","path":"/count","value":{expected}}},
+                {{"op":"replace","path":"/count","value":99}}
+            ]"#
+        );
+        let response = send("edit", PATCH, &body).await.unwrap();
+        assert_eq!(response.status(), 422);
+        let problem = response.json::<Value>().await.unwrap();
+        assert_eq!(problem["type"], "urn:raddle:json-patch:application");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("Operation 2:")
+        );
+        assert_eq!(*state.lock().unwrap(), before);
+    }
 
     for body in [
         r#"[{"op":"remove","path":"/items/01"}]"#,

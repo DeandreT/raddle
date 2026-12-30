@@ -32,9 +32,17 @@ The final conversion uses Serde once, after all operations. Use a
 round-trippable DTO with `#[serde(deny_unknown_fields)]` and validate the
 candidate before saving. Serde defaults, optional fields and custom converters
 affect the result. A transient type mismatch corrected by a later operation
-can succeed. JSON numbers have `serde_json` precision. This differs from
+can succeed. This differs from
 WolverineFx.Http.JsonPatch 7.4.4's in-place typed application, where earlier
 mutations can survive an error.
+
+`test` compares parsed `serde_json` numbers. An integer and a float match
+only when the float is integral, equals the integer and lies strictly
+between −2⁵³ and 2⁵³. Thus `1` matches `1.0`, but even `9007199254740992`
+and `9007199254740992.0` fail closed: `9007199254740993.0` can round to
+that same float. Use integer literals on both sides for exact large integers
+within Serde's `i64`/`u64` range. Float comparisons retain binary64 precision;
+the original decimal digits are unavailable after parsing.
 
 Map the returned `Problem` through `Endpoint::map_error` (the default
 redacts domain errors to 500). Invalid pointers, failed tests, growth beyond
