@@ -349,6 +349,80 @@ fn keys_are_private_redacted_bounded_and_rotation_ids_immutable() {
 }
 
 #[tokio::test]
+async fn explicit_activation_selects_new_sends_and_preserves_historical_lookup() {
+    #[derive(Serialize, Deserialize)]
+    struct Notice(u32);
+    impl WireMessage for Notice {
+        const NAME: &'static str = "notice";
+        const VERSION: u32 = 1;
+    }
+
+    struct Provider {
+        ring: RotatingKeys,
+        calls: std::sync::Mutex<Vec<(&'static str, KeyId)>>,
+    }
+    impl KeyProvider for Provider {
+        async fn active(&self) -> Result<KeyMaterial, KeyProviderError> {
+            let material = self.ring.active().await?;
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("active", material.id().clone()));
+            Ok(material)
+        }
+        async fn lookup(&self, id: &KeyId) -> Result<KeyMaterial, KeyProviderError> {
+            self.calls.lock().unwrap().push(("lookup", id.clone()));
+            self.ring.lookup(id).await
+        }
+    }
+
+    let provider = Arc::new(Provider {
+        ring: ring(),
+        calls: Default::default(),
+    });
+    let first = KeyId::new("one").unwrap();
+    let second = KeyId::new("two").unwrap();
+    provider
+        .ring
+        .insert(second.clone(), SecretKey::new([29; 32]), false)
+        .unwrap();
+    let selected = Selection::Contracts(BTreeSet::from([Secret::NAME.into()]));
+    let codec = EncryptionCodec::new(
+        provider.clone(),
+        EncryptionPolicy {
+            send: selected.clone(),
+            receive_required: selected,
+        },
+        EnvelopeLimits::default(),
+    );
+
+    let before = envelope();
+    let old_wire = codec.encode(&before).await.unwrap().to_vec().unwrap();
+    provider.ring.activate(&second).unwrap();
+    let after = envelope();
+    let new_wire = codec.encode(&after).await.unwrap().to_vec().unwrap();
+    for (wire, original) in [(old_wire, before), (new_wire, after)] {
+        let decoded = codec.decode_bytes(&wire).await.unwrap();
+        assert_eq!(decoded.to_vec().unwrap(), original.to_vec().unwrap());
+    }
+
+    let notice = Envelope::encode(&Notice(7)).unwrap();
+    let plain = codec.encode(&notice).await.unwrap().to_vec().unwrap();
+    assert_eq!(plain, notice.to_vec().unwrap());
+    let decoded = codec.decode_bytes(&plain).await.unwrap();
+    assert_eq!(decoded.decode::<Notice>().unwrap().0, 7);
+    assert_eq!(
+        *provider.calls.lock().unwrap(),
+        [
+            ("active", first.clone()),
+            ("active", second.clone()),
+            ("lookup", first),
+            ("lookup", second),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn cancellation_drops_provider_future_without_publishing_or_mutating_message() {
     struct Blocking {
         dropped: Arc<std::sync::atomic::AtomicBool>,
