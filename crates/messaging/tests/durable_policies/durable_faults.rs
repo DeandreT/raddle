@@ -452,7 +452,7 @@ async fn committed_fault_survives_restart_and_unconfirmed_delivery(pool: PgPool)
         .await
         .unwrap();
         if accept {
-            assert_eq!(accepted, [reply.3.clone()]);
+            assert_eq!(accepted.as_slice(), std::slice::from_ref(&reply.3));
         } else {
             assert!(accepted.is_empty());
         }
