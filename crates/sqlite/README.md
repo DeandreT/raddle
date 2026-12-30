@@ -180,6 +180,16 @@ changes with business writes, outgoing messages, and inbox completion. A worker
 scope enforces its custody tenant. `StorageAction::Store` updates an existing
 document; use `Upsert` to allow insertion.
 
+`Worker::handle_document` opts a typed subscription into one lookup per
+attempt. Supply `DocumentLoad::Required` or `DocumentLoad::Optional` with the
+collection and a separate message-to-ID selector. The worker uses its own
+SQLite file and the inbox tenant. Required absence completes the delivery
+without callbacks; optional absence passes `None`. SQLite uses an explicit
+synchronous `before` callback instead of discovering handler attributes.
+`ControlFlow::Break(())` stops processing successfully. On continuation the
+async handler receives the same value and the borrowed transaction. Persist
+changes explicitly with `Documents::apply`; the worker rolls back on failure.
+
 ## Durable model callouts
 
 Enable the `model-callouts` feature to queue one-shot model calls. Build a
