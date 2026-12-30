@@ -16,14 +16,15 @@ if (args is ["--expect-incomplete-abi"])
     }
 }
 
-await PreCancelledAsync().WaitAsync(TimeSpan.FromSeconds(10));
+await CancellationBeforeAdmissionAsync().WaitAsync(TimeSpan.FromSeconds(10));
 Console.WriteLine("Pre-cancelled admission preserved the only slot.");
+Console.WriteLine("Cancellation during serialization preserved the only slot.");
 await ExerciseAsync().WaitAsync(TimeSpan.FromSeconds(30));
 Console.WriteLine("Raddle managed consumer passed.");
 
-static async Task PreCancelledAsync()
+static async Task CancellationBeforeAdmissionAsync()
 {
-    var route = new WireContract<int>("probe", 1);
+    var route = new WireContract<IEnumerable<int>>("probe", 1);
     int calls = 0;
     await using var host = new RaddleBuilder()
         .Handle(
@@ -31,7 +32,7 @@ static async Task PreCancelledAsync()
             (value, _) =>
             {
                 Interlocked.Increment(ref calls);
-                Require(value == 2);
+                Require(value.Single() == 2);
                 return ValueTask.CompletedTask;
             }
         )
@@ -40,13 +41,26 @@ static async Task PreCancelledAsync()
     var cancelled = new CancellationToken(canceled: true);
     try
     {
-        _ = host.Admit(route, 1, cancelled);
+        _ = host.Admit(route, [1], cancelled);
         throw new InvalidOperationException("Pre-cancelled admission returned a task.");
     }
     catch (OperationCanceledException error) when (error.CancellationToken == cancelled) { }
 
-    Require(calls == 0);
-    await host.Admit(route, 2);
+    using var caller = new CancellationTokenSource();
+    IEnumerable<int> CancelDuringSerialization()
+    {
+        caller.Cancel();
+        yield return 1;
+    }
+    try
+    {
+        _ = host.Admit(route, CancelDuringSerialization(), caller.Token);
+        throw new InvalidOperationException("Admitted despite cancellation during serialization.");
+    }
+    catch (OperationCanceledException error) when (error.CancellationToken == caller.Token) { }
+
+    Require(caller.IsCancellationRequested && calls == 0);
+    await host.Admit(route, [2]);
     await host.StopAsync();
     Require(calls == 1);
 }
