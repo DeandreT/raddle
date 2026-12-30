@@ -143,7 +143,10 @@ impl Store {
         if !(1..=1000).contains(&limit) {
             return Err(Error::Invalid("invalid retention batch"));
         }
-        let result = sqlx::query("WITH old AS (SELECT id FROM raddle_jobs j WHERE tenant=$1 AND status='completed' AND completed_at < $2 AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_discard_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_recurring r WHERE r.tenant=j.tenant AND cardinality(r.pending_jobs)>0 AND r.pending_jobs @> ARRAY[j.id]) ORDER BY completed_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_jobs j USING old WHERE j.id=old.id")
+        let result = sqlx::query("WITH old AS (SELECT id FROM raddle_jobs j WHERE tenant=$1 AND status='completed' AND completed_at < $2
+            AND (j.ordered_position IS DISTINCT FROM 0 OR NOT EXISTS (
+                SELECT FROM raddle_jobs c WHERE c.ordered_sequence=j.sequence AND c.status IN ('ready','active')))
+            AND NOT EXISTS(SELECT 1 FROM raddle_replay_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_discard_audit a WHERE a.job_id=j.id) AND NOT EXISTS(SELECT 1 FROM raddle_recurring r WHERE r.tenant=j.tenant AND cardinality(r.pending_jobs)>0 AND r.pending_jobs @> ARRAY[j.id]) ORDER BY completed_at LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM raddle_jobs j USING old WHERE j.id=old.id")
             .bind(tenant).bind(before).bind(i64::from(limit)).execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
@@ -802,7 +805,8 @@ pub(crate) async fn pending_count(
     tenant: &str,
 ) -> Result<i64, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM raddle_jobs WHERE tenant=$1 AND status IN ('ready','active')",
+        "SELECT COALESCE(sum(COALESCE(cardinality(ordered_copies),1)),0)
+           FROM raddle_jobs WHERE tenant=$1 AND status IN ('ready','active')",
     )
     .bind(tenant)
     .fetch_one(transaction)

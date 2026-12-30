@@ -445,6 +445,7 @@ pub struct BusBuilder {
     execution: Option<LocalQueue>,
     pub(crate) combined: Vec<crate::handler_routing::CombinedHandlers>,
     pub(crate) selected_durable: BTreeMap<String, Key>,
+    ordered_receivers: BTreeSet<String>,
     grouped_durable: BTreeMap<String, (raddle_postgres::grouping::Grouping, BTreeSet<Key>)>,
     grouped_remotes: BTreeSet<String>,
     partition_key_policy: crate::routing::PartitionKeyPolicy,
@@ -496,6 +497,7 @@ impl BusBuilder {
             execution: None,
             combined: Vec::new(),
             selected_durable: BTreeMap::new(),
+            ordered_receivers: BTreeSet::new(),
             grouped_durable: BTreeMap::new(),
             grouped_remotes: BTreeSet::new(),
             partition_key_policy: Default::default(),
@@ -548,7 +550,10 @@ impl BusBuilder {
     fn validate_endpoint(&self, name: &str) -> Result<(), BusError> {
         raddle::SubscriptionName::try_new(name)
             .map_err(|_| BusError::Invalid("invalid endpoint name"))?;
-        if self.endpoints.len() >= 256 || self.endpoints.contains_key(name) {
+        if self.endpoints.len() + self.ordered_receivers.len() >= 256
+            || self.endpoints.contains_key(name)
+            || self.ordered_receivers.contains(name)
+        {
             return Err(BusError::Invalid("duplicate endpoint or capacity exceeded"));
         }
         Ok(())
@@ -687,6 +692,23 @@ impl BusBuilder {
         }
         let contract = key::<M>()?;
         self.grouped_endpoint(name, store, grouping, BTreeSet::from([contract]))
+    }
+
+    pub(crate) fn ordered_input<M: WireMessage>(
+        &mut self,
+        input: &str,
+        store: Store,
+        grouping: raddle_postgres::grouping::Grouping,
+        owners: &crate::handler_routing::DispatchOwners,
+    ) -> Result<(), BusError> {
+        self.grouped_endpoint(input, store, grouping, BTreeSet::from([key::<M>()?]))?;
+        self.selected_durable.insert(input.to_owned(), key::<M>()?);
+        for (alias, _) in &owners.durable {
+            self.validate_endpoint(alias)?;
+            // Receiving aliases cannot also accept an unexpanded publication.
+            self.ordered_receivers.insert(alias.clone());
+        }
+        self.ensure_route::<M>(input)
     }
 
     fn grouped_endpoint(

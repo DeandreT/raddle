@@ -590,6 +590,11 @@ impl<'connection> Scope<'connection> {
                 .fetch_one(&mut *self.transaction)
                 .await?;
         if let Some(grouped) = &grouped {
+            grouped
+                .prepared
+                .binding
+                .enroll(self.connection(), &grouped.prepared.delivery.destination)
+                .await?;
             if let Some(id) = grouping::receipt(
                 self.connection(),
                 source,
@@ -603,11 +608,6 @@ impl<'connection> Scope<'connection> {
             {
                 return Ok(vec![id]);
             }
-            grouped
-                .prepared
-                .binding
-                .enroll(self.connection(), &grouped.prepared.delivery.destination)
-                .await?;
         }
         let domain = grouped
             .as_ref()
@@ -753,6 +753,13 @@ impl<'connection> Scope<'connection> {
                         .execute(&mut *self.transaction)
                         .await?;
                 }
+                if let Some(branch) = &grouped {
+                    branch
+                        .prepared
+                        .binding
+                        .reserve_ordered(self.connection(), id, envelope)
+                        .await?;
+                }
                 if let Some(original) = unknown_json {
                     sqlx::query("UPDATE raddle_jobs SET unknown_json=$2 WHERE id=$1")
                         .bind(id)
@@ -771,12 +778,7 @@ impl<'connection> Scope<'connection> {
             }
             ids.push(existing.try_get("id")?);
         }
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM raddle_jobs WHERE tenant=$1 AND status IN ('ready','active')",
-        )
-        .bind(tenant)
-        .fetch_one(&mut *self.transaction)
-        .await?;
+        let pending = crate::store::pending_count(self.connection(), tenant).await?;
         let completing = i64::from(
             self.claim
                 .as_ref()

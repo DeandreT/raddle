@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use crate::{Claim, Delivery, DeliveryKind, Error, Store};
 
+mod ordered;
+
 /// Retry and execution ownership of a grouped subscription.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -41,6 +43,7 @@ impl Mode {
 pub struct Grouping {
     slots: Arc<SlotSet>,
     mode: Mode,
+    ordered: Option<Arc<ordered::Plan>>,
 }
 
 impl Grouping {
@@ -49,6 +52,7 @@ impl Grouping {
         Ok(Self {
             slots: SlotSet::new(domain, slots).map_err(Error::Invalid)?,
             mode,
+            ordered: None,
         })
     }
 
@@ -65,6 +69,14 @@ impl Grouping {
     /// Custody policy for this subscription.
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    fn stored_mode(&self) -> &'static str {
+        if self.ordered.is_some() {
+            "ordered"
+        } else {
+            self.mode.as_str()
+        }
     }
 
     /// Enrollment for a validated, resolved envelope. Metadata is not itself a
@@ -90,6 +102,9 @@ impl Grouping {
             .filter(|dispatch| dispatch.is_resolved())
             .ok_or(Error::Invalid("grouped custody needs resolved dispatch"))?;
         let group = dispatch.group();
+        if let Some(plan) = &self.ordered {
+            plan.validate_input(envelope, delivery, exempt || group.is_none())?;
+        }
         let sequenced = !exempt && (self.mode != Mode::Batch || group.is_some());
         Ok(Prepared {
             binding: self,
@@ -106,6 +121,9 @@ impl Grouping {
         connection: &mut PgConnection,
         destination: &str,
     ) -> Result<(), Error> {
+        if let Some(plan) = &self.ordered {
+            plan.check_alias(destination)?;
+        }
         raddle::SubscriptionName::try_new(destination)
             .map_err(|_| Error::Invalid("invalid grouped destination"))?;
         if self.validate_endpoint(connection, destination).await? {
@@ -150,8 +168,8 @@ impl Grouping {
                 "durable grouping slot count differs from stored binding",
             ));
         }
-        sqlx::query("INSERT INTO raddle_grouping_endpoints (destination,domain,slot_count,mode) VALUES ($1,$2,$3,$4) ON CONFLICT (destination) DO NOTHING")
-            .bind(destination).bind(self.domain()).bind(count).bind(self.mode.as_str())
+        sqlx::query("INSERT INTO raddle_grouping_endpoints (destination,domain,slot_count,mode,handler_plan) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (destination) DO NOTHING")
+            .bind(destination).bind(self.domain()).bind(count).bind(self.stored_mode()).bind(self.ordered.as_deref().map(sqlx::types::Json))
             .execute(&mut *connection).await?;
         self.validate_endpoint(connection, destination).await?;
         Ok(())
@@ -162,18 +180,19 @@ impl Grouping {
         connection: &mut PgConnection,
         destination: &str,
     ) -> Result<bool, Error> {
-        let row: Option<(String, i16, String)> = sqlx::query_as(
-            "SELECT domain,slot_count,mode FROM raddle_grouping_endpoints WHERE destination=$1",
+        let row: Option<(String, i16, String, bool)> = sqlx::query_as(
+            "SELECT domain,slot_count,mode,handler_plan IS NOT DISTINCT FROM $2::jsonb FROM raddle_grouping_endpoints WHERE destination=$1",
         )
         .bind(destination)
+        .bind(self.ordered.as_deref().map(sqlx::types::Json))
         .fetch_optional(connection)
         .await?;
         match row {
             None => Ok(false),
-            Some((domain, count, mode))
+            Some((domain, count, mode, true))
                 if domain == self.domain()
                     && count == self.slot_count()
-                    && mode == self.mode.as_str() =>
+                    && mode == self.stored_mode() =>
             {
                 Ok(true)
             }
@@ -369,12 +388,25 @@ impl Store {
         if !self.validate_grouping(destination, grouping).await? {
             return Ok(Vec::new());
         }
+        if let Some(plan) = &grouping.ordered {
+            if destination == plan.input {
+                return Err(Error::Invalid("ordered input has no direct handler"));
+            }
+            if accepting() {
+                self.expand_ordered(grouping).await?;
+            }
+        }
         let policy = grouping.mode == Mode::Policy;
         let rows = sqlx::query(
             "WITH eligible AS (
                  SELECT j.id, j.grouping_slot, j.sequence
                    FROM raddle_jobs j
                   WHERE j.destination=$1 AND j.grouping_domain=$2
+                    AND (j.ordered_sequence IS NULL OR (j.ordered_position>0 AND NOT EXISTS (
+                        SELECT FROM raddle_jobs p WHERE p.tenant=j.tenant AND p.grouping_domain=j.grouping_domain
+                          AND p.grouping_slot=j.grouping_slot AND p.grouping_group=j.grouping_group
+                          AND p.ordered_sequence IS NOT NULL AND p.status IN ('ready','active')
+                          AND (p.ordered_sequence,p.ordered_position)<(j.ordered_sequence,j.ordered_position))))
                     AND (j.status='ready' OR (j.status='active' AND j.lease_until<=statement_timestamp()))
                     AND (j.available_at<=statement_timestamp() OR j.expires_at<=statement_timestamp()
                          OR (NOT $3 AND j.attempts>=j.max_attempts))
@@ -465,6 +497,11 @@ impl Store {
                         NOT $2 AND j.attempts>=j.max_attempts AS exhausted
                    FROM raddle_jobs j
                   WHERE j.id=$1
+                    AND (j.ordered_sequence IS NULL OR (j.ordered_position>0 AND NOT EXISTS (
+                        SELECT FROM raddle_jobs p WHERE p.tenant=j.tenant AND p.grouping_domain=j.grouping_domain
+                          AND p.grouping_slot=j.grouping_slot AND p.grouping_group=j.grouping_group
+                          AND p.ordered_sequence IS NOT NULL AND p.status IN ('ready','active')
+                          AND (p.ordered_sequence,p.ordered_position)<(j.ordered_sequence,j.ordered_position))))
                     AND (j.status='ready' OR (j.status='active' AND j.lease_until<=statement_timestamp()))
                     AND (j.available_at<=statement_timestamp() OR j.expires_at<=statement_timestamp()
                          OR (NOT $2 AND j.attempts>=j.max_attempts))

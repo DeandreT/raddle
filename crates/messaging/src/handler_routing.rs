@@ -315,6 +315,68 @@ where
         Ok(DispatchRegistration { global, owners })
     }
 
+    /// Register a separated, durable handler set behind one grouped input.
+    /// Sticky aliases name dedicated copy receivers. Attach every returned
+    /// owner to the host; each can recover pending inputs before claiming.
+    /// Requires explicit `Separated` and `Durable` and a resolved logical group.
+    pub fn register_ordered_durable(
+        mut self,
+        builder: &mut BusBuilder,
+        input: &str,
+        domain: &str,
+        slots: usize,
+        store: Store,
+        flush: Arc<dyn Flush>,
+    ) -> Result<DispatchOwners, BusError> {
+        if self.behavior != MultipleHandlerBehavior::Separated
+            || !matches!(self.custody, Custody::Durable)
+        {
+            return Err(BusError::Invalid(
+                "ordered handlers require separated durable custody",
+            ));
+        }
+        let mut ids = Vec::new();
+        self.chain.identities(&mut ids);
+        let members: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let alias = self.sticky.remove(&id).unwrap_or_else(|| id.clone());
+                (id, alias)
+            })
+            .collect();
+        if !self.sticky.is_empty() {
+            return Err(BusError::Invalid("unknown sticky handler identity"));
+        }
+        let grouping = raddle_postgres::grouping::Grouping::ordered_handlers::<M>(
+            domain,
+            slots,
+            input,
+            members.clone(),
+        )?;
+        let mut owners = DispatchOwners::default();
+        for (id, alias) in members {
+            let options = self.options.remove(&alias).unwrap_or_default();
+            let mut endpoint =
+                DurableEndpoint::new(store.clone(), &alias, options.parallelism, options.retry)?;
+            let handler = Arc::new(Composed::new(self.chain.clone(), vec![id]));
+            endpoint.handle_with_policy::<M, _, _>(
+                handler,
+                flush.clone(),
+                options.timeout.unwrap_or(builder.handler_timeout::<M>()?),
+                move |failure| (options.classifier)(failure),
+            )?;
+            endpoint.grouping = Some(grouping.clone());
+            owners.durable.push((alias, endpoint));
+        }
+        if !self.options.is_empty() {
+            return Err(BusError::Invalid("options for unused ordered endpoint"));
+        }
+        let mut candidate = builder.clone();
+        candidate.ordered_input::<M>(input, store, grouping, &owners)?;
+        *builder = candidate;
+        Ok(owners)
+    }
+
     /// Atomically registers conventional-local bindings with the selected handlers.
     /// All declared receiving targets are checked, including suppressed sources.
     /// Legacy registrations and explicit pins remain unchanged. Configure routing

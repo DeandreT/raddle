@@ -156,20 +156,36 @@ async fn booked_and_released_attempts_reach_handlers_without_rewriting_the_origi
     let store = Store::new(pool.clone());
     let wire = envelope();
     let at = Utc::now();
+    // The predecessor has no ordered-copy quota columns. These are ordinary
+    // deliveries: the legacy digest has no scheduled-booking suffix.
+    use sha2::{Digest, Sha256};
+    let bytes = wire.to_vec().unwrap();
+    let mut legacy = Sha256::new();
+    legacy.update(&bytes);
+    legacy.update(serde_json::to_vec(&(at, (), (), 5)).unwrap());
+    let fingerprint = legacy.finalize().to_vec();
     let mut scope = store.begin().await.unwrap();
-    let ids = scope
-        .stage(
-            SOURCE,
-            "shop",
-            &wire,
-            &[
-                local("retry", at),
-                local("schedule", at),
-                local("neighbor", at),
-            ],
+    let deliveries = ["retry", "schedule", "neighbor"].map(|name| local(name, at));
+    let mut ids = Vec::new();
+    for delivery in &deliveries {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO raddle_jobs
+             (id,source,tenant,destination,kind,message_id,envelope,fingerprint,available_at,max_attempts)
+             VALUES ($1,$2,'shop',$3,'local',$4,$5,$6,$7,5)",
         )
+        .bind(id)
+        .bind(SOURCE)
+        .bind(&delivery.destination)
+        .bind(wire.id())
+        .bind(&bytes)
+        .bind(&fingerprint)
+        .bind(at)
+        .execute(scope.connection())
         .await
         .unwrap();
+        ids.push(id);
+    }
     scope.commit(at).await.unwrap();
     let mut held = Vec::new();
     for address in ["retry", "schedule"] {
@@ -199,6 +215,7 @@ async fn booked_and_released_attempts_reach_handlers_without_rewriting_the_origi
             .await
             .unwrap();
     assert_eq!(before.len(), 3);
+    assert_eq!(ids.len(), before.len());
     store.migrate().await.unwrap();
     expected.extend(
         Store::migration_catalog()
@@ -226,8 +243,21 @@ async fn booked_and_released_attempts_reach_handlers_without_rewriting_the_origi
         assert_eq!(fields.remove("activity_generation"), Some(Value::Null));
         assert_eq!(fields.remove("unknown_json"), Some(Value::Null));
         assert_eq!(fields.remove("scheduled_group"), Some(Value::Null));
+        assert_eq!(fields.remove("ordered_sequence"), Some(Value::Null));
+        assert_eq!(fields.remove("ordered_position"), Some(Value::Null));
+        assert_eq!(fields.remove("ordered_handler"), Some(Value::Null));
+        assert_eq!(fields.remove("ordered_copies"), Some(Value::Null));
         assert_eq!(upgraded, original);
     }
+    let mut replay = store.begin().await.unwrap();
+    assert_eq!(
+        replay
+            .stage(SOURCE, "shop", &wire, &deliveries)
+            .await
+            .unwrap(),
+        ids
+    );
+    replay.commit(Utc::now()).await.unwrap();
     let untouched = row(&pool, ids[2]).await;
     prepare_effects(&pool).await;
     let due = Utc::now() + TimeDelta::seconds(3);

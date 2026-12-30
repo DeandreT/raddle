@@ -216,23 +216,40 @@ async fn predecessor_bookings_keep_null_groups_and_original_identity(pool: PgPoo
         .with_header("group-id".into(), GROUP.into())
         .unwrap();
     let deliveries = [local("orders", Utc::now() + TimeDelta::days(1))];
-    let ids = book(&store, "shop", &wire, &deliveries).await;
-    // Pin the old byte recipe independently of replay through today's producer.
+    // This schema predates the ordered-copy quota query. Seed the original
+    // booking recipe, then replay through today's producer after migration.
     use sha2::{Digest, Sha256};
+    let id = Uuid::new_v4();
+    let bytes = wire.to_vec().unwrap();
     let mut legacy = Sha256::new();
-    legacy.update(wire.to_vec().unwrap());
+    legacy.update(&bytes);
     legacy.update(serde_json::to_vec(&(deliveries[0].available_at, (), (), 5)).unwrap());
     legacy.update(b"\0raddle-scheduled-delivery-v1");
-    let fingerprint: Vec<u8> =
-        sqlx::query_scalar("SELECT fingerprint FROM raddle_jobs WHERE id=$1")
-            .bind(ids[0])
+    let fingerprint = legacy.finalize().to_vec();
+    sqlx::query(
+        "INSERT INTO raddle_jobs
+         (id,source,tenant,destination,kind,message_id,envelope,fingerprint,available_at,max_attempts,scheduled_contract)
+         VALUES ($1,'fixture','shop','orders','local',$2,$3,$4,$5,5,$6)",
+    )
+    .bind(id)
+    .bind(wire.id())
+    .bind(&bytes)
+    .bind(&fingerprint)
+    .bind(deliveries[0].available_at)
+    .bind(wire.contract())
+    .execute(&pool)
+    .await
+    .unwrap();
+    store.migrate().await.unwrap();
+    store.migrate().await.unwrap();
+    let retained: (Vec<u8>, Vec<u8>) =
+        sqlx::query_as("SELECT envelope,fingerprint FROM raddle_jobs WHERE id=$1")
+            .bind(id)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(fingerprint, legacy.finalize().to_vec());
-    store.migrate().await.unwrap();
-    store.migrate().await.unwrap();
-    assert_eq!(book(&store, "shop", &wire, &deliveries).await, ids);
+    assert_eq!(retained, (bytes, fingerprint));
+    assert_eq!(book(&store, "shop", &wire, &deliveries).await, [id]);
     let named = [wire.id()];
     let q = ScheduledMessageQuery {
         message_ids: &named,
