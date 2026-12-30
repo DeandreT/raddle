@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use raddle::wire::{Codecs, Envelope, WireMessage};
-use raddle_sqlite::{
-    Delivery, DeliveryKind, Error, FailureDisposition, Saga, SagaState, Store, Worker,
-};
+use raddle_sqlite::{Delivery, DeliveryKind, Error, Saga, SagaState, Store, Worker};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
