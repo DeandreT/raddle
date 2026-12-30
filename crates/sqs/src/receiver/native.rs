@@ -211,10 +211,7 @@ impl Listener {
             self.assigned.dispatch(envelope, &cancellation),
             lease_expiry(&item.receipts)?,
             period,
-            async || {
-                receiver.renew(item).await?;
-                lease_expiry(&item.receipts)
-            },
+            &mut ReceiptRenewal { receiver, item },
         )
         .await?;
         receiver.renew(item).await?;
@@ -227,11 +224,27 @@ impl Listener {
     }
 }
 
+trait Renewal: Send {
+    fn renew(&mut self) -> impl Future<Output = Result<Instant, Error>> + Send;
+}
+
+struct ReceiptRenewal<'a> {
+    receiver: &'a Receiver,
+    item: &'a mut Delivery,
+}
+
+impl Renewal for ReceiptRenewal<'_> {
+    async fn renew(&mut self) -> Result<Instant, Error> {
+        self.receiver.renew(self.item).await?;
+        lease_expiry(&self.item.receipts)
+    }
+}
+
 async fn dispatch_with_renewal<E>(
-    work: impl Future<Output = Result<(), E>>,
+    work: impl Future<Output = Result<(), E>> + Send,
     mut expiry: Instant,
     period: Duration,
-    mut renew: impl AsyncFnMut() -> Result<Instant, Error>,
+    renewal: &mut impl Renewal,
 ) -> Result<(), Error> {
     tokio::pin!(work);
     let mut heartbeat = true;
@@ -244,7 +257,7 @@ async fn dispatch_with_renewal<E>(
         }
         // Join the request before polling dispatch again. A capped renewal can
         // leave the lease intact with its half-time already in the past.
-        let updated = renew().await?;
+        let updated = renewal.renew().await?;
         if updated < expiry {
             return Err(Error::LeaseLost);
         }
@@ -255,7 +268,22 @@ async fn dispatch_with_renewal<E>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Error, Instant, dispatch_with_renewal};
+    use super::{Duration, Error, Instant, Renewal, dispatch_with_renewal};
+
+    struct Capped {
+        half_time: Instant,
+        expiry: Instant,
+        renewed: bool,
+    }
+
+    impl Renewal for Capped {
+        async fn renew(&mut self) -> Result<Instant, Error> {
+            assert!(!self.renewed);
+            assert!(Instant::now() >= self.half_time);
+            self.renewed = true;
+            Ok(self.expiry)
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn capped_renewal_allows_completion_only_before_confirmed_expiry() {
@@ -263,7 +291,11 @@ mod tests {
             let start = Instant::now();
             let expiry = start + Duration::from_secs(30);
             let half = Duration::from_secs(15);
-            let mut renewed = false;
+            let mut capped = Capped {
+                half_time: start + half,
+                expiry,
+                renewed: false,
+            };
             let result = dispatch_with_renewal(
                 async {
                     tokio::time::sleep(Duration::from_secs(seconds)).await;
@@ -271,15 +303,10 @@ mod tests {
                 },
                 expiry,
                 half,
-                async || {
-                    assert!(!renewed);
-                    assert!(Instant::now() >= start + half);
-                    renewed = true;
-                    Ok(expiry)
-                },
+                &mut capped,
             )
             .await;
-            assert!(renewed);
+            assert!(capped.renewed);
             assert_eq!(result, expected);
             assert!(Instant::now() >= start + Duration::from_secs(seconds));
             if result.is_ok() {
