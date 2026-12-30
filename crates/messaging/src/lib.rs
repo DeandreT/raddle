@@ -12,6 +12,7 @@ pub mod composition;
 mod context;
 mod durable;
 mod durable_policy;
+mod early_response;
 pub mod effects;
 #[cfg(feature = "endpoint-metrics")]
 mod endpoint_metrics;
@@ -63,6 +64,7 @@ pub use context::{
     Cancellation, HeaderError, MessageContext, TenantCase, TenantPolicy, TrustedOrigin,
 };
 pub use durable::{DurableControl, DurableEndpoint};
+pub use early_response::{EarlyReply, EarlyResponse, with_early_response};
 #[cfg(feature = "endpoint-metrics")]
 pub use endpoint_metrics::EndpointMetrics;
 pub use exception_hooks::ExceptionHooks;
