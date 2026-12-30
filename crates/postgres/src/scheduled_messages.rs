@@ -146,7 +146,7 @@ impl Store {
         group_id: Option<&str>,
     ) -> Result<ScheduledBookingPage, Error> {
         Ok(self
-            .select_bookings(tenant, query, group_id, None)
+            .select_bookings(tenant, query, group_id, None, None)
             .await?
             .page)
     }
@@ -157,6 +157,7 @@ impl Store {
         query: &ScheduledMessageQuery<'_>,
         group_id: Option<&str>,
         change_limit: Option<u32>,
+        target: Option<DateTime<Utc>>,
     ) -> Result<Selection, Error> {
         validate_tenant(tenant)?;
         if (change_limit.is_none() && (query.page == 0 || !(1..=100).contains(&query.page_size)))
@@ -178,7 +179,7 @@ impl Store {
         }
         tokio::time::timeout(
             Duration::from_secs(2),
-            self.scheduled_messages_inner(tenant, query, group_id, change_limit),
+            self.scheduled_messages_inner(tenant, query, group_id, change_limit, target),
         )
         .await
         .map_err(|_| Error::Database(sqlx::Error::PoolTimedOut))?
@@ -190,6 +191,7 @@ impl Store {
         query: &ScheduledMessageQuery<'_>,
         group_id: Option<&str>,
         change_limit: Option<u32>,
+        target: Option<DateTime<Utc>>,
     ) -> Result<Selection, Error> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION READ ONLY")
@@ -200,7 +202,9 @@ impl Store {
             .await?;
         let mut rows = sqlx::query(
             "SELECT id,message_id,scheduled_contract,destination,available_at,envelope,scheduled_group,
-                    available_at > statement_timestamp() AS waiting FROM raddle_jobs
+                    available_at > statement_timestamp() AS waiting,
+                    available_at IS NOT DISTINCT FROM $7::timestamptz AS at_target
+             FROM raddle_jobs
              WHERE tenant=$1 AND scheduled_contract IS NOT NULL AND status='ready'
                AND generation=0 AND attempts=0 AND owner IS NULL AND lease_until IS NULL
                AND ($2::text IS NULL OR scheduled_contract=$2)
@@ -216,6 +220,7 @@ impl Store {
         .bind(query.through)
         .bind(query.message_ids)
         .bind(group_id)
+        .bind(target)
         .fetch(&mut *transaction);
         let (offset, limit) = match change_limit {
             Some(limit) => (0, limit),
@@ -251,6 +256,10 @@ impl Store {
             let cancellable: bool = row.try_get("waiting")?;
             if change_limit.is_some() && !cancellable {
                 too_late += 1;
+                continue;
+            }
+            // An unchanged booking still satisfies a named envelope filter.
+            if target.is_some() && row.try_get::<bool, _>("at_target")? {
                 continue;
             }
             if total_count >= offset && items.len() < limit as usize {

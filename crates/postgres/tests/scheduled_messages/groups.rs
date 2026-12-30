@@ -7,6 +7,77 @@ const GROUP: &str = "booking/1";
 
 #[sqlx::test(migrations = "./migrations")]
 #[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
+async fn bounded_advances_skip_bookings_already_at_the_target(pool: PgPool) {
+    let store = Store::new(pool);
+    let stored = DateTime::from_timestamp(Utc::now().timestamp() + 3600, 123_456_000).unwrap();
+    let target = stored + TimeDelta::nanoseconds(789);
+    let deliveries = [local("orders", stored + TimeDelta::hours(1))];
+    let mut scope = store.begin().await.unwrap();
+    let mut named = Vec::new();
+    for i in 0..101 {
+        let wire = Envelope::encode(&Order(i)).unwrap();
+        scope
+            .stage_scheduled_with_group("fixture", "shop", &wire, &deliveries, Some(GROUP))
+            .await
+            .unwrap();
+        named.push(wire.id());
+    }
+    scope.commit(Utc::now()).await.unwrap();
+
+    let all = ScheduledMessageQuery::default();
+    let advance = || ScheduleChange::Reschedule(target);
+    for (changed, remaining, at_target) in [(100, 1, 100), (1, 0, 101), (0, 0, 101)] {
+        assert_eq!(
+            store
+                .change_scheduled_bookings("shop", &all, Some(GROUP), advance(), 100)
+                .await
+                .unwrap(),
+            ScheduleChangeResult {
+                changed,
+                remaining,
+                ..Default::default()
+            }
+        );
+        let at = ScheduledMessageQuery {
+            from: Some(stored),
+            through: Some(stored),
+            ..Default::default()
+        };
+        assert_eq!(
+            store
+                .scheduled_bookings("shop", &at, Some(GROUP))
+                .await
+                .unwrap()
+                .total_count,
+            at_target
+        );
+    }
+
+    let extra = Envelope::encode(&Order(101)).unwrap();
+    grouped(&store, "shop", &extra, &deliveries, GROUP).await;
+    let missing = Uuid::new_v4();
+    let ids = [named[0], extra.id(), missing, missing];
+    let mixed = ScheduledMessageQuery {
+        message_ids: &ids,
+        ..Default::default()
+    };
+    for changed in [1, 0] {
+        assert_eq!(
+            store
+                .change_scheduled_bookings("shop", &mixed, Some(GROUP), advance(), 1)
+                .await
+                .unwrap(),
+            ScheduleChangeResult {
+                changed,
+                too_late: 1,
+                ..Default::default()
+            }
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+#[ignore = "requires disposable PostgreSQL via DATABASE_URL"]
 async fn promotion_fences_stale_group_changes_during_execution(pool: PgPool) {
     use super::{DeliveryKind, Duration, JobStatus};
     use sqlx::postgres::PgPoolOptions;

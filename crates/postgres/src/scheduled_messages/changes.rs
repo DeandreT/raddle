@@ -26,7 +26,7 @@ pub struct ScheduleChangeResult {
     pub too_late: u64,
     /// Selected rows skipped because of contention, drift or invalid target time.
     pub unavailable: u64,
-    /// Future matches beyond the limit in the selection snapshot.
+    /// Future matches beyond the limit, excluding bookings already at the target.
     pub remaining: u64,
 }
 
@@ -35,6 +35,8 @@ impl Store {
     /// Authorize the tenant and operation independently. An exact group and
     /// query criteria intersect; at least one is required. Preview pagination
     /// is ignored. Multiple destinations may share an envelope ID.
+    /// A future booking already at the requested PostgreSQL timestamp counts
+    /// as found but consumes no slot and contributes to none of the counters.
     ///
     /// Only immutable metadata and the observed due time identify candidates.
     /// Locked or changed rows are not replaced. A commit error can be ambiguous.
@@ -63,8 +65,12 @@ impl Store {
                 "invalid scheduled message cancellation audit",
             ));
         }
+        let target = match change {
+            ScheduleChange::Cancel { .. } => None,
+            ScheduleChange::Reschedule(due) => Some(due),
+        };
         let selected = self
-            .select_bookings(tenant, query, group_id, Some(limit))
+            .select_bookings(tenant, query, group_id, Some(limit), target)
             .await?;
         let (ids, times): (Vec<_>, Vec<_>) = selected
             .page
